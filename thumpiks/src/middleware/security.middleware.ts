@@ -3,75 +3,49 @@ import helmet from 'helmet';
 import { Request, Response, NextFunction } from 'express';
 import Redis from 'ioredis';
 import { RateLimiterRedis, RateLimiterMemory } from 'rate-limiter-flexible';
-import sanitizeHtml from 'sanitize-html';
 import { logger } from '../utils/logger';
-import { isProductionLike } from '../utils/env';
+import { getFailFastRedisOptions } from '../config/redis.config';
+import { resolveSecurityFeatureFlags } from '../config/security.config';
 import { AuthRequest } from '../types/auth';
 
+const HSTS_MAX_AGE_SECONDS = 31_536_000; // 1 year
+const RATE_LIMIT_REDIS_TIMEOUT_MS = 3000;
+const RATE_LIMIT_REDIS_QUIT_TIMEOUT_MS = 2000;
+const MAX_SANITIZE_DEPTH = 32;
+const MAX_LOG_INSPECT_BYTES = 16_384;
+
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export const WEBHOOK_EXEMPT_PREFIXES: readonly string[] = [
+  '/api/polar',
+  '/api/auth/webhooks',
+  '/api/billing/webhook',
+];
+
 // ---------------------------------------------------------------------------
-// CSP Nonce Middleware (Phase B — Finding 2)
+// Static Helmet Middleware (JSON REST API behind Netlify Edge CSP)
 // ---------------------------------------------------------------------------
-// Generates a unique cryptographic nonce per request and attaches it to both
-// the Content-Security-Policy header and res.locals.cspNonce so that served
-// HTML pages can include nonce attributes on <script>/<style> tags.
-//
-// Strategy:
-//   scriptSrc   — 'self' + nonce (no 'unsafe-inline' — blocks inline scripts)
-//   styleSrcElem — 'self' + nonce (no 'unsafe-inline' — blocks inline <style>)
-//   styleSrcAttr — 'unsafe-inline' (allows style="" attributes; low XSS risk)
-//
-// Inline <style> blocks have been moved to CSS files. The nonce is still
-// available for any future inline script/style needs (e.g. Vite html.cspNonce).
+// Instantiated ONCE at module load — never per request.
+// Netlify's csp-nonce.ts edge function owns the browser HTML CSP for the SPA;
+// API responses get a minimal lockdown CSP per OWASP REST Security Cheat Sheet.
 // ---------------------------------------------------------------------------
 
-function generateNonce(): string {
-  return crypto.randomBytes(16).toString('base64');
-}
-
-/**
- * Per-request CSP middleware that uses a nonce instead of 'unsafe-inline'.
- * The nonce is available on `res.locals.cspNonce` for server-rendered HTML.
- * For the Vite SPA, use `html.cspNonce` in vite.config.ts with a placeholder
- * that gets replaced per-request by the server serving the HTML.
- */
-export const securityHeaders = (req: Request, res: Response, next: NextFunction) => {
-  const nonce = generateNonce();
-  res.locals.cspNonce = nonce;
-
-  helmet({
-    contentSecurityPolicy: {
-      directives: {
-        defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", `'nonce-${nonce}'`, 'https:'],
-        styleSrc: ["'self'", `'nonce-${nonce}'`, 'https:', 'data:', 'blob:'],
-        styleSrcElem: ["'self'", `'nonce-${nonce}'`, 'https:', 'data:', 'blob:'],
-        styleSrcAttr: ["'unsafe-inline'"],
-        imgSrc: ["'self'", 'data:', 'https:', 'blob:'],
-        connectSrc: [
-          "'self'",
-          'https:',
-          'ws:',
-          'wss:',
-          ...(!isProductionLike()
-            ? ['http://localhost:8556', 'http://localhost:8550']
-            : []),
-        ],
-        fontSrc: ["'self'", 'https:', 'data:', 'blob:'],
-        objectSrc: ["'none'"],
-        mediaSrc: ["'self'", 'data:'],
-        frameSrc: ["'none'"],
-        baseUri: ["'self'"],
-        formAction: ["'self'"],
-      },
+export const securityHeaders = helmet({
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'none'"],
+      frameAncestors: ["'none'"],
     },
-    crossOriginEmbedderPolicy: false, // Disable for compatibility
-    hsts: {
-      maxAge: 31536000, // 1 year
-      includeSubDomains: true,
-      preload: true,
-    },
-  })(req, res, next);
-};
+  },
+  crossOriginEmbedderPolicy: false,
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+  hsts: {
+    maxAge: HSTS_MAX_AGE_SECONDS,
+    includeSubDomains: true,
+    preload: false,
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Redis Client for Rate Limiting (rate-limiter-flexible + insuranceLimiter)
@@ -85,17 +59,12 @@ function getRateLimitRedis(): Redis | null {
   if (sharedRedisClient) return sharedRedisClient;
 
   try {
-    const host = process.env.REDIS_HOST ?? 'localhost';
-    const port = parseInt(process.env.REDIS_PORT ?? '8520');
-
-    sharedRedisClient = new Redis({
-      host,
-      port,
-      password: process.env.REDIS_PASSWORD || undefined,
-      enableOfflineQueue: false,
-      connectTimeout: 3000,
-      maxRetriesPerRequest: 1,
-    });
+    sharedRedisClient = new Redis(
+      getFailFastRedisOptions({
+        maxRetriesPerRequest: 1,
+        connectTimeout: RATE_LIMIT_REDIS_TIMEOUT_MS,
+      })
+    );
 
     sharedRedisClient.on('error', () => {
       // Redis error — rate-limiter-flexible auto-falls back to insuranceLimiter
@@ -104,6 +73,37 @@ function getRateLimitRedis(): Redis | null {
     return sharedRedisClient;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Gracefully close the shared rate-limiter Redis client (SIGTERM/SIGINT & tests).
+ */
+export async function closeRateLimitRedis(): Promise<void> {
+  if (!sharedRedisClient) {
+    return;
+  }
+
+  const client = sharedRedisClient;
+  sharedRedisClient = null;
+
+  if (client.status === 'wait' || client.status === 'end') {
+    client.disconnect();
+    return;
+  }
+
+  try {
+    await Promise.race([
+      client.quit(),
+      new Promise<never>((_resolve, reject) => {
+        setTimeout(
+          () => reject(new Error('Rate limit Redis quit timeout')),
+          RATE_LIMIT_REDIS_QUIT_TIMEOUT_MS
+        ).unref();
+      }),
+    ]);
+  } catch {
+    client.disconnect();
   }
 }
 
@@ -190,7 +190,8 @@ function createLimiter(
               }
             );
             res.status(503).json({
-              error: 'Service temporarily unavailable. Please try again shortly.',
+              error:
+                'Service temporarily unavailable. Please try again shortly.',
             });
           }
           return;
@@ -203,24 +204,79 @@ function createLimiter(
 
         logger.warn(`${config.logLabel} rate limit exceeded`, {
           category: 'rate-limit',
-          ip: req.ip,
+          ip: ipKey(req),
           userAgent: req.get('User-Agent'),
-          url: req.url,
+          url: sanitizeUrlForLog(req.url),
           method: req.method,
           limiter: config.keyPrefix,
-          ...((req as AuthRequest).user?.id && { userId: (req as AuthRequest).user!.id }),
+          ...((req as AuthRequest).user?.id && {
+            userId: (req as AuthRequest).user!.id,
+          }),
         });
 
         res.status(429).json({
           error: config.message,
-          retryAfter: '15 minutes',
+          retryAfter: `${retryAfter} seconds`,
         });
       });
   };
 }
 
-const ipKey = (req: Request): string => req.ip || 'unknown';
-const userKey = (req: Request): string => (req as AuthRequest).user?.id || req.ip || 'unknown';
+function getHeaderValue(
+  value: string | string[] | undefined
+): string | undefined {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value) && typeof value[0] === 'string') {
+    return value[0];
+  }
+  return undefined;
+}
+
+function timingSafeSecretEquals(provided: string, expected: string): boolean {
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+/**
+ * Pure client IP resolver handling Netlify Edge -> Railway double-proxy safely.
+ * Trusts `X-Client-IP` ONLY when `X-Proxy-Secret` matches `proxySecret` in constant time.
+ * Otherwise falls back to Railway's edge-overwritten `X-Real-IP`, then `req.ip`.
+ */
+export function resolveTrustedClientIp(
+  req: Pick<Request, 'headers' | 'ip'>,
+  proxySecret?: string
+): string {
+  const providedSecret = getHeaderValue(req.headers['x-proxy-secret']);
+  if (
+    proxySecret &&
+    providedSecret &&
+    timingSafeSecretEquals(providedSecret, proxySecret)
+  ) {
+    const clientIp = getHeaderValue(req.headers['x-client-ip']);
+    const firstIp = clientIp?.split(',')[0]?.trim();
+    if (firstIp) {
+      return firstIp;
+    }
+  }
+
+  const realIp = getHeaderValue(req.headers['x-real-ip'])?.trim();
+  if (realIp) {
+    return realIp;
+  }
+
+  return req.ip || 'unknown';
+}
+
+const ipKey = (req: Request): string =>
+  resolveTrustedClientIp(req, process.env.API_PROXY_SECRET);
+const userKey = (req: Request): string =>
+  (req as AuthRequest).user?.id || ipKey(req);
 
 // ---------------------------------------------------------------------------
 // Rate Limiters — IP-based (Layer 1)
@@ -304,75 +360,124 @@ export const creditGenerationRateLimit = createLimiter({
   points: 10,
   duration: 60, // 1 minute window
   keyPrefix: 'rl:user:credit:gen:',
-  message: 'You are generating thumbnails too quickly. Please wait a moment before trying again.',
+  message:
+    'You are generating thumbnails too quickly. Please wait a moment before trying again.',
   keyGenerator: userKey,
   logLabel: 'Per-user credit generation',
   failOpen: false,
 });
 
-// Input sanitization middleware
-export const sanitizeInput = (req: Request, _res: Response, next: NextFunction) => {
-  // Remove all HTML tags and dangerous patterns from string inputs
-  const sanitizeString = (str: string): string => {
-    if (typeof str !== 'string') return str;
-    // Strip all HTML tags via sanitize-html
-    let clean = sanitizeHtml(str, {
-      allowedTags: [],
-      allowedAttributes: {},
-    });
-    // Strip javascript: protocol (including HTML entity encoded variants)
-    clean = clean.replace(/(?:&#\d+;|&#x[0-9a-f]+;|\s)*j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:/gi, '');
-    return clean.trim();
-  };
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  if (Array.isArray(value) || value instanceof Date || Buffer.isBuffer(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
-  const sanitizeObject = (obj: unknown): unknown => {
-    if (obj === null || obj === undefined) return obj;
+/**
+ * Check whether a value contains null bytes or prototype-pollution keys.
+ */
+function needsStructuralSanitization(value: unknown, depth = 0): boolean {
+  if (depth > MAX_SANITIZE_DEPTH || value === null || value === undefined) {
+    return false;
+  }
+  if (typeof value === 'string') {
+    return value.includes('\0');
+  }
+  if (Array.isArray(value)) {
+    return value.some(item => needsStructuralSanitization(item, depth + 1));
+  }
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  return Object.getOwnPropertyNames(value).some(
+    key =>
+      DANGEROUS_KEYS.has(key) ||
+      needsStructuralSanitization(value[key], depth + 1)
+  );
+}
 
-    if (typeof obj === 'string') {
-      return sanitizeString(obj);
-    }
-
-    if (Array.isArray(obj)) {
-      return obj.map(sanitizeObject);
-    }
-
-    if (typeof obj === 'object') {
-      const sanitized: Record<string, unknown> = {};
-      for (const key in obj) {
-        if (Object.prototype.hasOwnProperty.call(obj, key)) {
-          sanitized[key] = sanitizeObject((obj as Record<string, unknown>)[key]);
-        }
-      }
-      return sanitized;
-    }
-
-    return obj;
-  };
-
-  // Sanitize request body
-  if (req.body) {
-    req.body = sanitizeObject(req.body) as typeof req.body;
+/**
+ * OWASP ASVS 5.0 non-corrupting structural input guard (Functional Core).
+ * Strips null bytes and prototype-pollution keys (__proto__, constructor, prototype)
+ * WITHOUT HTML-entity-encoding or trimming passwords, URLs, prompts, or JSON.
+ */
+export function stripDangerousInput(value: unknown, depth = 0): unknown {
+  if (depth > MAX_SANITIZE_DEPTH || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return value.includes('\0') ? value.replace(/\0/g, '') : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => stripDangerousInput(item, depth + 1));
+  }
+  if (!isPlainObject(value)) {
+    return value;
   }
 
-  // Sanitize query parameters
-  // Note: In Express 5, req.query is a read-only getter (re-parsed from URL each
-  // time). The assignment below silently fails in non-strict mode but throws in
-  // strict mode (TypeScript output always emits "use strict"). We catch the error
-  // to avoid breaking the request; route-level validators handle further sanitisation.
-  if (req.query) {
-    try {
-      req.query = sanitizeObject(req.query) as typeof req.query;
-    } catch {
-      // Express 5: req.query is getter-only — skip in-place replacement
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.has(key)) {
+      continue;
     }
+    clean[key] = stripDangerousInput(value[key], depth + 1);
+  }
+  return clean;
+}
+
+function isWebhookExemptPath(req: Request): boolean {
+  const rawUrl = req.originalUrl || req.url || '';
+  const pathname = rawUrl.split('?')[0] || '';
+  return WEBHOOK_EXEMPT_PREFIXES.some(
+    prefix => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
+}
+
+// Structural input guard middleware (runs AFTER express.json / express.urlencoded)
+export const sanitizeInput = (
+  req: Request,
+  _res: Response,
+  next: NextFunction
+) => {
+  if (isWebhookExemptPath(req)) {
+    next();
+    return;
+  }
+
+  if (
+    req.body &&
+    typeof req.body === 'object' &&
+    needsStructuralSanitization(req.body)
+  ) {
+    req.body = stripDangerousInput(req.body) as typeof req.body;
+  }
+
+  // Express 5: req.query is a read-only getter — only override when dangerous content is present
+  if (req.query && needsStructuralSanitization(req.query)) {
+    const sanitizedQuery = stripDangerousInput(req.query);
+    Object.defineProperty(req, 'query', {
+      value: sanitizedQuery,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
   }
 
   next();
 };
 
 // HTTPS redirect middleware (for production)
-export const httpsRedirect = (req: Request, res: Response, next: NextFunction) => {
-  if (isProductionLike() && process.env.ENABLE_HTTPS_REDIRECT === 'true') {
+export const httpsRedirect = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  if (resolveSecurityFeatureFlags().enableHttpsRedirect) {
     if (req.header('x-forwarded-proto') !== 'https') {
       return res.redirect(`https://${req.header('host')}${req.url}`);
     }
@@ -380,11 +485,74 @@ export const httpsRedirect = (req: Request, res: Response, next: NextFunction) =
   next();
 };
 
-// Security logging middleware
-export const securityLogger = (req: Request, _res: Response, next: NextFunction) => {
+const SENSITIVE_FIELD_KEYS = new Set([
+  'password',
+  'currentpassword',
+  'newpassword',
+  'token',
+  'refreshtoken',
+  'refresh_token',
+  'accesstoken',
+  'access_token',
+  'resettoken',
+  'verificationtoken',
+  'secret',
+  'clientsecret',
+  'client_secret',
+  'apikey',
+  'api_key',
+  'authorization',
+  'jwt',
+  'code',
+]);
+
+function sanitizeUrlForLog(rawUrl: string | undefined): string {
+  if (!rawUrl) {
+    return '';
+  }
+  const pathname = rawUrl.split('?')[0] || '';
+  return pathname.replace(/(\/verify-email\/)[^/]+/i, '$1[REDACTED]');
+}
+
+function redactSensitiveValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_SANITIZE_DEPTH || value === null || value === undefined) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => redactSensitiveValue(item, depth + 1));
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (SENSITIVE_FIELD_KEYS.has(key.toLowerCase())) {
+      copy[key] = '[REDACTED]';
+    } else {
+      copy[key] = redactSensitiveValue(value[key], depth + 1);
+    }
+  }
+  return copy;
+}
+
+function redactSensitiveFields(
+  obj: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  if (!obj) {
+    return undefined;
+  }
+  return redactSensitiveValue(obj) as Record<string, unknown>;
+}
+
+// Security logging middleware (runs AFTER express.json / express.urlencoded)
+export const securityLogger = (
+  req: Request,
+  _res: Response,
+  next: NextFunction
+) => {
   // Log security-relevant events
   const userAgent = req.get('User-Agent') || 'Unknown';
-  const ip = req.ip || req.connection.remoteAddress || 'Unknown';
+  const ip = ipKey(req);
 
   // Log suspicious patterns
   const suspiciousPatterns = [
@@ -395,26 +563,32 @@ export const securityLogger = (req: Request, _res: Response, next: NextFunction)
     /document\.cookie/gi, // Cookie theft attempts
   ];
 
-  const requestString = JSON.stringify({
-    body: req.body,
+  // Cap inspected payload bytes (handles chunked/malformed Content-Length too)
+  const rawBodyLength = (req as { rawBody?: Buffer }).rawBody?.length;
+  const parsedLength = parseInt(req.headers['content-length'] || '0', 10);
+  const effectiveLength =
+    typeof rawBodyLength === 'number'
+      ? rawBodyLength
+      : Number.isFinite(parsedLength)
+        ? parsedLength
+        : Number.POSITIVE_INFINITY;
+  const bodyToInspect =
+    effectiveLength > MAX_LOG_INSPECT_BYTES ? undefined : req.body;
+  const serialized = JSON.stringify({
+    body: bodyToInspect,
     query: req.query,
     params: req.params,
   });
+  const requestString =
+    serialized.length > MAX_LOG_INSPECT_BYTES
+      ? serialized.slice(0, MAX_LOG_INSPECT_BYTES)
+      : serialized;
 
   const isSuspicious = suspiciousPatterns.some(pattern =>
     pattern.test(requestString)
   );
 
   if (isSuspicious) {
-    const safeBody = req.body ? {
-      ...req.body,
-      password: req.body.password ? '[REDACTED]' : undefined,
-      currentPassword: req.body.currentPassword ? '[REDACTED]' : undefined,
-      newPassword: req.body.newPassword ? '[REDACTED]' : undefined,
-      token: req.body.token ? '[REDACTED]' : undefined,
-      refreshToken: req.body.refreshToken ? '[REDACTED]' : undefined,
-    } : undefined;
-
     const safeHeaders = {
       'content-type': req.headers['content-type'],
       'user-agent': req.headers['user-agent'],
@@ -422,20 +596,21 @@ export const securityLogger = (req: Request, _res: Response, next: NextFunction)
       referer: req.headers.referer,
     };
 
-    const safeQuery = req.query ? {
-      ...req.query,
-      token: req.query.token ? '[REDACTED]' : undefined,
-      code: req.query.code ? '[REDACTED]' : undefined,
-      refresh_token: req.query.refresh_token ? '[REDACTED]' : undefined,
-    } : undefined;
-
     logger.warn('Suspicious request detected', {
       ip,
       userAgent,
-      url: req.url,
+      url: sanitizeUrlForLog(req.url),
       method: req.method,
-      body: safeBody,
-      query: safeQuery,
+      body: redactSensitiveFields(
+        bodyToInspect && typeof bodyToInspect === 'object'
+          ? (bodyToInspect as Record<string, unknown>)
+          : undefined
+      ),
+      query: redactSensitiveFields(
+        req.query && typeof req.query === 'object'
+          ? (req.query as Record<string, unknown>)
+          : undefined
+      ),
       headers: safeHeaders,
     });
   }
@@ -449,7 +624,7 @@ export const securityLogger = (req: Request, _res: Response, next: NextFunction)
     logger.info('Authentication attempt', {
       ip,
       userAgent,
-      url: req.url,
+      url: sanitizeUrlForLog(req.url),
       method: req.method,
     });
   }
@@ -458,17 +633,21 @@ export const securityLogger = (req: Request, _res: Response, next: NextFunction)
 };
 
 // Request size limiting middleware
-export const requestSizeLimit = (req: Request, res: Response, next: NextFunction) => {
+export const requestSizeLimit = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
   const maxSize = parseInt(process.env.MAX_FILE_SIZE || '10485760'); // 10MB default
 
   if (req.headers['content-length']) {
     const contentLength = parseInt(req.headers['content-length']);
     if (contentLength > maxSize) {
       logger.warn('Request size exceeded', {
-        ip: req.ip,
+        ip: ipKey(req),
         contentLength,
         maxSize,
-        url: req.url,
+        url: sanitizeUrlForLog(req.url),
       });
       return res.status(413).json({
         error: 'Request entity too large',
@@ -481,7 +660,11 @@ export const requestSizeLimit = (req: Request, res: Response, next: NextFunction
 };
 
 // API versioning and deprecation headers
-export const apiVersioning = (_req: Request, res: Response, next: NextFunction) => {
+export const apiVersioning = (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+) => {
   res.set('X-API-Version', '1.0.0');
   next();
 };

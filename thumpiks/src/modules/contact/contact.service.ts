@@ -17,6 +17,7 @@ import {
   contactAutoResponseEmail,
   contactAdminNotificationEmail,
 } from '../../services/email-templates';
+import { EmailService, EMAIL_ADDRESSES } from '../email';
 import {
   ContactFormInput,
   ContactValidationResult,
@@ -437,9 +438,13 @@ export class ContactService {
 
       // Step 6: Send admin notification email (fire and forget)
       this.sendAdminNotificationEmail(submission).catch(error => {
-        logger.error('Failed to send admin notification email', error as Error, {
-          submissionId: submission.id,
-        });
+        logger.error(
+          'Failed to send admin notification email',
+          error as Error,
+          {
+            submissionId: submission.id,
+          }
+        );
       });
 
       return {
@@ -544,7 +549,9 @@ export class ContactService {
     ticketId?: string
   ): Promise<ContactSubmissionRecord | null> {
     try {
-      const updateData: Prisma.ContactSubmissionUncheckedUpdateInput = { status };
+      const updateData: Prisma.ContactSubmissionUncheckedUpdateInput = {
+        status,
+      };
 
       if (
         status === 'TRIAGED' ||
@@ -617,7 +624,9 @@ export class ContactService {
   /**
    * Send auto-response email to user confirming their submission
    */
-  private async sendAutoResponseEmail(submission: ContactSubmissionForEmail): Promise<void> {
+  private async sendAutoResponseEmail(
+    submission: ContactSubmissionForEmail
+  ): Promise<void> {
     try {
       const html = contactAutoResponseEmail({
         name: submission.name,
@@ -626,17 +635,26 @@ export class ContactService {
         ticketCreated: false,
       });
 
-      // Use Resend API directly for sending
-      const resend = new (await import('resend')).Resend(
-        process.env.RESEND_API_KEY
-      );
-
-      await resend.emails.send({
-        from: 'ThumPiks <noreply@notify.thumpiks.com>',
+      const result = await EmailService.sendTransactional({
+        from: EMAIL_ADDRESSES.noreply,
         to: [submission.email],
         subject: `We received your message: "${submission.subject}"`,
         html,
+        emailType: 'contact_auto_response',
+        idempotencyKey: `contact-auto/${submission.id}`,
       });
+
+      if (!result.success) {
+        logger.error(
+          'Failed to send auto-response email',
+          new Error(result.error || 'Email delivery failed'),
+          {
+            submissionId: submission.id,
+            email: submission.email,
+          }
+        );
+        return;
+      }
 
       logger.info('Auto-response email sent to user', {
         submissionId: submission.id,
@@ -654,7 +672,9 @@ export class ContactService {
   /**
    * Send admin notification email when a contact form is submitted
    */
-  private async sendAdminNotificationEmail(submission: ContactSubmissionForEmail): Promise<void> {
+  private async sendAdminNotificationEmail(
+    submission: ContactSubmissionForEmail
+  ): Promise<void> {
     try {
       const adminEmail = process.env.ADMIN_EMAIL;
       if (!adminEmail) {
@@ -671,17 +691,26 @@ export class ContactService {
         status: submission.status,
       });
 
-      const resend = new (await import('resend')).Resend(
-        process.env.RESEND_API_KEY
-      );
-
-      await resend.emails.send({
-        from: 'ThumPiks <noreply@notify.thumpiks.com>',
+      const result = await EmailService.sendTransactional({
+        from: EMAIL_ADDRESSES.noreply,
         to: [adminEmail],
         replyTo: submission.email,
         subject: `[Contact] ${submission.subject} from ${submission.name}`,
         html,
+        emailType: 'contact_admin_notification',
+        idempotencyKey: `contact-admin/${submission.id}`,
       });
+
+      if (!result.success) {
+        logger.error(
+          'Failed to send admin notification email',
+          new Error(result.error || 'Email delivery failed'),
+          {
+            submissionId: submission.id,
+          }
+        );
+        return;
+      }
 
       logger.info('Admin notification email sent', {
         submissionId: submission.id,

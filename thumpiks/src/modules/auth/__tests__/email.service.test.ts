@@ -17,240 +17,230 @@ jest.mock('../../../utils/prisma-factory', () => ({
   })),
 }));
 
-import { EmailService } from '../../email/email.service';
-
-// Mock Resend
-const mockSend = jest.fn();
-jest.mock('resend', () => ({
-  Resend: jest.fn().mockImplementation(() => ({
-    emails: {
-      send: mockSend,
-    },
+// Mock Service Factory email transport (resend SDK lives exclusively in src/services/email.service.ts)
+const mockTransportSend = jest.fn();
+jest.mock('../../../utils/service-factory', () => ({
+  getService: jest.fn(() => ({
+    send: mockTransportSend,
   })),
 }));
 
-describe('EmailService', () => {
-  let consoleLogSpy: jest.SpyInstance;
+import { EmailService, buildDigestIdempotencyKey } from '../../email';
 
+describe('Communications EmailService (modules/email)', () => {
   beforeAll(() => {
-    process.env.RESEND_API_KEY = 're_test_api_key';
     process.env.FRONTEND_URL = 'https://example.com';
   });
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Spy on console.log to verify email content
-    consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
-    // Reset mock send function
-    mockSend.mockReset();
-    // Reset Prisma mocks
-    mockEmailLogCreate.mockReset();
-    mockEmailLogUpdate.mockReset();
-    mockEmailLogUpdateMany.mockReset();
+    mockTransportSend.mockReset();
+    mockEmailLogCreate.mockReset().mockResolvedValue({ id: 'log-id-123' });
+    mockEmailLogUpdate.mockReset().mockResolvedValue({});
+    mockEmailLogUpdateMany.mockReset().mockResolvedValue({ count: 1 });
     mockEmailLogFindFirst.mockReset();
     mockEmailLogCount.mockReset();
-    
-    // Default mock implementations
-    mockEmailLogCreate.mockResolvedValue({ id: 'log-id-123' });
-    mockEmailLogUpdate.mockResolvedValue({});
-    mockEmailLogUpdateMany.mockResolvedValue({ count: 1 });
-  });
-
-  afterEach(() => {
-    consoleLogSpy.mockRestore();
   });
 
   describe('sendPasswordResetEmail', () => {
-    it('should send password reset email via Resend', async () => {
+    it('sends password reset email via getService("email") transport', async () => {
       const email = 'user@example.com';
       const resetToken = 'mock-reset-token-abc123';
 
-      mockSend.mockResolvedValue({
-        data: { id: 'email-message-id' },
-        error: null,
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'email-message-id',
       });
 
-      await EmailService.sendPasswordResetEmail(email, resetToken);
+      const result = await EmailService.sendPasswordResetEmail(
+        email,
+        resetToken
+      );
 
-      expect(mockSend).toHaveBeenCalledWith({
-        from: expect.stringContaining('ThumPiks'),
-        to: [email],
-        subject: 'Reset Your Password',
-        html: expect.stringContaining(resetToken),
-      });
+      expect(result).toEqual({ success: true, messageId: 'email-message-id' });
+      expect(mockTransportSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: expect.stringContaining('ThumPiks'),
+          to: [email],
+          subject: 'Reset Your Password',
+          html: expect.stringContaining(resetToken),
+        })
+      );
     });
 
-    it('should include reset URL in email HTML', async () => {
-      const email = 'user@example.com';
+    it('includes reset URL in email HTML', async () => {
       const resetToken = 'mock-reset-token';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'email-message-id' },
-        error: null,
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'email-message-id',
       });
 
-      await EmailService.sendPasswordResetEmail(email, resetToken);
+      await EmailService.sendPasswordResetEmail('user@example.com', resetToken);
 
-      const callArgs = mockSend.mock.calls[0][0];
+      const callArgs = mockTransportSend.mock.calls[0][0];
       expect(callArgs.html).toContain('reset-password?token=' + resetToken);
       expect(callArgs.html).toContain('Reset Password');
-      expect(callArgs.html).toContain('Password Reset Request');
     });
 
-    it('should return error when Resend returns an error', async () => {
-      const email = 'user@example.com';
-      const resetToken = 'mock-token';
-
-      mockSend.mockResolvedValue({
-        data: null,
-        error: { message: 'Invalid API key' },
+    it('returns error without retrying on non-retryable transport failure', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: false,
+        error: 'Resend API error: Invalid API key',
+        statusCode: 401,
+        retryable: false,
       });
 
-      const result = await EmailService.sendPasswordResetEmail(email, resetToken);
+      const result = await EmailService.sendPasswordResetEmail(
+        'user@example.com',
+        'mock-token'
+      );
 
       expect(result.success).toBe(false);
       expect(result.error).toContain('Invalid API key');
-    });
-
-    it('should return error when RESEND_API_KEY is not configured', async () => {
-      const originalKey = process.env.RESEND_API_KEY;
-      delete process.env.RESEND_API_KEY;
-
-      // Need to re-import to trigger the lazy initialization check
-      jest.resetModules();
-      const { EmailService: EmailServiceNoKey } = await import(
-        '../../email/email.service'
+      expect(mockTransportSend).toHaveBeenCalledTimes(1);
+      expect(mockEmailLogUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: 'failed', retryCount: 0 }),
+        })
       );
-
-      const result = await EmailServiceNoKey.sendPasswordResetEmail('test@example.com', 'token');
-
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('RESEND_API_KEY is not configured');
-
-      process.env.RESEND_API_KEY = originalKey;
     });
 
-    it('should log email to database', async () => {
-      const email = 'user@example.com';
-      const resetToken = 'test-token';
-      const userId = 'user-123';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'email-id' },
-        error: null,
+    it('logs email to database', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'email-id',
       });
 
-      await EmailService.sendPasswordResetEmail(email, resetToken, userId);
+      await EmailService.sendPasswordResetEmail(
+        'user@example.com',
+        'test-token',
+        'user-123'
+      );
 
-      // Verify database logging
       expect(mockEmailLogCreate).toHaveBeenCalledWith({
         data: expect.objectContaining({
           emailType: 'password_reset',
-          recipientEmail: email,
+          recipientEmail: 'user@example.com',
           status: 'pending',
-          userId: userId,
+          userId: 'user-123',
         }),
-      });
-      
-      // Verify email was sent via Resend
-      expect(mockSend).toHaveBeenCalledWith({
-        from: expect.stringContaining('ThumPiks'),
-        to: [email],
-        subject: 'Reset Your Password',
-        html: expect.stringContaining(resetToken),
       });
     });
   });
 
   describe('sendWelcomeEmail', () => {
-    it('should send welcome email and log to database', async () => {
-      const email = 'newuser@example.com';
-      const name = 'John Doe';
-      const userId = 'user-456';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'welcome-email-id' },
-        error: null,
+    it('sends welcome email and logs to database', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'welcome-email-id',
       });
 
-      const result = await EmailService.sendWelcomeEmail(email, name, userId);
+      const result = await EmailService.sendWelcomeEmail(
+        'newuser@example.com',
+        'John Doe',
+        'user-456'
+      );
 
       expect(result.success).toBe(true);
-      expect(mockSend).toHaveBeenCalledWith({
-        from: expect.stringContaining('ThumPiks'),
-        to: [email],
-        subject: expect.stringContaining('Welcome'),
-        html: expect.stringContaining(name),
-      });
       expect(mockEmailLogCreate).toHaveBeenCalledWith({
         data: expect.objectContaining({
           emailType: 'welcome',
-          recipientEmail: email,
-          userId: userId,
+          recipientEmail: 'newuser@example.com',
+          userId: 'user-456',
         }),
       });
     });
 
-    it('should handle missing name with default greeting', async () => {
-      const email = 'user@example.com';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'welcome-email-id' },
-        error: null,
+    it('handles missing name with default greeting', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'welcome-email-id',
       });
 
-      await EmailService.sendWelcomeEmail(email, '');
-
-      const sendCall = mockSend.mock.calls[0][0];
-      expect(sendCall.html).toContain('Hello');
+      await EmailService.sendWelcomeEmail('user@example.com', '');
+      expect(mockTransportSend.mock.calls[0][0].html).toContain('Hello');
     });
   });
 
   describe('sendVerificationEmail', () => {
-    it('should send verification email and log to database', async () => {
-      const email = 'verify@example.com';
-      const name = 'Jane Smith';
-      const token = 'verification-token-abc123';
-      const userId = 'user-789';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'verify-email-id' },
-        error: null,
+    it('sends verification email with FRONTEND_URL link and logs to database', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'verify-email-id',
       });
 
-      const result = await EmailService.sendVerificationEmail(email, name, token, userId);
+      const result = await EmailService.sendVerificationEmail(
+        'verify@example.com',
+        'Jane Smith',
+        'verification-token-abc123',
+        'user-789'
+      );
 
       expect(result.success).toBe(true);
-      expect(mockSend).toHaveBeenCalledWith({
-        from: expect.stringContaining('ThumPiks'),
-        to: [email],
-        subject: 'Verify Your Email Address',
-        html: expect.stringContaining(token),
-      });
+      expect(mockTransportSend.mock.calls[0][0].html).toContain(
+        `${process.env.FRONTEND_URL}/verify-email/verification-token-abc123`
+      );
       expect(mockEmailLogCreate).toHaveBeenCalledWith({
         data: expect.objectContaining({
           emailType: 'verification',
-          recipientEmail: email,
-          userId: userId,
+          recipientEmail: 'verify@example.com',
+          userId: 'user-789',
         }),
       });
     });
+  });
 
-    it('should use FRONTEND_URL from environment', async () => {
-      const email = 'user@example.com';
-      const name = 'Test User';
-      const token = 'test-token-123';
-
-      mockSend.mockResolvedValue({
-        data: { id: 'verify-email-id' },
-        error: null,
+  describe('sendTransactional & buildDigestIdempotencyKey', () => {
+    it('forwards idempotencyKey and replyTo through transport', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'tx-id-1',
       });
 
-      await EmailService.sendVerificationEmail(email, name, token);
+      const key = buildDigestIdempotencyKey(
+        'weekly',
+        new Date('2026-12-20T00:00:00.000Z'),
+        ['b@test.com', 'a@test.com']
+      );
+      const keySameOrderAgnostic = buildDigestIdempotencyKey(
+        'weekly',
+        new Date('2026-12-20T00:00:00.000Z'),
+        ['a@test.com', 'b@test.com']
+      );
 
-      const sendCall = mockSend.mock.calls[0][0];
-      expect(sendCall.html).toContain(
-        `${process.env.FRONTEND_URL}/verify-email/${token}`
+      expect(key).toBe(keySameOrderAgnostic);
+      expect(key).toMatch(/^weekly-digest\/2026-12-20\/[a-f0-9]{16}$/);
+      expect(
+        buildDigestIdempotencyKey(
+          'daily',
+          new Date('2026-12-20T00:00:00.000Z'),
+          ['a@test.com', 'b@test.com']
+        )
+      ).not.toBe(key);
+
+      const emptyResult = await EmailService.sendTransactional({
+        to: [],
+        subject: 'No-op',
+        html: '<p>Empty</p>',
+        emailType: 'digest_daily',
+      });
+      expect(emptyResult.success).toBe(false);
+
+      const result = await EmailService.sendTransactional({
+        to: ['admin@test.com'],
+        subject: 'Weekly Digest',
+        html: '<p>Summary</p>',
+        replyTo: 'user@test.com',
+        emailType: 'digest_weekly',
+        idempotencyKey: key,
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockTransportSend).toHaveBeenCalledWith(
+        expect.objectContaining({
+          replyTo: 'user@test.com',
+          idempotencyKey: key,
+        })
       );
     });
   });

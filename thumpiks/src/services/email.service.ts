@@ -1,49 +1,468 @@
 /**
- * Email Service
+ * Email Service (Cross-Cutting Transport Layer)
  *
- * WHAT: Centralized email delivery via SMTP (Nodemailer)
- * WHY: Provides reliable, configurable email sending for feedback notifications,
- *      contact form auto-responses, and admin alerts
- * HOW: Singleton pattern with lazy SMTP transport initialization, health checks,
- *      and graceful degradation when SMTP is unavailable
+ * Pure Strategy/Adapter abstraction over email delivery transports:
+ * - ResendTransport (primary whenever RESEND_API_KEY is configured and EMAIL_TRANSPORT !== 'smtp')
+ * - SmtpTransport   (opt-in via EMAIL_TRANSPORT=smtp or fallback when only SMTP env vars are set)
+ * - NoopTransport   (test environment or unconfigured fallback)
  *
- * Alignment:
- * - Modular Design: Shared service consumed by NotificationRouter and ContactService
- * - Service Factory: Registered in service-factory.ts for centralized access
- * - DRY: Single email transport configuration, templates via email-templates.ts
+ * ZERO HTML templates, ZERO Prisma imports, ZERO feature-module logic.
+ * Feature modules should send via `src/modules/email` (`index.ts`) so sends get
+ * Prisma EmailLog tracking, retries, and webhook reconciliation.
+ * Cross-cutting services (e.g., NotificationRouter) use `getService('email')`
+ * and may attach an EmailAuditObserver at app bootstrap.
  */
 
 import nodemailer, { Transporter } from 'nodemailer';
+import { Resend } from 'resend';
 import { logger } from '../utils/logger';
+
+export const DEFAULT_FROM_NAME = 'ThumPiks';
+export const VERIFIED_EMAIL_DOMAIN = 'notify.thumpiks.com';
+export const DEFAULT_SMTP_PORT = 587;
+export const SMTPS_PORT = 465;
+
+const HTTP_TOO_MANY_REQUESTS = 429;
+const HTTP_CLIENT_ERROR_MIN = 400;
+const HTTP_SERVER_ERROR_MIN = 500;
+const HTTP_SERVER_ERROR_MAX = 600;
+const SMTP_POOL_MAX_CONNECTIONS = 3;
+const SMTP_POOL_MAX_MESSAGES = 100;
+const SMTP_RATE_LIMIT_PER_SEC = 5;
+
+const RETRYABLE_NODE_CODES = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'ECONNRESET',
+]);
+
+export const EMAIL_ADDRESSES = {
+  noreply: `noreply@${VERIFIED_EMAIL_DOMAIN}`,
+  welcome: `welcome@${VERIFIED_EMAIL_DOMAIN}`,
+  support: `support@${VERIFIED_EMAIL_DOMAIN}`,
+  billing: `billing@${VERIFIED_EMAIL_DOMAIN}`,
+  digest: `noreply@${VERIFIED_EMAIL_DOMAIN}`,
+} as const;
+
+export interface EmailTag {
+  name: string;
+  value: string;
+}
 
 export interface EmailOptions {
   to: string | string[];
   subject: string;
   html: string;
   text?: string;
+  from?: string;
   replyTo?: string;
+  idempotencyKey?: string;
+  tags?: EmailTag[];
 }
 
 export interface EmailResult {
   success: boolean;
   messageId?: string;
   error?: string;
+  statusCode?: number;
+  retryable?: boolean;
 }
 
-export class EmailService {
-  private static instance: EmailService;
-  private transporter: Transporter | null = null;
-  private isInitialized = false;
-  private initializationError: string | null = null;
+export interface EmailTransport {
+  readonly name: 'resend' | 'smtp' | 'noop';
+  readonly isConfigured: boolean;
+  readonly initError: string | null;
+  send(options: EmailOptions): Promise<EmailResult>;
+  healthCheck(): Promise<boolean>;
+  disconnect(): Promise<void>;
+}
 
-  private constructor() {
-    // Skip SMTP in test environment
-    if (process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) {
-      logger.info('Test environment detected - email service in mock mode');
+export interface EmailAuditEvent {
+  to: string[];
+  from: string;
+  subject: string;
+  result: EmailResult;
+  transport: EmailTransport['name'];
+}
+
+export type EmailAuditObserver = (
+  event: EmailAuditEvent
+) => void | Promise<void>;
+
+// ---------------------------------------------------------------------------
+// Functional Core — pure helpers
+// ---------------------------------------------------------------------------
+
+export function resolveDefaultFrom(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const fromName = env.FROM_NAME || DEFAULT_FROM_NAME;
+  const fromAddress = env.EMAIL_FROM || EMAIL_ADDRESSES.noreply;
+  if (fromAddress.includes('<')) {
+    return fromAddress;
+  }
+  return `${fromName} <${fromAddress}>`;
+}
+
+export function stripHtmlToText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function isRetryableEmailError(
+  error: unknown,
+  explicitStatusCode?: number
+): boolean {
+  if (explicitStatusCode !== undefined) {
+    if (
+      explicitStatusCode === HTTP_TOO_MANY_REQUESTS ||
+      (explicitStatusCode >= HTTP_SERVER_ERROR_MIN &&
+        explicitStatusCode < HTTP_SERVER_ERROR_MAX)
+    ) {
+      return true;
+    }
+    if (explicitStatusCode >= HTTP_CLIENT_ERROR_MIN) {
+      return false;
+    }
+  }
+
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const errObj = error as {
+    code?: string;
+    statusCode?: number;
+    status?: number;
+  };
+
+  if (errObj.code && RETRYABLE_NODE_CODES.has(errObj.code)) {
+    return true;
+  }
+
+  const statusCode = errObj.statusCode ?? errObj.status;
+  if (typeof statusCode === 'number') {
+    return isRetryableEmailError(undefined, statusCode);
+  }
+
+  return false;
+}
+
+function normalizeRecipients(to: string | string[]): string[] {
+  return Array.isArray(to) ? to : [to];
+}
+
+// ---------------------------------------------------------------------------
+// Strategy 1: ResendTransport (Primary)
+// ---------------------------------------------------------------------------
+
+export class ResendTransport implements EmailTransport {
+  readonly name = 'resend' as const;
+  readonly isConfigured = true;
+  readonly initError: string | null = null;
+  private client: Resend | null = null;
+  private readonly apiKey: string;
+
+  constructor(apiKey: string, client?: Resend) {
+    this.apiKey = apiKey;
+    if (client) {
+      this.client = client;
+    }
+  }
+
+  private getClient(): Resend {
+    if (!this.client) {
+      this.client = new Resend(this.apiKey);
+    }
+    return this.client;
+  }
+
+  async send(options: EmailOptions): Promise<EmailResult> {
+    const recipients = normalizeRecipients(options.to);
+    const from = options.from || resolveDefaultFrom();
+
+    const payload = {
+      from,
+      to: recipients,
+      subject: options.subject,
+      html: options.html,
+      ...(options.text !== undefined ? { text: options.text } : {}),
+      ...(options.replyTo ? { replyTo: options.replyTo } : {}),
+      ...(options.tags && options.tags.length > 0
+        ? { tags: options.tags }
+        : {}),
+    };
+
+    const requestOptions = options.idempotencyKey
+      ? { idempotencyKey: options.idempotencyKey }
+      : undefined;
+
+    try {
+      const response = requestOptions
+        ? await this.getClient().emails.send(payload, requestOptions)
+        : await this.getClient().emails.send(payload);
+
+      if (response.error) {
+        const statusCode = (response.error as { statusCode?: number })
+          .statusCode;
+        return {
+          success: false,
+          error: `Resend API error: ${response.error.message}`,
+          ...(statusCode !== undefined ? { statusCode } : {}),
+          retryable: isRetryableEmailError(response.error, statusCode),
+        };
+      }
+
+      const messageId = response.data?.id;
+      logger.info('Email sent via Resend', {
+        to: recipients,
+        subject: options.subject,
+        messageId,
+      });
+      return {
+        success: true,
+        ...(messageId !== undefined ? { messageId } : {}),
+      };
+    } catch (error) {
+      const errObj = error as { statusCode?: number; status?: number };
+      const statusCode = errObj?.statusCode ?? errObj?.status;
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      return {
+        success: false,
+        error: errorMsg,
+        ...(statusCode !== undefined ? { statusCode } : {}),
+        retryable: isRetryableEmailError(error, statusCode),
+      };
+    }
+  }
+
+  /**
+   * Zero-quota readiness check.
+   * Avoids calling resend.domains.list(), which fails with 401 restricted_api_key
+   * on least-privilege `sending_access` API keys.
+   */
+  async healthCheck(): Promise<boolean> {
+    if (!this.apiKey?.trim()) {
+      return false;
+    }
+    const defaultFrom = resolveDefaultFrom();
+    return defaultFrom.includes(`@${VERIFIED_EMAIL_DOMAIN}`);
+  }
+
+  async disconnect(): Promise<void> {
+    // Resend uses stateless HTTP fetch — nothing to close
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strategy 2: SmtpTransport (Opt-in / Local Dev)
+// ---------------------------------------------------------------------------
+
+export class SmtpTransport implements EmailTransport {
+  readonly name = 'smtp' as const;
+  readonly isConfigured: boolean;
+  readonly initError: string | null;
+  private transporter: Transporter | null = null;
+
+  constructor(env: NodeJS.ProcessEnv = process.env) {
+    const host = env.EMAIL_HOST;
+    const port = parseInt(env.EMAIL_PORT || String(DEFAULT_SMTP_PORT), 10);
+    const user = env.EMAIL_USER;
+    const pass = env.EMAIL_PASSWORD;
+
+    if (!host || !user || !pass) {
+      this.isConfigured = false;
+      this.initError =
+        'Missing SMTP configuration (EMAIL_HOST, EMAIL_USER, EMAIL_PASSWORD)';
       return;
     }
 
-    this.initializeTransport();
+    try {
+      this.transporter = nodemailer.createTransport({
+        host,
+        port,
+        secure: port === SMTPS_PORT,
+        auth: { user, pass },
+        pool: true,
+        maxConnections: SMTP_POOL_MAX_CONNECTIONS,
+        maxMessages: SMTP_POOL_MAX_MESSAGES,
+        rateLimit: SMTP_RATE_LIMIT_PER_SEC,
+      });
+      this.isConfigured = true;
+      this.initError = null;
+      logger.info('Email service initialized (SMTP)', { host, port });
+    } catch (error) {
+      this.isConfigured = false;
+      this.initError = error instanceof Error ? error.message : String(error);
+      logger.error('Failed to initialize SMTP transport', error as Error, {
+        host,
+        port,
+      });
+    }
+  }
+
+  async send(options: EmailOptions): Promise<EmailResult> {
+    if (!this.transporter || !this.isConfigured) {
+      return {
+        success: false,
+        error: this.initError || 'SMTP transport not available',
+        retryable: false,
+      };
+    }
+
+    const recipients = normalizeRecipients(options.to);
+    const from = options.from || resolveDefaultFrom();
+
+    try {
+      const result = await this.transporter.sendMail({
+        from,
+        to: recipients,
+        subject: options.subject,
+        html: options.html,
+        text: options.text || stripHtmlToText(options.html),
+        replyTo: options.replyTo,
+      });
+
+      logger.info('Email sent via SMTP', {
+        to: recipients,
+        subject: options.subject,
+        messageId: result.messageId,
+      });
+
+      return { success: true, messageId: result.messageId };
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      logger.error('Failed to send email via SMTP', error as Error, {
+        to: recipients,
+        subject: options.subject,
+      });
+      return {
+        success: false,
+        error: errorMsg,
+        retryable: isRetryableEmailError(error),
+      };
+    }
+  }
+
+  async healthCheck(): Promise<boolean> {
+    if (!this.transporter || !this.isConfigured) {
+      return false;
+    }
+    try {
+      await this.transporter.verify();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.transporter) {
+      this.transporter.close();
+      this.transporter = null;
+      logger.info('SMTP email transport disconnected');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strategy 3: NoopTransport (Tests / Unconfigured fallback)
+// ---------------------------------------------------------------------------
+
+export class NoopTransport implements EmailTransport {
+  readonly name = 'noop' as const;
+  readonly isConfigured = false;
+  readonly initError: string | null;
+  private readonly isTestMode: boolean;
+
+  constructor(isTestMode: boolean, reason?: string) {
+    this.isTestMode = isTestMode;
+    this.initError = reason || null;
+  }
+
+  async send(options: EmailOptions): Promise<EmailResult> {
+    const recipients = normalizeRecipients(options.to);
+
+    if (this.isTestMode) {
+      logger.info('Email skipped (mock mode)', {
+        to: recipients,
+        subject: options.subject,
+      });
+      return { success: true, messageId: `mock-${Date.now()}` };
+    }
+
+    const errorMsg =
+      this.initError ||
+      'No email transport configured (set RESEND_API_KEY or EMAIL_TRANSPORT=smtp with SMTP credentials)';
+    logger.warn('Email transport not configured - email not sent', {
+      to: recipients,
+      subject: options.subject,
+      error: errorMsg,
+    });
+    return { success: false, error: errorMsg, retryable: false };
+  }
+
+  async healthCheck(): Promise<boolean> {
+    return false;
+  }
+
+  async disconnect(): Promise<void> {
+    // Nothing to close
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transport Factory (DRY single selection rule)
+// ---------------------------------------------------------------------------
+
+export function createEmailTransport(
+  env: NodeJS.ProcessEnv = process.env
+): EmailTransport {
+  if (env.NODE_ENV === 'test' || env.JEST_WORKER_ID) {
+    logger.info('Test environment detected - email service in mock mode');
+    return new NoopTransport(true);
+  }
+
+  const mode = (env.EMAIL_TRANSPORT || '').toLowerCase();
+  if (mode === 'smtp') {
+    return new SmtpTransport(env);
+  }
+
+  if (env.RESEND_API_KEY) {
+    logger.info('Email service initialized (Resend)');
+    return new ResendTransport(env.RESEND_API_KEY);
+  }
+
+  if (env.EMAIL_HOST && env.EMAIL_USER && env.EMAIL_PASSWORD) {
+    return new SmtpTransport(env);
+  }
+
+  const reason =
+    'Missing email configuration (set RESEND_API_KEY, or EMAIL_TRANSPORT=smtp with EMAIL_HOST/EMAIL_USER/EMAIL_PASSWORD)';
+  logger.warn(reason);
+  return new NoopTransport(false, reason);
+}
+
+// ---------------------------------------------------------------------------
+// EmailService Facade (managed by ServiceFactory)
+// ---------------------------------------------------------------------------
+
+export class EmailService {
+  private static instance: EmailService;
+  private transport: EmailTransport;
+  private auditObserver: EmailAuditObserver | null = null;
+
+  constructor(transport?: EmailTransport) {
+    this.transport = transport || createEmailTransport();
   }
 
   static getInstance(): EmailService {
@@ -53,165 +472,52 @@ export class EmailService {
     return EmailService.instance;
   }
 
-  private initializeTransport(): void {
-    const host = process.env.EMAIL_HOST;
-    const port = parseInt(process.env.EMAIL_PORT || '587', 10);
-    const user = process.env.EMAIL_USER;
-    const pass = process.env.EMAIL_PASSWORD;
-
-    if (!host || !user || !pass) {
-      this.initializationError =
-        'Missing SMTP configuration (EMAIL_HOST, EMAIL_USER, EMAIL_PASSWORD)';
-      logger.warn('Email service not configured - emails will be logged only', {
-        hasHost: !!host,
-        hasUser: !!user,
-        hasPass: !!pass,
-      });
-      return;
-    }
-
-    try {
-      this.transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass },
-        pool: true,
-        maxConnections: 3,
-        maxMessages: 100,
-        rateLimit: 5, // max 5 messages/second
-      });
-
-      this.isInitialized = true;
-      logger.info('Email service initialized', { host, port });
-    } catch (error) {
-      this.initializationError =
-        error instanceof Error ? error.message : String(error);
-      logger.error(
-        'Failed to initialize email transport',
-        error as Error,
-        { host, port }
-      );
-    }
+  setAuditObserver(observer: EmailAuditObserver | null): void {
+    this.auditObserver = observer;
   }
 
-  /**
-   * Send an email. Falls back to logging if SMTP is not configured.
-   */
   async send(options: EmailOptions): Promise<EmailResult> {
-    const from = process.env.EMAIL_FROM || process.env.EMAIL_USER || 'noreply@thumbnail-maker.com';
-    const recipients = Array.isArray(options.to)
-      ? options.to.join(', ')
-      : options.to;
-
-    // Test/mock mode: log and return success
-    if (process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID) {
-      logger.info('Mock email sent', {
-        to: recipients,
-        subject: options.subject,
-      });
-      return { success: true, messageId: `mock-${Date.now()}` };
+    const result = await this.transport.send(options);
+    if (this.auditObserver) {
+      try {
+        await this.auditObserver({
+          to: normalizeRecipients(options.to),
+          from: options.from || resolveDefaultFrom(),
+          subject: options.subject,
+          result,
+          transport: this.transport.name,
+        });
+      } catch (observerError) {
+        logger.error('Email audit observer failed', observerError as Error);
+      }
     }
-
-    // No transport: log the email content as fallback
-    if (!this.transporter || !this.isInitialized) {
-      logger.warn('Email not sent (SMTP not configured), logging instead', {
-        to: recipients,
-        subject: options.subject,
-        error: this.initializationError,
-      });
-      return {
-        success: false,
-        error: this.initializationError || 'SMTP transport not available',
-      };
-    }
-
-    try {
-      const result = await this.transporter.sendMail({
-        from,
-        to: recipients,
-        subject: options.subject,
-        html: options.html,
-        text: options.text || this.stripHtml(options.html),
-        replyTo: options.replyTo,
-      });
-
-      logger.info('Email sent successfully', {
-        to: recipients,
-        subject: options.subject,
-        messageId: result.messageId,
-      });
-
-      return { success: true, messageId: result.messageId };
-    } catch (error) {
-      const errorMsg =
-        error instanceof Error ? error.message : String(error);
-
-      logger.error('Failed to send email', error as Error, {
-        to: recipients,
-        subject: options.subject,
-      });
-
-      return { success: false, error: errorMsg };
-    }
+    return result;
   }
 
-  /**
-   * Verify SMTP connection health
-   */
   async healthCheck(): Promise<boolean> {
-    if (!this.transporter || !this.isInitialized) {
-      return false;
-    }
-
-    try {
-      await this.transporter.verify();
-      return true;
-    } catch {
-      return false;
-    }
+    return this.transport.healthCheck();
   }
 
-  /**
-   * Get service status for monitoring
-   */
   getStatus(): {
     initialized: boolean;
+    transport: EmailTransport['name'];
     error: string | null;
     host: string | undefined;
   } {
     return {
-      initialized: this.isInitialized,
-      error: this.initializationError,
-      host: process.env.EMAIL_HOST,
+      initialized: this.transport.isConfigured,
+      transport: this.transport.name,
+      error: this.transport.initError,
+      host:
+        this.transport.name === 'resend'
+          ? 'api.resend.com'
+          : this.transport.name === 'smtp'
+            ? process.env.EMAIL_HOST
+            : undefined,
     };
   }
 
-  /**
-   * Clean up transport connections
-   */
   async disconnect(): Promise<void> {
-    if (this.transporter) {
-      this.transporter.close();
-      this.transporter = null;
-      this.isInitialized = false;
-      logger.info('Email service disconnected');
-    }
-  }
-
-  /**
-   * Strip HTML tags for plain-text fallback
-   */
-  private stripHtml(html: string): string {
-    return html
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/p>/gi, '\n\n')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    await this.transport.disconnect();
   }
 }

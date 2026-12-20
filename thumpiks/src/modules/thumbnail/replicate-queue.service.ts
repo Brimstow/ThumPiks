@@ -1,7 +1,7 @@
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
 import { ReplicateAIService } from './replicate-ai.service';
 import { createBreaker } from '../../utils/circuit-breaker';
-import { getRedisConfig } from './redis-config';
+import { getRedisConfig } from '../../config/redis.config';
 import { logger } from '../../utils/logger';
 
 /**
@@ -98,7 +98,10 @@ export class ReplicateQueueService {
     }
 
     const redisConfig = getRedisConfig();
-    logger.info('ReplicateQueueService: Connecting to Redis', { host: redisConfig.host, port: redisConfig.port });
+    logger.info('ReplicateQueueService: Connecting to Redis', {
+      host: redisConfig.host,
+      port: redisConfig.port,
+    });
 
     try {
       // Create the queue
@@ -146,9 +149,16 @@ export class ReplicateQueueService {
       this.setupEventHandlers();
 
       this.isInitialized = true;
-      logger.info('ReplicateQueueService: Initialized successfully', { maxConcurrent: MAX_CONCURRENT_JOBS, rateLimitMax: RATE_LIMIT_MAX, rateLimitDurationSec: RATE_LIMIT_DURATION / 1000 });
+      logger.info('ReplicateQueueService: Initialized successfully', {
+        maxConcurrent: MAX_CONCURRENT_JOBS,
+        rateLimitMax: RATE_LIMIT_MAX,
+        rateLimitDurationSec: RATE_LIMIT_DURATION / 1000,
+      });
     } catch (error) {
-      logger.error('ReplicateQueueService: Failed to initialize', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'ReplicateQueueService: Failed to initialize',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw error;
     }
   }
@@ -160,7 +170,10 @@ export class ReplicateQueueService {
     if (!this.worker || !this.queueEvents) return;
 
     this.worker.on('completed', job => {
-      logger.info('ReplicateQueue: Job completed', { jobId: job.id, type: job.data.type });
+      logger.info('ReplicateQueue: Job completed', {
+        jobId: job.id,
+        type: job.data.type,
+      });
     });
 
     this.worker.on('failed', (job, err) => {
@@ -168,7 +181,10 @@ export class ReplicateQueueService {
     });
 
     this.worker.on('error', err => {
-      logger.error('ReplicateQueue: Worker error', err instanceof Error ? err : new Error(String(err)));
+      logger.error(
+        'ReplicateQueue: Worker error',
+        err instanceof Error ? err : new Error(String(err))
+      );
     });
 
     this.queueEvents.on('waiting', ({ jobId }) => {
@@ -190,7 +206,11 @@ export class ReplicateQueueService {
   private async processJob(
     job: Job<ReplicateJobData, ReplicateJobResult>
   ): Promise<ReplicateJobResult> {
-    logger.info('ReplicateQueue: Processing job', { jobId: job.id, type: job.data.type, userId: job.data.userId });
+    logger.info('ReplicateQueue: Processing job', {
+      jobId: job.id,
+      type: job.data.type,
+      userId: job.data.userId,
+    });
 
     // Circuit breaker: fail fast if Replicate API is down
     const breaker = createBreaker(
@@ -226,7 +246,9 @@ export class ReplicateQueueService {
               args.expandPixels
             );
           default:
-            throw new Error(`Unknown job type: ${(args as { type?: string }).type}`);
+            throw new Error(
+              `Unknown job type: ${(args as { type?: string }).type}`
+            );
         }
       },
       { timeout: JOB_TIMEOUT }
@@ -238,7 +260,11 @@ export class ReplicateQueueService {
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
-      logger.error('ReplicateQueue: Job failed', error instanceof Error ? error : new Error(String(error)), { jobId: job.id });
+      logger.error(
+        'ReplicateQueue: Job failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { jobId: job.id }
+      );
       return { success: false, error: errorMessage };
     }
   }
@@ -272,7 +298,11 @@ export class ReplicateQueueService {
       priority,
     });
 
-    logger.info('ReplicateQueue: Added job', { jobId: job.id, type: jobData.type, userId: jobData.userId });
+    logger.info('ReplicateQueue: Added job', {
+      jobId: job.id,
+      type: jobData.type,
+      userId: jobData.userId,
+    });
 
     // Wait for the job to complete
     const result = await job.waitUntilFinished(this.queueEvents!, JOB_TIMEOUT);

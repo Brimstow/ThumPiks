@@ -1,6 +1,14 @@
 import Redis from 'ioredis';
 import { LRUCache } from 'lru-cache';
 import { logger } from '../utils/logger';
+import {
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  getFailFastRedisOptions,
+} from '../config/redis.config';
+
+const CACHE_REDIS_MAX_RETRIES = 2;
+const REDIS_QUIT_TIMEOUT_MS = 2000;
 
 const DEFAULT_MAX_CACHE_ENTRIES = 10_000;
 const CAPACITY_WARNING_THRESHOLD = 0.8;
@@ -44,29 +52,12 @@ export class CacheService {
   }
 
   private initializeRedis() {
-    const redisConfig: {
-      host: string;
-      port: number;
-      maxRetriesPerRequest: number;
-      retryDelayOnFailover: number;
-      lazyConnect: boolean;
-      connectTimeout: number;
-      commandTimeout: number;
-      password?: string;
-    } = {
-      host: process.env.REDIS_HOST ?? 'localhost',
-      // NOTE: Changed from standard port 6379 to 8520 to follow project port convention (8500-8599)
-      port: parseInt(process.env.REDIS_PORT ?? '8520'),
-      maxRetriesPerRequest: 2,
-      retryDelayOnFailover: 100,
+    const redisConfig = getFailFastRedisOptions({
+      maxRetriesPerRequest: CACHE_REDIS_MAX_RETRIES,
       lazyConnect: true,
-      connectTimeout: 3000,
-      commandTimeout: 2000,
-    };
-
-    if (process.env.REDIS_PASSWORD) {
-      redisConfig.password = process.env.REDIS_PASSWORD;
-    }
+      connectTimeout: DEFAULT_CONNECT_TIMEOUT_MS,
+      commandTimeout: DEFAULT_COMMAND_TIMEOUT_MS,
+    });
 
     this.redis = new Redis(redisConfig);
 
@@ -213,7 +204,10 @@ export class CacheService {
       try {
         await this.redis.del(key);
       } catch (error) {
-        logger.warn('Cache del error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache del error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -231,7 +225,10 @@ export class CacheService {
       try {
         await this.scanAndDelete(this.redis, pattern);
       } catch (error) {
-        logger.warn('Cache delPattern error', { pattern, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache delPattern error', {
+          pattern,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -276,7 +273,10 @@ export class CacheService {
       try {
         return (await this.redis.exists(key)) === 1;
       } catch (error) {
-        logger.warn('Cache exists error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache exists error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
         this.isRedisAvailable = false;
         this.startRedisRetryCheck();
       }
@@ -338,7 +338,10 @@ export class CacheService {
         }
         return count;
       } catch (error) {
-        logger.warn('Cache increment error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache increment error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
         this.isRedisAvailable = false;
         this.startRedisRetryCheck();
       }
@@ -398,8 +401,28 @@ export class CacheService {
    * Close connection (for graceful shutdown)
    */
   async disconnect(): Promise<void> {
-    if (this.redis) {
-      await this.redis.disconnect();
+    if (!this.redis) {
+      return;
+    }
+
+    const client = this.redis;
+    if (client.status === 'wait' || client.status === 'end') {
+      client.disconnect();
+      return;
+    }
+
+    try {
+      await Promise.race([
+        client.quit(),
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(
+            () => reject(new Error('Redis quit timeout')),
+            REDIS_QUIT_TIMEOUT_MS
+          ).unref();
+        }),
+      ]);
+    } catch {
+      client.disconnect();
     }
   }
 }

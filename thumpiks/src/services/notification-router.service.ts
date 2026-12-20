@@ -15,7 +15,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../utils/prisma-factory';
 import { Prisma } from '@prisma/client';
-import { EmailService, EmailOptions } from './email.service';
+import { EmailOptions } from './email.service';
 import { logger } from '../utils/logger';
 import { getUserNotificationService } from '../modules/user-notification/user-notification.service';
 import { getService } from '../utils/service-factory';
@@ -42,7 +42,10 @@ interface ChannelConfig {
 
 export class NotificationRouter {
   private static instance: NotificationRouter;
-  private configCache = new Map<string, { config: ChannelConfig; expiresAt: number }>();
+  private configCache = new Map<
+    string,
+    { config: ChannelConfig; expiresAt: number }
+  >();
   private static readonly CACHE_TTL_MS = 5 * 60 * 1000; // 5 min
 
   private constructor() {}
@@ -62,12 +65,14 @@ export class NotificationRouter {
     const config = await this.getConfig(payload.eventKey);
 
     if (!config.enabled) {
-      logger.info('Notification skipped (disabled)', { eventKey: payload.eventKey });
+      logger.info('Notification skipped (disabled)', {
+        eventKey: payload.eventKey,
+      });
       return;
     }
 
     const results = await Promise.allSettled(
-      config.channels.map((channel) =>
+      config.channels.map(channel =>
         this.dispatchToChannel(channel, payload, config)
       )
     );
@@ -91,14 +96,17 @@ export class NotificationRouter {
    * Persists via UserNotificationService and signals via SSE.
    * Fire-and-forget with error logging — callers should not await or catch.
    */
-  async routeToUser(userId: string, payload: {
-    type: string;
-    title: string;
-    message: string;
-    priority?: string;
-    actionUrl?: string;
-    metadata?: Record<string, unknown>;
-  }): Promise<void> {
+  async routeToUser(
+    userId: string,
+    payload: {
+      type: string;
+      title: string;
+      message: string;
+      priority?: string;
+      actionUrl?: string;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<void> {
     try {
       const userNotificationService = getUserNotificationService();
       await userNotificationService.create({
@@ -178,7 +186,7 @@ export class NotificationRouter {
       return;
     }
 
-    const email = EmailService.getInstance();
+    const email = getService('email');
     const options: EmailOptions = {
       to: recipients,
       subject: payload.emailOverride?.subject || payload.title,
@@ -281,7 +289,7 @@ export class NotificationRouter {
     }
 
     try {
-      emailHealthy = await EmailService.getInstance().healthCheck();
+      emailHealthy = await getService('email').healthCheck();
     } catch {
       // Email health check failed
     }

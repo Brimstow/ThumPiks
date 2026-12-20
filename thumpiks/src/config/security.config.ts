@@ -194,6 +194,72 @@ function getRateLimitConfig(
   };
 }
 
+export interface SecurityFeatureFlags {
+  enableHeaders: boolean;
+  enableRateLimiting: boolean;
+  enableHttpsRedirect: boolean;
+  enableSanitization: boolean;
+  enableCache: boolean;
+  enableCompression: boolean;
+  enablePerformanceMonitoring: boolean;
+}
+
+const MISSPELLED_ENV_MAP: ReadonlyArray<{ typo: string; expected: string }> = [
+  { typo: 'ENABLE_SECURITY_HEADER', expected: 'ENABLE_SECURITY_HEADERS' },
+  { typo: 'ENABLE_RATE_LIMIT', expected: 'ENABLE_RATE_LIMITING' },
+  { typo: 'ENABLE_CACHING', expected: 'ENABLE_CACHE' },
+];
+
+/**
+ * Resolve all runtime security & performance feature flags from a single source of truth.
+ * Production-like environments (production + staging) are secure by default (`!== 'false'`).
+ */
+export function resolveSecurityFeatureFlags(
+  env: NodeJS.ProcessEnv = process.env
+): SecurityFeatureFlags {
+  const nodeEnv = env.NODE_ENV;
+  const prodLike = nodeEnv === 'production' || nodeEnv === 'staging';
+
+  const enableRateLimiting =
+    env.BYPASS_RATE_LIMIT === 'true'
+      ? false
+      : prodLike
+        ? env.ENABLE_RATE_LIMITING !== 'false'
+        : env.FORCE_RATE_LIMITING === 'true' ||
+          env.ENABLE_RATE_LIMITING === 'true';
+
+  return {
+    enableHeaders:
+      env.ENABLE_SECURITY_HEADERS === 'true' ||
+      (prodLike && env.ENABLE_SECURITY_HEADERS !== 'false'),
+    enableRateLimiting,
+    enableHttpsRedirect: prodLike && env.ENABLE_HTTPS_REDIRECT === 'true',
+    enableSanitization: env.ENABLE_INPUT_SANITIZATION !== 'false',
+    enableCache: env.ENABLE_CACHE === 'true',
+    enableCompression: env.ENABLE_COMPRESSION === 'true',
+    enablePerformanceMonitoring: env.ENABLE_PERFORMANCE_MONITORING === 'true',
+  };
+}
+
+/**
+ * Detect known misspelled security/feature env vars whose canonical key is unset.
+ */
+export function detectMisspelledSecurityEnvVars(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const warnings: string[] = [];
+
+  for (const { typo, expected } of MISSPELLED_ENV_MAP) {
+    if (env[typo] !== undefined && env[expected] === undefined) {
+      warnings.push(
+        `Misspelled env var "${typo}" is set while canonical "${expected}" is unset. Rename "${typo}" to "${expected}".`
+      );
+    }
+  }
+
+  return warnings;
+}
+
 /**
  * Validates and returns security configuration
  * Ensures all critical security settings are properly configured
@@ -213,6 +279,7 @@ export function getSecurityConfig(): SecurityConfig {
     logDevModeBanner();
   }
 
+  const featureFlags = resolveSecurityFeatureFlags(process.env);
   const config: SecurityConfig = {
     isDevelopment,
     jwt: {
@@ -244,20 +311,16 @@ export function getSecurityConfig(): SecurityConfig {
     },
     rateLimiting: getRateLimitConfig(isDevelopment, defaults),
     security: {
-      enableHeaders:
-        process.env.ENABLE_SECURITY_HEADERS === 'true' ||
-        (!isDevelopment && defaults.security.enableHeaders),
-      enableHttpsRedirect:
-        process.env.ENABLE_HTTPS_REDIRECT === 'true' && !isDevelopment,
+      enableHeaders: featureFlags.enableHeaders,
+      enableHttpsRedirect: featureFlags.enableHttpsRedirect,
       requireEmailVerification:
         process.env.REQUIRE_EMAIL_VERIFICATION === 'true',
-      enableSanitization: process.env.ENABLE_INPUT_SANITIZATION !== 'false', // Default to true
+      enableSanitization: featureFlags.enableSanitization,
     },
     features: {
-      enableCache: process.env.ENABLE_CACHE === 'true',
-      enableCompression: process.env.ENABLE_COMPRESSION === 'true',
-      enablePerformanceMonitoring:
-        process.env.ENABLE_PERFORMANCE_MONITORING === 'true',
+      enableCache: featureFlags.enableCache,
+      enableCompression: featureFlags.enableCompression,
+      enablePerformanceMonitoring: featureFlags.enablePerformanceMonitoring,
     },
   };
 
@@ -392,7 +455,9 @@ function validateEnvironment(): void {
 
     // CRITICAL: If we're in a cloud environment but NODE_ENV is not production-like
     if (!isProductionLike()) {
-      logger.error('SECURITY FAILSAFE TRIGGERED - startup blocked in cloud without production NODE_ENV');
+      logger.error(
+        'SECURITY FAILSAFE TRIGGERED - startup blocked in cloud without production NODE_ENV'
+      );
       logger.error(
         `FAILSAFE: Cloud environment detected without NODE_ENV=production - platform: ${cloudCheck.platform}, nodeEnv: ${process.env.NODE_ENV}`
       );

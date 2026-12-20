@@ -6,17 +6,20 @@ import {
   securityHeaders,
   sanitizeInput,
   securityLogger,
+  apiVersioning,
 } from '../../middleware/security.middleware';
 
 // Create test app
 const createTestApp = () => {
   const app = express();
 
-  // Add security middleware
+  // Add security middleware (body parsers BEFORE securityLogger & sanitizeInput per Express 5)
+  app.disable('x-powered-by');
   app.use(securityHeaders);
+  app.use(apiVersioning);
+  app.use(express.json());
   app.use(securityLogger);
   app.use(sanitizeInput);
-  app.use(express.json());
 
   // Test routes
   app.get('/test', (_req: Request, res: Response) => {
@@ -44,7 +47,12 @@ describe('Security Integration Tests', () => {
       expect(response.headers['x-frame-options']).toBe('SAMEORIGIN'); // Helmet default
       expect(response.headers['x-content-type-options']).toBe('nosniff');
       expect(response.headers['referrer-policy']).toBeTruthy();
-      expect(response.headers['content-security-policy']).toBeTruthy();
+      expect(response.headers['content-security-policy']).toBe(
+        "default-src 'none';frame-ancestors 'none'"
+      );
+      expect(response.headers['cross-origin-resource-policy']).toBe(
+        'cross-origin'
+      );
     });
 
     test('should set HSTS header', async () => {
@@ -55,19 +63,23 @@ describe('Security Integration Tests', () => {
   });
 
   describe('Input Sanitization', () => {
-    test('should sanitize malicious input', async () => {
-      const maliciousInput = {
-        name: 'John<script>alert("xss")</script>Doe',
-        description: '<img src="x" onerror="alert(1)">',
-      };
-
+    test('should strip prototype pollution keys and null bytes without corrupting valid characters', async () => {
       const response = await request(createServer(app))
         .post('/test-input')
-        .send(maliciousInput);
+        .set('Content-Type', 'application/json')
+        .send(
+          '{"name":"John\\u0000Doe","url":"https://a.com?x=1&y=2","__proto__":{"polluted":true}}'
+        );
 
-      // Note: Actual sanitization happens in middleware, these tests verify structure
-      expect(response.body.received.name).toBeTruthy();
-      expect(response.body.received.description).toBeTruthy();
+      expect(response.body.received.name).toBe('JohnDoe');
+      expect(response.body.received.url).toBe('https://a.com?x=1&y=2');
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          response.body.received,
+          '__proto__'
+        )
+      ).toBe(false);
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     });
 
     test('should preserve safe content', async () => {
@@ -89,8 +101,8 @@ describe('Security Integration Tests', () => {
     test('should include API version header', async () => {
       const response = await request(createServer(app)).get('/test');
 
-      // API versioning middleware adds this header
       expect(response.status).toBe(200);
+      expect(response.headers['x-api-version']).toBe('1.0.0');
     });
 
     test('should remove X-Powered-By header', async () => {

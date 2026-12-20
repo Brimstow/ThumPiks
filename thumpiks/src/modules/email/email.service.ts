@@ -1,34 +1,39 @@
-import { Resend } from 'resend';
+/**
+ * Communications / Email Module Service
+ *
+ * Owns transactional email orchestration, Prisma EmailLog persistence,
+ * exponential-backoff retries, deterministic digest idempotency keys,
+ * and Resend webhook reconciliation.
+ *
+ * Delegates actual wire delivery to the cross-cutting EmailTransport
+ * (`getService('email')` from src/services/email.service.ts) so:
+ * - Zero direct `resend` SDK imports exist outside src/services/email.service.ts
+ * - Dependency arrows strictly flow modules -> services
+ * - Every feature module gets uniform EmailLog tracking and retries
+ */
+
+import crypto from 'crypto';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 import { getFrontendUrl } from '../../utils/env';
+import { getService } from '../../utils/service-factory';
+import {
+  DEFAULT_FROM_NAME,
+  EMAIL_ADDRESSES,
+  EmailResult,
+  EmailTag,
+  EmailTransport,
+  isRetryableEmailError,
+} from '../../services/email.service';
 
-const prisma = getPrisma();
+export { EMAIL_ADDRESSES };
 
-// Initialize Resend with API key (lazy initialization for tests)
-let resend: Resend | null = null;
-const getResend = (): Resend => {
-  if (!resend) {
-    const apiKey = process.env.RESEND_API_KEY;
-    if (!apiKey) {
-      throw new Error('RESEND_API_KEY is not configured');
-    }
-    resend = new Resend(apiKey);
-  }
-  return resend;
-};
-
-// Default from address - should be updated to your verified domain
-// FROM_EMAIL is configured via EMAIL_ADDRESSES constant below
-const FROM_NAME = process.env.FROM_NAME || 'ThumPiks';
-
-// Email address options for different types of emails
-const EMAIL_ADDRESSES = {
-  noreply: `noreply@notify.thumpiks.com`,
-  welcome: `welcome@notify.thumpiks.com`,
-  support: `support@notify.thumpiks.com`,
-  billing: `billing@notify.thumpiks.com`,
-};
+const FROM_NAME = process.env.FROM_NAME || DEFAULT_FROM_NAME;
+const MAX_RETRY_DELAY_MS = 30_000;
+const RETRY_JITTER_RATIO = 0.3;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_BASE_DELAY_MS = 1000;
+const IDEMPOTENCY_HASH_LENGTH = 16;
 
 interface EmailOptions {
   from?: string | undefined;
@@ -37,59 +42,68 @@ interface EmailOptions {
 
 interface RetryConfig {
   maxRetries: number;
-  baseDelay: number; // in milliseconds
+  baseDelay: number;
+}
+
+export interface EmailSendResult {
+  success: boolean;
+  messageId?: string | undefined;
+  error?: string | undefined;
+}
+
+export interface SendTransactionalParams {
+  to: string | string[];
+  subject: string;
+  html: string;
+  text?: string | undefined;
+  replyTo?: string | undefined;
+  from?: string | undefined;
+  fromName?: string | undefined;
+  emailType: string;
+  userId?: string | undefined;
+  idempotencyKey?: string | undefined;
+  tags?: EmailTag[] | undefined;
 }
 
 const DEFAULT_RETRY_CONFIG: RetryConfig = {
-  maxRetries: 3,
-  baseDelay: 1000, // 1 second
+  maxRetries: DEFAULT_MAX_RETRIES,
+  baseDelay: DEFAULT_BASE_DELAY_MS,
 };
 
-// Sleep utility for exponential backoff
 const sleep = (ms: number): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, ms));
 
-// Calculate delay with exponential backoff and jitter
 const getRetryDelay = (attempt: number, baseDelay: number): number => {
   const exponentialDelay = baseDelay * Math.pow(2, attempt - 1);
-  const jitter = Math.random() * 0.3 * exponentialDelay; // 30% jitter
-  return Math.min(exponentialDelay + jitter, 30000); // Max 30 seconds
+  const jitter = Math.random() * RETRY_JITTER_RATIO * exponentialDelay;
+  return Math.min(exponentialDelay + jitter, MAX_RETRY_DELAY_MS);
 };
 
-// Determine if an error is retryable
-const isRetryableError = (error: unknown): boolean => {
-  if (!error) return false;
+/**
+ * Deterministic idempotency key for scheduled digests so retries within
+ * Resend's 24-hour window never double-send.
+ */
+export function buildDigestIdempotencyKey(
+  period: string,
+  endDate: Date,
+  recipients: string[]
+): string {
+  const datePart = endDate.toISOString().slice(0, 10);
+  const normalizedRecipients = [...recipients].sort().join(',');
+  const hash = crypto
+    .createHash('sha256')
+    .update(normalizedRecipients)
+    .digest('hex')
+    .slice(0, IDEMPOTENCY_HASH_LENGTH);
+  return `${period}-digest/${datePart}/${hash}`;
+}
 
-  // Network errors (no response)
-  const errorCode = (error as NodeJS.ErrnoException).code;
-  if (
-    errorCode === 'ECONNREFUSED' ||
-    errorCode === 'ETIMEDOUT' ||
-    errorCode === 'ENOTFOUND' ||
-    errorCode === 'ECONNRESET'
-  ) {
-    return true;
-  }
+interface TransportSender {
+  send: EmailTransport['send'];
+}
 
-  // Resend API errors
-  const errorObj = error as Record<string, unknown>;
-  const statusCode = (errorObj.statusCode ?? errorObj.status) as
-    | number
-    | undefined;
-  if (statusCode) {
-    // 5xx errors are retryable
-    if (statusCode >= 500 && statusCode < 600) return true;
-    // 429 (rate limit) is retryable
-    if (statusCode === 429) return true;
-    // 4xx errors are NOT retryable (client errors)
-    if (statusCode >= 400 && statusCode < 500) return false;
-  }
+const getDefaultSender = (): TransportSender => getService('email');
 
-  // Default: don't retry unknown errors
-  return false;
-};
-
-// Update email log status
 const updateEmailLog = async (
   providerMessageId: string,
   updates: {
@@ -103,8 +117,8 @@ const updateEmailLog = async (
   }
 ) => {
   try {
+    const prisma = getPrisma();
     const data: Record<string, unknown> = { ...updates };
-    // Only include bounceReason if it's explicitly provided
     if (updates.bounceReason !== undefined) {
       data.bounceReason = updates.bounceReason;
     }
@@ -119,13 +133,67 @@ const updateEmailLog = async (
   }
 };
 
-// Send email with retry logic
+const createLogEntrySafely = async (data: {
+  emailType: string;
+  recipientEmail: string;
+  fromEmail: string;
+  subject: string;
+  maxRetries: number;
+  userId?: string | undefined;
+}): Promise<{ id: string } | null> => {
+  try {
+    const prisma = getPrisma();
+    return await prisma.emailLog.create({
+      data: {
+        emailType: data.emailType,
+        recipientEmail: data.recipientEmail,
+        fromEmail: data.fromEmail,
+        subject: data.subject,
+        status: 'pending',
+        maxRetries: data.maxRetries,
+        retryCount: 0,
+        ...(data.userId ? { userId: data.userId } : {}),
+      },
+    });
+  } catch (error) {
+    logger.error('Failed to create email log entry', error as Error, {
+      emailType: data.emailType,
+      recipientEmail: data.recipientEmail,
+    });
+    return null;
+  }
+};
+
+const finalizeLogEntry = async (
+  logEntryId: string | undefined,
+  data: Record<string, unknown>
+): Promise<void> => {
+  if (!logEntryId) {
+    return;
+  }
+  try {
+    const prisma = getPrisma();
+    await prisma.emailLog.update({
+      where: { id: logEntryId },
+      data,
+    });
+  } catch (error) {
+    logger.error('Failed to finalize email log entry', error as Error, {
+      logEntryId,
+    });
+  }
+};
+
 const sendEmailWithRetry = async (
   emailData: {
     from: string;
     to: string[];
     subject: string;
     html: string;
+    text?: string | undefined;
+    replyTo?: string | undefined;
+    idempotencyKey?: string | undefined;
+    tags?: EmailTag[] | undefined;
   },
   logData: {
     userId?: string | undefined;
@@ -134,67 +202,79 @@ const sendEmailWithRetry = async (
     fromEmail: string;
     subject: string;
   },
-  retryConfig: RetryConfig = DEFAULT_RETRY_CONFIG
-): Promise<{
-  success: boolean;
-  messageId?: string | undefined;
-  error?: string | undefined;
-}> => {
-  let lastError: unknown;
+  retryConfig: RetryConfig = DEFAULT_RETRY_CONFIG,
+  sender: TransportSender = getDefaultSender()
+): Promise<EmailSendResult> => {
+  let lastResult: EmailResult | null = null;
+  let lastError: unknown = null;
+  let attemptsMade = 0;
 
-  // Create initial log entry
-  const logEntry = await prisma.emailLog.create({
-    data: {
-      emailType: logData.emailType,
-      recipientEmail: logData.recipientEmail,
-      fromEmail: logData.fromEmail,
-      subject: logData.subject,
-      status: 'pending',
-      maxRetries: retryConfig.maxRetries,
-      retryCount: 0,
-      ...(logData.userId ? { userId: logData.userId } : {}),
-    },
+  const logEntry = await createLogEntrySafely({
+    emailType: logData.emailType,
+    recipientEmail: logData.recipientEmail,
+    fromEmail: logData.fromEmail,
+    subject: logData.subject,
+    maxRetries: retryConfig.maxRetries,
+    userId: logData.userId,
   });
 
   for (let attempt = 1; attempt <= retryConfig.maxRetries; attempt++) {
+    attemptsMade = attempt;
     try {
-      const result = await getResend().emails.send(emailData);
-
-      // Check for Resend API errors
-      const resendError = (result as Record<string, unknown>).error as
-        | { message?: string }
-        | undefined;
-      if (resendError) {
-        throw new Error(`Resend API error: ${resendError.message}`);
-      }
-
-      const messageId = result.data?.id;
-
-      // Update log on success
-      await prisma.emailLog.update({
-        where: { id: logEntry.id },
-        data: {
-          status: 'sent',
-          providerMessageId: messageId || null,
-          sentAt: new Date(),
-          retryCount: attempt - 1,
-        },
+      const result = await sender.send({
+        from: emailData.from,
+        to: emailData.to,
+        subject: emailData.subject,
+        html: emailData.html,
+        ...(emailData.text !== undefined ? { text: emailData.text } : {}),
+        ...(emailData.replyTo ? { replyTo: emailData.replyTo } : {}),
+        ...(emailData.idempotencyKey
+          ? { idempotencyKey: emailData.idempotencyKey }
+          : {}),
+        ...(emailData.tags ? { tags: emailData.tags } : {}),
       });
 
-      logger.info(`Email sent successfully on attempt ${attempt}`, {
+      if (result.success) {
+        await finalizeLogEntry(logEntry?.id, {
+          status: 'sent',
+          providerMessageId: result.messageId || null,
+          sentAt: new Date(),
+          retryCount: attempt - 1,
+        });
+
+        logger.info(`Email sent successfully on attempt ${attempt}`, {
+          emailType: logData.emailType,
+          recipientEmail: logData.recipientEmail,
+          messageId: result.messageId,
+          attempt,
+        });
+
+        return { success: true, messageId: result.messageId };
+      }
+
+      lastResult = result;
+      const retryable =
+        result.retryable ?? isRetryableEmailError(undefined, result.statusCode);
+
+      logger.warn(`Email send attempt ${attempt} failed`, {
         emailType: logData.emailType,
         recipientEmail: logData.recipientEmail,
-        messageId,
+        error: result.error,
+        isRetryable: retryable,
         attempt,
       });
 
-      return { success: true, messageId: messageId || undefined };
+      if (!retryable || attempt === retryConfig.maxRetries) {
+        break;
+      }
+
+      await sleep(getRetryDelay(attempt, retryConfig.baseDelay));
     } catch (error: unknown) {
       lastError = error;
-      const isRetryable = isRetryableError(error);
+      const isRetryable = isRetryableEmailError(error);
       const message = error instanceof Error ? error.message : String(error);
 
-      logger.warn(`Email send attempt ${attempt} failed`, {
+      logger.warn(`Email send attempt ${attempt} threw`, {
         emailType: logData.emailType,
         recipientEmail: logData.recipientEmail,
         error: message,
@@ -202,43 +282,39 @@ const sendEmailWithRetry = async (
         attempt,
       });
 
-      // Don't retry if it's a permanent error
       if (!isRetryable || attempt === retryConfig.maxRetries) {
         break;
       }
 
-      // Wait before retrying
-      const delay = getRetryDelay(attempt, retryConfig.baseDelay);
-      await sleep(delay);
+      await sleep(getRetryDelay(attempt, retryConfig.baseDelay));
     }
   }
 
-  // All retries exhausted - mark as failed
   const errorMessage =
-    lastError instanceof Error
+    lastResult?.error ||
+    (lastError instanceof Error
       ? lastError.message
       : lastError
         ? String(lastError)
-        : 'Unknown error';
-  const lastErrorObj = lastError as Record<string, unknown> | null;
-  const errorCode = (lastErrorObj?.statusCode ?? lastErrorObj?.code) as
-    | number
-    | string
-    | undefined;
+        : 'Unknown error');
+  const errorCode =
+    lastResult?.statusCode?.toString() ||
+    ((
+      lastError as { code?: string; statusCode?: number } | null
+    )?.statusCode?.toString() ??
+      (lastError as { code?: string } | null)?.code ??
+      null);
 
-  await prisma.emailLog.update({
-    where: { id: logEntry.id },
-    data: {
-      status: 'failed',
-      errorMessage: errorMessage || null,
-      errorCode: errorCode?.toString() || null,
-      failedAt: new Date(),
-      retryCount: retryConfig.maxRetries,
-    },
+  await finalizeLogEntry(logEntry?.id, {
+    status: 'failed',
+    errorMessage: errorMessage || null,
+    errorCode,
+    failedAt: new Date(),
+    retryCount: Math.max(0, attemptsMade - 1),
   });
 
   logger.error(
-    `Email failed after ${retryConfig.maxRetries} attempts`,
+    `Email failed after ${attemptsMade} attempt(s)`,
     lastError instanceof Error ? lastError : new Error(errorMessage),
     {
       emailType: logData.emailType,
@@ -250,16 +326,54 @@ const sendEmailWithRetry = async (
 };
 
 export class EmailService {
+  /**
+   * Generic transactional send used by feature modules (contact, digest, etc.).
+   * Ensures uniform EmailLog persistence, retries, idempotency, and verified sender domain.
+   */
+  static async sendTransactional(
+    params: SendTransactionalParams,
+    sender?: TransportSender
+  ): Promise<EmailSendResult> {
+    const recipients = Array.isArray(params.to) ? params.to : [params.to];
+    if (recipients.length === 0) {
+      return { success: false, error: 'No recipients provided' };
+    }
+
+    const fromEmail = params.from || EMAIL_ADDRESSES.noreply;
+    const fromName = params.fromName || FROM_NAME;
+    const formattedFrom = fromEmail.includes('<')
+      ? fromEmail
+      : `${fromName} <${fromEmail}>`;
+
+    return sendEmailWithRetry(
+      {
+        from: formattedFrom,
+        to: recipients,
+        subject: params.subject,
+        html: params.html,
+        text: params.text,
+        replyTo: params.replyTo,
+        idempotencyKey: params.idempotencyKey,
+        tags: params.tags,
+      },
+      {
+        userId: params.userId,
+        emailType: params.emailType,
+        recipientEmail: recipients.join(','),
+        fromEmail,
+        subject: params.subject,
+      },
+      DEFAULT_RETRY_CONFIG,
+      sender
+    );
+  }
+
   static async sendPasswordResetEmail(
     email: string,
     resetToken: string,
     userId?: string | undefined,
     options?: EmailOptions
-  ): Promise<{
-    success: boolean;
-    messageId?: string | undefined;
-    error?: string | undefined;
-  }> {
+  ): Promise<EmailSendResult> {
     const resetUrl = `${getFrontendUrl()}/reset-password?token=${resetToken}`;
     const fromEmail = options?.from || EMAIL_ADDRESSES.noreply;
     const fromName = options?.fromName || FROM_NAME;
@@ -284,21 +398,15 @@ export class EmailService {
       </div>
     `;
 
-    return sendEmailWithRetry(
-      {
-        from: `${fromName} <${fromEmail}>`,
-        to: [email],
-        subject: 'Reset Your Password',
-        html,
-      },
-      {
-        userId,
-        emailType: 'password_reset',
-        recipientEmail: email,
-        fromEmail,
-        subject: 'Reset Your Password',
-      }
-    );
+    return EmailService.sendTransactional({
+      from: fromEmail,
+      fromName,
+      to: [email],
+      subject: 'Reset Your Password',
+      html,
+      userId,
+      emailType: 'password_reset',
+    });
   }
 
   static async sendWelcomeEmail(
@@ -306,11 +414,7 @@ export class EmailService {
     name: string,
     userId?: string | undefined,
     options?: EmailOptions
-  ): Promise<{
-    success: boolean;
-    messageId?: string | undefined;
-    error?: string | undefined;
-  }> {
+  ): Promise<EmailSendResult> {
     const fromEmail = options?.from || EMAIL_ADDRESSES.welcome;
     const fromName = options?.fromName || FROM_NAME;
     const dashboardUrl = `${getFrontendUrl()}/dashboard`;
@@ -332,21 +436,15 @@ export class EmailService {
       </div>
     `;
 
-    return sendEmailWithRetry(
-      {
-        from: `${fromName} <${fromEmail}>`,
-        to: [email],
-        subject: `Welcome to ${FROM_NAME}!`,
-        html,
-      },
-      {
-        userId,
-        emailType: 'welcome',
-        recipientEmail: email,
-        fromEmail,
-        subject: `Welcome to ${FROM_NAME}!`,
-      }
-    );
+    return EmailService.sendTransactional({
+      from: fromEmail,
+      fromName,
+      to: [email],
+      subject: `Welcome to ${FROM_NAME}!`,
+      html,
+      userId,
+      emailType: 'welcome',
+    });
   }
 
   static async sendVerificationEmail(
@@ -355,11 +453,7 @@ export class EmailService {
     token: string,
     userId?: string | undefined,
     options?: EmailOptions
-  ): Promise<{
-    success: boolean;
-    messageId?: string | undefined;
-    error?: string | undefined;
-  }> {
+  ): Promise<EmailSendResult> {
     const fromEmail = options?.from || EMAIL_ADDRESSES.noreply;
     const fromName = options?.fromName || FROM_NAME;
     const verificationUrl = `${getFrontendUrl()}/verify-email/${token}`;
@@ -384,24 +478,17 @@ export class EmailService {
       </div>
     `;
 
-    return sendEmailWithRetry(
-      {
-        from: `${fromName} <${fromEmail}>`,
-        to: [email],
-        subject: 'Verify Your Email Address',
-        html,
-      },
-      {
-        userId,
-        emailType: 'verification',
-        recipientEmail: email,
-        fromEmail,
-        subject: 'Verify Your Email Address',
-      }
-    );
+    return EmailService.sendTransactional({
+      from: fromEmail,
+      fromName,
+      to: [email],
+      subject: 'Verify Your Email Address',
+      html,
+      userId,
+      emailType: 'verification',
+    });
   }
 
-  // Webhook handler for bounce/delivery notifications
   static async handleWebhook(payload: {
     type: string;
     email: string;
@@ -420,10 +507,7 @@ export class EmailService {
 
     switch (type) {
       case 'email.sent':
-        // email_id is available - update log to confirm Resend accepted it
-        await updateEmailLog(messageId, {
-          status: 'sent',
-        });
+        await updateEmailLog(messageId, { status: 'sent' });
         break;
 
       case 'email.delivered':
@@ -448,8 +532,8 @@ export class EmailService {
           failedAt: new Date(),
         });
 
-        // For hard bounces, mark user email as invalid
         if (isHardBounce) {
+          const prisma = getPrisma();
           const emailLog = await prisma.emailLog.findFirst({
             where: { providerMessageId: messageId },
             include: { User: true },
@@ -487,7 +571,6 @@ export class EmailService {
     }
   }
 
-  // Get email delivery stats
   static async getDeliveryStats(userId?: string): Promise<{
     total: number;
     sent: number;
@@ -495,6 +578,7 @@ export class EmailService {
     failed: number;
     bounced: number;
   }> {
+    const prisma = getPrisma();
     const where = userId ? { userId } : {};
 
     const [total, sent, delivered, failed, bounced] = await Promise.all([

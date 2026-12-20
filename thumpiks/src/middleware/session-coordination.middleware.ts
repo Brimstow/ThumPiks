@@ -13,6 +13,12 @@ import * as path from 'path';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
 import { logger } from '../utils/logger';
 import { AuthRequest } from '../types/auth';
+import {
+  getFailFastRedisOptions,
+  isRedisConfigured,
+} from '../config/redis.config';
+
+const SESSION_REDIS_MAX_RETRIES = 2;
 
 interface SessionData {
   userId: string;
@@ -48,8 +54,15 @@ export class SessionCoordinator {
   private async initializeStorage(): Promise<void> {
     try {
       // Try to connect to Redis first
-      if (process.env.REDIS_URL) {
-        this.redisClient = new redis.Redis(process.env.REDIS_URL);
+      if (isRedisConfigured()) {
+        this.redisClient = new redis.Redis(
+          getFailFastRedisOptions({
+            maxRetriesPerRequest: SESSION_REDIS_MAX_RETRIES,
+          })
+        );
+        this.redisClient.on('error', () => {
+          // Graceful fallback handled per-operation
+        });
         logger.info('Session coordinator using Redis storage');
       } else {
         logger.info('No Redis URL found, using file-based session storage');
@@ -66,7 +79,10 @@ export class SessionCoordinator {
         frontendHealth: true,
       });
     } catch (error) {
-      logger.error('Session coordinator initialization error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Session coordinator initialization error',
+        error instanceof Error ? error : undefined
+      );
       // Fallback to file storage
       this.redisClient = null;
     }
@@ -92,7 +108,10 @@ export class SessionCoordinator {
         await fs.writeFile(filePath, data, 'utf8');
       }
     } catch (error) {
-      logger.error('Error storing session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error storing session',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -121,7 +140,10 @@ export class SessionCoordinator {
 
       return data ? JSON.parse(data) : null;
     } catch (error) {
-      logger.error('Error retrieving session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error retrieving session',
+        error instanceof Error ? error : undefined
+      );
       return null;
     }
   }
@@ -141,7 +163,10 @@ export class SessionCoordinator {
         await fs.unlink(filePath).catch(() => {}); // Ignore if file doesn't exist
       }
     } catch (error) {
-      logger.error('Error removing session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error removing session',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -172,7 +197,10 @@ export class SessionCoordinator {
         JSON.stringify(newState, null, 2)
       );
     } catch (error) {
-      logger.error('Error updating server state', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating server state',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -222,7 +250,10 @@ export class SessionCoordinator {
         }
       }
     } catch (error) {
-      logger.error('Error cleaning up expired sessions', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error cleaning up expired sessions',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -260,7 +291,9 @@ export const sessionCoordinationMiddleware = async (
     if (token) {
       try {
         // Verify JWT token
-        const decoded = jwt.verify(token, EnhancedJWTService.getSecret()) as { sessionId?: string };
+        const decoded = jwt.verify(token, EnhancedJWTService.getSecret()) as {
+          sessionId?: string;
+        };
         const sessionId =
           decoded.sessionId || sessionCoordinator.generateSessionId();
 
@@ -275,7 +308,8 @@ export const sessionCoordinationMiddleware = async (
           await sessionCoordinator.storeSession(sessionId, sessionData);
 
           // Attach session data to request
-          (req as AuthRequest & { sessionData: SessionData }).sessionData = sessionData;
+          (req as AuthRequest & { sessionData: SessionData }).sessionData =
+            sessionData;
           (req as AuthRequest).user = {
             id: sessionData.userId,
             role: sessionData.userType,
@@ -287,13 +321,18 @@ export const sessionCoordinationMiddleware = async (
         }
       } catch (jwtError) {
         // Invalid token, continue without session
-        logger.warn('Invalid session token', { error: jwtError instanceof Error ? jwtError.message : 'unknown' });
+        logger.warn('Invalid session token', {
+          error: jwtError instanceof Error ? jwtError.message : 'unknown',
+        });
       }
     }
 
     next();
   } catch (error) {
-    logger.error('Session coordination middleware error', error instanceof Error ? error : undefined);
+    logger.error(
+      'Session coordination middleware error',
+      error instanceof Error ? error : undefined
+    );
     next(); // Continue even if session coordination fails
   }
 };

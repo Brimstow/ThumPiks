@@ -57,6 +57,19 @@ module.exports = {
     '@typescript-eslint/no-explicit-any': 'error',
     // Console logging: use structured logger (src/utils/logger.ts) in production code
     'no-console': ['error', { allow: ['warn'] }],
+    // Architecture guardrail: keep Resend SDK strictly encapsulated in src/services/email.service.ts
+    'no-restricted-imports': [
+      'error',
+      {
+        paths: [
+          {
+            name: 'resend',
+            message:
+              'Use src/modules/email (index.ts) or getService("email") instead of importing resend directly.',
+          },
+        ],
+      },
+    ],
     // v8 new strict rules - disabled for now, enable incrementally
     '@typescript-eslint/no-require-imports': 'off',
     '@typescript-eslint/no-unsafe-function-type': 'off',
@@ -131,6 +144,13 @@ module.exports = {
       rules: {
         // Logger uses console internally by design (outputs to stdout for transports)
         'no-console': 'off',
+      },
+    },
+    {
+      files: ['src/services/email.service.ts', '**/*.test.ts', '**/*.spec.ts'],
+      rules: {
+        // Only the cross-cutting email transport adapter (and tests) may import resend directly
+        'no-restricted-imports': 'off',
       },
     },
   ],

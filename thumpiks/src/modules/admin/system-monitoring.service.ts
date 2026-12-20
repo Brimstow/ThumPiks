@@ -2,6 +2,10 @@ import { analyticsService } from './analytics.service';
 import { adminAuthService } from './admin-auth.service';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
+import {
+  getFailFastRedisOptions,
+  isRedisConfigured,
+} from '../../config/redis.config';
 import Redis from 'ioredis';
 import os from 'os';
 
@@ -92,11 +96,22 @@ export class SystemMonitoringService {
 
   private async initializeRedis() {
     try {
-      if (process.env.REDIS_URL) {
-        this.redis = new Redis(process.env.REDIS_URL);
+      if (isRedisConfigured()) {
+        this.redis = new Redis(
+          getFailFastRedisOptions({
+            maxRetriesPerRequest: 1,
+            lazyConnect: true,
+          })
+        );
+        this.redis.on?.('error', () => {
+          // Errors are surfaced by runHealthChecks without crashing process
+        });
       }
     } catch (error) {
-      logger.error('Redis initialization failed', error instanceof Error ? error : undefined);
+      logger.error(
+        'Redis initialization failed',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -109,7 +124,10 @@ export class SystemMonitoringService {
       try {
         await this.runHealthChecks();
       } catch (error) {
-        logger.error('Health check error', error instanceof Error ? error : undefined);
+        logger.error(
+          'Health check error',
+          error instanceof Error ? error : undefined
+        );
       }
     }, 30000);
   }
@@ -123,7 +141,10 @@ export class SystemMonitoringService {
       try {
         await this.collectSystemMetrics();
       } catch (error) {
-        logger.error('Metrics collection error', error instanceof Error ? error : undefined);
+        logger.error(
+          'Metrics collection error',
+          error instanceof Error ? error : undefined
+        );
       }
     }, 60000);
   }
@@ -157,7 +178,10 @@ export class SystemMonitoringService {
         timestamp: new Date(),
       };
     } catch (error) {
-      logger.error('Error getting system health', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting system health',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -369,7 +393,9 @@ export class SystemMonitoringService {
       try {
         const { getStorageService } = await import('../storage');
         const storageHealth = await getStorageService().healthCheck();
-        externalChecks['cloudinary'] = storageHealth.cloudinary.healthy ? 'healthy' : 'down';
+        externalChecks['cloudinary'] = storageHealth.cloudinary.healthy
+          ? 'healthy'
+          : 'down';
         if (storageHealth.cloudinary.error) {
           externalChecks['cloudinary_error'] = storageHealth.cloudinary.error;
         }
@@ -422,7 +448,10 @@ export class SystemMonitoringService {
         },
       });
     } catch (error) {
-      logger.error('Error storing health check', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error storing health check',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -446,7 +475,10 @@ export class SystemMonitoringService {
 
       return metrics;
     } catch (error) {
-      logger.error('Error collecting system metrics', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error collecting system metrics',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -548,7 +580,10 @@ export class SystemMonitoringService {
         ),
       ]);
     } catch (error) {
-      logger.error('Error storing performance metrics', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error storing performance metrics',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -591,7 +626,10 @@ export class SystemMonitoringService {
         logger.warn(`[${level.toUpperCase()}] ${message}`, { stack, context });
       }
     } catch (error) {
-      logger.error('Error logging system error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error logging system error',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -619,7 +657,10 @@ export class SystemMonitoringService {
         resolved ? !!alert.resolvedAt : !alert.resolvedAt
       );
     } catch (error) {
-      logger.error('Error getting system alerts', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting system alerts',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -640,7 +681,10 @@ export class SystemMonitoringService {
 
       return true;
     } catch (error) {
-      logger.error('Error acknowledging alert', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error acknowledging alert',
+        error instanceof Error ? error : undefined
+      );
       return false;
     }
   }
@@ -681,7 +725,10 @@ export class SystemMonitoringService {
         resolved: false, // Would track resolution status
       }));
     } catch (error) {
-      logger.error('Error getting error logs', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting error logs',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -710,7 +757,10 @@ export class SystemMonitoringService {
 
       logger.info('Old monitoring data cleaned up successfully');
     } catch (error) {
-      logger.error('Error cleaning up old data', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error cleaning up old data',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 

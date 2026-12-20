@@ -495,4 +495,90 @@ describe('Security Config - Utility Functions', () => {
       expect(config.securityConfig.cors.credentials).toBe(true);
     });
   });
+
+  describe('resolveSecurityFeatureFlags', () => {
+    it('defaults headers and rate limiting ON in production and staging', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const prodFlags = resolveSecurityFeatureFlags({ NODE_ENV: 'production' });
+      const stagingFlags = resolveSecurityFeatureFlags({ NODE_ENV: 'staging' });
+
+      expect(prodFlags.enableHeaders).toBe(true);
+      expect(prodFlags.enableRateLimiting).toBe(true);
+      expect(stagingFlags.enableHeaders).toBe(true);
+      expect(stagingFlags.enableRateLimiting).toBe(true);
+    });
+
+    it('honors explicit "false" opt-out and BYPASS_RATE_LIMIT in production', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const flags = resolveSecurityFeatureFlags({
+        NODE_ENV: 'production',
+        ENABLE_SECURITY_HEADERS: 'false',
+        ENABLE_RATE_LIMITING: 'false',
+        ENABLE_INPUT_SANITIZATION: 'false',
+      });
+      const bypassed = resolveSecurityFeatureFlags({
+        NODE_ENV: 'production',
+        BYPASS_RATE_LIMIT: 'true',
+      });
+
+      expect(flags.enableHeaders).toBe(false);
+      expect(flags.enableRateLimiting).toBe(false);
+      expect(flags.enableSanitization).toBe(false);
+      expect(bypassed.enableRateLimiting).toBe(false);
+    });
+
+    it('defaults headers and rate limiting OFF in development unless explicitly enabled', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const devDefaults = resolveSecurityFeatureFlags({
+        NODE_ENV: 'development',
+      });
+      const devForced = resolveSecurityFeatureFlags({
+        NODE_ENV: 'development',
+        ENABLE_SECURITY_HEADERS: 'true',
+        FORCE_RATE_LIMITING: 'true',
+      });
+
+      expect(devDefaults.enableHeaders).toBe(false);
+      expect(devDefaults.enableRateLimiting).toBe(false);
+      expect(devForced.enableHeaders).toBe(true);
+      expect(devForced.enableRateLimiting).toBe(true);
+    });
+  });
+
+  describe('detectMisspelledSecurityEnvVars', () => {
+    it.each([
+      ['ENABLE_SECURITY_HEADER', 'ENABLE_SECURITY_HEADERS'],
+      ['ENABLE_RATE_LIMIT', 'ENABLE_RATE_LIMITING'],
+      ['ENABLE_CACHING', 'ENABLE_CACHE'],
+    ])('flags %s typo when canonical %s is unset', (typo, expected) => {
+      const { detectMisspelledSecurityEnvVars } = require('../security.config');
+
+      const warnings = detectMisspelledSecurityEnvVars({
+        [typo]: 'true',
+      });
+
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(typo);
+      expect(warnings[0]).toContain(expected);
+    });
+
+    it('stays silent when canonical var is set even if typo is also set', () => {
+      const { detectMisspelledSecurityEnvVars } = require('../security.config');
+
+      expect(
+        detectMisspelledSecurityEnvVars({
+          ENABLE_SECURITY_HEADERS: 'true',
+        })
+      ).toEqual([]);
+      expect(
+        detectMisspelledSecurityEnvVars({
+          ENABLE_SECURITY_HEADER: 'true',
+          ENABLE_SECURITY_HEADERS: 'false',
+        })
+      ).toEqual([]);
+    });
+  });
 });
