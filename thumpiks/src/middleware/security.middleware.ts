@@ -5,7 +5,11 @@ import Redis from 'ioredis';
 import { RateLimiterRedis, RateLimiterMemory } from 'rate-limiter-flexible';
 import { logger } from '../utils/logger';
 import { getFailFastRedisOptions } from '../config/redis.config';
-import { resolveSecurityFeatureFlags } from '../config/security.config';
+import {
+  PROD_RATE_LIMIT_DEFAULTS,
+  RateLimitSettings,
+  resolveSecurityFeatureFlags,
+} from '../config/security.config';
 import { AuthRequest } from '../types/auth';
 
 const HSTS_MAX_AGE_SECONDS = 31_536_000; // 1 year
@@ -278,29 +282,75 @@ const userKey = (req: Request): string =>
 // Rate Limiters — IP-based (Layer 1)
 // ---------------------------------------------------------------------------
 
-export const generalRateLimit = createLimiter({
-  points: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '100'),
-  duration: Math.ceil(
-    parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000') / 1000
-  ),
-  keyPrefix: 'rl:general:',
-  message: 'Too many requests from this IP, please try again later.',
-  keyGenerator: ipKey,
-  logLabel: 'General',
-});
+const MS_PER_SECOND = 1000;
 
-export const authRateLimit = createLimiter({
-  points: parseInt(process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS || '5'),
-  duration: Math.ceil(
-    parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS || '900000') / 1000
-  ),
-  keyPrefix: 'rl:auth:',
-  message: 'Too many authentication attempts, please try again later.',
-  keyGenerator: ipKey,
-  skipSuccessfulRequests: true,
-  logLabel: 'Authentication',
-  failOpen: false,
-});
+function toPositivePoints(value: number, fallback: number): number {
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
+}
+
+function toPositiveDurationSeconds(
+  windowMs: number,
+  fallbackWindowMs: number
+): number {
+  const safeMs =
+    Number.isFinite(windowMs) && windowMs > 0 ? windowMs : fallbackWindowMs;
+  return Math.ceil(safeMs / MS_PER_SECOND);
+}
+
+/**
+ * Construct the general IP rate limiter from a resolved security configuration.
+ */
+export function createGeneralRateLimit(
+  config: Pick<RateLimitSettings, 'maxRequests' | 'windowMs'>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return createLimiter({
+    points: toPositivePoints(
+      config.maxRequests,
+      PROD_RATE_LIMIT_DEFAULTS.maxRequests
+    ),
+    duration: toPositiveDurationSeconds(
+      config.windowMs,
+      PROD_RATE_LIMIT_DEFAULTS.windowMs
+    ),
+    keyPrefix: 'rl:general:',
+    message: 'Too many requests from this IP, please try again later.',
+    keyGenerator: ipKey,
+    logLabel: 'General',
+  });
+}
+
+/**
+ * Construct the authentication IP rate limiter from a resolved security configuration.
+ */
+export function createAuthRateLimit(
+  config: Pick<RateLimitSettings, 'authMaxAttempts' | 'authWindowMs'>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return createLimiter({
+    points: toPositivePoints(
+      config.authMaxAttempts,
+      PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts
+    ),
+    duration: toPositiveDurationSeconds(
+      config.authWindowMs,
+      PROD_RATE_LIMIT_DEFAULTS.authWindowMs
+    ),
+    keyPrefix: 'rl:auth:',
+    message: 'Too many authentication attempts, please try again later.',
+    keyGenerator: ipKey,
+    skipSuccessfulRequests: true,
+    logLabel: 'Authentication',
+    failOpen: false,
+  });
+}
+
+// Standalone defaults keep strict production limits (including under NODE_ENV=test)
+// without leaking import-time BYPASS_RATE_LIMIT or stray env overrides.
+// server.ts constructs its mounted limiters from resolveRateLimitConfig().
+export const generalRateLimit = createGeneralRateLimit(
+  PROD_RATE_LIMIT_DEFAULTS
+);
+
+export const authRateLimit = createAuthRateLimit(PROD_RATE_LIMIT_DEFAULTS);
 
 export const uploadRateLimit = createLimiter({
   points: 20,

@@ -12,11 +12,14 @@ import {
   sanitizeInput,
   stripDangerousInput,
   resolveTrustedClientIp,
+  createGeneralRateLimit,
+  createAuthRateLimit,
   httpsRedirect,
   securityLogger,
   requestSizeLimit,
   apiVersioning,
 } from '../security.middleware';
+import { PROD_RATE_LIMIT_DEFAULTS } from '../../config/security.config';
 import { logger } from '../../utils/logger';
 
 // Mock logger
@@ -759,6 +762,161 @@ describe('Security Middleware', () => {
       );
       expect(mockRes.set).toHaveBeenCalledTimes(1);
       expect(mockNext).toHaveBeenCalled();
+    });
+  });
+
+  describe('createGeneralRateLimit / createAuthRateLimit fallbacks', () => {
+    const invokeLimiter = (
+      limiter: (req: Request, res: Response, next: NextFunction) => void,
+      ip: string
+    ): Promise<{ headers: Record<string, string> }> =>
+      new Promise((resolve, reject) => {
+        const headers: Record<string, string> = {};
+        const req = {
+          ip,
+          headers: {},
+          url: '/test',
+          method: 'GET',
+          get: jest.fn(),
+        } as unknown as Request;
+        const res = {
+          statusCode: 200,
+          set: jest.fn((key: string, value: string) => {
+            headers[key] = value;
+          }),
+          on: jest.fn(),
+          status: jest.fn().mockReturnThis(),
+          json: jest.fn().mockImplementation(body => {
+            reject(new Error(`Unexpected response: ${JSON.stringify(body)}`));
+          }),
+        } as unknown as Response;
+
+        limiter(req, res, () => {
+          resolve({ headers });
+        });
+      });
+
+    it.each([
+      ['NaN', Number.NaN, Number.NaN],
+      ['zero', 0, 0],
+      ['fractional below 1', 0.5, 0],
+      ['negative', -10, -5000],
+      ['positive Infinity', Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+      ['negative Infinity', Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+    ])(
+      'createGeneralRateLimit falls back to PROD_RATE_LIMIT_DEFAULTS for %s values without throwing',
+      async (_label, maxRequests, windowMs) => {
+        const limiter = createGeneralRateLimit({ maxRequests, windowMs });
+        const { headers } = await invokeLimiter(limiter, '198.51.100.10');
+
+        expect(headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        expect(headers['X-RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        const resetSec = Number(headers['RateLimit-Reset']);
+        expect(resetSec).toBeGreaterThan(60);
+        expect(resetSec).toBeLessThanOrEqual(
+          PROD_RATE_LIMIT_DEFAULTS.windowMs / 1000
+        );
+      }
+    );
+
+    it.each([
+      ['NaN', Number.NaN, Number.NaN],
+      ['zero', 0, 0],
+      ['fractional below 1', 0.5, 0],
+      ['negative', -3, -1000],
+      ['positive Infinity', Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+      ['negative Infinity', Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+    ])(
+      'createAuthRateLimit falls back to PROD_RATE_LIMIT_DEFAULTS for %s values without throwing',
+      async (_label, authMaxAttempts, authWindowMs) => {
+        const limiter = createAuthRateLimit({ authMaxAttempts, authWindowMs });
+        const { headers } = await invokeLimiter(limiter, '198.51.100.11');
+
+        expect(headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+        expect(headers['X-RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+        const resetSec = Number(headers['RateLimit-Reset']);
+        expect(resetSec).toBeGreaterThan(60);
+        expect(resetSec).toBeLessThanOrEqual(
+          PROD_RATE_LIMIT_DEFAULTS.authWindowMs / 1000
+        );
+      }
+    );
+
+    it('floors fractional positive points and ceils sub-second positive windowMs', async () => {
+      const general = createGeneralRateLimit({
+        maxRequests: 42.9,
+        windowMs: 1500,
+      });
+      const auth = createAuthRateLimit({
+        authMaxAttempts: 7.8,
+        authWindowMs: 2200,
+      });
+
+      const generalResult = await invokeLimiter(general, '198.51.100.12');
+      const authResult = await invokeLimiter(auth, '198.51.100.13');
+
+      expect(generalResult.headers['RateLimit-Limit']).toBe('42');
+      expect(Number(generalResult.headers['RateLimit-Reset'])).toBeGreaterThan(
+        0
+      );
+      expect(
+        Number(generalResult.headers['RateLimit-Reset'])
+      ).toBeLessThanOrEqual(2);
+
+      expect(authResult.headers['RateLimit-Limit']).toBe('7');
+      expect(Number(authResult.headers['RateLimit-Reset'])).toBeGreaterThan(0);
+      expect(Number(authResult.headers['RateLimit-Reset'])).toBeLessThanOrEqual(
+        3
+      );
+    });
+
+    it('standalone exports ignore BYPASS_RATE_LIMIT=true and stray env overrides at import time', async () => {
+      const originalBypass = process.env.BYPASS_RATE_LIMIT;
+      const originalMax = process.env.RATE_LIMIT_MAX_REQUESTS;
+      const originalAuthMax = process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS;
+
+      process.env.BYPASS_RATE_LIMIT = 'true';
+      process.env.RATE_LIMIT_MAX_REQUESTS = '1';
+      process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = '1';
+
+      try {
+        let isolated: typeof import('../security.middleware');
+        jest.isolateModules(() => {
+          isolated = require('../security.middleware');
+        });
+        const genRes = await invokeLimiter(
+          isolated!.generalRateLimit,
+          '198.51.100.14'
+        );
+        const authRes = await invokeLimiter(
+          isolated!.authRateLimit,
+          '198.51.100.15'
+        );
+
+        expect(genRes.headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        expect(authRes.headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+      } finally {
+        if (originalBypass === undefined) delete process.env.BYPASS_RATE_LIMIT;
+        else process.env.BYPASS_RATE_LIMIT = originalBypass;
+        if (originalMax === undefined)
+          delete process.env.RATE_LIMIT_MAX_REQUESTS;
+        else process.env.RATE_LIMIT_MAX_REQUESTS = originalMax;
+        if (originalAuthMax === undefined)
+          delete process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS;
+        else process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = originalAuthMax;
+      }
     });
   });
 });

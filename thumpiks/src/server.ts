@@ -17,8 +17,8 @@ dotenv.config();
 // Import security middleware
 import {
   securityHeaders,
-  generalRateLimit,
-  authRateLimit,
+  createGeneralRateLimit,
+  createAuthRateLimit,
   sanitizeInput,
   httpsRedirect,
   securityLogger,
@@ -29,6 +29,7 @@ import {
 import { requestIdMiddleware } from './middleware/request-id.middleware';
 import {
   detectMisspelledSecurityEnvVars,
+  resolveRateLimitConfig,
   resolveSecurityFeatureFlags,
 } from './config/security.config';
 
@@ -123,6 +124,7 @@ if (isProductionLike()) {
 
 // Single source of truth for security & performance feature flags
 const featureFlags = resolveSecurityFeatureFlags();
+const rateLimitConfig = resolveRateLimitConfig();
 for (const warning of detectMisspelledSecurityEnvVars()) {
   logger.error(warning);
 }
@@ -165,12 +167,17 @@ if (featureFlags.enableCompression) {
 // Rate limiting with security-focused configuration
 if (featureFlags.enableRateLimiting) {
   // General API rate limiting
-  app.use('/api/', generalRateLimit);
+  app.use('/api/', createGeneralRateLimit(rateLimitConfig));
 
   // Strict rate limiting for auth endpoints
-  app.use('/api/auth/', authRateLimit);
+  app.use('/api/auth/', createAuthRateLimit(rateLimitConfig));
 
-  logger.info('Enhanced rate limiting enabled');
+  logger.info('Enhanced rate limiting enabled', {
+    generalMaxRequests: rateLimitConfig.maxRequests,
+    generalWindowMs: rateLimitConfig.windowMs,
+    authMaxAttempts: rateLimitConfig.authMaxAttempts,
+    authWindowMs: rateLimitConfig.authWindowMs,
+  });
 }
 
 // Enhanced CORS configuration
