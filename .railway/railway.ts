@@ -11,7 +11,7 @@ export default defineRailway((ctx) => {
   const app = service("thumbnail-maker-studio", {
     source: github("Brimstow/ThumPiks", {
       branch: isProd ? "main" : "staging",
-      checkSuites: false,
+      checkSuites: true,
       rootDirectory: "/",
     }),
     build: {
@@ -25,12 +25,13 @@ export default defineRailway((ctx) => {
         "!thumpiks/**/*.md",
       ],
     },
-    start:
-      "cd thumpiks && npx prisma migrate deploy && npx prisma generate && node dist/server.js",
+    preDeploy: "cd thumpiks && npx prisma migrate deploy",
+    start: "cd thumpiks && node dist/server.js",
     healthcheck: "/health",
     healthcheckTimeout: 300,
     replicas: { "us-west2": 1 },
     deploy: {
+      preDeployTimeoutSeconds: 300,
       restartPolicyType: "ON_FAILURE",
       restartPolicyMaxRetries: 10,
     },
