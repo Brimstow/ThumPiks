@@ -459,3 +459,6 @@ pikzels-clone/test-events-export.json
 /test-face-swap.mjs
 /test-image.jpg
 
+# Railway Config-as-Code cutover rollback snapshot
+.railway/.cac-migration.json
+
