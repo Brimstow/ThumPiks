@@ -7,26 +7,24 @@ import type { Config, Context } from "@netlify/edge-functions";
  * `X-Proxy-Secret` header so Railway rate limiters don't collapse every user
  * behind Netlify's egress IP into a single bucket.
  *
- * Safe by default: if `API_PROXY_SECRET` is not configured in Netlify yet,
- * requests pass through untouched without leaking any header.
+ * Safe by default: always strips caller-supplied `X-Client-IP`, `X-Proxy-Secret`,
+ * and `X-Real-IP` headers on every request, even before `API_PROXY_SECRET` is configured.
+ * Only sets authenticated `X-Client-IP` and `X-Proxy-Secret` headers when both
+ * `API_PROXY_SECRET` and `context.ip` are available.
  */
 
 export default async (request: Request, context: Context) => {
   const proxySecret = Netlify.env.get("API_PROXY_SECRET");
 
-  if (!proxySecret) {
-    return context.next();
-  }
-
   const headers = new Headers(request.headers);
-  if (!context.ip) {
-    headers.delete("X-Client-IP");
-    headers.delete("X-Proxy-Secret");
-    return context.next(new Request(request, { headers }));
-  }
+  headers.delete("X-Client-IP");
+  headers.delete("X-Proxy-Secret");
+  headers.delete("X-Real-IP");
 
-  headers.set("X-Client-IP", context.ip);
-  headers.set("X-Proxy-Secret", proxySecret);
+  if (proxySecret && context.ip) {
+    headers.set("X-Client-IP", context.ip);
+    headers.set("X-Proxy-Secret", proxySecret);
+  }
 
   return context.next(new Request(request, { headers }));
 };

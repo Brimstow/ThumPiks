@@ -246,7 +246,8 @@ function timingSafeSecretEquals(provided: string, expected: string): boolean {
 /**
  * Pure client IP resolver handling Netlify Edge -> Railway double-proxy safely.
  * Trusts `X-Client-IP` ONLY when `X-Proxy-Secret` matches `proxySecret` in constant time.
- * Otherwise falls back to Railway's edge-overwritten `X-Real-IP`, then `req.ip`.
+ * Otherwise falls back strictly to `req.ip` (established by Express's configured `trust proxy`),
+ * never trusting caller-supplied `X-Real-IP`.
  */
 export function resolveTrustedClientIp(
   req: Pick<Request, 'headers' | 'ip'>,
@@ -263,11 +264,6 @@ export function resolveTrustedClientIp(
     if (firstIp) {
       return firstIp;
     }
-  }
-
-  const realIp = getHeaderValue(req.headers['x-real-ip'])?.trim();
-  if (realIp) {
-    return realIp;
   }
 
   return req.ip || 'unknown';

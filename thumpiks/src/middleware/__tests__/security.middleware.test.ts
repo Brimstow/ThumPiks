@@ -286,7 +286,7 @@ describe('Security Middleware', () => {
       expect(ip).toBe('203.0.113.42');
     });
 
-    it('ignores spoofed X-Client-IP when X-Proxy-Secret is missing or wrong', () => {
+    it('ignores spoofed X-Client-IP and X-Real-IP when X-Proxy-Secret is missing or wrong', () => {
       const ipMissing = resolveTrustedClientIp(
         {
           headers: {
@@ -320,9 +320,9 @@ describe('Security Middleware', () => {
         secret
       );
 
-      expect(ipMissing).toBe('198.51.100.9');
-      expect(ipWrongLen).toBe('198.51.100.9');
-      expect(ipSameLenWrong).toBe('198.51.100.9');
+      expect(ipMissing).toBe('127.0.0.1');
+      expect(ipWrongLen).toBe('127.0.0.1');
+      expect(ipSameLenWrong).toBe('127.0.0.1');
     });
 
     it('handles array-valued headers and falls back to unknown when req.ip missing', () => {
@@ -337,7 +337,7 @@ describe('Security Middleware', () => {
         secret
       );
       const ipUnknown = resolveTrustedClientIp(
-        { headers: {}, ip: undefined },
+        { headers: { 'x-real-ip': '198.51.100.9' }, ip: undefined },
         secret
       );
 
@@ -345,16 +345,42 @@ describe('Security Middleware', () => {
       expect(ipUnknown).toBe('unknown');
     });
 
-    it('falls back to req.ip when neither trusted header nor x-real-ip is set', () => {
-      const ip = resolveTrustedClientIp(
+    it('ignores X-Real-IP and falls back to req.ip when proxySecret is unset or X-Client-IP is blank', () => {
+      const ipNoSecret = resolveTrustedClientIp(
         {
-          headers: { 'x-client-ip': '1.2.3.4' },
+          headers: {
+            'x-client-ip': '1.2.3.4',
+            'x-real-ip': '198.51.100.9',
+          },
           ip: '10.1.2.3',
         },
         undefined
       );
+      const ipBlankClientIp = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': secret,
+            'x-client-ip': '   ',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '10.1.2.3',
+        },
+        secret
+      );
+      const ipMissingClientIp = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': secret,
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '10.1.2.3',
+        },
+        secret
+      );
 
-      expect(ip).toBe('10.1.2.3');
+      expect(ipNoSecret).toBe('10.1.2.3');
+      expect(ipBlankClientIp).toBe('10.1.2.3');
+      expect(ipMissingClientIp).toBe('10.1.2.3');
     });
   });
 

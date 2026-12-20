@@ -7,6 +7,8 @@ import {
   sanitizeInput,
   securityLogger,
   apiVersioning,
+  authRateLimit,
+  resolveTrustedClientIp,
 } from '../../middleware/security.middleware';
 
 // Create test app
@@ -109,6 +111,76 @@ describe('Security Integration Tests', () => {
       const response = await request(createServer(app)).get('/test');
 
       expect(response.headers['x-powered-by']).toBeUndefined();
+    });
+  });
+
+  describe('Client IP Spoofing & Rate-Limit Protection', () => {
+    const originalSecret = process.env.API_PROXY_SECRET;
+    const proxySecret = 'integration-test-proxy-secret';
+
+    beforeEach(() => {
+      process.env.API_PROXY_SECRET = proxySecret;
+    });
+
+    afterEach(() => {
+      if (originalSecret === undefined) {
+        delete process.env.API_PROXY_SECRET;
+      } else {
+        process.env.API_PROXY_SECRET = originalSecret;
+      }
+    });
+
+    test('ignores spoofed X-Real-IP and X-Forwarded-For when trust proxy is disabled', async () => {
+      const devApp = express();
+      devApp.set('trust proxy', false);
+      devApp.get('/ip', (req: Request, res: Response) => {
+        res.json({
+          resolved: resolveTrustedClientIp(req, process.env.API_PROXY_SECRET),
+          reqIp: req.ip,
+        });
+      });
+
+      const response = await request(createServer(devApp))
+        .get('/ip')
+        .set('X-Real-IP', '198.51.100.55')
+        .set('X-Forwarded-For', '198.51.100.77')
+        .set('X-Client-IP', '198.51.100.88');
+
+      expect(response.status).toBe(200);
+      expect(response.body.resolved).toBe(response.body.reqIp);
+      expect(response.body.resolved).not.toBe('198.51.100.55');
+      expect(response.body.resolved).not.toBe('198.51.100.77');
+      expect(response.body.resolved).not.toBe('198.51.100.88');
+    });
+
+    test('rotating spoofed X-Real-IP headers cannot bypass authRateLimit', async () => {
+      const prodApp = express();
+      prodApp.set('trust proxy', 1);
+      prodApp.post('/login', authRateLimit, (_req: Request, res: Response) => {
+        res.status(401).json({ error: 'Invalid credentials' });
+      });
+      const server = createServer(prodApp);
+
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const res = await request(server)
+          .post('/login')
+          .set('X-Real-IP', `198.51.100.${attempt}`)
+          .set('X-Client-IP', `203.0.113.${attempt}`);
+        expect(res.status).toBe(401);
+      }
+
+      const blocked = await request(server)
+        .post('/login')
+        .set('X-Real-IP', '198.51.100.99')
+        .set('X-Client-IP', '203.0.113.99');
+      expect(blocked.status).toBe(429);
+
+      const authenticatedProxyUser = await request(server)
+        .post('/login')
+        .set('X-Proxy-Secret', proxySecret)
+        .set('X-Client-IP', '203.0.113.200')
+        .set('X-Real-IP', '198.51.100.99');
+      expect(authenticatedProxyUser.status).toBe(401);
     });
   });
 });
