@@ -81,11 +81,21 @@ function mockMessage(overrides: Record<string, unknown> = {}) {
 describe('GlobalChatService', () => {
   let service: GlobalChatService;
   let mockPrisma: ReturnType<typeof createMockPrisma>;
+  const originalOpenRouterKey = process.env.OPENROUTER_API_KEY;
 
   beforeEach(() => {
+    delete process.env.OPENROUTER_API_KEY;
     jest.clearAllMocks();
     mockPrisma = createMockPrisma();
     service = new GlobalChatService(mockPrisma as any);
+  });
+
+  afterEach(() => {
+    if (originalOpenRouterKey === undefined) {
+      delete process.env.OPENROUTER_API_KEY;
+    } else {
+      process.env.OPENROUTER_API_KEY = originalOpenRouterKey;
+    }
   });
 
   // ────────────────────────────────────────────────────────
@@ -338,7 +348,9 @@ describe('GlobalChatService', () => {
 
       const feedbackCall = mockPrisma.feedback.create.mock.calls[0]![0];
       expect(feedbackCall.data.message).toContain('**User**: Bug report');
-      expect(feedbackCall.data.message).toContain('**Pik**: Thanks for reporting');
+      expect(feedbackCall.data.message).toContain(
+        '**Pik**: Thanks for reporting'
+      );
     });
 
     it('uses first user message as subject when no title', async () => {
