@@ -2,13 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   pull_request:
-    branches: [main]
+    branches: [main, staging]
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    name: Unit tests (Jest)
+  backend:
+    name: Backend build & unit tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -18,7 +21,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: thumpiks/package-lock.json
 
@@ -28,5 +31,50 @@ jobs:
       - name: Generate Prisma client
         run: npx prisma generate
 
+      - name: TypeScript build
+        run: npm run build
+
       - name: Run unit tests
         run: npm run test:ci
+
+  frontend:
+    name: Frontend build & unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: thumpiks/client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: thumpiks/client/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript & Vite build
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test -- --watchAll=false
+
+  security:
+    name: Secret scan (secretlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install root tools
+        run: npm ci
+
+      - name: Scan repository for secrets
+        run: npx secretlint "**/*"
