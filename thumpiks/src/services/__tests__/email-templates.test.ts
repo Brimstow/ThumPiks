@@ -1,6 +1,8 @@
 // ── Tests ────────────────────────────────────────────────────────────
 
 import {
+  escapeHtml,
+  sanitizeEmailUrl,
   feedbackSubmittedEmail,
   ticketStatusEmail,
   contactAutoResponseEmail,
@@ -74,6 +76,69 @@ describe('Email Templates', () => {
       expect(html).not.toContain('<script>');
       expect(html).toContain('&lt;script&gt;');
     });
+
+    it('escapes preheader HTML breakout and normalizes CRLF to spaces', () => {
+      const html = feedbackSubmittedEmail({
+        ...baseData,
+        userName: 'Alice\r\n</span><a href="https://evil.test">Verify</a>',
+      });
+
+      const match = html.match(
+        /<span style="display:none;max-height:0;overflow:hidden">([\s\S]*?)<\/span>/
+      );
+      expect(match).not.toBeNull();
+      const preheader = match![1];
+      expect(preheader).not.toContain('<a ');
+      expect(preheader).not.toContain('\r');
+      expect(preheader).not.toContain('\n');
+      expect(preheader).toContain(
+        'Alice &lt;/span&gt;&lt;a href=&quot;https://evil.test&quot;&gt;Verify&lt;/a&gt;'
+      );
+    });
+
+    it('escapes feedbackId and priority fields', () => {
+      const html = feedbackSubmittedEmail({
+        ...baseData,
+        feedbackId: 'fb-<img src=x onerror=alert(1)>',
+        priority: '<b onclick="bad()">HIGH</b>',
+      });
+
+      expect(html).not.toContain('<img src=x');
+      expect(html).toContain('fb-&lt;img src=x onerror=alert(1)&gt;');
+      expect(html).not.toContain('<b onclick=');
+      expect(html).toContain(
+        '&lt;b onclick=&quot;bad()&quot;&gt;HIGH&lt;/b&gt;'
+      );
+    });
+
+    it('omits <img> completely when screenshotUrl is malicious', () => {
+      const maliciousUrls = [
+        'javascript:alert(1)',
+        'data:image/svg+xml,<svg onload=alert(1)>',
+        'vbscript:msgbox(1)',
+        '//evil.test/track.png',
+        '/relative/screenshot.png',
+        'java\tscript:alert(1)',
+        'https://ok.test/\nfoo',
+      ];
+
+      for (const screenshotUrl of maliciousUrls) {
+        const html = feedbackSubmittedEmail({ ...baseData, screenshotUrl });
+        expect(html).not.toContain('<img');
+        expect(html).not.toContain('Attached Screenshot:');
+      }
+    });
+
+    it('keeps escaped <img> when screenshotUrl is a valid https URL', () => {
+      const html = feedbackSubmittedEmail({
+        ...baseData,
+        screenshotUrl: 'https://img.test/shot.png?a=1&b=2',
+      });
+
+      expect(html).toContain(
+        '<img src="https://img.test/shot.png?a=1&amp;b=2"'
+      );
+    });
   });
 
   describe('ticketStatusEmail', () => {
@@ -116,6 +181,26 @@ describe('Email Templates', () => {
 
       expect(html).toContain('admin@company.com');
     });
+
+    it('escapes preheader breakout, ticketId, and status', () => {
+      const html = ticketStatusEmail({
+        ticketId: 'tk-<script>1</script>',
+        status: '<img src=x>',
+        subject: 'Help\r\n</span><a href="https://evil.test">Verify</a>',
+      });
+
+      const match = html.match(
+        /<span style="display:none;max-height:0;overflow:hidden">([\s\S]*?)<\/span>/
+      );
+      expect(match).not.toBeNull();
+      expect(match![1]).not.toContain('<a ');
+      expect(match![1]).not.toContain('\r');
+      expect(match![1]).not.toContain('\n');
+      expect(html).not.toContain('<script>1</script>');
+      expect(html).toContain('Ticket ID: tk-&lt;script&gt;1&lt;/script&gt;');
+      expect(html).not.toContain('<img src=x>');
+      expect(html).toContain('&lt;img src=x&gt;');
+    });
   });
 
   describe('contactAutoResponseEmail', () => {
@@ -156,6 +241,26 @@ describe('Email Templates', () => {
 
       expect(html).toContain('support ticket');
       expect(html).toContain('tk-abc-1');
+    });
+
+    it('escapes preheader breakout and 8-char ticketId slice', () => {
+      const html = contactAutoResponseEmail({
+        name: 'Jane',
+        subject: 'Q\r\n</span><a href="https://evil.test">Verify</a>',
+        originalMessage: 'Help',
+        ticketCreated: true,
+        ticketId: '<b>1234567890',
+      });
+
+      const match = html.match(
+        /<span style="display:none;max-height:0;overflow:hidden">([\s\S]*?)<\/span>/
+      );
+      expect(match).not.toBeNull();
+      expect(match![1]).not.toContain('<a ');
+      expect(match![1]).not.toContain('\r');
+      expect(match![1]).not.toContain('\n');
+      expect(html).toContain('(Ref: <strong>&lt;b&gt;12345</strong>)');
+      expect(html).not.toContain('<strong><b>');
     });
   });
 
@@ -211,6 +316,96 @@ describe('Email Templates', () => {
       });
 
       expect(html).toContain('potential spam');
+    });
+
+    it('escapes preheader breakout, submissionId, and status', () => {
+      const html = contactAdminNotificationEmail({
+        submissionId: 'sub-<script>x</script>',
+        name: 'Eve\r\n</span><a href="https://evil.test">Verify</a>',
+        email: 'eve@test.com',
+        subject: 'Hi',
+        message: 'Hello',
+        status: '<b>OPEN</b>',
+      });
+
+      const match = html.match(
+        /<span style="display:none;max-height:0;overflow:hidden">([\s\S]*?)<\/span>/
+      );
+      expect(match).not.toBeNull();
+      expect(match![1]).not.toContain('<a ');
+      expect(match![1]).not.toContain('\r');
+      expect(match![1]).not.toContain('\n');
+      expect(html).toContain(
+        'Submission ID: sub-&lt;script&gt;x&lt;/script&gt;'
+      );
+      expect(html).not.toContain('<b>OPEN</b>');
+      expect(html).toContain('&lt;b&gt;OPEN&lt;/b&gt;');
+    });
+
+    it('omits <img> on malicious screenshotUrl and keeps valid https URL', () => {
+      const base = {
+        submissionId: 'sub-1',
+        name: 'User',
+        email: 'user@test.com',
+        subject: 'Help',
+        message: 'See attached',
+        status: 'NEW',
+      };
+
+      const maliciousHtml = contactAdminNotificationEmail({
+        ...base,
+        screenshotUrl: 'javascript:alert(1)',
+      });
+      expect(maliciousHtml).not.toContain('<img');
+      expect(maliciousHtml).not.toContain('Attached Screenshot:');
+
+      const validHtml = contactAdminNotificationEmail({
+        ...base,
+        screenshotUrl: 'https://cdn.test/proof.png?sig=1&exp=2',
+      });
+      expect(validHtml).toContain(
+        '<img src="https://cdn.test/proof.png?sig=1&amp;exp=2"'
+      );
+    });
+  });
+
+  describe('escapeHtml', () => {
+    it('escapes HTML special characters and handles nullish/non-string values', () => {
+      expect(escapeHtml(`<a href="x" data-k='y'>&</a>`)).toBe(
+        '&lt;a href=&quot;x&quot; data-k=&#39;y&#39;&gt;&amp;&lt;/a&gt;'
+      );
+      expect(escapeHtml(null)).toBe('');
+      expect(escapeHtml(undefined)).toBe('');
+      expect(escapeHtml(42)).toBe('42');
+    });
+  });
+
+  describe('sanitizeEmailUrl', () => {
+    it('accepts https and http URLs, canonicalized and HTML-escaped', () => {
+      expect(sanitizeEmailUrl('  https://example.com  ')).toBe(
+        'https://example.com/'
+      );
+      expect(sanitizeEmailUrl('http://example.com/a?x=1&y=2')).toBe(
+        'http://example.com/a?x=1&amp;y=2'
+      );
+    });
+
+    it('rejects unsafe schemes, protocol-relative, relative, control chars, and nullish values', () => {
+      expect(sanitizeEmailUrl('javascript:alert(1)')).toBeNull();
+      expect(
+        sanitizeEmailUrl('data:image/svg+xml,<svg onload=alert(1)>')
+      ).toBeNull();
+      expect(sanitizeEmailUrl('vbscript:msgbox(1)')).toBeNull();
+      expect(sanitizeEmailUrl('//evil.test')).toBeNull();
+      expect(sanitizeEmailUrl('/foo')).toBeNull();
+      expect(sanitizeEmailUrl('java\tscript:alert(1)')).toBeNull();
+      expect(sanitizeEmailUrl('https://ok.test/\nfoo')).toBeNull();
+      expect(sanitizeEmailUrl('https://ok.test/\rbar')).toBeNull();
+      expect(sanitizeEmailUrl('https://ok.test/\u0000baz')).toBeNull();
+      expect(sanitizeEmailUrl('')).toBeNull();
+      expect(sanitizeEmailUrl('   ')).toBeNull();
+      expect(sanitizeEmailUrl(null)).toBeNull();
+      expect(sanitizeEmailUrl(undefined)).toBeNull();
     });
   });
 });

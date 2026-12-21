@@ -10,11 +10,16 @@ interface MockResponse {
 }
 import {
   sanitizeInput,
+  stripDangerousInput,
+  resolveTrustedClientIp,
+  createGeneralRateLimit,
+  createAuthRateLimit,
   httpsRedirect,
   securityLogger,
   requestSizeLimit,
   apiVersioning,
 } from '../security.middleware';
+import { PROD_RATE_LIMIT_DEFAULTS } from '../../config/security.config';
 import { logger } from '../../utils/logger';
 
 // Mock logger
@@ -55,11 +60,36 @@ describe('Security Middleware', () => {
     jest.clearAllMocks();
   });
 
-  describe('sanitizeInput', () => {
-    it('should remove script tags from request body', () => {
+  describe('sanitizeInput (OWASP ASVS 5.0 structural guard)', () => {
+    it('strips prototype pollution keys (__proto__, constructor, prototype) from body', () => {
+      mockReq.body = JSON.parse(
+        '{"name":"Safe","__proto__":{"isAdmin":true},"nested":{"constructor":{"prototype":{"polluted":true}},"ok":"yes"}}'
+      );
+
+      sanitizeInput(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockReq.body.name).toBe('Safe');
+      expect(
+        Object.prototype.hasOwnProperty.call(mockReq.body, '__proto__')
+      ).toBe(false);
+      expect(
+        Object.prototype.hasOwnProperty.call(mockReq.body.nested, 'constructor')
+      ).toBe(false);
+      expect(mockReq.body.nested.ok).toBe('yes');
+      expect(({} as Record<string, unknown>).isAdmin).toBeUndefined();
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect(mockNext).toHaveBeenCalled();
+    });
+
+    it('strips null bytes from strings in body, nested objects, and arrays', () => {
       mockReq.body = {
-        name: 'John<script>alert("xss")</script>Doe',
-        description: 'Safe text',
+        name: 'John\0Doe',
+        nested: { note: 'hello\0world' },
+        tags: ['a\0b', 'clean'],
       };
 
       sanitizeInput(
@@ -68,14 +98,19 @@ describe('Security Middleware', () => {
         mockNext
       );
 
-      expect(mockReq.body.name).toBe('JohnDoe');
-      expect(mockReq.body.description).toBe('Safe text');
+      expect(mockReq.body).toEqual({
+        name: 'JohnDoe',
+        nested: { note: 'helloworld' },
+        tags: ['ab', 'clean'],
+      });
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should remove javascript: protocol', () => {
+    it('preserves passwords, URLs, prompts, and whitespace without HTML-entity encoding', () => {
       mockReq.body = {
-        link: 'javascript:alert(1)',
+        password: '  P@ss<&>word!  ',
+        url: 'https://example.com/watch?v=abc&t=10',
+        prompt: 'A & B thumbnail with <glow> effect',
       };
 
       sanitizeInput(
@@ -84,87 +119,115 @@ describe('Security Middleware', () => {
         mockNext
       );
 
-      // sanitize-html strips dangerous content entirely
-      expect(mockReq.body.link).not.toContain('javascript:');
+      expect(mockReq.body.password).toBe('  P@ss<&>word!  ');
+      expect(mockReq.body.url).toBe('https://example.com/watch?v=abc&t=10');
+      expect(mockReq.body.prompt).toBe('A & B thumbnail with <glow> effect');
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should remove event handlers (onclick, onerror, etc.)', () => {
-      mockReq.body = {
-        html: '<img src="x" onerror="alert(1)">',
-        div: '<div onclick="malicious()">Click</div>',
+    it('sanitizes Express 5 getter-only req.query safely via Object.defineProperty', () => {
+      const getterReq: Record<string, unknown> = {
+        body: {},
+        url: '/api/thumbnails?search=foo%00bar',
+        originalUrl: '/api/thumbnails?search=foo%00bar',
       };
+      Object.defineProperty(getterReq, 'query', {
+        get: () => ({ search: 'foo\0bar' }),
+        configurable: true,
+        enumerable: true,
+      });
 
       sanitizeInput(
-        mockReq as Request,
+        getterReq as unknown as Request,
         mockRes as unknown as Response,
         mockNext
       );
 
-      // sanitize-html strips all tags — no HTML remains
-      expect(mockReq.body.html).not.toContain('<img');
-      expect(mockReq.body.html).not.toContain('onerror');
-      expect(mockReq.body.div).not.toContain('<div');
-      expect(mockReq.body.div).not.toContain('onclick');
+      expect((getterReq.query as Record<string, string>).search).toBe('foobar');
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should sanitize nested objects', () => {
-      mockReq.body = {
-        user: {
-          name: 'Test<script>alert(1)</script>User',
-          profile: {
-            bio: 'Bio with <script>code</script>',
+    it.each([
+      '/api/polar/webhook',
+      '/api/auth/webhooks/resend',
+      '/api/billing/webhook',
+    ])(
+      'exempts webhook path %s without touching body or query',
+      webhookPath => {
+        const webhookReq = {
+          originalUrl: `${webhookPath}?sig=abc`,
+          url: `${webhookPath}?sig=abc`,
+          body: {
+            raw: 'keep\0intact',
+            data: { event: 'subscription.created' },
           },
-        },
+          query: { note: 'keep\0too' },
+        };
+
+        sanitizeInput(
+          webhookReq as unknown as Request,
+          mockRes as unknown as Response,
+          mockNext
+        );
+
+        expect(webhookReq.body.raw).toBe('keep\0intact');
+        expect(webhookReq.query.note).toBe('keep\0too');
+        expect(mockNext).toHaveBeenCalled();
+      }
+    );
+
+    it('does NOT exempt lookalike non-webhook paths like /api/polar-other', () => {
+      const lookalikeReq = {
+        originalUrl: '/api/polar-other',
+        url: '/api/polar-other',
+        body: { name: 'strip\0me' },
+        query: {},
       };
 
       sanitizeInput(
-        mockReq as Request,
+        lookalikeReq as unknown as Request,
         mockRes as unknown as Response,
         mockNext
       );
 
-      expect(mockReq.body.user.name).toBe('TestUser');
-      expect(mockReq.body.user.profile.bio).toBe('Bio with');
-      expect(mockNext).toHaveBeenCalled();
+      expect(lookalikeReq.body.name).toBe('stripme');
     });
 
-    it('should sanitize arrays', () => {
-      mockReq.body = {
-        tags: ['safe', '<script>bad</script>', 'good'],
+    it('does NOT overwrite Express 5 getter-only req.query when clean', () => {
+      const queryGetter = jest.fn(() => ({ search: 'clean-term' }));
+      const getterReq: Record<string, unknown> = {
+        body: { ok: true },
+        url: '/api/thumbnails?search=clean-term',
+        originalUrl: '/api/thumbnails?search=clean-term',
       };
+      Object.defineProperty(getterReq, 'query', {
+        get: queryGetter,
+        configurable: true,
+        enumerable: true,
+      });
 
       sanitizeInput(
-        mockReq as Request,
+        getterReq as unknown as Request,
         mockRes as unknown as Response,
         mockNext
       );
 
-      expect(mockReq.body.tags).toEqual(['safe', '', 'good']);
-      expect(mockNext).toHaveBeenCalled();
-    });
-
-    it('should sanitize query parameters', () => {
-      mockReq.query = {
-        search: '<script>alert("xss")</script>test',
-      };
-
-      sanitizeInput(
-        mockReq as Request,
-        mockRes as unknown as Response,
-        mockNext
+      expect(Object.getOwnPropertyDescriptor(getterReq, 'query')?.get).toBe(
+        queryGetter
       );
-
-      expect(mockReq.query.search).toBe('test');
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should handle null and undefined values', () => {
+    it('preserves null, undefined, numbers, booleans, Date, and Buffer values', () => {
+      const now = new Date();
+      const buf = Buffer.from('binary');
       mockReq.body = {
         nullValue: null,
         undefinedValue: undefined,
-        validValue: 'test',
+        number: 123,
+        boolean: true,
+        date: now,
+        buffer: buf,
       };
 
       sanitizeInput(
@@ -175,59 +238,152 @@ describe('Security Middleware', () => {
 
       expect(mockReq.body.nullValue).toBeNull();
       expect(mockReq.body.undefinedValue).toBeUndefined();
-      expect(mockReq.body.validValue).toBe('test');
-      expect(mockNext).toHaveBeenCalled();
-    });
-
-    it('should preserve non-string types', () => {
-      mockReq.body = {
-        number: 123,
-        boolean: true,
-        object: { key: 'value' },
-      };
-
-      sanitizeInput(
-        mockReq as Request,
-        mockRes as unknown as Response,
-        mockNext
-      );
-
       expect(mockReq.body.number).toBe(123);
       expect(mockReq.body.boolean).toBe(true);
-      expect(mockReq.body.object).toEqual({ key: 'value' });
+      expect(mockReq.body.date).toBe(now);
+      expect(mockReq.body.buffer).toBe(buf);
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should trim whitespace from strings', () => {
-      mockReq.body = {
-        name: '  John Doe  ',
-        email: ' test@example.com ',
-      };
+    it('stripDangerousInput enforces MAX_SANITIZE_DEPTH recursion cap', () => {
+      let withinCap: Record<string, unknown> = { leaf: 'ok\0' };
+      for (let i = 0; i < 30; i++) {
+        withinCap = { next: withinCap };
+      }
+      const cleaned = stripDangerousInput(withinCap) as Record<string, unknown>;
+      let cur = cleaned;
+      for (let i = 0; i < 30; i++) {
+        cur = cur.next as Record<string, unknown>;
+      }
+      expect(cur.leaf).toBe('ok');
 
-      sanitizeInput(
-        mockReq as Request,
-        mockRes as unknown as Response,
-        mockNext
+      let beyondCap: Record<string, unknown> = { leaf: 'keep\0' };
+      for (let i = 0; i < 34; i++) {
+        beyondCap = { next: beyondCap };
+      }
+      const capped = stripDangerousInput(beyondCap) as Record<string, unknown>;
+      let curCapped = capped;
+      for (let i = 0; i < 34; i++) {
+        curCapped = curCapped.next as Record<string, unknown>;
+      }
+      expect(curCapped.leaf).toBe('keep\0');
+    });
+  });
+
+  describe('resolveTrustedClientIp', () => {
+    const secret = 'shared-proxy-secret-value';
+
+    it('trusts X-Client-IP when X-Proxy-Secret matches in constant time', () => {
+      const ip = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': secret,
+            'x-client-ip': '203.0.113.42, 10.0.0.1',
+            'x-real-ip': '198.51.100.1',
+          },
+          ip: '127.0.0.1',
+        },
+        secret
       );
 
-      expect(mockReq.body.name).toBe('John Doe');
-      expect(mockReq.body.email).toBe('test@example.com');
-      expect(mockNext).toHaveBeenCalled();
+      expect(ip).toBe('203.0.113.42');
     });
 
-    it('should handle multiple XSS patterns in same string', () => {
-      mockReq.body = {
-        malicious: '<script>alert(1)</script>Text<script>alert(2)</script>',
-      };
-
-      sanitizeInput(
-        mockReq as Request,
-        mockRes as unknown as Response,
-        mockNext
+    it('ignores spoofed X-Client-IP and X-Real-IP when X-Proxy-Secret is missing or wrong', () => {
+      const ipMissing = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-client-ip': '1.2.3.4',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '127.0.0.1',
+        },
+        secret
+      );
+      const ipWrongLen = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': 'wrong-length',
+            'x-client-ip': '1.2.3.4',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '127.0.0.1',
+        },
+        secret
+      );
+      const ipSameLenWrong = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': 'x'.repeat(secret.length),
+            'x-client-ip': '1.2.3.4',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '127.0.0.1',
+        },
+        secret
       );
 
-      expect(mockReq.body.malicious).toBe('Text');
-      expect(mockNext).toHaveBeenCalled();
+      expect(ipMissing).toBe('127.0.0.1');
+      expect(ipWrongLen).toBe('127.0.0.1');
+      expect(ipSameLenWrong).toBe('127.0.0.1');
+    });
+
+    it('handles array-valued headers and falls back to unknown when req.ip missing', () => {
+      const ipArray = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': [secret],
+            'x-client-ip': ['203.0.113.7, 10.0.0.1'],
+          },
+          ip: undefined,
+        },
+        secret
+      );
+      const ipUnknown = resolveTrustedClientIp(
+        { headers: { 'x-real-ip': '198.51.100.9' }, ip: undefined },
+        secret
+      );
+
+      expect(ipArray).toBe('203.0.113.7');
+      expect(ipUnknown).toBe('unknown');
+    });
+
+    it('ignores X-Real-IP and falls back to req.ip when proxySecret is unset or X-Client-IP is blank', () => {
+      const ipNoSecret = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-client-ip': '1.2.3.4',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '10.1.2.3',
+        },
+        undefined
+      );
+      const ipBlankClientIp = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': secret,
+            'x-client-ip': '   ',
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '10.1.2.3',
+        },
+        secret
+      );
+      const ipMissingClientIp = resolveTrustedClientIp(
+        {
+          headers: {
+            'x-proxy-secret': secret,
+            'x-real-ip': '198.51.100.9',
+          },
+          ip: '10.1.2.3',
+        },
+        secret
+      );
+
+      expect(ipNoSecret).toBe('10.1.2.3');
+      expect(ipBlankClientIp).toBe('10.1.2.3');
+      expect(ipMissingClientIp).toBe('10.1.2.3');
     });
   });
 
@@ -606,6 +762,161 @@ describe('Security Middleware', () => {
       );
       expect(mockRes.set).toHaveBeenCalledTimes(1);
       expect(mockNext).toHaveBeenCalled();
+    });
+  });
+
+  describe('createGeneralRateLimit / createAuthRateLimit fallbacks', () => {
+    const invokeLimiter = (
+      limiter: (req: Request, res: Response, next: NextFunction) => void,
+      ip: string
+    ): Promise<{ headers: Record<string, string> }> =>
+      new Promise((resolve, reject) => {
+        const headers: Record<string, string> = {};
+        const req = {
+          ip,
+          headers: {},
+          url: '/test',
+          method: 'GET',
+          get: jest.fn(),
+        } as unknown as Request;
+        const res = {
+          statusCode: 200,
+          set: jest.fn((key: string, value: string) => {
+            headers[key] = value;
+          }),
+          on: jest.fn(),
+          status: jest.fn().mockReturnThis(),
+          json: jest.fn().mockImplementation(body => {
+            reject(new Error(`Unexpected response: ${JSON.stringify(body)}`));
+          }),
+        } as unknown as Response;
+
+        limiter(req, res, () => {
+          resolve({ headers });
+        });
+      });
+
+    it.each([
+      ['NaN', Number.NaN, Number.NaN],
+      ['zero', 0, 0],
+      ['fractional below 1', 0.5, 0],
+      ['negative', -10, -5000],
+      ['positive Infinity', Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+      ['negative Infinity', Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+    ])(
+      'createGeneralRateLimit falls back to PROD_RATE_LIMIT_DEFAULTS for %s values without throwing',
+      async (_label, maxRequests, windowMs) => {
+        const limiter = createGeneralRateLimit({ maxRequests, windowMs });
+        const { headers } = await invokeLimiter(limiter, '198.51.100.10');
+
+        expect(headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        expect(headers['X-RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        const resetSec = Number(headers['RateLimit-Reset']);
+        expect(resetSec).toBeGreaterThan(60);
+        expect(resetSec).toBeLessThanOrEqual(
+          PROD_RATE_LIMIT_DEFAULTS.windowMs / 1000
+        );
+      }
+    );
+
+    it.each([
+      ['NaN', Number.NaN, Number.NaN],
+      ['zero', 0, 0],
+      ['fractional below 1', 0.5, 0],
+      ['negative', -3, -1000],
+      ['positive Infinity', Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
+      ['negative Infinity', Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY],
+    ])(
+      'createAuthRateLimit falls back to PROD_RATE_LIMIT_DEFAULTS for %s values without throwing',
+      async (_label, authMaxAttempts, authWindowMs) => {
+        const limiter = createAuthRateLimit({ authMaxAttempts, authWindowMs });
+        const { headers } = await invokeLimiter(limiter, '198.51.100.11');
+
+        expect(headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+        expect(headers['X-RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+        const resetSec = Number(headers['RateLimit-Reset']);
+        expect(resetSec).toBeGreaterThan(60);
+        expect(resetSec).toBeLessThanOrEqual(
+          PROD_RATE_LIMIT_DEFAULTS.authWindowMs / 1000
+        );
+      }
+    );
+
+    it('floors fractional positive points and ceils sub-second positive windowMs', async () => {
+      const general = createGeneralRateLimit({
+        maxRequests: 42.9,
+        windowMs: 1500,
+      });
+      const auth = createAuthRateLimit({
+        authMaxAttempts: 7.8,
+        authWindowMs: 2200,
+      });
+
+      const generalResult = await invokeLimiter(general, '198.51.100.12');
+      const authResult = await invokeLimiter(auth, '198.51.100.13');
+
+      expect(generalResult.headers['RateLimit-Limit']).toBe('42');
+      expect(Number(generalResult.headers['RateLimit-Reset'])).toBeGreaterThan(
+        0
+      );
+      expect(
+        Number(generalResult.headers['RateLimit-Reset'])
+      ).toBeLessThanOrEqual(2);
+
+      expect(authResult.headers['RateLimit-Limit']).toBe('7');
+      expect(Number(authResult.headers['RateLimit-Reset'])).toBeGreaterThan(0);
+      expect(Number(authResult.headers['RateLimit-Reset'])).toBeLessThanOrEqual(
+        3
+      );
+    });
+
+    it('standalone exports ignore BYPASS_RATE_LIMIT=true and stray env overrides at import time', async () => {
+      const originalBypass = process.env.BYPASS_RATE_LIMIT;
+      const originalMax = process.env.RATE_LIMIT_MAX_REQUESTS;
+      const originalAuthMax = process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS;
+
+      process.env.BYPASS_RATE_LIMIT = 'true';
+      process.env.RATE_LIMIT_MAX_REQUESTS = '1';
+      process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = '1';
+
+      try {
+        let isolated: typeof import('../security.middleware');
+        jest.isolateModules(() => {
+          isolated = require('../security.middleware');
+        });
+        const genRes = await invokeLimiter(
+          isolated!.generalRateLimit,
+          '198.51.100.14'
+        );
+        const authRes = await invokeLimiter(
+          isolated!.authRateLimit,
+          '198.51.100.15'
+        );
+
+        expect(genRes.headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.maxRequests)
+        );
+        expect(authRes.headers['RateLimit-Limit']).toBe(
+          String(PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts)
+        );
+      } finally {
+        if (originalBypass === undefined) delete process.env.BYPASS_RATE_LIMIT;
+        else process.env.BYPASS_RATE_LIMIT = originalBypass;
+        if (originalMax === undefined)
+          delete process.env.RATE_LIMIT_MAX_REQUESTS;
+        else process.env.RATE_LIMIT_MAX_REQUESTS = originalMax;
+        if (originalAuthMax === undefined)
+          delete process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS;
+        else process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = originalAuthMax;
+      }
     });
   });
 });

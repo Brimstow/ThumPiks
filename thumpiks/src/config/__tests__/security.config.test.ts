@@ -5,6 +5,9 @@ import {
   decryptData,
   hashData,
   generateSessionId,
+  PROD_RATE_LIMIT_DEFAULTS,
+  resolveRateLimitConfig,
+  resolveSecurityFeatureFlags,
 } from '../security.config';
 
 // Store original env
@@ -493,6 +496,234 @@ describe('Security Config - Utility Functions', () => {
       });
 
       expect(config.securityConfig.cors.credentials).toBe(true);
+    });
+  });
+
+  describe('resolveSecurityFeatureFlags', () => {
+    it('defaults headers and rate limiting ON in production and staging', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const prodFlags = resolveSecurityFeatureFlags({ NODE_ENV: 'production' });
+      const stagingFlags = resolveSecurityFeatureFlags({ NODE_ENV: 'staging' });
+
+      expect(prodFlags.enableHeaders).toBe(true);
+      expect(prodFlags.enableRateLimiting).toBe(true);
+      expect(stagingFlags.enableHeaders).toBe(true);
+      expect(stagingFlags.enableRateLimiting).toBe(true);
+    });
+
+    it('honors explicit "false" opt-out and BYPASS_RATE_LIMIT in production', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const flags = resolveSecurityFeatureFlags({
+        NODE_ENV: 'production',
+        ENABLE_SECURITY_HEADERS: 'false',
+        ENABLE_RATE_LIMITING: 'false',
+        ENABLE_INPUT_SANITIZATION: 'false',
+      });
+      const bypassed = resolveSecurityFeatureFlags({
+        NODE_ENV: 'production',
+        BYPASS_RATE_LIMIT: 'true',
+      });
+
+      expect(flags.enableHeaders).toBe(false);
+      expect(flags.enableRateLimiting).toBe(false);
+      expect(flags.enableSanitization).toBe(false);
+      expect(bypassed.enableRateLimiting).toBe(false);
+    });
+
+    it('defaults headers and rate limiting OFF in development unless explicitly enabled', () => {
+      const { resolveSecurityFeatureFlags } = require('../security.config');
+
+      const devDefaults = resolveSecurityFeatureFlags({
+        NODE_ENV: 'development',
+      });
+      const devForced = resolveSecurityFeatureFlags({
+        NODE_ENV: 'development',
+        ENABLE_SECURITY_HEADERS: 'true',
+        FORCE_RATE_LIMITING: 'true',
+      });
+
+      expect(devDefaults.enableHeaders).toBe(false);
+      expect(devDefaults.enableRateLimiting).toBe(false);
+      expect(devForced.enableHeaders).toBe(true);
+      expect(devForced.enableRateLimiting).toBe(true);
+    });
+  });
+
+  describe('resolveRateLimitConfig', () => {
+    it('returns disabled DEV_DEFAULTS in development when neither FORCE_RATE_LIMITING nor ENABLE_RATE_LIMITING is set', () => {
+      const cfg = resolveRateLimitConfig({ NODE_ENV: 'development' });
+
+      expect(cfg).toEqual({
+        enabled: false,
+        windowMs: 60000,
+        maxRequests: 10000,
+        authWindowMs: 60000,
+        authMaxAttempts: 1000,
+      });
+    });
+
+    it('uses DEV_DEFAULTS when FORCE_RATE_LIMITING=true in development without explicit overrides', () => {
+      const env: NodeJS.ProcessEnv = {
+        NODE_ENV: 'development',
+        FORCE_RATE_LIMITING: 'true',
+      };
+
+      const cfg = resolveRateLimitConfig(env);
+
+      expect(cfg).toEqual({
+        enabled: true,
+        windowMs: 60000,
+        maxRequests: 10000,
+        authWindowMs: 60000,
+        authMaxAttempts: 1000,
+      });
+      expect(resolveSecurityFeatureFlags(env).enableRateLimiting).toBe(true);
+    });
+
+    it('reads process.env by default when called with no arguments', () => {
+      process.env.NODE_ENV = 'development';
+      process.env.FORCE_RATE_LIMITING = 'true';
+      delete process.env.ENABLE_RATE_LIMITING;
+      delete process.env.BYPASS_RATE_LIMIT;
+      delete process.env.RATE_LIMIT_WINDOW_MS;
+      delete process.env.RATE_LIMIT_MAX_REQUESTS;
+      delete process.env.AUTH_RATE_LIMIT_WINDOW_MS;
+      delete process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS;
+
+      expect(resolveRateLimitConfig()).toEqual({
+        enabled: true,
+        windowMs: 60000,
+        maxRequests: 10000,
+        authWindowMs: 60000,
+        authMaxAttempts: 1000,
+      });
+    });
+
+    it('uses DEV_DEFAULTS when ENABLE_RATE_LIMITING=true in development without explicit overrides', () => {
+      const env: NodeJS.ProcessEnv = {
+        NODE_ENV: 'development',
+        ENABLE_RATE_LIMITING: 'true',
+      };
+
+      const cfg = resolveRateLimitConfig(env);
+
+      expect(cfg).toEqual({
+        enabled: true,
+        windowMs: 60000,
+        maxRequests: 10000,
+        authWindowMs: 60000,
+        authMaxAttempts: 1000,
+      });
+      expect(resolveSecurityFeatureFlags(env).enableRateLimiting).toBe(true);
+    });
+
+    it('applies explicit RATE_LIMIT_* and AUTH_RATE_LIMIT_* overrides when FORCE_RATE_LIMITING=true in development', () => {
+      const cfg = resolveRateLimitConfig({
+        NODE_ENV: 'development',
+        FORCE_RATE_LIMITING: 'true',
+        RATE_LIMIT_MAX_REQUESTS: '42',
+        RATE_LIMIT_WINDOW_MS: '120000',
+        AUTH_RATE_LIMIT_MAX_ATTEMPTS: '7',
+        AUTH_RATE_LIMIT_WINDOW_MS: '180000',
+      });
+
+      expect(cfg).toEqual({
+        enabled: true,
+        windowMs: 120000,
+        maxRequests: 42,
+        authWindowMs: 180000,
+        authMaxAttempts: 7,
+      });
+    });
+
+    it.each(['production', 'staging'])(
+      'enforces strict PROD_RATE_LIMIT_DEFAULTS in %s with no overrides',
+      nodeEnv => {
+        const cfg = resolveRateLimitConfig({ NODE_ENV: nodeEnv });
+
+        expect(cfg).toEqual({
+          enabled: true,
+          ...PROD_RATE_LIMIT_DEFAULTS,
+        });
+        expect(cfg).toEqual({
+          enabled: true,
+          windowMs: 900000,
+          maxRequests: 100,
+          authWindowMs: 900000,
+          authMaxAttempts: 5,
+        });
+      }
+    );
+
+    it.each(['production', 'staging'])(
+      'disables rate limiting in %s when ENABLE_RATE_LIMITING=false',
+      nodeEnv => {
+        const cfg = resolveRateLimitConfig({
+          NODE_ENV: nodeEnv,
+          ENABLE_RATE_LIMITING: 'false',
+        });
+
+        expect(cfg).toEqual({
+          enabled: false,
+          ...PROD_RATE_LIMIT_DEFAULTS,
+        });
+      }
+    );
+
+    it.each(['production', 'staging', 'development'])(
+      'disables rate limiting and raises max limits to 999999 in %s when BYPASS_RATE_LIMIT=true',
+      nodeEnv => {
+        const expectedWindow = nodeEnv === 'development' ? 60000 : 900000;
+        const cfg = resolveRateLimitConfig({
+          NODE_ENV: nodeEnv,
+          BYPASS_RATE_LIMIT: 'true',
+          FORCE_RATE_LIMITING: 'true',
+        });
+
+        expect(cfg).toEqual({
+          enabled: false,
+          windowMs: expectedWindow,
+          maxRequests: 999999,
+          authWindowMs: expectedWindow,
+          authMaxAttempts: 999999,
+        });
+      }
+    );
+  });
+
+  describe('detectMisspelledSecurityEnvVars', () => {
+    it.each([
+      ['ENABLE_SECURITY_HEADER', 'ENABLE_SECURITY_HEADERS'],
+      ['ENABLE_RATE_LIMIT', 'ENABLE_RATE_LIMITING'],
+      ['ENABLE_CACHING', 'ENABLE_CACHE'],
+    ])('flags %s typo when canonical %s is unset', (typo, expected) => {
+      const { detectMisspelledSecurityEnvVars } = require('../security.config');
+
+      const warnings = detectMisspelledSecurityEnvVars({
+        [typo]: 'true',
+      });
+
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(typo);
+      expect(warnings[0]).toContain(expected);
+    });
+
+    it('stays silent when canonical var is set even if typo is also set', () => {
+      const { detectMisspelledSecurityEnvVars } = require('../security.config');
+
+      expect(
+        detectMisspelledSecurityEnvVars({
+          ENABLE_SECURITY_HEADERS: 'true',
+        })
+      ).toEqual([]);
+      expect(
+        detectMisspelledSecurityEnvVars({
+          ENABLE_SECURITY_HEADER: 'true',
+          ENABLE_SECURITY_HEADERS: 'false',
+        })
+      ).toEqual([]);
     });
   });
 });

@@ -13,7 +13,11 @@
 
 import { PrismaClient } from '@prisma/client';
 import { getPrisma } from '../../utils/prisma-factory';
-import { EmailService } from '../../services/email.service';
+import {
+  EmailService,
+  buildDigestIdempotencyKey,
+  EMAIL_ADDRESSES,
+} from '../email';
 import { logger } from '../../utils/logger';
 
 export type DigestPeriod = 'daily' | 'weekly';
@@ -37,7 +41,12 @@ interface DigestStats {
     currentInProgress: number;
   };
   highlights: {
-    criticalItems: { id: string; subject: string; type: string; priority: string }[];
+    criticalItems: {
+      id: string;
+      subject: string;
+      type: string;
+      priority: string;
+    }[];
     avgSentimentScore: number | null;
   };
 }
@@ -63,12 +72,19 @@ export class DigestService {
     const stats = await this.gatherStats(period);
     const html = this.buildDigestHtml(stats);
     const subject = this.buildSubject(stats);
+    const idempotencyKey = buildDigestIdempotencyKey(
+      period,
+      stats.endDate,
+      recipients
+    );
 
-    const email = EmailService.getInstance();
-    const result = await email.send({
+    const result = await EmailService.sendTransactional({
+      from: EMAIL_ADDRESSES.digest,
       to: recipients,
       subject,
       html,
+      emailType: `digest_${period}`,
+      idempotencyKey,
     });
 
     if (result.success) {
@@ -78,7 +94,11 @@ export class DigestService {
         feedbackTotal: stats.feedback.total,
       });
     } else {
-      logger.error('Digest email failed', new Error(result.error || 'Unknown'), { period });
+      logger.error(
+        'Digest email failed',
+        new Error(result.error || 'Unknown'),
+        { period }
+      );
     }
 
     return result.success;
@@ -177,14 +197,18 @@ export class DigestService {
       },
       highlights: {
         criticalItems: criticalItems.slice(0, 10),
-        avgSentimentScore: sentimentCount > 0 ? sentimentSum / sentimentCount : null,
+        avgSentimentScore:
+          sentimentCount > 0 ? sentimentSum / sentimentCount : null,
       },
     };
   }
 
   // ---- Private helpers ----
 
-  private getDateRange(period: DigestPeriod): { startDate: Date; endDate: Date } {
+  private getDateRange(period: DigestPeriod): {
+    startDate: Date;
+    endDate: Date;
+  } {
     const now = new Date();
     const endDate = new Date(now.getFullYear(), now.getMonth(), now.getDate()); // start of today
 
@@ -212,7 +236,9 @@ export class DigestService {
         return (row.emails as string[]) || [];
       }
     } catch (error) {
-      logger.error('Failed to load digest config', error as Error, { configKey });
+      logger.error('Failed to load digest config', error as Error, {
+        configKey,
+      });
     }
 
     // Fallback: ADMIN_EMAIL env variable
@@ -300,7 +326,7 @@ export class DigestService {
         <h3 style="margin:0 0 12px;color:#ef4444;font-size:14px;font-weight:600">Attention Required</h3>
         ${stats.highlights.criticalItems
           .map(
-            (item) =>
+            item =>
               `<div style="padding:8px 12px;margin-bottom:6px;background-color:#fef2f2;border-radius:6px;border-left:3px solid ${priorityColors[item.priority] || '#ef4444'}">
                 <span style="font-size:13px;color:#374151;font-weight:500">${this.escapeHtml(item.subject)}</span>
                 <span style="font-size:11px;color:#6b7280;margin-left:8px">${item.type.replace(/_/g, ' ')} &middot; ${item.priority}</span>
@@ -353,18 +379,26 @@ export class DigestService {
         <table role="presentation" cellpadding="0" cellspacing="0">${priorityRows || '<tr><td style="color:#9ca3af;font-size:13px">N/A</td></tr>'}</table>
       </div>
 
-      ${sentimentRows ? `
+      ${
+        sentimentRows
+          ? `
       <div style="margin-bottom:24px">
         <h3 style="margin:0 0 12px;color:#374151;font-size:14px;font-weight:600">Sentiment Distribution</h3>
         <table role="presentation" cellpadding="0" cellspacing="0">${sentimentRows}</table>
         ${avgSentiment}
-      </div>` : ''}
+      </div>`
+          : ''
+      }
 
-      ${categoryRows ? `
+      ${
+        categoryRows
+          ? `
       <div style="margin-bottom:24px">
         <h3 style="margin:0 0 12px;color:#374151;font-size:14px;font-weight:600">Top Categories</h3>
         <table role="presentation" cellpadding="0" cellspacing="0">${categoryRows}</table>
-      </div>` : ''}
+      </div>`
+          : ''
+      }
 
       <!-- Ticket Activity -->
       <div style="margin-bottom:24px">
@@ -383,7 +417,10 @@ export class DigestService {
       </p>
     `;
 
-    return this.wrapInBaseLayout(content, `${periodLabel} Feedback Digest - ${stats.feedback.total} items`);
+    return this.wrapInBaseLayout(
+      content,
+      `${periodLabel} Feedback Digest - ${stats.feedback.total} items`
+    );
   }
 
   /**

@@ -771,4 +771,110 @@ describe('CacheService', () => {
       expect(await cacheService.get('other:key')).toBe('v4');
     });
   });
+
+  describe('Redis readiness lifecycle', () => {
+    it('marks Redis available only on "ready" (not "connect") and resets on disconnect events', async () => {
+      const { EventEmitter } = require('events') as typeof import('events');
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalWorkerId = process.env.JEST_WORKER_ID;
+
+      const fakeRedis = Object.assign(new EventEmitter(), {
+        status: 'connecting',
+        get: jest.fn().mockResolvedValue(JSON.stringify({ from: 'redis' })),
+        setex: jest.fn().mockResolvedValue('OK'),
+        del: jest.fn().mockResolvedValue(1),
+        scan: jest.fn().mockResolvedValue(['0', []]),
+        exists: jest.fn().mockResolvedValue(0),
+        incr: jest.fn().mockResolvedValue(1),
+        expire: jest.fn().mockResolvedValue(1),
+        ping: jest.fn().mockResolvedValue('PONG'),
+        quit: jest.fn().mockResolvedValue('OK'),
+        disconnect: jest.fn(),
+      });
+
+      jest.useFakeTimers();
+      let isolatedCache: CacheService | null = null;
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.JEST_WORKER_ID;
+
+        jest.isolateModules(() => {
+          const IsolatedRedis = require('ioredis') as jest.Mock;
+          IsolatedRedis.mockImplementationOnce(() => fakeRedis);
+          const { CacheService: IsolatedCacheService } =
+            require('../cache.service') as {
+              CacheService: typeof CacheService;
+            };
+          isolatedCache = IsolatedCacheService.getInstance();
+        });
+
+        const cache = isolatedCache as unknown as CacheService & {
+          isRedisAvailable: boolean;
+        };
+
+        // Emitting 'connect' alone must NOT enable Redis usage
+        fakeRedis.emit('connect');
+        expect(cache.isRedisAvailable).toBe(false);
+        expect(await cache.get('k')).toBeNull();
+        expect(fakeRedis.get).not.toHaveBeenCalled();
+
+        // Emitting 'ready' with status === 'ready' enables Redis usage
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        expect(cache.isRedisAvailable).toBe(true);
+        expect(await cache.get('k')).toEqual({ from: 'redis' });
+        expect(fakeRedis.get).toHaveBeenCalledWith('k');
+
+        // canUseRedis() also checks redis.status === 'ready'
+        fakeRedis.get.mockClear();
+        fakeRedis.status = 'reconnecting';
+        expect(await cache.get('k')).toBeNull();
+        expect(fakeRedis.get).not.toHaveBeenCalled();
+
+        // Emitting 'reconnecting' resets isRedisAvailable even if status looks ready
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        expect(cache.isRedisAvailable).toBe(true);
+        fakeRedis.emit('reconnecting');
+        expect(cache.isRedisAvailable).toBe(false);
+        expect(await cache.get('k')).toBeNull();
+        expect(fakeRedis.get).not.toHaveBeenCalled();
+
+        // Emitting 'end' resets isRedisAvailable
+        fakeRedis.emit('ready');
+        expect(cache.isRedisAvailable).toBe(true);
+        fakeRedis.emit('end');
+        expect(cache.isRedisAvailable).toBe(false);
+        expect(await cache.get('k')).toBeNull();
+        expect(fakeRedis.get).not.toHaveBeenCalled();
+
+        // Emitting 'error' and 'close' reset isRedisAvailable
+        fakeRedis.emit('ready');
+        expect(cache.isRedisAvailable).toBe(true);
+        fakeRedis.emit('error', new Error('socket lost'));
+        expect(cache.isRedisAvailable).toBe(false);
+
+        fakeRedis.emit('ready');
+        expect(cache.isRedisAvailable).toBe(true);
+        fakeRedis.emit('close');
+        expect(cache.isRedisAvailable).toBe(false);
+      } finally {
+        if (isolatedCache) {
+          (isolatedCache as CacheService).cleanup();
+        }
+        jest.clearAllTimers();
+        jest.useRealTimers();
+        if (originalNodeEnv === undefined) {
+          delete process.env.NODE_ENV;
+        } else {
+          process.env.NODE_ENV = originalNodeEnv;
+        }
+        if (originalWorkerId === undefined) {
+          delete process.env.JEST_WORKER_ID;
+        } else {
+          process.env.JEST_WORKER_ID = originalWorkerId;
+        }
+      }
+    });
+  });
 });

@@ -34,7 +34,7 @@ jest.mock('bullmq', () => {
 });
 
 // Mock redis-config
-jest.mock('../redis-config', () => ({
+jest.mock('../../../config/redis.config', () => ({
   getRedisConfig: jest.fn(() => ({
     host: 'localhost',
     port: 8520,
@@ -95,7 +95,10 @@ describe('AIPriorityQueueService', () => {
       const directResult = { images: ['http://example.com/img.png'] };
       const directExecutor = jest.fn().mockResolvedValue(directResult);
 
-      const result = await service.executeViaQueue(baseJobParams, directExecutor);
+      const result = await service.executeViaQueue(
+        baseJobParams,
+        directExecutor
+      );
 
       expect(result).toEqual(directResult);
       expect(directExecutor).toHaveBeenCalledWith(baseJobParams.payload);
@@ -172,7 +175,10 @@ describe('AIPriorityQueueService', () => {
       const directResult = { images: ['fallback.png'] };
       const directExecutor = jest.fn().mockResolvedValue(directResult);
 
-      const result = await service.executeViaQueue(baseJobParams, directExecutor);
+      const result = await service.executeViaQueue(
+        baseJobParams,
+        directExecutor
+      );
 
       expect(result).toEqual(directResult);
       expect(directExecutor).toHaveBeenCalled();

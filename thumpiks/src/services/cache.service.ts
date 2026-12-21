@@ -1,6 +1,14 @@
 import Redis from 'ioredis';
 import { LRUCache } from 'lru-cache';
 import { logger } from '../utils/logger';
+import {
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  getFailFastRedisOptions,
+} from '../config/redis.config';
+
+const CACHE_REDIS_MAX_RETRIES = 2;
+const REDIS_QUIT_TIMEOUT_MS = 2000;
 
 const DEFAULT_MAX_CACHE_ENTRIES = 10_000;
 const CAPACITY_WARNING_THRESHOLD = 0.8;
@@ -44,35 +52,19 @@ export class CacheService {
   }
 
   private initializeRedis() {
-    const redisConfig: {
-      host: string;
-      port: number;
-      maxRetriesPerRequest: number;
-      retryDelayOnFailover: number;
-      lazyConnect: boolean;
-      connectTimeout: number;
-      commandTimeout: number;
-      password?: string;
-    } = {
-      host: process.env.REDIS_HOST ?? 'localhost',
-      // NOTE: Changed from standard port 6379 to 8520 to follow project port convention (8500-8599)
-      port: parseInt(process.env.REDIS_PORT ?? '8520'),
-      maxRetriesPerRequest: 2,
-      retryDelayOnFailover: 100,
+    const redisConfig = getFailFastRedisOptions({
+      maxRetriesPerRequest: CACHE_REDIS_MAX_RETRIES,
       lazyConnect: true,
-      connectTimeout: 3000,
-      commandTimeout: 2000,
-    };
-
-    if (process.env.REDIS_PASSWORD) {
-      redisConfig.password = process.env.REDIS_PASSWORD;
-    }
+      connectTimeout: DEFAULT_CONNECT_TIMEOUT_MS,
+      commandTimeout: DEFAULT_COMMAND_TIMEOUT_MS,
+    });
 
     this.redis = new Redis(redisConfig);
 
-    // Handle connection events
-    this.redis.on('connect', () => {
-      logger.info('Redis connected successfully - using Redis cache');
+    // Handle connection events — only mark available on 'ready' (after AUTH/SELECT/LOADING),
+    // never on 'connect', to avoid synchronous rejections with enableOfflineQueue: false.
+    this.redis.on('ready', () => {
+      logger.info('Redis ready - using Redis cache');
       this.isRedisAvailable = true;
       if (this.redisCheckInterval) {
         clearInterval(this.redisCheckInterval);
@@ -89,11 +81,31 @@ export class CacheService {
       this.startRedisRetryCheck();
     });
 
+    this.redis.on('reconnecting', () => {
+      this.isRedisAvailable = false;
+    });
+
     this.redis.on('close', () => {
       logger.info('Redis connection closed - using in-memory cache');
       this.isRedisAvailable = false;
       this.startRedisRetryCheck();
     });
+
+    this.redis.on('end', () => {
+      this.isRedisAvailable = false;
+      if (this.redisCheckInterval) {
+        clearInterval(this.redisCheckInterval);
+        this.redisCheckInterval = null;
+      }
+    });
+  }
+
+  private canUseRedis(): boolean {
+    return (
+      this.redis !== null &&
+      this.isRedisAvailable &&
+      (this.redis.status === undefined || this.redis.status === 'ready')
+    );
   }
 
   private startRedisRetryCheck() {
@@ -128,9 +140,9 @@ export class CacheService {
     let source: 'redis' | 'memory' = 'memory';
 
     // Try Redis first (production-like)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        const data = await this.redis.get(key);
+        const data = await this.redis!.get(key);
         if (data) {
           result = JSON.parse(data);
           source = 'redis';
@@ -173,9 +185,9 @@ export class CacheService {
     ttlSeconds = CacheTTL.MEDIUM
   ): Promise<void> {
     // Try Redis first (production-like)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.setex(key, ttlSeconds, JSON.stringify(value));
+        await this.redis!.setex(key, ttlSeconds, JSON.stringify(value));
       } catch (error) {
         // Redis failed, mark as unavailable
         this.isRedisAvailable = false;
@@ -209,11 +221,14 @@ export class CacheService {
    */
   async del(key: string): Promise<void> {
     // Delete from Redis if available
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.del(key);
+        await this.redis!.del(key);
       } catch (error) {
-        logger.warn('Cache del error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache del error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -227,11 +242,14 @@ export class CacheService {
    */
   async delPattern(pattern: string): Promise<void> {
     // 1. Clear from Redis if available (using non-blocking SCAN instead of KEYS)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.scanAndDelete(this.redis, pattern);
+        await this.scanAndDelete(this.redis!, pattern);
       } catch (error) {
-        logger.warn('Cache delPattern error', { pattern, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache delPattern error', {
+          pattern,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -272,11 +290,14 @@ export class CacheService {
    * Check if key exists
    */
   async exists(key: string): Promise<boolean> {
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        return (await this.redis.exists(key)) === 1;
+        return (await this.redis!.exists(key)) === 1;
       } catch (error) {
-        logger.warn('Cache exists error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache exists error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
         this.isRedisAvailable = false;
         this.startRedisRetryCheck();
       }
@@ -330,15 +351,18 @@ export class CacheService {
     key: string,
     ttlSeconds = CacheTTL.VERY_LONG
   ): Promise<number> {
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        const count = await this.redis.incr(key);
+        const count = await this.redis!.incr(key);
         if (count === 1) {
-          await this.redis.expire(key, ttlSeconds);
+          await this.redis!.expire(key, ttlSeconds);
         }
         return count;
       } catch (error) {
-        logger.warn('Cache increment error', { key, error: error instanceof Error ? error.message : String(error) });
+        logger.warn('Cache increment error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
         this.isRedisAvailable = false;
         this.startRedisRetryCheck();
       }
@@ -359,9 +383,9 @@ export class CacheService {
    */
   async healthCheck(): Promise<boolean> {
     // Check Redis first
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.ping();
+        await this.redis!.ping();
         return true;
       } catch {
         this.isRedisAvailable = false;
@@ -398,8 +422,28 @@ export class CacheService {
    * Close connection (for graceful shutdown)
    */
   async disconnect(): Promise<void> {
-    if (this.redis) {
-      await this.redis.disconnect();
+    if (!this.redis) {
+      return;
+    }
+
+    const client = this.redis;
+    if (client.status === 'wait' || client.status === 'end') {
+      client.disconnect();
+      return;
+    }
+
+    try {
+      await Promise.race([
+        client.quit(),
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(
+            () => reject(new Error('Redis quit timeout')),
+            REDIS_QUIT_TIMEOUT_MS
+          ).unref();
+        }),
+      ]);
+    } catch {
+      client.disconnect();
     }
   }
 }

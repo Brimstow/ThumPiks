@@ -13,6 +13,12 @@ import * as path from 'path';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
 import { logger } from '../utils/logger';
 import { AuthRequest } from '../types/auth';
+import {
+  getFailFastRedisOptions,
+  isRedisConfigured,
+} from '../config/redis.config';
+
+const SESSION_REDIS_MAX_RETRIES = 2;
 
 interface SessionData {
   userId: string;
@@ -48,8 +54,15 @@ export class SessionCoordinator {
   private async initializeStorage(): Promise<void> {
     try {
       // Try to connect to Redis first
-      if (process.env.REDIS_URL) {
-        this.redisClient = new redis.Redis(process.env.REDIS_URL);
+      if (isRedisConfigured()) {
+        this.redisClient = new redis.Redis(
+          getFailFastRedisOptions({
+            maxRetriesPerRequest: SESSION_REDIS_MAX_RETRIES,
+          })
+        );
+        this.redisClient.on('error', () => {
+          // Graceful fallback handled per-operation
+        });
         logger.info('Session coordinator using Redis storage');
       } else {
         logger.info('No Redis URL found, using file-based session storage');
@@ -66,10 +79,44 @@ export class SessionCoordinator {
         frontendHealth: true,
       });
     } catch (error) {
-      logger.error('Session coordinator initialization error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Session coordinator initialization error',
+        error instanceof Error ? error : undefined
+      );
       // Fallback to file storage
       this.redisClient = null;
     }
+  }
+
+  private isRedisReady(): boolean {
+    return this.redisClient !== null && this.redisClient.status === 'ready';
+  }
+
+  private getSessionFilePath(sessionId: string): string {
+    return path.join(this.fallbackStoragePath, `${sessionId}.json`);
+  }
+
+  private async writeSessionFile(
+    sessionId: string,
+    data: string
+  ): Promise<void> {
+    await fs.mkdir(this.fallbackStoragePath, { recursive: true });
+    await fs.writeFile(this.getSessionFilePath(sessionId), data, 'utf8');
+  }
+
+  private async readSessionFile(sessionId: string): Promise<string | null> {
+    try {
+      return await fs.readFile(this.getSessionFilePath(sessionId), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      return null;
+    }
+  }
+
+  private async deleteSessionFile(sessionId: string): Promise<void> {
+    await fs.unlink(this.getSessionFilePath(sessionId)).catch(() => {});
   }
 
   /**
@@ -79,20 +126,28 @@ export class SessionCoordinator {
     sessionId: string,
     sessionData: SessionData
   ): Promise<void> {
-    try {
-      const data = JSON.stringify(sessionData);
+    const data = JSON.stringify(sessionData);
 
-      if (this.redisClient) {
-        await this.redisClient.setex(`session:${sessionId}`, 86400, data); // 24 hours
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        await fs.writeFile(filePath, data, 'utf8');
+    if (this.isRedisReady()) {
+      try {
+        await this.redisClient!.setex(`session:${sessionId}`, 86400, data); // 24 hours
+        // Remove any stale fallback copy so it cannot resurrect on a later Redis blip
+        await this.deleteSessionFile(sessionId);
+        return;
+      } catch (error) {
+        logger.warn('Redis storeSession failed; falling back to file storage', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
+
+    try {
+      await this.writeSessionFile(sessionId, data);
     } catch (error) {
-      logger.error('Error storing session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error storing session',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -100,48 +155,54 @@ export class SessionCoordinator {
    * Retrieve session data from persistent storage
    */
   async getSession(sessionId: string): Promise<SessionData | null> {
-    try {
-      let data: string | null = null;
+    let data: string | null = null;
 
-      if (this.redisClient) {
-        data = await this.redisClient.get(`session:${sessionId}`);
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        try {
-          data = await fs.readFile(filePath, 'utf8');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw error;
-          }
+    if (this.isRedisReady()) {
+      try {
+        data = await this.redisClient!.get(`session:${sessionId}`);
+        if (data) {
+          return JSON.parse(data);
         }
+      } catch (error) {
+        logger.warn('Redis getSession failed; falling back to file storage', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
 
+    try {
+      data = await this.readSessionFile(sessionId);
       return data ? JSON.parse(data) : null;
     } catch (error) {
-      logger.error('Error retrieving session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error retrieving session',
+        error instanceof Error ? error : undefined
+      );
       return null;
     }
   }
 
   /**
-   * Remove session from storage
+   * Remove session from storage (deletes from BOTH Redis and fallback file to prevent resurrection)
    */
   async removeSession(sessionId: string): Promise<void> {
-    try {
-      if (this.redisClient) {
-        await this.redisClient.del(`session:${sessionId}`);
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        await fs.unlink(filePath).catch(() => {}); // Ignore if file doesn't exist
+    if (this.isRedisReady()) {
+      try {
+        await this.redisClient!.del(`session:${sessionId}`);
+      } catch (error) {
+        logger.warn('Redis removeSession failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
+
+    try {
+      await this.deleteSessionFile(sessionId);
     } catch (error) {
-      logger.error('Error removing session', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error removing session',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -172,7 +233,10 @@ export class SessionCoordinator {
         JSON.stringify(newState, null, 2)
       );
     } catch (error) {
-      logger.error('Error updating server state', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating server state',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -198,12 +262,8 @@ export class SessionCoordinator {
    */
   async cleanupExpiredSessions(): Promise<void> {
     try {
-      if (this.redisClient) {
-        // Redis handles TTL automatically
-        return;
-      }
-
-      // For file storage, manually clean up old sessions
+      // Always prune stale fallback files (even when Redis is active) so old
+      // outage-created files cannot linger and resurrect on a future blip.
       const files = await fs.readdir(this.fallbackStoragePath);
       const now = Date.now();
       const maxAge = 24 * 60 * 60 * 1000; // 24 hours
@@ -222,7 +282,10 @@ export class SessionCoordinator {
         }
       }
     } catch (error) {
-      logger.error('Error cleaning up expired sessions', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error cleaning up expired sessions',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -260,7 +323,9 @@ export const sessionCoordinationMiddleware = async (
     if (token) {
       try {
         // Verify JWT token
-        const decoded = jwt.verify(token, EnhancedJWTService.getSecret()) as { sessionId?: string };
+        const decoded = jwt.verify(token, EnhancedJWTService.getSecret()) as {
+          sessionId?: string;
+        };
         const sessionId =
           decoded.sessionId || sessionCoordinator.generateSessionId();
 
@@ -275,7 +340,8 @@ export const sessionCoordinationMiddleware = async (
           await sessionCoordinator.storeSession(sessionId, sessionData);
 
           // Attach session data to request
-          (req as AuthRequest & { sessionData: SessionData }).sessionData = sessionData;
+          (req as AuthRequest & { sessionData: SessionData }).sessionData =
+            sessionData;
           (req as AuthRequest).user = {
             id: sessionData.userId,
             role: sessionData.userType,
@@ -287,13 +353,18 @@ export const sessionCoordinationMiddleware = async (
         }
       } catch (jwtError) {
         // Invalid token, continue without session
-        logger.warn('Invalid session token', { error: jwtError instanceof Error ? jwtError.message : 'unknown' });
+        logger.warn('Invalid session token', {
+          error: jwtError instanceof Error ? jwtError.message : 'unknown',
+        });
       }
     }
 
     next();
   } catch (error) {
-    logger.error('Session coordination middleware error', error instanceof Error ? error : undefined);
+    logger.error(
+      'Session coordination middleware error',
+      error instanceof Error ? error : undefined
+    );
     next(); // Continue even if session coordination fails
   }
 };

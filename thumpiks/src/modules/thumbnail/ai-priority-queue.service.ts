@@ -1,11 +1,14 @@
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
-import { getRedisConfig } from './redis-config';
+import { getRedisConfig } from '../../config/redis.config';
 import { SUBSCRIPTION_PLANS } from '../subscription/subscription.config';
 import { logger } from '../../utils/logger';
 
 // Queue configuration
 const QUEUE_NAME = 'ai-operations';
-const DEFAULT_CONCURRENCY = parseInt(process.env.AI_QUEUE_CONCURRENCY || '10', 10);
+const DEFAULT_CONCURRENCY = parseInt(
+  process.env.AI_QUEUE_CONCURRENCY || '10',
+  10
+);
 const MAX_QUEUE_SIZE = parseInt(process.env.AI_QUEUE_MAX_SIZE || '500', 10);
 
 // Priority defaults
@@ -26,7 +29,9 @@ export interface AIJobResult {
   [key: string]: unknown;
 }
 
-export type DirectExecutor = (payload: Record<string, unknown>) => Promise<AIJobResult>;
+export type DirectExecutor = (
+  payload: Record<string, unknown>
+) => Promise<AIJobResult>;
 
 /**
  * AIPriorityQueueService - Routes AI operations through a BullMQ priority queue.
@@ -90,8 +95,11 @@ export class AIPriorityQueueService {
       }
     );
 
-    this.worker.on('error', (err) => {
-      logger.error('AIPriorityQueue: Worker error', err instanceof Error ? err : new Error(String(err)));
+    this.worker.on('error', err => {
+      logger.error(
+        'AIPriorityQueue: Worker error',
+        err instanceof Error ? err : new Error(String(err))
+      );
     });
 
     this.queueEvents = new QueueEvents(QUEUE_NAME, {
@@ -123,12 +131,15 @@ export class AIPriorityQueueService {
     try {
       const waitingCount = await this.queue.getWaitingCount();
       if (waitingCount >= MAX_QUEUE_SIZE) {
-        const err = new Error('Queue is full. Please retry later.') as Error & { statusCode: number };
+        const err = new Error('Queue is full. Please retry later.') as Error & {
+          statusCode: number;
+        };
         err.statusCode = 503;
         throw err;
       }
     } catch (err: unknown) {
-      if ((err as Error & { statusCode?: number }).statusCode === 503) throw err;
+      if ((err as Error & { statusCode?: number }).statusCode === 503)
+        throw err;
       // Redis error checking capacity — fall back
       return directExecutor(params.payload);
     }
@@ -149,7 +160,10 @@ export class AIPriorityQueueService {
       });
 
       // Wait for the worker to process and return the result
-      const result = await job.waitUntilFinished(this.queueEvents, params.toolTimeout + 15000);
+      const result = await job.waitUntilFinished(
+        this.queueEvents,
+        params.toolTimeout + 15000
+      );
       return result;
     } catch (err: unknown) {
       // If queue dispatch fails, fall back to direct execution

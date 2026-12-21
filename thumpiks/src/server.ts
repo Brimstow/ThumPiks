@@ -5,7 +5,11 @@ import path from 'path';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import passport from 'passport';
-import { isProductionLike, isDevelopmentEnv, validateDatabaseUrl } from './utils/env';
+import {
+  isProductionLike,
+  isDevelopmentEnv,
+  validateDatabaseUrl,
+} from './utils/env';
 
 // Load environment variables FIRST
 dotenv.config();
@@ -13,18 +17,24 @@ dotenv.config();
 // Import security middleware
 import {
   securityHeaders,
-  generalRateLimit,
-  authRateLimit,
+  createGeneralRateLimit,
+  createAuthRateLimit,
   sanitizeInput,
   httpsRedirect,
   securityLogger,
   requestSizeLimit,
   apiVersioning,
+  closeRateLimitRedis,
 } from './middleware/security.middleware';
 import { requestIdMiddleware } from './middleware/request-id.middleware';
+import {
+  detectMisspelledSecurityEnvVars,
+  resolveRateLimitConfig,
+  resolveSecurityFeatureFlags,
+} from './config/security.config';
 
 // Import services AFTER environment variables are loaded
-import { CacheService } from './services/cache.service';
+import { getService } from './utils/service-factory';
 import { OAuthService } from './modules/auth/oauth.service';
 import { AuthRequest } from './types/auth';
 import {
@@ -84,7 +94,10 @@ import userNotificationRoutes from './modules/user-notification/user-notificatio
 import userSSERoutes, {
   adminSSERouter,
 } from './modules/notification-sse/notification-sse.routes';
-import { startDigestScheduler } from './schedulers/digest.scheduler';
+import {
+  startDigestScheduler,
+  stopDigestScheduler,
+} from './schedulers/digest.scheduler';
 
 // Fail fast: ensure critical secrets are set in production/staging
 if (isProductionLike()) {
@@ -99,21 +112,50 @@ if (isProductionLike()) {
 
 const app = express();
 const PORT = Number(process.env.PORT) || 8550;
+let shuttingDown = false;
 
-// Trust proxy for Railway/production-like deployment (production + staging)
+const HTTP_DRAIN_TIMEOUT_MS = 10_000;
+const SHUTDOWN_RETRY_AFTER_SECONDS = '5';
+
+// Unconditionally suppress Express fingerprint header
+app.disable('x-powered-by');
+
+// Trust single proxy hop (Railway edge) for req.protocol / Secure cookies.
+// Rate-limit IP resolution uses resolveTrustedClientIp() with X-Proxy-Secret.
 if (isProductionLike()) {
-  app.set('trust proxy', true);
+  app.set('trust proxy', 1);
 }
 
-// Initialize cache service
-const cache = CacheService.getInstance();
+// Reject new HTTP/SSE requests arriving over existing keep-alives during drain
+app.use((_req, res, next) => {
+  if (shuttingDown) {
+    res.setHeader('Connection', 'close');
+    res.setHeader('Retry-After', SHUTDOWN_RETRY_AFTER_SECONDS);
+    res.status(503).json({
+      status: 'SHUTTING_DOWN',
+      message: 'Server is shutting down',
+    });
+    return;
+  }
+  next();
+});
+
+// Single source of truth for security & performance feature flags
+const featureFlags = resolveSecurityFeatureFlags();
+const rateLimitConfig = resolveRateLimitConfig();
+for (const warning of detectMisspelledSecurityEnvVars()) {
+  logger.error(warning);
+}
+
+// Initialize cache service via Service Factory
+const cache = getService('cache');
 
 // Security middleware (first priority)
-if (process.env.ENABLE_HTTPS_REDIRECT === 'true') {
+if (featureFlags.enableHttpsRedirect) {
   app.use(httpsRedirect);
 }
 
-if (process.env.ENABLE_SECURITY_HEADERS === 'true') {
+if (featureFlags.enableHeaders) {
   app.use(securityHeaders);
   logger.info('Security headers enabled');
 }
@@ -121,41 +163,45 @@ if (process.env.ENABLE_SECURITY_HEADERS === 'true') {
 // Request ID tracking (must be before any logging middleware)
 app.use(requestIdMiddleware);
 
-// Security logging
-app.use(securityLogger);
-
 // Request size limiting
 app.use(requestSizeLimit);
 
 // API versioning
 app.use(apiVersioning);
 
-// Input sanitization
-app.use(sanitizeInput);
-logger.info('Input sanitization enabled');
-
 // Performance monitoring middleware
-if (process.env.ENABLE_PERFORMANCE_MONITORING === 'true') {
+if (featureFlags.enablePerformanceMonitoring) {
   app.use(performanceMiddleware());
   app.use(responseTimeMiddleware());
   logger.info('Performance monitoring enabled');
 }
 
 // Performance middleware
-if (process.env.ENABLE_COMPRESSION === 'true') {
+if (featureFlags.enableCompression) {
   app.use(compression());
   logger.info('Compression enabled');
 }
 
 // Rate limiting with security-focused configuration
-if (process.env.ENABLE_RATE_LIMITING === 'true') {
+if (featureFlags.enableRateLimiting) {
+  if (isProductionLike() && !process.env.API_PROXY_SECRET) {
+    logger.error(
+      'Rate limiting enabled in production/staging without API_PROXY_SECRET — proxied Netlify traffic will share egress IP buckets until API_PROXY_SECRET is set in both Netlify and Railway'
+    );
+  }
+
   // General API rate limiting
-  app.use('/api/', generalRateLimit);
+  app.use('/api/', createGeneralRateLimit(rateLimitConfig));
 
   // Strict rate limiting for auth endpoints
-  app.use('/api/auth/', authRateLimit);
+  app.use('/api/auth/', createAuthRateLimit(rateLimitConfig));
 
-  logger.info('Enhanced rate limiting enabled');
+  logger.info('Enhanced rate limiting enabled', {
+    generalMaxRequests: rateLimitConfig.maxRequests,
+    generalWindowMs: rateLimitConfig.windowMs,
+    authMaxAttempts: rateLimitConfig.authMaxAttempts,
+    authWindowMs: rateLimitConfig.authWindowMs,
+  });
 }
 
 // Enhanced CORS configuration
@@ -223,6 +269,14 @@ app.use(
     parameterLimit: 20, // Prevent parameter pollution
   })
 );
+
+// Security logging & structural input guard MUST run AFTER body parsers
+// so req.body is populated (Express 5 defaults req.body to undefined).
+app.use(securityLogger);
+if (featureFlags.enableSanitization) {
+  app.use(sanitizeInput);
+  logger.info('Input sanitization enabled');
+}
 
 // Serve static files for processed images
 app.use(
@@ -322,10 +376,10 @@ app.get('/health', async (_req, res) => {
         },
       }),
       performance: {
-        compression: process.env.ENABLE_COMPRESSION === 'true',
-        caching: process.env.ENABLE_CACHE === 'true',
-        rateLimiting: process.env.ENABLE_RATE_LIMITING === 'true',
-        monitoring: process.env.ENABLE_PERFORMANCE_MONITORING === 'true',
+        compression: featureFlags.enableCompression,
+        caching: featureFlags.enableCache,
+        rateLimiting: featureFlags.enableRateLimiting,
+        monitoring: featureFlags.enablePerformanceMonitoring,
       },
       timestamp: new Date().toISOString(),
     });
@@ -471,7 +525,7 @@ async function initializeServer() {
         health: `http://localhost:${PORT}/health`,
       });
 
-      if (process.env.ENABLE_CACHE === 'true') {
+      if (featureFlags.enableCache) {
         logger.info('Redis caching enabled');
       }
 
@@ -514,55 +568,69 @@ if (require.main === module) {
   // Initialize and start server
   const serverPromise = initializeServer();
 
-  // Graceful shutdown
-  process.on('SIGTERM', async () => {
-    logger.info('Received SIGTERM, shutting down gracefully');
+  // Graceful shutdown (shared, re-entrancy guarded)
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    logger.info(`Received ${signal}, shutting down gracefully`);
+
     const server = await serverPromise;
-    server.close(() => {
-      logger.info('Process terminated');
+
+    // 1. Stop accepting new TCP connections (do NOT await yet — open SSE streams block close())
+    const serverClosed = new Promise<void>(resolve => {
+      server.close(() => {
+        logger.info('HTTP server closed');
+        resolve();
+      });
     });
 
-    // Shutdown Replicate queue
+    // 2. Actively end long-lived SSE streams so server.close() can complete
+    getService('sse').shutdown();
+
+    // 3. Close any keep-alive sockets that are now idle
+    server.closeIdleConnections?.();
+
+    // 4. Wait for active HTTP requests with a bounded timeout fallback
+    const drainTimer = setTimeout(() => {
+      logger.warn(
+        'HTTP drain timeout reached; forcing remaining sockets closed'
+      );
+      server.closeAllConnections?.();
+    }, HTTP_DRAIN_TIMEOUT_MS);
+    drainTimer.unref();
+
+    await serverClosed;
+    clearTimeout(drainTimer);
+
+    // 5. Tear down downstream dependencies after HTTP traffic has drained
+    stopDigestScheduler();
+
     const replicateQueue = getReplicateQueue();
     if (replicateQueue.isReady()) {
       await replicateQueue.shutdown();
     }
 
-    // Shutdown AI priority queue
     const aiQueue = getAIPriorityQueue();
     if (aiQueue.isReady()) {
       await aiQueue.shutdown();
     }
 
-    // Shutdown SSE connections
-    const { SSEService } = await import('./services/sse.service');
-    SSEService.getInstance().shutdown();
+    await getService('email').disconnect();
+    await closeRateLimitRedis();
 
+    cache.cleanup();
     await flushLogger();
     await cache.disconnect();
+  };
+
+  process.on('SIGTERM', () => {
+    void gracefulShutdown('SIGTERM');
   });
 
-  process.on('SIGINT', async () => {
-    logger.info('Received SIGINT, shutting down gracefully');
-    const server = await serverPromise;
-    server.close(() => {
-      logger.info('Process terminated');
-    });
-
-    // Shutdown Replicate queue
-    const replicateQueue = getReplicateQueue();
-    if (replicateQueue.isReady()) {
-      await replicateQueue.shutdown();
-    }
-
-    // Shutdown AI priority queue
-    const aiQueue2 = getAIPriorityQueue();
-    if (aiQueue2.isReady()) {
-      await aiQueue2.shutdown();
-    }
-
-    await flushLogger();
-    await cache.disconnect();
+  process.on('SIGINT', () => {
+    void gracefulShutdown('SIGINT');
   });
 
   // Handle unhandled promise rejections

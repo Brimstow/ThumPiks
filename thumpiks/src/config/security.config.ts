@@ -2,6 +2,14 @@ import { logger } from '../utils/logger';
 import { isProductionLike, isDevelopmentEnv } from '../utils/env';
 import crypto from 'crypto';
 
+export interface RateLimitSettings {
+  enabled: boolean;
+  windowMs: number;
+  maxRequests: number;
+  authWindowMs: number;
+  authMaxAttempts: number;
+}
+
 interface SecurityConfig {
   isDevelopment: boolean;
   jwt: {
@@ -23,13 +31,7 @@ interface SecurityConfig {
     origins: string[];
     credentials: boolean;
   };
-  rateLimiting: {
-    enabled: boolean;
-    windowMs: number;
-    maxRequests: number;
-    authWindowMs: number;
-    authMaxAttempts: number;
-  };
+  rateLimiting: RateLimitSettings;
   security: {
     enableHeaders: boolean;
     enableHttpsRedirect: boolean;
@@ -108,6 +110,90 @@ function logDevModeBanner(): void {
   });
 }
 
+export const PROD_RATE_LIMIT_DEFAULTS: Readonly<
+  Omit<RateLimitSettings, 'enabled'>
+> = Object.freeze({
+  windowMs: PROD_DEFAULTS.rateLimiting.windowMs,
+  maxRequests: PROD_DEFAULTS.rateLimiting.maxRequests,
+  authWindowMs: PROD_DEFAULTS.rateLimiting.authWindowMs,
+  authMaxAttempts: PROD_DEFAULTS.rateLimiting.authMaxAttempts,
+});
+
+const BYPASS_MAX_REQUESTS = 999999;
+
+function parseRateLimitOverrides(
+  env: NodeJS.ProcessEnv,
+  defaults: Omit<RateLimitSettings, 'enabled'>
+): Omit<RateLimitSettings, 'enabled'> {
+  return {
+    windowMs: parseInt(
+      env.RATE_LIMIT_WINDOW_MS || String(defaults.windowMs),
+      10
+    ),
+    maxRequests: parseInt(
+      env.RATE_LIMIT_MAX_REQUESTS || String(defaults.maxRequests),
+      10
+    ),
+    authWindowMs: parseInt(
+      env.AUTH_RATE_LIMIT_WINDOW_MS || String(defaults.authWindowMs),
+      10
+    ),
+    authMaxAttempts: parseInt(
+      env.AUTH_RATE_LIMIT_MAX_ATTEMPTS || String(defaults.authMaxAttempts),
+      10
+    ),
+  };
+}
+
+/**
+ * Pure, side-effect-free rate-limit configuration resolver.
+ * Single source of truth consumed by `getRateLimitConfig()`, `resolveSecurityFeatureFlags()`,
+ * and the mounted Express rate limiters in `server.ts`.
+ */
+export function resolveRateLimitConfig(
+  env: NodeJS.ProcessEnv = process.env
+): RateLimitSettings {
+  const prodLike = env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
+  const defaults = prodLike
+    ? PROD_DEFAULTS.rateLimiting
+    : DEV_DEFAULTS.rateLimiting;
+
+  if (env.BYPASS_RATE_LIMIT === 'true') {
+    return {
+      enabled: false,
+      windowMs: defaults.windowMs,
+      maxRequests: BYPASS_MAX_REQUESTS,
+      authWindowMs: defaults.authWindowMs,
+      authMaxAttempts: BYPASS_MAX_REQUESTS,
+    };
+  }
+
+  if (!prodLike) {
+    const enabled =
+      env.FORCE_RATE_LIMITING === 'true' || env.ENABLE_RATE_LIMITING === 'true';
+
+    if (!enabled) {
+      return {
+        enabled: false,
+        windowMs: defaults.windowMs,
+        maxRequests: defaults.maxRequests,
+        authWindowMs: defaults.authWindowMs,
+        authMaxAttempts: defaults.authMaxAttempts,
+      };
+    }
+
+    return {
+      enabled: true,
+      ...parseRateLimitOverrides(env, defaults),
+    };
+  }
+
+  return {
+    enabled: env.ENABLE_RATE_LIMITING !== 'false',
+    ...parseRateLimitOverrides(env, defaults),
+  };
+}
+
 /**
  * Get rate limiting configuration based on environment
  * In development: disabled or very high limits
@@ -118,80 +204,83 @@ function logDevModeBanner(): void {
  */
 function getRateLimitConfig(
   isDevelopment: boolean,
-  defaults: typeof DEV_DEFAULTS | typeof PROD_DEFAULTS
-): SecurityConfig['rateLimiting'] {
-  // Allow explicit bypass for testing (works in any environment)
+  _defaults: typeof DEV_DEFAULTS | typeof PROD_DEFAULTS
+): RateLimitSettings {
+  const resolved = resolveRateLimitConfig(process.env);
+
   if (process.env.BYPASS_RATE_LIMIT === 'true') {
     logger.warn(
       '⚠️ BYPASS_RATE_LIMIT=true: Rate limiting DISABLED for testing'
     );
-    return {
-      enabled: false,
-      windowMs: defaults.rateLimiting.windowMs,
-      maxRequests: 999999,
-      authWindowMs: defaults.rateLimiting.authWindowMs,
-      authMaxAttempts: 999999,
-    };
+  } else if (isDevelopment && resolved.enabled) {
+    const flag =
+      process.env.FORCE_RATE_LIMITING === 'true'
+        ? 'FORCE_RATE_LIMITING=true'
+        : 'ENABLE_RATE_LIMITING=true';
+    logger.info(`⚠️ DEV MODE: Rate limiting ENABLED via ${flag}`);
   }
 
-  // In development, always use relaxed settings unless explicitly overridden
-  if (isDevelopment) {
-    const forceRateLimiting = process.env.FORCE_RATE_LIMITING === 'true';
+  return resolved;
+}
 
-    if (forceRateLimiting) {
-      logger.info(
-        '⚠️ DEV MODE: Rate limiting FORCE ENABLED via FORCE_RATE_LIMITING=true'
-      );
-      return {
-        enabled: true,
-        windowMs: parseInt(
-          process.env.RATE_LIMIT_WINDOW_MS ||
-            String(defaults.rateLimiting.windowMs)
-        ),
-        maxRequests: parseInt(
-          process.env.RATE_LIMIT_MAX_REQUESTS ||
-            String(defaults.rateLimiting.maxRequests)
-        ),
-        authWindowMs: parseInt(
-          process.env.AUTH_RATE_LIMIT_WINDOW_MS ||
-            String(defaults.rateLimiting.authWindowMs)
-        ),
-        authMaxAttempts: parseInt(
-          process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS ||
-            String(defaults.rateLimiting.authMaxAttempts)
-        ),
-      };
-    }
+export interface SecurityFeatureFlags {
+  enableHeaders: boolean;
+  enableRateLimiting: boolean;
+  enableHttpsRedirect: boolean;
+  enableSanitization: boolean;
+  enableCache: boolean;
+  enableCompression: boolean;
+  enablePerformanceMonitoring: boolean;
+}
 
-    // Default: disabled in development
-    return {
-      enabled: false,
-      windowMs: defaults.rateLimiting.windowMs,
-      maxRequests: defaults.rateLimiting.maxRequests,
-      authWindowMs: defaults.rateLimiting.authWindowMs,
-      authMaxAttempts: defaults.rateLimiting.authMaxAttempts,
-    };
-  }
+const MISSPELLED_ENV_MAP: ReadonlyArray<{ typo: string; expected: string }> = [
+  { typo: 'ENABLE_SECURITY_HEADER', expected: 'ENABLE_SECURITY_HEADERS' },
+  { typo: 'ENABLE_RATE_LIMIT', expected: 'ENABLE_RATE_LIMITING' },
+  { typo: 'ENABLE_CACHING', expected: 'ENABLE_CACHE' },
+];
 
-  // Production: use env values or strict defaults
+/**
+ * Resolve all runtime security & performance feature flags from a single source of truth.
+ * Production-like environments (production + staging) are secure by default (`!== 'false'`).
+ */
+export function resolveSecurityFeatureFlags(
+  env: NodeJS.ProcessEnv = process.env
+): SecurityFeatureFlags {
+  const nodeEnv = env.NODE_ENV;
+  const prodLike = nodeEnv === 'production' || nodeEnv === 'staging';
+
+  const enableRateLimiting = resolveRateLimitConfig(env).enabled;
+
   return {
-    enabled: process.env.ENABLE_RATE_LIMITING !== 'false', // Default to true in production
-    windowMs: parseInt(
-      process.env.RATE_LIMIT_WINDOW_MS || String(defaults.rateLimiting.windowMs)
-    ),
-    maxRequests: parseInt(
-      process.env.RATE_LIMIT_MAX_REQUESTS ||
-        String(defaults.rateLimiting.maxRequests)
-    ),
-    authWindowMs: parseInt(
-      process.env.AUTH_RATE_LIMIT_WINDOW_MS ||
-        String(defaults.rateLimiting.authWindowMs)
-    ),
-    authMaxAttempts: parseInt(
-      process.env.AUTH_RATE_LIMIT_MAX_ATTEMPTS ||
-        String(defaults.rateLimiting.authMaxAttempts)
-    ),
+    enableHeaders:
+      env.ENABLE_SECURITY_HEADERS === 'true' ||
+      (prodLike && env.ENABLE_SECURITY_HEADERS !== 'false'),
+    enableRateLimiting,
+    enableHttpsRedirect: prodLike && env.ENABLE_HTTPS_REDIRECT === 'true',
+    enableSanitization: env.ENABLE_INPUT_SANITIZATION !== 'false',
+    enableCache: env.ENABLE_CACHE === 'true',
+    enableCompression: env.ENABLE_COMPRESSION === 'true',
+    enablePerformanceMonitoring: env.ENABLE_PERFORMANCE_MONITORING === 'true',
   };
+}
+
+/**
+ * Detect known misspelled security/feature env vars whose canonical key is unset.
+ */
+export function detectMisspelledSecurityEnvVars(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const warnings: string[] = [];
+
+  for (const { typo, expected } of MISSPELLED_ENV_MAP) {
+    if (env[typo] !== undefined && env[expected] === undefined) {
+      warnings.push(
+        `Misspelled env var "${typo}" is set while canonical "${expected}" is unset. Rename "${typo}" to "${expected}".`
+      );
+    }
+  }
+
+  return warnings;
 }
 
 /**
@@ -213,6 +302,7 @@ export function getSecurityConfig(): SecurityConfig {
     logDevModeBanner();
   }
 
+  const featureFlags = resolveSecurityFeatureFlags(process.env);
   const config: SecurityConfig = {
     isDevelopment,
     jwt: {
@@ -244,20 +334,16 @@ export function getSecurityConfig(): SecurityConfig {
     },
     rateLimiting: getRateLimitConfig(isDevelopment, defaults),
     security: {
-      enableHeaders:
-        process.env.ENABLE_SECURITY_HEADERS === 'true' ||
-        (!isDevelopment && defaults.security.enableHeaders),
-      enableHttpsRedirect:
-        process.env.ENABLE_HTTPS_REDIRECT === 'true' && !isDevelopment,
+      enableHeaders: featureFlags.enableHeaders,
+      enableHttpsRedirect: featureFlags.enableHttpsRedirect,
       requireEmailVerification:
         process.env.REQUIRE_EMAIL_VERIFICATION === 'true',
-      enableSanitization: process.env.ENABLE_INPUT_SANITIZATION !== 'false', // Default to true
+      enableSanitization: featureFlags.enableSanitization,
     },
     features: {
-      enableCache: process.env.ENABLE_CACHE === 'true',
-      enableCompression: process.env.ENABLE_COMPRESSION === 'true',
-      enablePerformanceMonitoring:
-        process.env.ENABLE_PERFORMANCE_MONITORING === 'true',
+      enableCache: featureFlags.enableCache,
+      enableCompression: featureFlags.enableCompression,
+      enablePerformanceMonitoring: featureFlags.enablePerformanceMonitoring,
     },
   };
 
@@ -392,7 +478,9 @@ function validateEnvironment(): void {
 
     // CRITICAL: If we're in a cloud environment but NODE_ENV is not production-like
     if (!isProductionLike()) {
-      logger.error('SECURITY FAILSAFE TRIGGERED - startup blocked in cloud without production NODE_ENV');
+      logger.error(
+        'SECURITY FAILSAFE TRIGGERED - startup blocked in cloud without production NODE_ENV'
+      );
       logger.error(
         `FAILSAFE: Cloud environment detected without NODE_ENV=production - platform: ${cloudCheck.platform}, nodeEnv: ${process.env.NODE_ENV}`
       );

@@ -41,7 +41,7 @@ jest.mock('bullmq', () => {
 });
 
 // Mock redis-config
-jest.mock('../redis-config', () => ({
+jest.mock('../../../config/redis.config', () => ({
   getRedisConfig: jest.fn(() => ({
     host: 'localhost',
     port: 8520,
@@ -60,7 +60,10 @@ jest.mock('../../credit/credit.service', () => ({
   refundCredits: jest.fn().mockResolvedValue(true),
 }));
 
-import { AIPriorityQueueService, getAIPriorityQueue } from '../ai-priority-queue.service';
+import {
+  AIPriorityQueueService,
+  getAIPriorityQueue,
+} from '../ai-priority-queue.service';
 import { Queue } from 'bullmq';
 
 // Get mock handles
@@ -84,9 +87,13 @@ describe('AI Priority Queue Integration (Controller-level)', () => {
 
       const mockQueue = (Queue as unknown as jest.Mock).mock.results[0]!.value;
       mockQueue.getWaitingCount.mockResolvedValue(0);
-      bullmq.__mockWaitUntilFinished.mockResolvedValue({ images: ['result.png'] });
+      bullmq.__mockWaitUntilFinished.mockResolvedValue({
+        images: ['result.png'],
+      });
 
-      const directExecutor = jest.fn().mockResolvedValue({ images: ['result.png'] });
+      const directExecutor = jest
+        .fn()
+        .mockResolvedValue({ images: ['result.png'] });
 
       await service.executeViaQueue(
         {
@@ -117,7 +124,9 @@ describe('AI Priority Queue Integration (Controller-level)', () => {
 
       const mockQueue = (Queue as unknown as jest.Mock).mock.results[0]!.value;
       mockQueue.getWaitingCount.mockResolvedValue(0);
-      bullmq.__mockWaitUntilFinished.mockResolvedValue({ images: ['result.png'] });
+      bullmq.__mockWaitUntilFinished.mockResolvedValue({
+        images: ['result.png'],
+      });
 
       const directExecutor = jest.fn();
 
@@ -135,7 +144,8 @@ describe('AI Priority Queue Integration (Controller-level)', () => {
         directExecutor
       );
 
-      const mockQueueInstance = (Queue as unknown as jest.Mock).mock.results[0]!.value;
+      const mockQueueInstance = (Queue as unknown as jest.Mock).mock.results[0]!
+        .value;
       expect(mockQueueInstance.add).toHaveBeenCalledWith(
         'generate',
         expect.objectContaining({ planType: 'free' }),
@@ -147,7 +157,9 @@ describe('AI Priority Queue Integration (Controller-level)', () => {
   describe('Graceful degradation', () => {
     it('falls back to direct execution when queue not initialized', async () => {
       // Do NOT call initialize()
-      const directExecutor = jest.fn().mockResolvedValue({ images: ['direct.png'] });
+      const directExecutor = jest
+        .fn()
+        .mockResolvedValue({ images: ['direct.png'] });
 
       const result = await service.executeViaQueue(
         {
@@ -176,7 +188,9 @@ describe('AI Priority Queue Integration (Controller-level)', () => {
       const mockQueue = (Queue as unknown as jest.Mock).mock.results[0]!.value;
       mockQueue.getWaitingCount.mockRejectedValue(new Error('ECONNREFUSED'));
 
-      const directExecutor = jest.fn().mockResolvedValue({ images: ['fallback.png'] });
+      const directExecutor = jest
+        .fn()
+        .mockResolvedValue({ images: ['fallback.png'] });
 
       const result = await service.executeViaQueue(
         {

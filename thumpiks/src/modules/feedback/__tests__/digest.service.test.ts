@@ -4,11 +4,24 @@ jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: jest.fn(() => ({})),
 }));
 
-jest.mock('../../../services/email.service', () => ({
+const mockSendTransactional = jest
+  .fn()
+  .mockResolvedValue({ success: true, messageId: 'mock-1' });
+
+jest.mock('../../email', () => ({
+  EMAIL_ADDRESSES: {
+    noreply: 'noreply@notify.thumpiks.com',
+    welcome: 'welcome@notify.thumpiks.com',
+    support: 'support@notify.thumpiks.com',
+    billing: 'billing@notify.thumpiks.com',
+    digest: 'noreply@notify.thumpiks.com',
+  },
+  buildDigestIdempotencyKey: jest.fn(
+    (period: string, endDate: Date, recipients: string[]) =>
+      `${period}-digest/${endDate.toISOString().slice(0, 10)}/${recipients.length}`
+  ),
   EmailService: {
-    getInstance: jest.fn(() => ({
-      send: jest.fn().mockResolvedValue({ success: true, messageId: 'mock-1' }),
-    })),
+    sendTransactional: mockSendTransactional,
   },
 }));
 
@@ -72,24 +85,76 @@ describe('DigestService', () => {
 
     it('aggregates feedback by type and priority', async () => {
       mockPrisma.feedback.findMany.mockResolvedValue([
-        { id: '1', type: 'BUG', priority: 'HIGH', sentiment: 'NEGATIVE', sentimentScore: 0.2, category: 'ui', subject: 'Bug 1' },
-        { id: '2', type: 'BUG', priority: 'CRITICAL', sentiment: 'NEGATIVE', sentimentScore: 0.1, category: 'ui', subject: 'Bug 2' },
-        { id: '3', type: 'FEATURE_REQUEST', priority: 'MEDIUM', sentiment: 'POSITIVE', sentimentScore: 0.8, category: 'feature', subject: 'Feature' },
+        {
+          id: '1',
+          type: 'BUG',
+          priority: 'HIGH',
+          sentiment: 'NEGATIVE',
+          sentimentScore: 0.2,
+          category: 'ui',
+          subject: 'Bug 1',
+        },
+        {
+          id: '2',
+          type: 'BUG',
+          priority: 'CRITICAL',
+          sentiment: 'NEGATIVE',
+          sentimentScore: 0.1,
+          category: 'ui',
+          subject: 'Bug 2',
+        },
+        {
+          id: '3',
+          type: 'FEATURE_REQUEST',
+          priority: 'MEDIUM',
+          sentiment: 'POSITIVE',
+          sentimentScore: 0.8,
+          category: 'feature',
+          subject: 'Feature',
+        },
       ]);
 
       const stats = await service.gatherStats('weekly');
 
       expect(stats.feedback.total).toBe(3);
       expect(stats.feedback.byType).toEqual({ BUG: 2, FEATURE_REQUEST: 1 });
-      expect(stats.feedback.byPriority).toEqual({ HIGH: 1, CRITICAL: 1, MEDIUM: 1 });
+      expect(stats.feedback.byPriority).toEqual({
+        HIGH: 1,
+        CRITICAL: 1,
+        MEDIUM: 1,
+      });
       expect(stats.feedback.bySentiment).toEqual({ NEGATIVE: 2, POSITIVE: 1 });
     });
 
     it('identifies critical and high priority items', async () => {
       mockPrisma.feedback.findMany.mockResolvedValue([
-        { id: '1', type: 'BUG', priority: 'CRITICAL', sentiment: null, sentimentScore: null, category: null, subject: 'Critical bug' },
-        { id: '2', type: 'BUG', priority: 'HIGH', sentiment: null, sentimentScore: null, category: null, subject: 'High bug' },
-        { id: '3', type: 'GENERAL', priority: 'LOW', sentiment: null, sentimentScore: null, category: null, subject: 'Low item' },
+        {
+          id: '1',
+          type: 'BUG',
+          priority: 'CRITICAL',
+          sentiment: null,
+          sentimentScore: null,
+          category: null,
+          subject: 'Critical bug',
+        },
+        {
+          id: '2',
+          type: 'BUG',
+          priority: 'HIGH',
+          sentiment: null,
+          sentimentScore: null,
+          category: null,
+          subject: 'High bug',
+        },
+        {
+          id: '3',
+          type: 'GENERAL',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: null,
+          subject: 'Low item',
+        },
       ]);
 
       const stats = await service.gatherStats('daily');
@@ -101,8 +166,24 @@ describe('DigestService', () => {
 
     it('calculates average sentiment score', async () => {
       mockPrisma.feedback.findMany.mockResolvedValue([
-        { id: '1', type: 'BUG', priority: 'MEDIUM', sentiment: 'NEUTRAL', sentimentScore: 0.4, category: null, subject: 'A' },
-        { id: '2', type: 'BUG', priority: 'MEDIUM', sentiment: 'POSITIVE', sentimentScore: 0.8, category: null, subject: 'B' },
+        {
+          id: '1',
+          type: 'BUG',
+          priority: 'MEDIUM',
+          sentiment: 'NEUTRAL',
+          sentimentScore: 0.4,
+          category: null,
+          subject: 'A',
+        },
+        {
+          id: '2',
+          type: 'BUG',
+          priority: 'MEDIUM',
+          sentiment: 'POSITIVE',
+          sentimentScore: 0.8,
+          category: null,
+          subject: 'B',
+        },
       ]);
 
       const stats = await service.gatherStats('daily');
@@ -112,13 +193,69 @@ describe('DigestService', () => {
 
     it('returns top 5 categories sorted by count', async () => {
       mockPrisma.feedback.findMany.mockResolvedValue([
-        { id: '1', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'ui', subject: '' },
-        { id: '2', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'ui', subject: '' },
-        { id: '3', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'billing', subject: '' },
-        { id: '4', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'performance', subject: '' },
-        { id: '5', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'docs', subject: '' },
-        { id: '6', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'onboarding', subject: '' },
-        { id: '7', type: 'BUG', priority: 'LOW', sentiment: null, sentimentScore: null, category: 'other', subject: '' },
+        {
+          id: '1',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'ui',
+          subject: '',
+        },
+        {
+          id: '2',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'ui',
+          subject: '',
+        },
+        {
+          id: '3',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'billing',
+          subject: '',
+        },
+        {
+          id: '4',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'performance',
+          subject: '',
+        },
+        {
+          id: '5',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'docs',
+          subject: '',
+        },
+        {
+          id: '6',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'onboarding',
+          subject: '',
+        },
+        {
+          id: '7',
+          type: 'BUG',
+          priority: 'LOW',
+          sentiment: null,
+          sentimentScore: null,
+          category: 'other',
+          subject: '',
+        },
       ]);
 
       const stats = await service.gatherStats('daily');
@@ -161,8 +298,15 @@ describe('DigestService', () => {
 
       const result = await service.sendDigest('daily');
 
-      // Should attempt to send (EmailService mock returns success)
       expect(result).toBe(true);
+      expect(mockSendTransactional).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: 'noreply@notify.thumpiks.com',
+          to: ['admin@test.com'],
+          emailType: 'digest_daily',
+          idempotencyKey: expect.stringMatching(/^daily-digest\//),
+        })
+      );
     });
 
     it('uses recipients from NotificationConfig when available', async () => {
@@ -175,6 +319,24 @@ describe('DigestService', () => {
       const result = await service.sendDigest('daily');
 
       expect(result).toBe(true);
+      expect(mockSendTransactional).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: ['admin1@test.com', 'admin2@test.com'],
+          emailType: 'digest_daily',
+        })
+      );
+    });
+
+    it('returns false when EmailService.sendTransactional reports failure', async () => {
+      mockPrisma.notificationConfig.findUnique.mockResolvedValue(null);
+      mockSendTransactional.mockResolvedValueOnce({
+        success: false,
+        error: 'Resend error',
+      });
+
+      const result = await service.sendDigest('weekly');
+
+      expect(result).toBe(false);
     });
 
     it('returns false when config exists but is disabled', async () => {
