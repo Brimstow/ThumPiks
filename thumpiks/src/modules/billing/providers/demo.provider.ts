@@ -7,7 +7,7 @@
 
 import { getPrisma } from '../../../utils/prisma-factory';
 import { logger } from '../../../utils/logger';
-import { getClientUrl } from '../../../utils/env';
+import { getClientUrl, isDemoBillingAllowed } from '../../../utils/env';
 import type {
   BillingProvider,
   BillingProviderName,
@@ -44,6 +44,10 @@ export class DemoBillingProvider implements BillingProvider {
   }
 
   async createCheckoutSession(params: CheckoutParams): Promise<CheckoutResult> {
+    if (!isDemoBillingAllowed()) {
+      throw new Error('Demo billing is disabled in this environment');
+    }
+
     const { userId, planId, billingCycle } = params;
 
     const demoSessionId = `demo_session_${Date.now()}_${Math.random().toString(36).substring(7)}`;
@@ -66,6 +70,10 @@ export class DemoBillingProvider implements BillingProvider {
   async createCreditPackCheckout(
     params: CreditPackCheckoutParams
   ): Promise<string> {
+    if (!isDemoBillingAllowed()) {
+      throw new Error('Demo billing is disabled in this environment');
+    }
+
     const { userId, packId } = params;
 
     const clientUrl = getClientUrl();

@@ -40,7 +40,7 @@ export default async (request: Request, context: Context) => {
   // but adapted for the Netlify-served frontend.
   const csp = [
     `default-src 'self'`,
-    `script-src 'self' 'nonce-${nonce}' https:`,
+    `script-src 'self' 'nonce-${nonce}' https://js.stripe.com`,
     `style-src 'self' 'nonce-${nonce}' https: data: blob:`,
     `style-src-elem 'self' 'nonce-${nonce}' https: data: blob:`,
     `style-src-attr 'unsafe-inline'`,
@@ -50,6 +50,7 @@ export default async (request: Request, context: Context) => {
     `object-src 'none'`,
     `media-src 'self' data:`,
     `frame-src 'none'`,
+    `frame-ancestors 'none'`,
     `base-uri 'self'`,
     `form-action 'self'`,
   ].join("; ");

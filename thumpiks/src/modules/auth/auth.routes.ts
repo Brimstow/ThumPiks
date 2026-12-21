@@ -23,6 +23,7 @@ import { OAuthService } from './oauth.service';
 import { isProductionLike, getClientUrl } from '../../utils/env';
 import { logger } from '../../utils/logger';
 import { EmailService } from '../email/email.service';
+import { verifySvixSignature } from '../../utils/svix-webhook.util';
 
 const router = Router();
 
@@ -306,8 +307,42 @@ router.get(
 /**
  * POST /api/auth/webhooks/resend
  * Handle Resend webhook events (bounces, deliveries, complaints)
+ * Verified via Svix HMAC-SHA256 signature headers.
  */
 router.post('/webhooks/resend', async (req, res) => {
+  const webhookSecret = process.env.RESEND_WEBHOOK_SECRET;
+  const allowUnsignedDev =
+    !isProductionLike() && process.env.ALLOW_UNSIGNED_RESEND_WEBHOOK === 'true';
+
+  if (!webhookSecret) {
+    if (!allowUnsignedDev) {
+      logger.error(
+        'RESEND_WEBHOOK_SECRET is not configured — rejecting webhook'
+      );
+      res.status(isProductionLike() ? 503 : 401).json({
+        error: 'Webhook verification not configured',
+      });
+      return;
+    }
+    logger.warn(
+      'ALLOW_UNSIGNED_RESEND_WEBHOOK=true in non-production — skipping verification'
+    );
+  } else {
+    const rawBody = (req as { rawBody?: Buffer }).rawBody;
+    const verification = verifySvixSignature({
+      rawBody,
+      headers: req.headers,
+      secret: webhookSecret,
+    });
+    if (!verification.valid) {
+      logger.warn('Rejected Resend webhook with invalid signature', {
+        reason: verification.reason,
+      });
+      res.status(401).json({ error: 'Invalid webhook signature' });
+      return;
+    }
+  }
+
   try {
     // Resend webhook payload structure: { type, created_at, data: { email_id, to, from, ... } }
     const { type, data } = req.body;

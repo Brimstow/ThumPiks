@@ -1,4 +1,5 @@
 import React, { useState, useCallback } from 'react';
+import { sanitizeSvg } from '../../../utils/sanitizeSvg';
 import {
   X,
   Plus,
@@ -834,7 +835,7 @@ const IconsContent: React.FC<{ brandKit: UseBrandKitReturn }> = ({ brandKit }) =
           >
             <div
               className="w-8 h-8 text-slate-300"
-              dangerouslySetInnerHTML={{ __html: icon.svg }}
+              dangerouslySetInnerHTML={{ __html: sanitizeSvg(icon.svg) }}
             />
             <p className="text-[10px] text-slate-400 truncate w-full text-center">{icon.name}</p>
             <button

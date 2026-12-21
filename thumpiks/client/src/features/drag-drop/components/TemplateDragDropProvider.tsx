@@ -12,6 +12,7 @@
  * - Non-dragging alternatives provided via click-to-place fallback
  */
 import React, { createContext, useContext, useRef, useCallback, useState } from 'react';
+import { sanitizeSvg } from '../../../utils/sanitizeSvg';
 import { DragDropProvider, DragOverlay } from '@dnd-kit/react';
 import type { LayoutPreset, CompositionState } from '../../composition-templates/types';
 import { useTemplateDragDrop, type UseTemplateDragDropReturn } from '../hooks/useTemplateDragDrop';
@@ -116,9 +117,7 @@ const TemplatePreview = React.memo<{ template: LayoutPreset }>(({ template }) =>
         willChange: 'transform',
       }}
     >
-      {/* Lightweight wireframe preview - dangerouslySetInnerHTML is acceptable here
-          because wireframeSvg comes from trusted template data, and this component
-          is already memoized to prevent re-renders */}
+      {/* Lightweight wireframe preview — sanitized with DOMPurify before render */}
       <div
         style={{
           width: '100%',
@@ -128,7 +127,7 @@ const TemplatePreview = React.memo<{ template: LayoutPreset }>(({ template }) =>
           justifyContent: 'center',
           background: 'var(--editor-bg-dark, #1a1a2e)',
         }}
-        dangerouslySetInnerHTML={{ __html: template.wireframeSvg }}
+        dangerouslySetInnerHTML={{ __html: sanitizeSvg(template.wireframeSvg) }}
       />
       {/* Template name */}
       <div

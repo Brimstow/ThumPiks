@@ -3,6 +3,7 @@ import { getPrisma } from '../../utils/prisma-factory';
 import { getCloudinaryProvider } from '../storage/cloudinary.provider';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
+import { sanitizeSvg } from '../../utils/svg-sanitizer.util';
 
 const defaultPrisma = getPrisma();
 
@@ -389,7 +390,8 @@ export class BrandKitService {
     if (updates.fontFamily !== undefined)
       prismaUpdates.fontFamily = updates.fontFamily;
     if (updates.weights !== undefined)
-      prismaUpdates.weights = updates.weights as unknown as Prisma.InputJsonValue;
+      prismaUpdates.weights =
+        updates.weights as unknown as Prisma.InputJsonValue;
     if (updates.role !== undefined) prismaUpdates.role = updates.role;
 
     return this.prisma.brandFont.update({
@@ -634,7 +636,7 @@ export class BrandKitService {
         id: uuidv4(),
         userId: data.userId,
         name: data.name,
-        svg: data.svg,
+        svg: sanitizeSvg(data.svg),
         category: data.category,
       },
     });
@@ -648,9 +650,20 @@ export class BrandKitService {
     const icon = await this.prisma.brandIcon.findUnique({ where: { id } });
     if (icon?.userId !== userId) throw new Error('Icon not found');
 
+    const safeUpdates: Partial<{
+      name: string;
+      svg: string;
+      category: string;
+    }> = {
+      ...updates,
+    };
+    if (updates.svg !== undefined) {
+      safeUpdates.svg = sanitizeSvg(updates.svg);
+    }
+
     return this.prisma.brandIcon.update({
       where: { id },
-      data: updates,
+      data: safeUpdates,
     });
   }
 
@@ -683,7 +696,8 @@ export class BrandKitService {
         textPlacement: data.textPlacement || 'center',
         overlayColor: data.overlayColor || '#000000',
         overlayOpacity: data.overlayOpacity ?? 0.5,
-        fontPairing: (data.fontPairing || {}) as unknown as Prisma.InputJsonValue,
+        fontPairing: (data.fontPairing ||
+          {}) as unknown as Prisma.InputJsonValue,
         colorScheme: data.colorScheme || [],
       },
     });

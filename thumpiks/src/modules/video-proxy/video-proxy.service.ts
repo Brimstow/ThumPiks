@@ -3,6 +3,10 @@ import { Readable } from 'stream';
 import { logger } from '../../utils/logger';
 import { ytDlpUtil, YtDlpVideoInfo } from './yt-dlp.util';
 import { extractFramesFromVideo } from './ffmpeg-frames.util';
+import {
+  assertSafeExternalUrl,
+  SafeUrlError,
+} from '../../utils/safe-fetch.util';
 
 export interface VideoInfo {
   title: string;
@@ -17,8 +21,9 @@ export interface VideoInfo {
 
 export interface PlatformConfig {
   name: string;
+  hosts: ReadonlySet<string>;
   urlPatterns: RegExp[];
-  extractVideoId: (url: string) => string | null;
+  extractVideoId: (parsed: URL) => string | null;
 }
 
 /**
@@ -42,15 +47,28 @@ class VideoProxyService {
     // YouTube platform
     this.registerPlatform({
       name: 'youtube',
+      hosts: new Set([
+        'youtube.com',
+        'www.youtube.com',
+        'm.youtube.com',
+        'youtu.be',
+      ]),
       urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?youtube\.com\/watch\?v=([a-zA-Z0-9_-]{11})/,
-        /(?:https?:\/\/)?(?:www\.)?youtu\.be\/([a-zA-Z0-9_-]{11})/,
-        /(?:https?:\/\/)?(?:www\.)?youtube\.com\/embed\/([a-zA-Z0-9_-]{11})/,
-        /(?:https?:\/\/)?(?:www\.)?youtube\.com\/shorts\/([a-zA-Z0-9_-]{11})/,
+        /^\/embed\/([a-zA-Z0-9_-]{11})(?:\/|$)/,
+        /^\/shorts\/([a-zA-Z0-9_-]{11})(?:\/|$)/,
       ],
-      extractVideoId: (url: string) => {
+      extractVideoId: (parsed: URL) => {
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'youtu.be') {
+          const match = parsed.pathname.match(/^\/([a-zA-Z0-9_-]{11})(?:\/|$)/);
+          return match?.[1] || null;
+        }
+        if (parsed.pathname === '/watch') {
+          const v = parsed.searchParams.get('v');
+          return v && /^[a-zA-Z0-9_-]{11}$/.test(v) ? v : null;
+        }
         for (const pattern of this.platforms.get('youtube')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -60,14 +78,21 @@ class VideoProxyService {
     // TikTok platform
     this.registerPlatform({
       name: 'tiktok',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?tiktok\.com\/@[\w.-]+\/video\/(\d+)/,
-        /(?:https?:\/\/)?(?:vm\.)?tiktok\.com\/(\w+)/,
-        /(?:https?:\/\/)?(?:www\.)?tiktok\.com\/t\/(\w+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set([
+        'tiktok.com',
+        'www.tiktok.com',
+        'vm.tiktok.com',
+        'm.tiktok.com',
+      ]),
+      urlPatterns: [/^\/@[\w.-]+\/video\/(\d+)(?:\/|$)/, /^\/t\/(\w+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'vm.tiktok.com') {
+          const match = parsed.pathname.match(/^\/(\w+)(?:\/|$)/);
+          return match?.[1] || null;
+        }
         for (const pattern of this.platforms.get('tiktok')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -77,12 +102,11 @@ class VideoProxyService {
     // Instagram platform
     this.registerPlatform({
       name: 'instagram',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?instagram\.com\/(?:p|reel|tv)\/([a-zA-Z0-9_-]+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set(['instagram.com', 'www.instagram.com']),
+      urlPatterns: [/^\/(?:p|reel|tv)\/([a-zA-Z0-9_-]+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
         for (const pattern of this.platforms.get('instagram')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -92,12 +116,11 @@ class VideoProxyService {
     // Twitter/X platform
     this.registerPlatform({
       name: 'twitter',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?(?:twitter|x)\.com\/\w+\/status\/(\d+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set(['twitter.com', 'www.twitter.com', 'x.com', 'www.x.com']),
+      urlPatterns: [/^\/\w+\/status\/(\d+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
         for (const pattern of this.platforms.get('twitter')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -107,14 +130,15 @@ class VideoProxyService {
     // Twitch platform
     this.registerPlatform({
       name: 'twitch',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?twitch\.tv\/videos\/(\d+)/,
-        /(?:https?:\/\/)?clips\.twitch\.tv\/(\w+)/,
-        /(?:https?:\/\/)?(?:www\.)?twitch\.tv\/\w+\/clip\/(\w+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set(['twitch.tv', 'www.twitch.tv', 'clips.twitch.tv']),
+      urlPatterns: [/^\/videos\/(\d+)(?:\/|$)/, /^\/\w+\/clip\/(\w+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
+        if (parsed.hostname.toLowerCase() === 'clips.twitch.tv') {
+          const match = parsed.pathname.match(/^\/(\w+)(?:\/|$)/);
+          return match?.[1] || null;
+        }
         for (const pattern of this.platforms.get('twitch')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -124,30 +148,41 @@ class VideoProxyService {
     // Vimeo platform
     this.registerPlatform({
       name: 'vimeo',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?vimeo\.com\/(\d+)/,
-        /(?:https?:\/\/)?player\.vimeo\.com\/video\/(\d+)/,
-      ],
-      extractVideoId: (url: string) => {
-        for (const pattern of this.platforms.get('vimeo')!.urlPatterns) {
-          const match = url.match(pattern);
-          if (match?.[1]) return match[1];
+      hosts: new Set(['vimeo.com', 'www.vimeo.com', 'player.vimeo.com']),
+      urlPatterns: [/^\/(\d+)(?:\/|$)/, /^\/video\/(\d+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'player.vimeo.com') {
+          const match = parsed.pathname.match(/^\/video\/(\d+)(?:\/|$)/);
+          return match?.[1] || null;
         }
-        return null;
+        const match = parsed.pathname.match(/^\/(\d+)(?:\/|$)/);
+        return match?.[1] || null;
       },
     });
 
     // Facebook platform
     this.registerPlatform({
       name: 'facebook',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?facebook\.com\/.*\/videos\/(\d+)/,
-        /(?:https?:\/\/)?(?:www\.)?facebook\.com\/watch\/?\?v=(\d+)/,
-        /(?:https?:\/\/)?fb\.watch\/(\w+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set([
+        'facebook.com',
+        'www.facebook.com',
+        'm.facebook.com',
+        'fb.watch',
+      ]),
+      urlPatterns: [/^\/.*\/videos\/(\d+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'fb.watch') {
+          const match = parsed.pathname.match(/^\/(\w+)(?:\/|$)/);
+          return match?.[1] || null;
+        }
+        if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
+          const v = parsed.searchParams.get('v');
+          return v && /^\d+$/.test(v) ? v : null;
+        }
         for (const pattern of this.platforms.get('facebook')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -157,13 +192,15 @@ class VideoProxyService {
     // Reddit platform
     this.registerPlatform({
       name: 'reddit',
-      urlPatterns: [
-        /(?:https?:\/\/)?(?:www\.)?reddit\.com\/r\/\w+\/comments\/(\w+)/,
-        /(?:https?:\/\/)?(?:v\.)?redd\.it\/(\w+)/,
-      ],
-      extractVideoId: (url: string) => {
+      hosts: new Set(['reddit.com', 'www.reddit.com', 'v.redd.it']),
+      urlPatterns: [/^\/r\/\w+\/comments\/(\w+)(?:\/|$)/],
+      extractVideoId: (parsed: URL) => {
+        if (parsed.hostname.toLowerCase() === 'v.redd.it') {
+          const match = parsed.pathname.match(/^\/(\w+)(?:\/|$)/);
+          return match?.[1] || null;
+        }
         for (const pattern of this.platforms.get('reddit')!.urlPatterns) {
-          const match = url.match(pattern);
+          const match = parsed.pathname.match(pattern);
           if (match?.[1]) return match[1];
         }
         return null;
@@ -177,13 +214,56 @@ class VideoProxyService {
   }
 
   detectPlatform(url: string): { platform: string; videoId: string } | null {
+    if (typeof url !== 'string' || !url.trim()) {
+      return null;
+    }
+
+    const trimmed = url.trim();
+    if (trimmed.startsWith('-')) {
+      return null;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
     for (const [name, config] of this.platforms) {
-      const videoId = config.extractVideoId(url);
+      if (!config.hosts.has(host)) {
+        continue;
+      }
+      const videoId = config.extractVideoId(parsed);
       if (videoId) {
         return { platform: name, videoId };
       }
     }
     return null;
+  }
+
+  /**
+   * Validate a video URL against the exact platform hostname allowlist AND
+   * DNS-resolved private/loopback/internal IP checks.
+   */
+  async validateVideoUrl(
+    url: string
+  ): Promise<{ platform: string; videoId: string }> {
+    const detected = this.detectPlatform(url);
+    if (!detected) {
+      throw new SafeUrlError('Unsupported video URL or platform');
+    }
+    await assertSafeExternalUrl(url, { allowHttp: true });
+    return detected;
   }
 
   /**
@@ -235,21 +315,10 @@ class VideoProxyService {
   }
 
   /**
-   * Check if URL is supported by any platform
-   * Uses yt-dlp which supports 1000+ sites
+   * Check if URL is supported by an allowlisted platform.
    */
   async isSupported(url: string): Promise<boolean> {
-    // First check our known platforms
-    if (this.detectPlatform(url)) {
-      return true;
-    }
-
-    // Then check yt-dlp for other supported sites
-    try {
-      return await ytDlpUtil.isSupported(url);
-    } catch {
-      return false;
-    }
+    return Boolean(this.detectPlatform(url));
   }
 
   getSupportedPlatforms(): string[] {
@@ -346,6 +415,7 @@ class VideoProxyService {
     if (info.duration && info.duration > 0) {
       try {
         const streamUrl = await ytDlpUtil.getStreamUrl(url, 'best');
+        await assertSafeExternalUrl(streamUrl, { allowHttp: true });
 
         logger.info(`Extracting real frames from ${info.platform} video`, {
           videoId: info.videoId,

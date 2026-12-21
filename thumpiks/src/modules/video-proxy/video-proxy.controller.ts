@@ -6,6 +6,31 @@ import { extractFramesFromVideo } from './ffmpeg-frames.util';
 import { logger } from '../../utils/logger';
 import { AuthRequest } from '../../types/auth';
 import {
+  assertSafeExternalUrl,
+  SafeUrlError,
+} from '../../utils/safe-fetch.util';
+
+/**
+ * Sanitize untrusted video titles for safe use in Content-Disposition headers.
+ */
+export function sanitizeDownloadFilename(
+  rawTitle: string | undefined,
+  fallback: string
+): string {
+  const input = rawTitle || fallback;
+  let cleaned = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) continue;
+    cleaned += input[i];
+  }
+  const base = cleaned
+    .replace(/["\\;/<>|:*?]/g, '')
+    .trim()
+    .slice(0, 80);
+  return base || fallback;
+}
+import {
   getFrameCycles,
   getFrameCycleByIndex,
   appendFrameCycle,
@@ -61,11 +86,15 @@ export class VideoProxyController {
         return;
       }
 
-      const detected = videoProxyService.detectPlatform(url);
-      if (!detected) {
+      try {
+        await videoProxyService.validateVideoUrl(url);
+      } catch (err) {
         res.status(400).json({
           success: false,
-          error: 'Unsupported video URL or platform',
+          error:
+            err instanceof SafeUrlError
+              ? err.message
+              : 'Unsupported video URL or platform',
           supportedPlatforms: videoProxyService.getSupportedPlatforms(),
         });
         return;
@@ -105,11 +134,16 @@ export class VideoProxyController {
         return;
       }
 
-      const detected = videoProxyService.detectPlatform(url);
-      if (!detected) {
+      let detected: { platform: string; videoId: string };
+      try {
+        detected = await videoProxyService.validateVideoUrl(url);
+      } catch (err) {
         res.status(400).json({
           success: false,
-          error: 'Unsupported video URL or platform',
+          error:
+            err instanceof SafeUrlError
+              ? err.message
+              : 'Unsupported video URL or platform',
           supportedPlatforms: videoProxyService.getSupportedPlatforms(),
         });
         return;
@@ -154,6 +188,8 @@ export class VideoProxyController {
         upstreamHeaders['Range'] = req.headers.range;
       }
 
+      await assertSafeExternalUrl(streamUrl, { allowHttp: true });
+
       let upstream;
       try {
         upstream = await axios.get(streamUrl, {
@@ -178,6 +214,7 @@ export class VideoProxyController {
             url,
             qualityArg as 'best' | 'worst'
           );
+          await assertSafeExternalUrl(freshUrl, { allowHttp: true });
           cdnCache.set(cacheKey, {
             streamUrl: freshUrl,
             info: ytInfo,
@@ -216,7 +253,7 @@ export class VideoProxyController {
 
       res.setHeader(
         'Content-Disposition',
-        `inline; filename="${ytInfo.title || 'video'}.mp4"`
+        `inline; filename="${sanitizeDownloadFilename(ytInfo.title, 'video')}.mp4"`
       );
       res.setHeader('Cache-Control', 'public, max-age=3600');
       // Always advertise Range support so the browser can seek
@@ -274,8 +311,17 @@ export class VideoProxyController {
         return;
       }
 
-      const detected = videoProxyService.detectPlatform(videoUrl);
-      if (detected?.platform !== 'youtube') {
+      let detected: { platform: string; videoId: string };
+      try {
+        detected = await videoProxyService.validateVideoUrl(videoUrl);
+      } catch {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid YouTube URL',
+        });
+        return;
+      }
+      if (detected.platform !== 'youtube') {
         res.status(400).json({
           success: false,
           error: 'Invalid YouTube URL',
@@ -288,7 +334,7 @@ export class VideoProxyController {
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
         'Content-Disposition',
-        `inline; filename="${info.title || 'youtube-video'}.mp4"`
+        `inline; filename="${sanitizeDownloadFilename(info.title, 'youtube-video')}.mp4"`
       );
 
       stream.pipe(res);
@@ -317,8 +363,17 @@ export class VideoProxyController {
         return;
       }
 
-      const detected = videoProxyService.detectPlatform(url);
-      if (detected?.platform !== 'tiktok') {
+      let detected: { platform: string; videoId: string };
+      try {
+        detected = await videoProxyService.validateVideoUrl(url);
+      } catch {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid TikTok URL',
+        });
+        return;
+      }
+      if (detected.platform !== 'tiktok') {
         res.status(400).json({
           success: false,
           error: 'Invalid TikTok URL',
@@ -331,7 +386,7 @@ export class VideoProxyController {
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
         'Content-Disposition',
-        `inline; filename="${info.title || 'tiktok-video'}.mp4"`
+        `inline; filename="${sanitizeDownloadFilename(info.title, 'tiktok-video')}.mp4"`
       );
 
       stream.pipe(res);
@@ -360,8 +415,17 @@ export class VideoProxyController {
         return;
       }
 
-      const detected = videoProxyService.detectPlatform(url);
-      if (detected?.platform !== 'instagram') {
+      let detected: { platform: string; videoId: string };
+      try {
+        detected = await videoProxyService.validateVideoUrl(url);
+      } catch {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid Instagram URL',
+        });
+        return;
+      }
+      if (detected.platform !== 'instagram') {
         res.status(400).json({
           success: false,
           error: 'Invalid Instagram URL',
@@ -374,7 +438,7 @@ export class VideoProxyController {
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
         'Content-Disposition',
-        `inline; filename="${info.title || 'instagram-video'}.mp4"`
+        `inline; filename="${sanitizeDownloadFilename(info.title, 'instagram-video')}.mp4"`
       );
 
       stream.pipe(res);
@@ -470,6 +534,20 @@ export class VideoProxyController {
         return;
       }
 
+      try {
+        await videoProxyService.validateVideoUrl(url);
+      } catch (err) {
+        res.status(400).json({
+          success: false,
+          error:
+            err instanceof SafeUrlError
+              ? err.message
+              : 'Unsupported video URL or platform',
+          supportedPlatforms: videoProxyService.getSupportedPlatforms(),
+        });
+        return;
+      }
+
       const result = await videoProxyService.getVideoFrames(url);
 
       res.json({
@@ -518,8 +596,27 @@ export class VideoProxyController {
       return;
     }
 
-    // Identify user (optional auth — anonymous users get free-tier limits)
-    const userId = (req as AuthRequest).user?.id ?? `anon:${req.ip}`;
+    const userId = (req as AuthRequest).user?.id;
+    if (!userId) {
+      res
+        .status(401)
+        .json({ success: false, error: 'Authentication required' });
+      return;
+    }
+
+    try {
+      await videoProxyService.validateVideoUrl(url);
+    } catch (err) {
+      res.status(400).json({
+        success: false,
+        error:
+          err instanceof SafeUrlError
+            ? err.message
+            : 'Unsupported video URL or platform',
+        supportedPlatforms: videoProxyService.getSupportedPlatforms(),
+      });
+      return;
+    }
 
     // SSE headers
     res.setHeader('Content-Type', 'text/event-stream');
@@ -785,7 +882,27 @@ export class VideoProxyController {
       return;
     }
 
-    const userId = (req as AuthRequest).user?.id ?? `anon:${req.ip}`;
+    const userId = (req as AuthRequest).user?.id;
+    if (!userId) {
+      res
+        .status(401)
+        .json({ success: false, error: 'Authentication required' });
+      return;
+    }
+
+    try {
+      await videoProxyService.validateVideoUrl(url);
+    } catch (err) {
+      res.status(400).json({
+        success: false,
+        error:
+          err instanceof SafeUrlError
+            ? err.message
+            : 'Unsupported video URL or platform',
+        supportedPlatforms: videoProxyService.getSupportedPlatforms(),
+      });
+      return;
+    }
 
     try {
       const info = await videoProxyService.getVideoInfo(url);

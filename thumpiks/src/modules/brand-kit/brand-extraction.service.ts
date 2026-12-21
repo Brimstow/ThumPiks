@@ -9,8 +9,8 @@
  * - See docs/BRAND_EXTRACTION_SETUP.md for details
  */
 
-import fetch from 'node-fetch';
 import { logger } from '../../utils/logger';
+import { safeFetchExternalUrl } from '../../utils/safe-fetch.util';
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -138,10 +138,15 @@ export async function extractBrandFromUrl(
     try {
       return await extractWithBrandDevAPI(domain, url);
     } catch (error) {
-      logger.error('[Brand Extraction] Brand.dev API failed, using fallback', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        '[Brand Extraction] Brand.dev API failed, using fallback',
+        error instanceof Error ? error : new Error(String(error))
+      );
     }
   } else {
-    logger.info('[Brand Extraction] No BRAND_DEV_API_KEY configured, using fallback');
+    logger.info(
+      '[Brand Extraction] No BRAND_DEV_API_KEY configured, using fallback'
+    );
   }
 
   // Fallback to basic HTTP extraction
@@ -349,20 +354,19 @@ async function extractWithHttpFallback(
   const metadata: BrandExtractionResult['metadata'] = {};
 
   try {
-    // Fetch the page HTML
-    const response = await fetch(url, {
+    // Fetch the page HTML with SSRF protection, redirect validation, timeout & size cap
+    const { buffer, finalUrl } = await safeFetchExternalUrl(url, {
+      allowHttp: true,
+      maxBytes: 5 * 1024 * 1024,
+      timeoutMs: 15_000,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (compatible; ThumPiks/1.0; +https://thumpiks.com)',
       },
     });
 
-    if (!response.ok) {
-      throw new Error(`Failed to fetch page: ${response.status}`);
-    }
-
-    const html = await response.text();
-    const origin = new URL(url).origin;
+    const html = buffer.toString('utf8');
+    const origin = new URL(finalUrl).origin;
 
     // Extract metadata from HTML
     const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
@@ -446,7 +450,10 @@ async function extractWithHttpFallback(
       }
     }
   } catch (error) {
-    logger.error('[Brand Extraction] HTTP fallback error', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      '[Brand Extraction] HTTP fallback error',
+      error instanceof Error ? error : new Error(String(error))
+    );
   }
 
   return {

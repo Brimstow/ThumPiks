@@ -24,6 +24,10 @@ import {
 } from '../thumbnail/watermark.service';
 import { BillingError } from '../billing/billing-provider.interface';
 import { ValidationError } from '../../utils/errors';
+import {
+  isDemoBillingAllowed,
+  isDemoBillingEmailAllowed,
+} from '../../utils/env';
 
 /**
  * Get public pricing plans, credit packs, and FAQs
@@ -40,7 +44,10 @@ export const getPlans = async (_req: Request, res: Response) => {
       faqs: PRICING_FAQS,
     });
   } catch (error: unknown) {
-    logger.error('Failed to retrieve pricing plans', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Failed to retrieve pricing plans',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     return res.status(500).json({
       error: 'Failed to retrieve pricing plans',
@@ -87,10 +94,14 @@ export const createCheckout = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Checkout session creation failed', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-      planId: req.body.planId,
-    });
+    logger.error(
+      'Checkout session creation failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+        planId: req.body.planId,
+      }
+    );
 
     if (error instanceof ValidationError) {
       return res.status(400).json({
@@ -143,9 +154,13 @@ export const getCurrent = async (req: AuthRequest, res: Response) => {
       watermarkFreeTotal: wmStatus.total,
     });
   } catch (error: unknown) {
-    logger.error('Failed to get current subscription', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-    });
+    logger.error(
+      'Failed to get current subscription',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+      }
+    );
 
     return res.status(500).json({
       error: 'Failed to retrieve subscription',
@@ -158,7 +173,10 @@ export const getCurrent = async (req: AuthRequest, res: Response) => {
  * POST /api/subscription/use-watermark-free-export
  * Requires authentication
  */
-export const useWatermarkFreeExport = async (req: AuthRequest, res: Response) => {
+export const useWatermarkFreeExport = async (
+  req: AuthRequest,
+  res: Response
+) => {
   try {
     const userId = req.user?.id;
 
@@ -182,9 +200,13 @@ export const useWatermarkFreeExport = async (req: AuthRequest, res: Response) =>
       remaining: result.remaining,
     });
   } catch (error: unknown) {
-    logger.error('Failed to use watermark-free export', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-    });
+    logger.error(
+      'Failed to use watermark-free export',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+      }
+    );
 
     return res.status(500).json({
       error: 'Failed to process watermark-free export',
@@ -211,9 +233,13 @@ export const cancel = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Subscription cancellation failed', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-    });
+    logger.error(
+      'Subscription cancellation failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+      }
+    );
 
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('No active subscription')) {
@@ -255,7 +281,10 @@ export const webhook = async (req: Request, res: Response) => {
       );
     } catch (err: unknown) {
       const errMessage = err instanceof Error ? err.message : String(err);
-      logger.error('Webhook signature verification failed', err instanceof Error ? err : new Error(errMessage));
+      logger.error(
+        'Webhook signature verification failed',
+        err instanceof Error ? err : new Error(errMessage)
+      );
       return res.status(400).json({
         error: `Webhook Error: ${errMessage}`,
       });
@@ -304,9 +333,13 @@ export const webhook = async (req: Request, res: Response) => {
 
     return res.status(200).json({ received: true });
   } catch (error: unknown) {
-    logger.error('Webhook processing failed', error instanceof Error ? error : new Error(String(error)), {
-      eventType: req.body?.type,
-    });
+    logger.error(
+      'Webhook processing failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        eventType: req.body?.type,
+      }
+    );
 
     return res.status(500).json({
       error: 'Webhook processing failed',
@@ -345,10 +378,14 @@ export const deduct = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Credit deduction failed', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-      amount: req.body.amount,
-    });
+    logger.error(
+      'Credit deduction failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+        amount: req.body.amount,
+      }
+    );
 
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('Insufficient credits')) {
@@ -373,7 +410,10 @@ export const getPricing = async (_req: Request, res: Response) => {
     const pricing = await getCurrentPricing();
     return res.status(200).json(pricing);
   } catch (error: unknown) {
-    logger.error('Failed to retrieve current pricing', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Failed to retrieve current pricing',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: 'Failed to retrieve pricing data',
     });
@@ -397,6 +437,15 @@ export const demoComplete = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    if (
+      !isDemoBillingAllowed() ||
+      !isDemoBillingEmailAllowed(req.user?.email)
+    ) {
+      return res.status(403).json({
+        error: 'Demo checkout is disabled in this environment',
+      });
+    }
+
     if (!session || !plan || !cycle) {
       return res.status(400).json({
         error: 'Session, plan, and cycle are required',
@@ -410,10 +459,14 @@ export const demoComplete = async (req: AuthRequest, res: Response) => {
       message: 'Demo subscription created successfully',
     });
   } catch (error: unknown) {
-    logger.error('Demo checkout completion failed', error instanceof Error ? error : new Error(String(error)), {
-      userId: req.user?.id || '',
-      plan: req.body.plan,
-    });
+    logger.error(
+      'Demo checkout completion failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        userId: req.user?.id || '',
+        plan: req.body.plan,
+      }
+    );
 
     const message = error instanceof Error ? error.message : String(error);
     return res.status(500).json({

@@ -52,6 +52,19 @@ export class ThumbnailService {
     originalImageUrl?: string;
     originalPublicId?: string;
   }) {
+    // Verify the caller owns the target project (prevents cross-tenant IDOR)
+    const project = await this.prisma.project.findFirst({
+      where: { id: data.projectId, userId: data.userId },
+      select: { id: true },
+    });
+    if (!project) {
+      const err = new Error('Project not found or access denied') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 403;
+      throw err;
+    }
+
     // Validate parameters JSON before writing
     validateJsonColumn(
       ThumbnailParametersSchema,
@@ -82,7 +95,10 @@ export class ThumbnailService {
     await this.invalidateUserThumbnailsCache(data.userId);
     await this.invalidateProjectCache(data.projectId);
 
-    logger.info('Thumbnail created', { thumbnailId: thumbnail.id, userId: data.userId });
+    logger.info('Thumbnail created', {
+      thumbnailId: thumbnail.id,
+      userId: data.userId,
+    });
     return thumbnail;
   }
 
@@ -313,7 +329,10 @@ export class ThumbnailService {
       await this.invalidateProjectCache(existingThumbnail.projectId);
     }
 
-    logger.info('Thumbnail soft-deleted', { thumbnailId: id, recoverable: true });
+    logger.info('Thumbnail soft-deleted', {
+      thumbnailId: id,
+      recoverable: true,
+    });
     return thumbnail;
   }
 
@@ -359,9 +378,13 @@ export class ThumbnailService {
       try {
         const { getStorageService } = await import('../storage');
         await getStorageService().delete(existingThumbnail.storagePublicId);
-        logger.info('Storage asset deleted', { storagePublicId: existingThumbnail.storagePublicId });
+        logger.info('Storage asset deleted', {
+          storagePublicId: existingThumbnail.storagePublicId,
+        });
       } catch (storageError) {
-        logger.warn('Storage deletion failed (asset may already be removed)', { error: String(storageError) });
+        logger.warn('Storage deletion failed (asset may already be removed)', {
+          error: String(storageError),
+        });
       }
     }
 
@@ -504,7 +527,10 @@ export class ThumbnailService {
       await this.cache.del(`thumbnail:${tid}`);
     }
 
-    logger.info('Bulk moved thumbnails', { count: result.count, targetProjectId });
+    logger.info('Bulk moved thumbnails', {
+      count: result.count,
+      targetProjectId,
+    });
     return { count: result.count, movedIds: existingThumbnails.map(t => t.id) };
   }
 

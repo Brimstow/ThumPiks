@@ -13,7 +13,7 @@
 
 import { Router, Request, Response, NextFunction } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { AuthRequest } from '../../types/auth';
+import { authenticateAdmin } from '../admin/admin-auth.middleware';
 import {
   submitContactForm,
   listContactSubmissions,
@@ -27,33 +27,6 @@ const router = Router();
 // ============================================
 // MIDDLEWARE
 // ============================================
-
-/**
- * Admin role check middleware
- * Ensures the authenticated user has admin privileges
- */
-const requireAdmin = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  const authReq = req as AuthRequest;
-
-  if (!authReq.user) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-
-  // Check if user has admin role
-  // This assumes the user object has a role or isAdmin property
-  // Adjust based on your auth implementation
-  if (authReq.user.role !== 'admin') {
-    res.status(403).json({ error: 'Admin access required' });
-    return;
-  }
-
-  next();
-};
 
 /**
  * Optional authentication middleware
@@ -127,14 +100,9 @@ router.post('/', optionalAuth, (req: Request, res: Response) => {
  * - resolved: number
  * - dismissed: number
  */
-router.get(
-  '/stats',
-  authenticateToken,
-  requireAdmin,
-  (req: Request, res: Response) => {
-    getContactStats(req, res);
-  }
-);
+router.get('/stats', authenticateAdmin, (req: Request, res: Response) => {
+  getContactStats(req, res);
+});
 
 /**
  * GET /api/contact
@@ -157,14 +125,9 @@ router.get(
  * - pageSize: number
  * - totalPages: number
  */
-router.get(
-  '/',
-  authenticateToken,
-  requireAdmin,
-  (req: Request, res: Response) => {
-    listContactSubmissions(req, res);
-  }
-);
+router.get('/', authenticateAdmin, (req: Request, res: Response) => {
+  listContactSubmissions(req, res);
+});
 
 /**
  * GET /api/contact/:id
@@ -174,14 +137,9 @@ router.get(
  * Response:
  * - ContactSubmissionRecord
  */
-router.get(
-  '/:id',
-  authenticateToken,
-  requireAdmin,
-  (req: Request, res: Response) => {
-    getContactSubmission(req, res);
-  }
-);
+router.get('/:id', authenticateAdmin, (req: Request, res: Response) => {
+  getContactSubmission(req, res);
+});
 
 /**
  * PATCH /api/contact/:id/status
@@ -197,8 +155,7 @@ router.get(
  */
 router.patch(
   '/:id/status',
-  authenticateToken,
-  requireAdmin,
+  authenticateAdmin,
   (req: Request, res: Response) => {
     updateContactStatus(req, res);
   }
