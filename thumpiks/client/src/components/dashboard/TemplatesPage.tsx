@@ -8,6 +8,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { authGet } from '../../utils/api';
+import { sanitizeSvg } from '../../utils/sanitizeSvg';
 import { useLayouts } from '../../features/composition-templates/useCompositionTemplates';
 import type { LayoutPreset, TemplateCategory } from '../../features/composition-templates/types';
 
@@ -284,7 +285,7 @@ const TemplatesPage: React.FC = () => {
                 {/* Wireframe SVG Preview */}
                 <div
                   className="aspect-video w-full rounded-lg overflow-hidden bg-slate-950 mb-3 flex items-center justify-center"
-                  dangerouslySetInnerHTML={{ __html: layout.wireframeSvg }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeSvg(layout.wireframeSvg) }}
                 />
 
                 {/* Layout Info */}

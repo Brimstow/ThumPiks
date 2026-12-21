@@ -338,7 +338,10 @@ export class ReplicateQueueService {
   /**
    * Get the status of a job by ID
    */
-  async getJobStatus(jobId: string): Promise<{
+  async getJobStatus(
+    jobId: string,
+    expectedUserId?: string
+  ): Promise<{
     state: string;
     progress: number;
     result?: ReplicateJobResult | undefined;
@@ -347,6 +350,10 @@ export class ReplicateQueueService {
 
     const job = await this.queue.getJob(jobId);
     if (!job) return null;
+
+    if (expectedUserId !== undefined && job.data?.userId !== expectedUserId) {
+      return null;
+    }
 
     const state = await job.getState();
     const progress = (job.progress as number) || 0;

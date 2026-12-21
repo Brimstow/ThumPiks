@@ -29,6 +29,68 @@ export function isDevelopmentEnv(): boolean {
 }
 
 /**
+ * Returns true ONLY in strict production (never staging, development, or test).
+ * Checks both NODE_ENV and RAILWAY_ENVIRONMENT_NAME so a misconfigured NODE_ENV
+ * in Railway production cannot accidentally enable staging/demo-only features.
+ */
+export function isStrictProduction(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return (
+    env.NODE_ENV === 'production' ||
+    env.RAILWAY_ENVIRONMENT_NAME === 'production'
+  );
+}
+
+/**
+ * Returns true when demo billing / demo checkout endpoints are permitted:
+ * - Strict production: NEVER allowed (unconditional hard block).
+ * - Staging: ONLY when ALLOW_DEMO_BILLING === 'true'.
+ * - Development / test: allowed.
+ */
+export function isDemoBillingAllowed(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (isStrictProduction(env)) {
+    return false;
+  }
+  if (env.NODE_ENV === 'staging') {
+    return env.ALLOW_DEMO_BILLING === 'true';
+  }
+  return true;
+}
+
+/**
+ * Optional email allowlist check for staging demo billing.
+ * If DEMO_BILLING_ALLOWED_EMAILS is set (comma-separated) on staging, only
+ * matching emails may complete demo checkout.
+ */
+export function isDemoBillingEmailAllowed(
+  email: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (isStrictProduction(env)) {
+    return false;
+  }
+  if (env.NODE_ENV !== 'staging') {
+    return true;
+  }
+  const rawList = env.DEMO_BILLING_ALLOWED_EMAILS?.trim();
+  if (!rawList) {
+    return true;
+  }
+  if (!email) {
+    return false;
+  }
+  const normalized = email.trim().toLowerCase();
+  const allowed = rawList
+    .split(',')
+    .map(entry => entry.trim().toLowerCase())
+    .filter(Boolean);
+  return allowed.includes(normalized);
+}
+
+/**
  * Returns the current NODE_ENV value, defaulting to 'development'.
  */
 export function getNodeEnv(): string {
@@ -79,7 +141,9 @@ export function getClientUrl(): string {
   const url = process.env.CLIENT_URL;
   if (url) return url;
   if (isProductionLike()) {
-    throw new Error('CLIENT_URL environment variable is required in production');
+    throw new Error(
+      'CLIENT_URL environment variable is required in production'
+    );
   }
   return 'http://localhost:8556';
 }
@@ -93,7 +157,9 @@ export function getFrontendUrl(): string {
   const url = process.env.FRONTEND_URL || process.env.CLIENT_URL;
   if (url) return url;
   if (isProductionLike()) {
-    throw new Error('FRONTEND_URL or CLIENT_URL environment variable is required in production');
+    throw new Error(
+      'FRONTEND_URL or CLIENT_URL environment variable is required in production'
+    );
   }
   return 'http://localhost:8556';
 }

@@ -53,6 +53,8 @@ import authRoutes from './modules/auth/auth.routes';
 import profileRoutes from './modules/auth/profile.routes';
 import thumbnailRoutes from './modules/thumbnail/thumbnail.routes';
 import thumbnailPublicRoutes from './modules/thumbnail/thumbnail.public.routes';
+import { cleanupExpiredOriginalsHandler } from './modules/thumbnail/thumbnail.controller';
+import { authenticateAdmin } from './modules/admin/admin-auth.middleware';
 import projectRoutes from './modules/project/project.routes';
 import analyticsRoutes from './modules/analytics/analytics.routes';
 import templateRoutes from './modules/templates/template.routes';
@@ -288,8 +290,13 @@ app.use(
 app.use('/api/auth', authRoutes);
 app.use('/api/user', profileRoutes);
 app.use('/api/user', userSettingsRoutes);
-app.use('/api/thumbnails', thumbnailRoutes);
 app.use('/api/thumbnails', thumbnailPublicRoutes);
+app.post(
+  '/api/thumbnails/cleanup-expired-originals',
+  authenticateAdmin,
+  cleanupExpiredOriginalsHandler
+);
+app.use('/api/thumbnails', thumbnailRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/analytics', analyticsRoutes);
 app.use('/api/templates', templateRoutes);

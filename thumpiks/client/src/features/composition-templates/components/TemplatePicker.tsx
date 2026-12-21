@@ -13,6 +13,7 @@
  */
 
 import React from 'react';
+import { sanitizeSvg } from '../../../utils/sanitizeSvg';
 import type {
   LayoutPreset,
   TemplateCategory,
@@ -137,7 +138,7 @@ const TemplatePicker: React.FC<TemplatePickerProps> = ({
             >
               <div
                 className="comp-picker-card-preview"
-                dangerouslySetInnerHTML={{ __html: tmpl.wireframeSvg }}
+                dangerouslySetInnerHTML={{ __html: sanitizeSvg(tmpl.wireframeSvg) }}
               />
               <div className="comp-picker-card-info">
                 <span className="comp-picker-card-name">{tmpl.name}</span>

@@ -8,38 +8,39 @@ const collaborationService = new CollaborationService();
 /**
  * Create a new team
  */
-export const createTeam = async (req: Request, res: Response) => {
-  try {
-    const { name, description } = req.body;
-    
-    if (!name) {
-      return res.status(400).json({ error: 'Team name is required' });
-    }
-
-    // Create team logic here
-    const team = { id: '1', name, description };
-    
-    return res.status(201).json({ team });
-  } catch (error) {
-    logger.error('Error creating team', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+export const createTeam = async (_req: Request, res: Response) => {
+  return res.status(501).json({
+    error: 'Team management is not yet available',
+  });
 };
 
 /**
  * Get teams for the current user
  */
-export const getUserTeams = async (req: AuthRequest, res: Response): Promise<void> => {
+export const getUserTeams = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
   try {
     const userId = req.user?.id;
-    if (!userId) { res.status(401).json({ error: 'Unauthorized' }); return; }
+    if (!userId) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
 
     const teams = await collaborationService.getUserTeams(userId);
 
     res.status(200).json(teams);
   } catch (error: unknown) {
-    logger.error('Error fetching user teams', error instanceof Error ? error : new Error(String(error)));
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch teams' });
+    logger.error(
+      'Error fetching user teams',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    res
+      .status(500)
+      .json({
+        error: error instanceof Error ? error.message : 'Failed to fetch teams',
+      });
   }
 };
 
@@ -48,6 +49,11 @@ export const getUserTeams = async (req: AuthRequest, res: Response): Promise<voi
  */
 export const getTeamById = async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthRequest).user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
     const id = req.params.id as string;
     if (!id) {
       return res.status(400).json({ error: 'Team ID is required' });
@@ -58,9 +64,19 @@ export const getTeamById = async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Team not found' });
     }
 
+    const isMember =
+      team.ownerId === userId ||
+      team.TeamMember.some(member => member.userId === userId);
+    if (!isMember) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
     return res.status(200).json({ team });
   } catch (error) {
-    logger.error('Error getting team', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error getting team',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -68,83 +84,60 @@ export const getTeamById = async (req: Request, res: Response) => {
 /**
  * Update team information
  */
-export const updateTeam = async (req: Request, res: Response) => {
-  try {
-    const id = req.params.id as string;
-    if (!id) {
-      return res.status(400).json({ error: 'Team ID is required' });
-    }
-
-    const { name, description } = req.body;
-    
-    // Update team logic here
-    const team = { id, name, description };
-    
-    return res.status(200).json({ team });
-  } catch (error) {
-    logger.error('Error updating team', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+export const updateTeam = async (_req: Request, res: Response) => {
+  return res.status(501).json({
+    error: 'Team management is not yet available',
+  });
 };
 
 /**
  * Delete a team
  */
-export const deleteTeam = async (req: Request, res: Response) => {
-  try {
-    const id = req.params.id as string;
-    if (!id) {
-      return res.status(400).json({ error: 'Team ID is required' });
-    }
-
-    // Delete team logic here
-    
-    return res.status(204).send();
-  } catch (error) {
-    logger.error('Error deleting team', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+export const deleteTeam = async (_req: Request, res: Response) => {
+  return res.status(501).json({
+    error: 'Team management is not yet available',
+  });
 };
 
 /**
  * Invite a user to a team
  */
-export const inviteUserToTeam = async (req: Request, res: Response) => {
-  try {
-    const teamId = req.params.teamId as string;
-    if (!teamId) {
-      return res.status(400).json({ error: 'Team ID is required' });
-    }
-
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-
-    // Invite user logic here
-    const invitation = { id: '1', teamId, email, status: 'pending' };
-    
-    return res.status(201).json({ invitation });
-  } catch (error) {
-    logger.error('Error inviting user', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+export const inviteUserToTeam = async (_req: Request, res: Response) => {
+  return res.status(501).json({
+    error: 'Team management is not yet available',
+  });
 };
 
 /**
  * Get pending invitations for the current user
  */
-export const getUserInvitations = async (req: AuthRequest, res: Response): Promise<void> => {
+export const getUserInvitations = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
   try {
     const userId = req.user?.id;
-    if (!userId) { res.status(401).json({ error: 'Unauthorized' }); return; }
+    if (!userId) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
 
     const invitations = await collaborationService.getUserInvitations(userId);
 
     res.status(200).json(invitations);
   } catch (error: unknown) {
-    logger.error('Error fetching user invitations', error instanceof Error ? error : new Error(String(error)));
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch invitations' });
+    logger.error(
+      'Error fetching user invitations',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    res
+      .status(500)
+      .json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to fetch invitations',
+      });
   }
 };
 
@@ -174,8 +167,18 @@ export const respondToInvitation = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json(invitation);
   } catch (error: unknown) {
-    logger.error('Error responding to invitation', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to respond to invitation' });
+    logger.error(
+      'Error responding to invitation',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res
+      .status(500)
+      .json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to respond to invitation',
+      });
   }
 };
 
@@ -187,7 +190,9 @@ export const removeTeamMember = async (req: AuthRequest, res: Response) => {
     const teamId = req.params.teamId as string;
     const memberId = req.params.memberId as string;
     if (!teamId || !memberId) {
-      return res.status(400).json({ error: 'Team ID and Member ID are required' });
+      return res
+        .status(400)
+        .json({ error: 'Team ID and Member ID are required' });
     }
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ error: 'Unauthorized' });
@@ -196,8 +201,18 @@ export const removeTeamMember = async (req: AuthRequest, res: Response) => {
 
     return res.status(204).send();
   } catch (error: unknown) {
-    logger.error('Error removing team member', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to remove team member' });
+    logger.error(
+      'Error removing team member',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res
+      .status(500)
+      .json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to remove team member',
+      });
   }
 };
 
@@ -209,7 +224,9 @@ export const updateMemberRole = async (req: AuthRequest, res: Response) => {
     const teamId = req.params.teamId as string;
     const memberId = req.params.memberId as string;
     if (!teamId || !memberId) {
-      return res.status(400).json({ error: 'Team ID and Member ID are required' });
+      return res
+        .status(400)
+        .json({ error: 'Team ID and Member ID are required' });
     }
     const { role } = req.body;
     const userId = req.user?.id;
@@ -229,8 +246,18 @@ export const updateMemberRole = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json(updatedMember);
   } catch (error: unknown) {
-    logger.error('Error updating member role', error instanceof Error ? error : new Error(String(error)));
-    return res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to update member role' });
+    logger.error(
+      'Error updating member role',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res
+      .status(500)
+      .json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to update member role',
+      });
   }
 };
 
@@ -239,15 +266,28 @@ export const updateMemberRole = async (req: AuthRequest, res: Response) => {
  */
 export const getTeamProjects = async (req: Request, res: Response) => {
   try {
+    const userId = (req as AuthRequest).user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
     const teamId = req.params.teamId as string;
     if (!teamId) {
       return res.status(400).json({ error: 'Team ID is required' });
     }
 
+    const isMember = await collaborationService.isTeamMember(teamId, userId);
+    if (!isMember) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
     const projects = await collaborationService.getTeamProjects(teamId);
     return res.status(200).json({ projects });
   } catch (error) {
-    logger.error('Error getting team projects', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error getting team projects',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };

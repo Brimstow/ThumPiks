@@ -4,15 +4,15 @@ import {
   clearPerformanceMetrics,
 } from '../middleware/performance.middleware';
 import { CacheService } from '../services/cache.service';
-import { authenticateToken } from '../middleware/auth.middleware';
+import { authenticateAdmin } from '../modules/admin/admin-auth.middleware';
 import { userApiRateLimit } from '../middleware/security.middleware';
 import { logger } from '../utils/logger';
 
 const router = Router();
 const cache = CacheService.getInstance();
 
-// All performance routes require authentication
-router.use(authenticateToken);
+// All performance routes require admin authentication
+router.use(authenticateAdmin);
 router.use(userApiRateLimit);
 
 /**
@@ -34,7 +34,10 @@ router.get('/metrics', async (req, res) => {
       data: metrics,
     });
   } catch (error) {
-    logger.error('Error getting performance metrics', error instanceof Error ? error : undefined);
+    logger.error(
+      'Error getting performance metrics',
+      error instanceof Error ? error : undefined
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -60,7 +63,10 @@ router.get('/cache', async (_req, res) => {
       data: stats,
     });
   } catch (error) {
-    logger.error('Error getting cache stats', error instanceof Error ? error : undefined);
+    logger.error(
+      'Error getting cache stats',
+      error instanceof Error ? error : undefined
+    );
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -79,7 +85,10 @@ router.delete('/metrics', async (_req, res) => {
       res.status(500).json({ error: 'Failed to clear performance metrics' });
     }
   } catch (error) {
-    logger.error('Error clearing performance metrics', error instanceof Error ? error : undefined);
+    logger.error(
+      'Error clearing performance metrics',
+      error instanceof Error ? error : undefined
+    );
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -124,7 +133,10 @@ router.get('/health', async (_req, res) => {
       data: health,
     });
   } catch (error) {
-    logger.error('Error getting health status', error instanceof Error ? error : undefined);
+    logger.error(
+      'Error getting health status',
+      error instanceof Error ? error : undefined
+    );
     res.status(500).json({ error: 'Internal server error' });
   }
 });

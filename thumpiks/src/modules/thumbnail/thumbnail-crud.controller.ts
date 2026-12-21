@@ -12,7 +12,15 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { title, imageUrl, prompt, parameters, projectId, originalImageUrl, originalPublicId } = req.body;
+    const {
+      title,
+      imageUrl,
+      prompt,
+      parameters,
+      projectId,
+      originalImageUrl,
+      originalPublicId,
+    } = req.body;
 
     // Validate required fields — prompt is optional for non-AI flows
     if (!title || !projectId) {
@@ -43,7 +51,20 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
         })),
       });
     }
-    logger.error('Error creating thumbnail', error instanceof Error ? error : new Error(String(error)));
+    if (
+      (error instanceof Error &&
+        (error as Error & { statusCode?: number }).statusCode === 403) ||
+      (error instanceof Error &&
+        error.message === 'Project not found or access denied')
+    ) {
+      return res
+        .status(403)
+        .json({ error: 'Project not found or access denied' });
+    }
+    logger.error(
+      'Error creating thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -82,10 +103,14 @@ export const getThumbnails = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json({ thumbnails });
   } catch (error) {
-    logger.error('Error fetching thumbnails', error instanceof Error ? error : new Error(String(error)), {
-      message: error instanceof Error ? error.message : String(error),
-      userId: req.user?.id || '',
-    });
+    logger.error(
+      'Error fetching thumbnails',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        message: error instanceof Error ? error.message : String(error),
+        userId: req.user?.id || '',
+      }
+    );
     return res.status(500).json({
       error: 'Internal server error',
       debug: process.env.NODE_ENV === 'test' ? String(error) : undefined,
@@ -116,7 +141,10 @@ export const getThumbnailById = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json({ thumbnail });
   } catch (error) {
-    logger.error('Error fetching thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error fetching thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -145,7 +173,10 @@ export const updateThumbnail = async (req: AuthRequest, res: Response) => {
     }
 
     // If moving to a new project, validate the target project belongs to this user
-    if (projectId && projectId !== (thumbnail as Record<string, unknown>).projectId) {
+    if (
+      projectId &&
+      projectId !== (thumbnail as Record<string, unknown>).projectId
+    ) {
       const { ProjectService } = await import('../project/project.service');
       const projectService = new ProjectService();
       const targetProject = await projectService.getProjectById(projectId);
@@ -175,7 +206,10 @@ export const updateThumbnail = async (req: AuthRequest, res: Response) => {
         })),
       });
     }
-    logger.error('Error updating thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error updating thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -204,7 +238,10 @@ export const deleteThumbnail = async (req: AuthRequest, res: Response) => {
     await getThumbnailService().deleteThumbnail(id);
     return res.status(204).send();
   } catch (error) {
-    logger.error('Error deleting thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error deleting thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -245,7 +282,10 @@ export const bulkMoveThumbnails = async (req: AuthRequest, res: Response) => {
     if (errMsg === 'No valid thumbnails found') {
       return res.status(404).json({ error: errMsg });
     }
-    logger.error('Error bulk moving thumbnails', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error bulk moving thumbnails',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -272,7 +312,10 @@ export const getDeletedThumbnails = async (req: AuthRequest, res: Response) => {
       count: thumbnails.length,
     });
   } catch (error) {
-    logger.error('Error fetching deleted thumbnails', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error fetching deleted thumbnails',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -312,7 +355,10 @@ export const restoreThumbnail = async (req: AuthRequest, res: Response) => {
       thumbnail: restored,
     });
   } catch (error) {
-    logger.error('Error restoring thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error restoring thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -347,16 +393,25 @@ export const hardDeleteThumbnail = async (req: AuthRequest, res: Response) => {
       thumbnail: deleted,
     });
   } catch (error: unknown) {
-    if (error instanceof Error && error.message === 'Thumbnail must be soft-deleted first') {
+    if (
+      error instanceof Error &&
+      error.message === 'Thumbnail must be soft-deleted first'
+    ) {
       return res.status(400).json({ error: error.message });
     }
-    logger.error('Error hard-deleting thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error hard-deleting thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
 
 // Admin: cleanup expired clean originals (45-day TTL)
-export const cleanupExpiredOriginalsHandler = async (_req: Request, res: Response) => {
+export const cleanupExpiredOriginalsHandler = async (
+  _req: Request,
+  res: Response
+) => {
   try {
     const cleaned = await cleanupExpiredOriginals();
     return res.status(200).json({
@@ -364,7 +419,10 @@ export const cleanupExpiredOriginalsHandler = async (_req: Request, res: Respons
       cleaned,
     });
   } catch (error) {
-    logger.error('Error cleaning up expired originals', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error cleaning up expired originals',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };

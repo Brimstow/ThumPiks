@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeSvg } from '../../utils/sanitizeSvg';
 import {
   Share,
   Aperture,
@@ -283,7 +284,7 @@ function IconsPreview({ icons }: { icons: ReturnType<typeof useBrandKit>['state'
   return (
     <div className="mt-4 flex gap-3 text-slate-500">
       {icons.slice(0, 3).map((icon) => (
-        <div key={icon.id} className="w-5 h-5" dangerouslySetInnerHTML={{ __html: icon.svg }} />
+        <div key={icon.id} className="w-5 h-5" dangerouslySetInnerHTML={{ __html: sanitizeSvg(icon.svg) }} />
       ))}
     </div>
   );

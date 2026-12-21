@@ -2,7 +2,11 @@ import { Response } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { logger } from '../../utils/logger';
-import { openRouterService, cometService, zenmuxService } from './thumbnail.shared';
+import {
+  openRouterService,
+  cometService,
+  zenmuxService,
+} from './thumbnail.shared';
 import type { Request } from 'express';
 import {
   resolveModelFromTier,
@@ -17,6 +21,11 @@ import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { emitAnalyticsEvent } from '../../events/event-emitter';
 import { watermarkImageUrls } from './watermark.service';
+import { isDevelopmentEnv } from '../../utils/env';
+import {
+  assertSafeExternalUrl,
+  SafeUrlError,
+} from '../../utils/safe-fetch.util';
 
 /**
  * Generate images from text prompt
@@ -44,7 +53,10 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
 
     // Determine which provider to use based on tier
     const provider = tier ? getProviderForTier(tier) : 'openrouter';
-    logger.info('AI Generate resolved provider', { provider, tier: tier || 'none' });
+    logger.info('AI Generate resolved provider', {
+      provider,
+      tier: tier || 'none',
+    });
 
     // Check if the required provider is configured
     if (provider === 'comet' && !cometService.isConfigured()) {
@@ -68,7 +80,11 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       modelOverride || resolveModelFromTier(tier, 'generate');
     const model =
       resolvedModel || openRouterService.getModelForTool('generate');
-    logger.info('AI Generate using model', { model, tier: tier || 'none', override: modelOverride || 'none' });
+    logger.info('AI Generate using model', {
+      model,
+      tier: tier || 'none',
+      override: modelOverride || 'none',
+    });
 
     // Credit check & deduction (before API call)
     const creditCost = getCreditCostForTier(tier, 'generate');
@@ -122,7 +138,11 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
           provider,
           model,
           tier: tier || 'default',
-          payload: { prompt, style: style || 'thumbnail', model: resolvedModel },
+          payload: {
+            prompt,
+            style: style || 'thumbnail',
+            model: resolvedModel,
+          },
           toolTimeout: 60000,
         };
         const result = await aiQueue.executeViaQueue(jobParams, directExecutor);
@@ -157,7 +177,10 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI generate', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI generate',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI generate failed',
     });
@@ -187,9 +210,11 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
     const isVisionMode = !!(imageUrl || imageBase64);
 
     // In vision mode, a prompt is optional — default to a sensible instruction
-    const prompt = rawPrompt || (isVisionMode
-      ? 'Generate click-worthy text for this YouTube thumbnail'
-      : '');
+    const prompt =
+      rawPrompt ||
+      (isVisionMode
+        ? 'Generate click-worthy text for this YouTube thumbnail'
+        : '');
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
@@ -234,30 +259,71 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
         const imageInput = imageBase64 || imageUrl;
         if (imageInput) {
           // Validate size for base64 inputs (~10MB limit)
-          if (imageInput.startsWith('data:') && imageInput.length > 10 * 1024 * 1024 * 1.37) {
+          if (
+            imageInput.startsWith('data:') &&
+            imageInput.length > 10 * 1024 * 1024 * 1.37
+          ) {
             await refundCredits(user.id, creditCost, 'Image too large');
             return res.status(413).json({
-              error: 'Image too large for vision analysis. Please use an image under 10MB.',
+              error:
+                'Image too large for vision analysis. Please use an image under 10MB.',
             });
           }
 
-          // Localhost URLs must be converted to base64 since external AI APIs can't access them
-          if (!imageInput.startsWith('data:') &&
-              (imageInput.includes('localhost') || imageInput.includes('127.0.0.1'))) {
+          if (imageInput.startsWith('data:')) {
+            resolvedImageUrl = imageInput;
+          } else if (
+            imageInput.startsWith('http://') ||
+            imageInput.startsWith('https://')
+          ) {
+            let parsedUrl: URL;
             try {
-              const imgResp = await fetch(imageInput);
-              if (imgResp.ok) {
-                const buffer = Buffer.from(await imgResp.arrayBuffer());
-                const contentType = imgResp.headers.get('content-type') || 'image/jpeg';
-                resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
-              } else {
+              parsedUrl = new URL(imageInput);
+            } catch {
+              await refundCredits(user.id, creditCost, 'Invalid image URL');
+              return res.status(400).json({ error: 'Invalid image URL' });
+            }
+
+            const host = parsedUrl.hostname.toLowerCase();
+            // Localhost URLs may only be fetched in local development
+            if (
+              isDevelopmentEnv() &&
+              (host === 'localhost' || host === '127.0.0.1')
+            ) {
+              try {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 10_000);
+                try {
+                  const imgResp = await fetch(imageInput, {
+                    signal: controller.signal,
+                  });
+                  if (imgResp.ok) {
+                    const buffer = Buffer.from(await imgResp.arrayBuffer());
+                    const contentType =
+                      imgResp.headers.get('content-type') || 'image/jpeg';
+                    resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
+                  } else {
+                    resolvedImageUrl = imageInput;
+                  }
+                } finally {
+                  clearTimeout(timer);
+                }
+              } catch {
                 resolvedImageUrl = imageInput;
               }
-            } catch {
-              resolvedImageUrl = imageInput;
+            } else {
+              try {
+                const safeUrl = await assertSafeExternalUrl(imageInput);
+                resolvedImageUrl = safeUrl.toString();
+              } catch (urlErr) {
+                const msg =
+                  urlErr instanceof SafeUrlError
+                    ? urlErr.message
+                    : 'Invalid image URL';
+                await refundCredits(user.id, creditCost, msg);
+                return res.status(400).json({ error: msg });
+              }
             }
-          } else if (imageInput.startsWith('data:') || imageInput.startsWith('http://') || imageInput.startsWith('https://')) {
-            resolvedImageUrl = imageInput;
           } else {
             // Assume raw base64 string without data URI prefix
             resolvedImageUrl = `data:image/png;base64,${imageInput}`;
@@ -288,17 +354,21 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
       ];
 
       // Random session seed injected into system prompt to ensure unique results each call
-      const sessionSeed = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      const sessionSeed =
+        Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
       // Vision-specific instructions appended when an image is provided
-      const visionBlock = (isVisionMode && resolvedImageUrl) ? `
+      const visionBlock =
+        isVisionMode && resolvedImageUrl
+          ? `
 VISUAL ANALYSIS INSTRUCTIONS:
 - You can SEE the thumbnail image provided. Analyze its composition, colors, subjects, facial expressions, and mood.
 - Generate text that directly complements and enhances what you see in the image.
 - Consider the dominant colors — suggest text that would contrast well and be readable over the image.
 - If faces are present, leverage the emotional tone (excited, surprised, serious) in your suggestions.
 - If existing text overlay is visible, generate improved alternatives or complementary text.
-` : '';
+`
+          : '';
 
       let systemPrompt = `You are an expert YouTube thumbnail text generator${isVisionMode ? ' with vision capability' : ''}. Generate exactly ${count} short, punchy text suggestions for a YouTube thumbnail overlay.
 
@@ -319,7 +389,8 @@ Also assign a click-worthiness score from 0.0 to 1.0.`;
       // ---- Build response_format based on model compatibility ----
       // Models that support strict json_schema: OpenAI and Google
       // Others (Qwen, Grok, etc.): use json_object mode + prompt instructions
-      const supportsJsonSchema = actualModel.startsWith('openai/') || actualModel.startsWith('google/');
+      const supportsJsonSchema =
+        actualModel.startsWith('openai/') || actualModel.startsWith('google/');
 
       const jsonSchemaFormat = {
         type: 'json_schema' as const,
@@ -337,7 +408,13 @@ Also assign a click-worthiness score from 0.0 to 1.0.`;
                     text: { type: 'string' },
                     style: {
                       type: 'string',
-                      enum: ['bold', 'question', 'listicle', 'emotional', 'curiosity'],
+                      enum: [
+                        'bold',
+                        'question',
+                        'listicle',
+                        'emotional',
+                        'curiosity',
+                      ],
                     },
                     score: { type: 'number' },
                   },
@@ -364,10 +441,13 @@ Do not include any text outside the JSON object.`;
       }
 
       // ---- Build messages array (multimodal when vision, text-only otherwise) ----
-      interface ChatMessage { role: 'system' | 'user'; content: string | Array<{ type: string; [key: string]: unknown }> }
+      interface ChatMessage {
+        role: 'system' | 'user';
+        content: string | Array<{ type: string; [key: string]: unknown }>;
+      }
 
       const userMessage: ChatMessage =
-        (isVisionMode && resolvedImageUrl)
+        isVisionMode && resolvedImageUrl
           ? {
               role: 'user',
               content: [
@@ -386,7 +466,11 @@ Do not include any text outside the JSON object.`;
       const apiUrl =
         process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1';
 
-      const makeApiCall = async (model: string, msgs: ChatMessage[], resFormat: Record<string, unknown>) => {
+      const makeApiCall = async (
+        model: string,
+        msgs: ChatMessage[],
+        resFormat: Record<string, unknown>
+      ) => {
         return fetch(`${apiUrl}/chat/completions`, {
           method: 'POST',
           headers: {
@@ -418,25 +502,28 @@ Do not include any text outside the JSON object.`;
         actualModel = textModel;
 
         // Use json_schema for text model fallback (OpenAI models support it)
-        const fallbackFormat = (textModel.startsWith('openai/') || textModel.startsWith('google/'))
-          ? jsonSchemaFormat
-          : responseFormat;
+        const fallbackFormat =
+          textModel.startsWith('openai/') || textModel.startsWith('google/')
+            ? jsonSchemaFormat
+            : responseFormat;
 
         // Strip image from messages for text-only fallback
         const fallbackMessages: ChatMessage[] = [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: prompt },
         ];
-        response = await makeApiCall(textModel, fallbackMessages, fallbackFormat);
+        response = await makeApiCall(
+          textModel,
+          fallbackMessages,
+          fallbackFormat
+        );
       }
 
       if (!response.ok) {
-        const errData = (await response.json().catch(() => ({}))) as { error?: { message?: string } };
-        await refundCredits(
-          user.id,
-          creditCost,
-          'AI text generation failed'
-        );
+        const errData = (await response.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        await refundCredits(user.id, creditCost, 'AI text generation failed');
         throw new Error(
           errData.error?.message || `OpenRouter API error (${response.status})`
         );
@@ -471,7 +558,9 @@ Do not include any text outside the JSON object.`;
         // Validate and sanitize
         suggestions = rawSuggestions
           .filter(
-            (s: unknown) => s !== null && typeof s === 'object' &&
+            (s: unknown) =>
+              s !== null &&
+              typeof s === 'object' &&
               typeof (s as Record<string, unknown>).text === 'string' &&
               ((s as Record<string, unknown>).text as string).trim().length > 2
           )
@@ -480,7 +569,9 @@ Do not include any text outside the JSON object.`;
             const item = s as { text: string; style?: string; score?: unknown };
             return {
               text: item.text.trim().slice(0, maxLength + 20),
-              style: styleTypes.includes(item.style ?? '') ? item.style! : 'bold',
+              style: styleTypes.includes(item.style ?? '')
+                ? item.style!
+                : 'bold',
               score:
                 typeof item.score === 'number'
                   ? Math.min(1, Math.max(0, item.score))
@@ -499,7 +590,10 @@ Do not include any text outside the JSON object.`;
         // Filter out JSON syntax artifacts and too-short entries
         const jsonArtifacts = /[{}[\]"`:]/;
         suggestions = textMatches
-          .filter(t => t.trim().length > 2 && !jsonArtifacts.test(t.trim().slice(0, 3)))
+          .filter(
+            t =>
+              t.trim().length > 2 && !jsonArtifacts.test(t.trim().slice(0, 3))
+          )
           .slice(0, count)
           .map((text: string, i: number) => ({
             text: text.trim().slice(0, maxLength + 20),
@@ -545,7 +639,10 @@ Do not include any text outside the JSON object.`;
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI text generation', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI text generation',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error:
         error instanceof Error ? error.message : 'AI text generation failed',
@@ -565,7 +662,10 @@ export const getAIToolModels = async (_req: Request, res: Response) => {
 
     return res.status(200).json(response);
   } catch (error) {
-    logger.error('Error fetching AI tool models', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error fetching AI tool models',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };

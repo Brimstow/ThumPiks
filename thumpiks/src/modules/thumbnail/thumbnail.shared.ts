@@ -12,6 +12,8 @@ import { getStorageService } from '../storage';
 import { emitThumbnailCreated, emitAnalyticsEvent } from '../../events';
 import { logger } from '../../utils/logger';
 import { CacheService } from '../../services/cache.service';
+import { isDevelopmentEnv } from '../../utils/env';
+import { safeFetchExternalUrl } from '../../utils/safe-fetch.util';
 
 // Re-export types used by sub-controllers
 export type { Request, Response };
@@ -98,10 +100,40 @@ export async function ensureBase64(image: string): Promise<string> {
   if (image.startsWith('data:')) return image;
   if (image.startsWith('http://') || image.startsWith('https://')) {
     try {
-      const resp = await fetch(image);
-      if (!resp.ok) throw new Error(`Failed to fetch image (${resp.status})`);
-      const buffer = Buffer.from(await resp.arrayBuffer());
-      const contentType = resp.headers.get('content-type') || 'image/jpeg';
+      let parsed: URL;
+      try {
+        parsed = new URL(image);
+      } catch {
+        throw new Error('Invalid image URL');
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      if (
+        isDevelopmentEnv() &&
+        (host === 'localhost' || host === '127.0.0.1')
+      ) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const resp = await fetch(image, { signal: controller.signal });
+          if (!resp.ok) {
+            throw new Error(`Failed to fetch image (${resp.status})`);
+          }
+          const buffer = Buffer.from(await resp.arrayBuffer());
+          if (buffer.length > 10 * 1024 * 1024) {
+            throw new Error('Image exceeds maximum allowed size');
+          }
+          const contentType = resp.headers.get('content-type') || 'image/jpeg';
+          return `data:${contentType};base64,${buffer.toString('base64')}`;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      const { buffer, contentType } = await safeFetchExternalUrl(image, {
+        maxBytes: 10 * 1024 * 1024,
+        timeoutMs: 15_000,
+      });
       return `data:${contentType};base64,${buffer.toString('base64')}`;
     } catch (err) {
       logger.error(

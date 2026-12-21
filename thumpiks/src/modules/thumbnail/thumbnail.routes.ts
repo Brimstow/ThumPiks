@@ -34,10 +34,8 @@ import {
   getDeletedThumbnails,
   restoreThumbnail,
   hardDeleteThumbnail,
-  cleanupExpiredOriginalsHandler,
 } from './thumbnail.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { authenticateAdmin } from '../admin/admin-auth.middleware';
 import {
   cacheMiddleware,
   invalidateCacheMiddleware,
@@ -70,7 +68,7 @@ router.post(
 router.post(
   '/generate',
   creditGenerationRateLimit, // Strict per-user limit: 10/min (credit-deducting endpoint)
-  userAiRateLimit,           // Broader AI limit: 30/15min per user
+  userAiRateLimit, // Broader AI limit: 30/15min per user
   invalidateCacheMiddleware([
     `api:*:/thumbnails:*`,
     CacheKeys.userThumbnails('*'),
@@ -306,6 +304,11 @@ router.post(
 // =============================================================================
 router.get('/ai/job/:jobId', async (req, res) => {
   try {
+    const userId = (req as unknown as AuthRequest).user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
     const { jobId } = req.params;
     const queue = getReplicateQueue();
 
@@ -313,7 +316,7 @@ router.get('/ai/job/:jobId', async (req, res) => {
       return res.status(503).json({ error: 'Queue service not available' });
     }
 
-    const status = await queue.getJobStatus(jobId);
+    const status = await queue.getJobStatus(jobId, userId);
     if (!status) {
       return res.status(404).json({ error: 'Job not found' });
     }
@@ -323,8 +326,5 @@ router.get('/ai/job/:jobId', async (req, res) => {
     return res.status(500).json({ error: 'Failed to get job status' });
   }
 });
-
-// Admin: cleanup expired clean originals (45-day TTL)
-router.post('/cleanup-expired-originals', authenticateAdmin, cleanupExpiredOriginalsHandler);
 
 export default router;

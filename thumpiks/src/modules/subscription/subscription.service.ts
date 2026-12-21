@@ -12,7 +12,7 @@ import { getBillingProvider, getBillingProviderByName } from '../billing';
 import type { BillingProviderName } from '../billing';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
-import { getClientUrl } from '../../utils/env';
+import { getClientUrl, isDemoBillingAllowed } from '../../utils/env';
 import { getService } from '../../utils/service-factory';
 
 const prisma = getPrisma();
@@ -587,6 +587,10 @@ export async function completeDemoCheckout(
   billingCycle: 'monthly' | 'annual',
   sessionId: string
 ): Promise<void> {
+  if (!isDemoBillingAllowed()) {
+    throw new Error('Demo checkout is disabled in this environment');
+  }
+
   const plan = getPlanById(planId);
   if (!plan) {
     throw new Error(`Invalid plan ID: ${planId}`);

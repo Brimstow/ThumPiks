@@ -7,6 +7,7 @@
  */
 
 import React, { useRef } from 'react';
+import { sanitizeSvg } from '../../../utils/sanitizeSvg';
 import type {
   LayoutPreset,
   CompositionState,
@@ -58,7 +59,7 @@ const SlotEditor: React.FC<SlotEditorProps> = ({
       <div className="slot-editor-wireframe">
         <div
           className="slot-editor-wireframe-svg"
-          dangerouslySetInnerHTML={{ __html: template.wireframeSvg }}
+          dangerouslySetInnerHTML={{ __html: sanitizeSvg(template.wireframeSvg) }}
         />
       </div>
 

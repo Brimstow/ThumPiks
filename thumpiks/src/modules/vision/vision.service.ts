@@ -3,7 +3,11 @@ import { v4 as uuidv4 } from 'uuid';
 import fetch from 'node-fetch';
 import { getPrisma } from '../../utils/prisma-factory';
 import { CacheService } from '../../services/cache.service';
-import { getFrontendUrl } from '../../utils/env';
+import { getFrontendUrl, isDevelopmentEnv } from '../../utils/env';
+import {
+  assertSafeExternalUrl,
+  SafeUrlError,
+} from '../../utils/safe-fetch.util';
 import { deductCredits } from '../credit/credit.service';
 import { logger } from '../../utils/logger';
 import {
@@ -156,22 +160,38 @@ export class VisionService {
     const visionModel =
       process.env.OPENROUTER_MODEL_VISION || 'google/gemini-2.5-flash';
 
-    // If image is a localhost URL (dev), fetch it and convert to base64
-    // since external AI models cannot access localhost
+    // Validate image URL against SSRF before passing to external vision models.
+    // Localhost-to-base64 conversion is strictly restricted to local development.
     let resolvedImageUrl = imageUrl;
-    if (
-      !imageUrl.startsWith('data:') &&
-      (imageUrl.includes('localhost') || imageUrl.includes('127.0.0.1'))
-    ) {
+    if (!imageUrl.startsWith('data:')) {
+      let parsedUrl: URL;
       try {
-        const imgResponse = await fetch(imageUrl);
-        if (imgResponse.ok) {
-          const buffer = await imgResponse.buffer();
-          const contentType = imgResponse.headers.get('content-type') || 'image/jpeg';
-          resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
+        parsedUrl = new URL(imageUrl);
+      } catch {
+        throw new SafeUrlError('Invalid image URL');
+      }
+
+      const host = parsedUrl.hostname.toLowerCase();
+      if (
+        isDevelopmentEnv() &&
+        (host === 'localhost' || host === '127.0.0.1')
+      ) {
+        try {
+          const imgResponse = await fetch(imageUrl);
+          if (imgResponse.ok) {
+            const buffer = await imgResponse.buffer();
+            const contentType =
+              imgResponse.headers.get('content-type') || 'image/jpeg';
+            resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
+          }
+        } catch (err: unknown) {
+          logger.warn('Failed to convert localhost image to base64', {
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-      } catch (err: unknown) {
-        logger.warn('Failed to convert localhost image to base64', { error: err instanceof Error ? err.message : String(err) });
+      } else {
+        const safeUrl = await assertSafeExternalUrl(imageUrl);
+        resolvedImageUrl = safeUrl.toString();
       }
     }
 
@@ -217,9 +237,8 @@ export class VisionService {
       );
     }
 
-    const data = await response.json() as OpenRouterResponse;
-    const rawContent =
-      data.choices?.[0]?.message?.content || '';
+    const data = (await response.json()) as OpenRouterResponse;
+    const rawContent = data.choices?.[0]?.message?.content || '';
 
     // Parse the JSON response from the vision model
     const parsed = this.parseVisionResponse(rawContent);
@@ -235,7 +254,8 @@ export class VisionService {
         imageUrl,
         description: parsed.description,
         suggestedPrompt,
-        elements: parsed.elements as unknown as import('@prisma/client').Prisma.InputJsonValue,
+        elements:
+          parsed.elements as unknown as import('@prisma/client').Prisma.InputJsonValue,
         sourceType: imageUrl.startsWith('data:') ? 'upload' : 'url',
       },
     });
@@ -264,7 +284,9 @@ export class VisionService {
     if (this.bingApiKey) {
       return this.searchWithBing(query, count);
     }
-    throw new Error('No image search API configured. Set SEARXNG_URL, SERPAPI_KEY, or BING_SEARCH_API_KEY.');
+    throw new Error(
+      'No image search API configured. Set SEARXNG_URL, SERPAPI_KEY, or BING_SEARCH_API_KEY.'
+    );
   }
 
   private async searchWithSearXNG(
@@ -287,14 +309,14 @@ export class VisionService {
     try {
       const response = await fetch(`${this.searxngUrl}/search?${params}`, {
         method: 'GET',
-        headers: { 'Accept': 'application/json' },
+        headers: { Accept: 'application/json' },
       });
 
       if (!response.ok) {
         throw new Error(`SearXNG failed (${response.status})`);
       }
 
-      const data = await response.json() as SearXNGResponse;
+      const data = (await response.json()) as SearXNGResponse;
       const results: BingImageResult[] = (data.results || [])
         .slice(0, count)
         .filter((img: SearXNGImageResult) => img.img_src)
@@ -302,8 +324,12 @@ export class VisionService {
           url: img.img_src!,
           title: img.title || '',
           sourceUrl: img.url || img.img_src!,
-          width: img.resolution?.split('x')[0] ? parseInt(img.resolution.split('x')[0]!) : 0,
-          height: img.resolution?.split('x')[1] ? parseInt(img.resolution.split('x')[1]!) : 0,
+          width: img.resolution?.split('x')[0]
+            ? parseInt(img.resolution.split('x')[0]!)
+            : 0,
+          height: img.resolution?.split('x')[1]
+            ? parseInt(img.resolution.split('x')[1]!)
+            : 0,
           thumbnailUrl: img.thumbnail_src || img.img_src!,
         }));
 
@@ -313,7 +339,9 @@ export class VisionService {
       const message = error instanceof Error ? error.message : String(error);
       // Fallback to SerpAPI or Bing if SearXNG fails
       if (this.serpApiKey) {
-        logger.warn('SearXNG failed, falling back to SerpAPI', { error: message });
+        logger.warn('SearXNG failed, falling back to SerpAPI', {
+          error: message,
+        });
         return this.searchWithSerpApi(query, count);
       }
       if (this.bingApiKey) {
@@ -350,16 +378,23 @@ export class VisionService {
       const errorText = await response.text();
       // If SerpAPI fails and Bing is available, try Bing
       if (this.bingApiKey) {
-        logger.warn('SerpAPI failed, falling back to Bing', { error: errorText });
+        logger.warn('SerpAPI failed, falling back to Bing', {
+          error: errorText,
+        });
         return this.searchWithBing(query, count);
       }
-      throw new Error(`SerpAPI Image Search failed (${response.status}): ${errorText}`);
+      throw new Error(
+        `SerpAPI Image Search failed (${response.status}): ${errorText}`
+      );
     }
 
-    const data = await response.json() as SerpApiResponse;
+    const data = (await response.json()) as SerpApiResponse;
     const results: BingImageResult[] = (data.images_results || [])
       .slice(0, count)
-      .filter((img: SerpApiImageResult) => (img.original_width ?? 0) >= 800 || (img.width ?? 0) >= 800)
+      .filter(
+        (img: SerpApiImageResult) =>
+          (img.original_width ?? 0) >= 800 || (img.width ?? 0) >= 800
+      )
       .map((img: SerpApiImageResult) => ({
         url: img.original || img.link || '',
         title: img.title || '',
@@ -405,7 +440,7 @@ export class VisionService {
       );
     }
 
-    const data = await response.json() as BingApiResponse;
+    const data = (await response.json()) as BingApiResponse;
     const results: BingImageResult[] = (data.value || [])
       .filter((img: BingImageItem) => (img.width ?? 0) >= 800)
       .map((img: BingImageItem) => ({
@@ -434,7 +469,7 @@ export class VisionService {
         take: limit,
       });
 
-      return records.map((r) => ({
+      return records.map(r => ({
         id: r.id,
         imageUrl: r.imageUrl,
         description: r.description,
@@ -478,11 +513,15 @@ export class VisionService {
           textOverlay: Array.isArray(el.textOverlay) ? el.textOverlay : [],
           colorPalette: Array.isArray(el.colorPalette) ? el.colorPalette : [],
           dominantColor: el.dominantColor || '#000000',
-          colorContrast: ['low', 'medium', 'high'].includes(el.colorContrast) ? el.colorContrast : 'medium',
+          colorContrast: ['low', 'medium', 'high'].includes(el.colorContrast)
+            ? el.colorContrast
+            : 'medium',
           mood: el.mood || 'neutral',
           style: el.style || 'default',
           composition: el.composition || 'centered',
-          ctrFactors: el.ctrFactors ? { ...defaultCTR, ...el.ctrFactors } : defaultCTR,
+          ctrFactors: el.ctrFactors
+            ? { ...defaultCTR, ...el.ctrFactors }
+            : defaultCTR,
           suggestions: Array.isArray(el.suggestions) ? el.suggestions : [],
         },
       };

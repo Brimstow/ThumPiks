@@ -409,6 +409,27 @@ export class CollaborationService {
   }
 
   /**
+   * Check whether a user owns or belongs to a team
+   */
+  async isTeamMember(teamId: string, userId: string): Promise<boolean> {
+    const team = await prisma.team.findUnique({
+      where: { id: teamId },
+      select: {
+        ownerId: true,
+        TeamMember: {
+          where: { userId },
+          select: { id: true },
+          take: 1,
+        },
+      },
+    });
+    if (!team) {
+      return false;
+    }
+    return team.ownerId === userId || team.TeamMember.length > 0;
+  }
+
+  /**
    * Get team projects
    */
   async getTeamProjects(teamId: string) {

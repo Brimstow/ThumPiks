@@ -12,6 +12,7 @@ import {
 } from './subscription.controller';
 import { validateRequest } from '../../middleware/validation.middleware';
 import { authenticate } from '../../middleware/auth.middleware';
+import { isStrictProduction } from '../../utils/env';
 
 const router = Router();
 
@@ -101,7 +102,11 @@ router.post(
  * Consume one watermark-free export for the current month
  * Requires authentication
  */
-router.post('/use-watermark-free-export', authenticate, useWatermarkFreeExport as unknown as RequestHandler);
+router.post(
+  '/use-watermark-free-export',
+  authenticate,
+  useWatermarkFreeExport as unknown as RequestHandler
+);
 
 /**
  * POST /api/subscription/webhook
@@ -111,34 +116,37 @@ router.post('/webhook', webhook);
 
 /**
  * POST /api/subscription/demo-complete
- * Complete demo checkout (dev environment only)
+ * Complete demo checkout (dev/test, or staging when ALLOW_DEMO_BILLING=true).
+ * Never mounted in strict production.
  * Requires authentication
  */
-router.post(
-  '/demo-complete',
-  authenticate,
-  validateRequest({
-    body: [
-      {
-        field: 'session',
-        required: true,
-        type: 'string',
-      },
-      {
-        field: 'plan',
-        required: true,
-        type: 'string',
-        whitelist: ['free', 'starter', 'pro', 'ultra_pro'],
-      },
-      {
-        field: 'cycle',
-        required: true,
-        type: 'string',
-        whitelist: ['monthly', 'annual'],
-      },
-    ],
-  }),
-  demoComplete as unknown as RequestHandler
-);
+if (!isStrictProduction()) {
+  router.post(
+    '/demo-complete',
+    authenticate,
+    validateRequest({
+      body: [
+        {
+          field: 'session',
+          required: true,
+          type: 'string',
+        },
+        {
+          field: 'plan',
+          required: true,
+          type: 'string',
+          whitelist: ['free', 'starter', 'pro', 'ultra_pro'],
+        },
+        {
+          field: 'cycle',
+          required: true,
+          type: 'string',
+          whitelist: ['monthly', 'annual'],
+        },
+      ],
+    }),
+    demoComplete as unknown as RequestHandler
+  );
+}
 
 export default router;
