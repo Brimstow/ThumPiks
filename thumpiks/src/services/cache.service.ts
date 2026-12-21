@@ -61,9 +61,10 @@ export class CacheService {
 
     this.redis = new Redis(redisConfig);
 
-    // Handle connection events
-    this.redis.on('connect', () => {
-      logger.info('Redis connected successfully - using Redis cache');
+    // Handle connection events — only mark available on 'ready' (after AUTH/SELECT/LOADING),
+    // never on 'connect', to avoid synchronous rejections with enableOfflineQueue: false.
+    this.redis.on('ready', () => {
+      logger.info('Redis ready - using Redis cache');
       this.isRedisAvailable = true;
       if (this.redisCheckInterval) {
         clearInterval(this.redisCheckInterval);
@@ -80,11 +81,31 @@ export class CacheService {
       this.startRedisRetryCheck();
     });
 
+    this.redis.on('reconnecting', () => {
+      this.isRedisAvailable = false;
+    });
+
     this.redis.on('close', () => {
       logger.info('Redis connection closed - using in-memory cache');
       this.isRedisAvailable = false;
       this.startRedisRetryCheck();
     });
+
+    this.redis.on('end', () => {
+      this.isRedisAvailable = false;
+      if (this.redisCheckInterval) {
+        clearInterval(this.redisCheckInterval);
+        this.redisCheckInterval = null;
+      }
+    });
+  }
+
+  private canUseRedis(): boolean {
+    return (
+      this.redis !== null &&
+      this.isRedisAvailable &&
+      (this.redis.status === undefined || this.redis.status === 'ready')
+    );
   }
 
   private startRedisRetryCheck() {
@@ -119,9 +140,9 @@ export class CacheService {
     let source: 'redis' | 'memory' = 'memory';
 
     // Try Redis first (production-like)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        const data = await this.redis.get(key);
+        const data = await this.redis!.get(key);
         if (data) {
           result = JSON.parse(data);
           source = 'redis';
@@ -164,9 +185,9 @@ export class CacheService {
     ttlSeconds = CacheTTL.MEDIUM
   ): Promise<void> {
     // Try Redis first (production-like)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.setex(key, ttlSeconds, JSON.stringify(value));
+        await this.redis!.setex(key, ttlSeconds, JSON.stringify(value));
       } catch (error) {
         // Redis failed, mark as unavailable
         this.isRedisAvailable = false;
@@ -200,9 +221,9 @@ export class CacheService {
    */
   async del(key: string): Promise<void> {
     // Delete from Redis if available
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.del(key);
+        await this.redis!.del(key);
       } catch (error) {
         logger.warn('Cache del error', {
           key,
@@ -221,9 +242,9 @@ export class CacheService {
    */
   async delPattern(pattern: string): Promise<void> {
     // 1. Clear from Redis if available (using non-blocking SCAN instead of KEYS)
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.scanAndDelete(this.redis, pattern);
+        await this.scanAndDelete(this.redis!, pattern);
       } catch (error) {
         logger.warn('Cache delPattern error', {
           pattern,
@@ -269,9 +290,9 @@ export class CacheService {
    * Check if key exists
    */
   async exists(key: string): Promise<boolean> {
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        return (await this.redis.exists(key)) === 1;
+        return (await this.redis!.exists(key)) === 1;
       } catch (error) {
         logger.warn('Cache exists error', {
           key,
@@ -330,11 +351,11 @@ export class CacheService {
     key: string,
     ttlSeconds = CacheTTL.VERY_LONG
   ): Promise<number> {
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        const count = await this.redis.incr(key);
+        const count = await this.redis!.incr(key);
         if (count === 1) {
-          await this.redis.expire(key, ttlSeconds);
+          await this.redis!.expire(key, ttlSeconds);
         }
         return count;
       } catch (error) {
@@ -362,9 +383,9 @@ export class CacheService {
    */
   async healthCheck(): Promise<boolean> {
     // Check Redis first
-    if (this.redis && this.isRedisAvailable) {
+    if (this.canUseRedis()) {
       try {
-        await this.redis.ping();
+        await this.redis!.ping();
         return true;
       } catch {
         this.isRedisAvailable = false;

@@ -88,6 +88,37 @@ export class SessionCoordinator {
     }
   }
 
+  private isRedisReady(): boolean {
+    return this.redisClient !== null && this.redisClient.status === 'ready';
+  }
+
+  private getSessionFilePath(sessionId: string): string {
+    return path.join(this.fallbackStoragePath, `${sessionId}.json`);
+  }
+
+  private async writeSessionFile(
+    sessionId: string,
+    data: string
+  ): Promise<void> {
+    await fs.mkdir(this.fallbackStoragePath, { recursive: true });
+    await fs.writeFile(this.getSessionFilePath(sessionId), data, 'utf8');
+  }
+
+  private async readSessionFile(sessionId: string): Promise<string | null> {
+    try {
+      return await fs.readFile(this.getSessionFilePath(sessionId), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      return null;
+    }
+  }
+
+  private async deleteSessionFile(sessionId: string): Promise<void> {
+    await fs.unlink(this.getSessionFilePath(sessionId)).catch(() => {});
+  }
+
   /**
    * Store session data in persistent storage
    */
@@ -95,18 +126,23 @@ export class SessionCoordinator {
     sessionId: string,
     sessionData: SessionData
   ): Promise<void> {
-    try {
-      const data = JSON.stringify(sessionData);
+    const data = JSON.stringify(sessionData);
 
-      if (this.redisClient) {
-        await this.redisClient.setex(`session:${sessionId}`, 86400, data); // 24 hours
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        await fs.writeFile(filePath, data, 'utf8');
+    if (this.isRedisReady()) {
+      try {
+        await this.redisClient!.setex(`session:${sessionId}`, 86400, data); // 24 hours
+        // Remove any stale fallback copy so it cannot resurrect on a later Redis blip
+        await this.deleteSessionFile(sessionId);
+        return;
+      } catch (error) {
+        logger.warn('Redis storeSession failed; falling back to file storage', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
+
+    try {
+      await this.writeSessionFile(sessionId, data);
     } catch (error) {
       logger.error(
         'Error storing session',
@@ -119,25 +155,23 @@ export class SessionCoordinator {
    * Retrieve session data from persistent storage
    */
   async getSession(sessionId: string): Promise<SessionData | null> {
-    try {
-      let data: string | null = null;
+    let data: string | null = null;
 
-      if (this.redisClient) {
-        data = await this.redisClient.get(`session:${sessionId}`);
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        try {
-          data = await fs.readFile(filePath, 'utf8');
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw error;
-          }
+    if (this.isRedisReady()) {
+      try {
+        data = await this.redisClient!.get(`session:${sessionId}`);
+        if (data) {
+          return JSON.parse(data);
         }
+      } catch (error) {
+        logger.warn('Redis getSession failed; falling back to file storage', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
 
+    try {
+      data = await this.readSessionFile(sessionId);
       return data ? JSON.parse(data) : null;
     } catch (error) {
       logger.error(
@@ -149,19 +183,21 @@ export class SessionCoordinator {
   }
 
   /**
-   * Remove session from storage
+   * Remove session from storage (deletes from BOTH Redis and fallback file to prevent resurrection)
    */
   async removeSession(sessionId: string): Promise<void> {
-    try {
-      if (this.redisClient) {
-        await this.redisClient.del(`session:${sessionId}`);
-      } else {
-        const filePath = path.join(
-          this.fallbackStoragePath,
-          `${sessionId}.json`
-        );
-        await fs.unlink(filePath).catch(() => {}); // Ignore if file doesn't exist
+    if (this.isRedisReady()) {
+      try {
+        await this.redisClient!.del(`session:${sessionId}`);
+      } catch (error) {
+        logger.warn('Redis removeSession failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
+    }
+
+    try {
+      await this.deleteSessionFile(sessionId);
     } catch (error) {
       logger.error(
         'Error removing session',
@@ -226,12 +262,8 @@ export class SessionCoordinator {
    */
   async cleanupExpiredSessions(): Promise<void> {
     try {
-      if (this.redisClient) {
-        // Redis handles TTL automatically
-        return;
-      }
-
-      // For file storage, manually clean up old sessions
+      // Always prune stale fallback files (even when Redis is active) so old
+      // outage-created files cannot linger and resurrect on a future blip.
       const files = await fs.readdir(this.fallbackStoragePath);
       const now = Date.now();
       const maxAge = 24 * 60 * 60 * 1000; // 24 hours

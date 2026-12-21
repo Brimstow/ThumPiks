@@ -20,11 +20,11 @@ import { getService } from '../../utils/service-factory';
 import {
   DEFAULT_FROM_NAME,
   EMAIL_ADDRESSES,
-  EmailResult,
   EmailTag,
   EmailTransport,
   isRetryableEmailError,
 } from '../../services/email.service';
+import { escapeHtml } from '../../services/email-templates';
 
 export { EMAIL_ADDRESSES };
 
@@ -184,6 +184,47 @@ const finalizeLogEntry = async (
   }
 };
 
+interface AttemptFailure {
+  message: string;
+  code: string | null;
+  error?: Error | undefined;
+}
+
+const createRecoverySentLogSafely = async (data: {
+  emailType: string;
+  recipientEmail: string;
+  fromEmail: string;
+  subject: string;
+  maxRetries: number;
+  retryCount: number;
+  providerMessageId: string | null;
+  userId?: string | undefined;
+}): Promise<void> => {
+  try {
+    const prisma = getPrisma();
+    await prisma.emailLog.create({
+      data: {
+        emailType: data.emailType,
+        recipientEmail: data.recipientEmail,
+        fromEmail: data.fromEmail,
+        subject: data.subject,
+        status: 'sent',
+        providerMessageId: data.providerMessageId,
+        sentAt: new Date(),
+        maxRetries: data.maxRetries,
+        retryCount: data.retryCount,
+        ...(data.userId ? { userId: data.userId } : {}),
+      },
+    });
+  } catch (error) {
+    logger.error('Failed to recover sent email log entry', error as Error, {
+      emailType: data.emailType,
+      recipientEmail: data.recipientEmail,
+      providerMessageId: data.providerMessageId,
+    });
+  }
+};
+
 const sendEmailWithRetry = async (
   emailData: {
     from: string;
@@ -205,8 +246,7 @@ const sendEmailWithRetry = async (
   retryConfig: RetryConfig = DEFAULT_RETRY_CONFIG,
   sender: TransportSender = getDefaultSender()
 ): Promise<EmailSendResult> => {
-  let lastResult: EmailResult | null = null;
-  let lastError: unknown = null;
+  let lastFailure: AttemptFailure | null = null;
   let attemptsMade = 0;
 
   const logEntry = await createLogEntrySafely({
@@ -235,12 +275,26 @@ const sendEmailWithRetry = async (
       });
 
       if (result.success) {
-        await finalizeLogEntry(logEntry?.id, {
-          status: 'sent',
-          providerMessageId: result.messageId || null,
-          sentAt: new Date(),
-          retryCount: attempt - 1,
-        });
+        if (logEntry?.id) {
+          await finalizeLogEntry(logEntry.id, {
+            status: 'sent',
+            providerMessageId: result.messageId || null,
+            sentAt: new Date(),
+            retryCount: attempt - 1,
+          });
+        } else {
+          // Best-effort post-send recovery so webhook reconciliation still has an EmailLog row
+          await createRecoverySentLogSafely({
+            emailType: logData.emailType,
+            recipientEmail: logData.recipientEmail,
+            fromEmail: logData.fromEmail,
+            subject: logData.subject,
+            maxRetries: retryConfig.maxRetries,
+            retryCount: attempt - 1,
+            providerMessageId: result.messageId || null,
+            userId: logData.userId,
+          });
+        }
 
         logger.info(`Email sent successfully on attempt ${attempt}`, {
           emailType: logData.emailType,
@@ -252,7 +306,10 @@ const sendEmailWithRetry = async (
         return { success: true, messageId: result.messageId };
       }
 
-      lastResult = result;
+      lastFailure = {
+        message: result.error || 'Unknown error',
+        code: result.statusCode?.toString() ?? null,
+      };
       const retryable =
         result.retryable ?? isRetryableEmailError(undefined, result.statusCode);
 
@@ -270,9 +327,22 @@ const sendEmailWithRetry = async (
 
       await sleep(getRetryDelay(attempt, retryConfig.baseDelay));
     } catch (error: unknown) {
-      lastError = error;
-      const isRetryable = isRetryableEmailError(error);
+      const errObj = error as {
+        code?: string;
+        statusCode?: number;
+        responseCode?: number;
+      } | null;
       const message = error instanceof Error ? error.message : String(error);
+      lastFailure = {
+        message,
+        code:
+          errObj?.statusCode?.toString() ??
+          errObj?.responseCode?.toString() ??
+          errObj?.code ??
+          null,
+        error: error instanceof Error ? error : undefined,
+      };
+      const isRetryable = isRetryableEmailError(error);
 
       logger.warn(`Email send attempt ${attempt} threw`, {
         emailType: logData.emailType,
@@ -290,20 +360,8 @@ const sendEmailWithRetry = async (
     }
   }
 
-  const errorMessage =
-    lastResult?.error ||
-    (lastError instanceof Error
-      ? lastError.message
-      : lastError
-        ? String(lastError)
-        : 'Unknown error');
-  const errorCode =
-    lastResult?.statusCode?.toString() ||
-    ((
-      lastError as { code?: string; statusCode?: number } | null
-    )?.statusCode?.toString() ??
-      (lastError as { code?: string } | null)?.code ??
-      null);
+  const errorMessage = lastFailure?.message || 'Unknown error';
+  const errorCode = lastFailure?.code ?? null;
 
   await finalizeLogEntry(logEntry?.id, {
     status: 'failed',
@@ -315,7 +373,7 @@ const sendEmailWithRetry = async (
 
   logger.error(
     `Email failed after ${attemptsMade} attempt(s)`,
-    lastError instanceof Error ? lastError : new Error(errorMessage),
+    lastFailure?.error ?? new Error(errorMessage),
     {
       emailType: logData.emailType,
       recipientEmail: logData.recipientEmail,
@@ -394,7 +452,7 @@ export class EmailService {
         <p>This link will expire in 1 hour.</p>
         <p>If you did not request a password reset, please ignore this email.</p>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;" />
-        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${FROM_NAME} Team</p>
+        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${escapeHtml(FROM_NAME)} Team</p>
       </div>
     `;
 
@@ -421,9 +479,9 @@ export class EmailService {
 
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2 style="color: #333;">Welcome to ${FROM_NAME}!</h2>
-        <p>Hello ${name || 'there'},</p>
-        <p>Welcome to ${FROM_NAME}! We're excited to have you on board.</p>
+        <h2 style="color: #333;">Welcome to ${escapeHtml(FROM_NAME)}!</h2>
+        <p>Hello ${escapeHtml(name || 'there')},</p>
+        <p>Welcome to ${escapeHtml(FROM_NAME)}! We're excited to have you on board.</p>
         <p>Get started by exploring your dashboard:</p>
         <div style="text-align: center; margin: 30px 0;">
           <a href="${dashboardUrl}" 
@@ -432,7 +490,7 @@ export class EmailService {
           </a>
         </div>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;" />
-        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${FROM_NAME} Team</p>
+        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${escapeHtml(FROM_NAME)} Team</p>
       </div>
     `;
 
@@ -461,8 +519,8 @@ export class EmailService {
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
         <h2 style="color: #333;">Verify Your Email Address</h2>
-        <p>Hello ${name},</p>
-        <p>Thank you for registering with ${FROM_NAME}! To complete your registration and unlock all features, please verify your email address by clicking the button below:</p>
+        <p>Hello ${escapeHtml(name || 'there')},</p>
+        <p>Thank you for registering with ${escapeHtml(FROM_NAME)}! To complete your registration and unlock all features, please verify your email address by clicking the button below:</p>
         <div style="text-align: center; margin: 30px 0;">
           <a href="${verificationUrl}" 
              style="background-color: #007bff; color: white; padding: 12px 24px; text-decoration: none; border-radius: 5px; display: inline-block;">
@@ -474,7 +532,7 @@ export class EmailService {
         <p>This link will expire in 24 hours.</p>
         <p>If you did not create an account, please ignore this email.</p>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;" />
-        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${FROM_NAME} Team</p>
+        <p style="color: #999; font-size: 12px;">Thanks,<br>The ${escapeHtml(FROM_NAME)} Team</p>
       </div>
     `;
 

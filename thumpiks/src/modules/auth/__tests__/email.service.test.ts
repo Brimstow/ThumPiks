@@ -160,6 +160,44 @@ describe('Communications EmailService (modules/email)', () => {
       await EmailService.sendWelcomeEmail('user@example.com', '');
       expect(mockTransportSend.mock.calls[0][0].html).toContain('Hello');
     });
+
+    it('escapes HTML in recipient name and FROM_NAME', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'welcome-xss-id',
+      });
+
+      await EmailService.sendWelcomeEmail(
+        'user@example.com',
+        '<script>alert(1)</script>'
+      );
+      const html = mockTransportSend.mock.calls[0][0].html as string;
+      expect(html).not.toContain('<script>alert(1)</script>');
+      expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+
+      const originalFromName = process.env.FROM_NAME;
+      try {
+        process.env.FROM_NAME = 'Thum<img src=x>Piks';
+        jest.isolateModules(() => {
+          const { EmailService: IsolatedEmailService } =
+            require('../../email') as { EmailService: typeof EmailService };
+          void IsolatedEmailService.sendWelcomeEmail(
+            'user@example.com',
+            'Alice'
+          );
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        const isolatedHtml = mockTransportSend.mock.calls[1][0].html as string;
+        expect(isolatedHtml).not.toContain('<img src=x>');
+        expect(isolatedHtml).toContain('Thum&lt;img src=x&gt;Piks');
+      } finally {
+        if (originalFromName === undefined) {
+          delete process.env.FROM_NAME;
+        } else {
+          process.env.FROM_NAME = originalFromName;
+        }
+      }
+    });
   });
 
   describe('sendVerificationEmail', () => {
@@ -187,6 +225,23 @@ describe('Communications EmailService (modules/email)', () => {
           userId: 'user-789',
         }),
       });
+    });
+
+    it('escapes HTML in recipient name', async () => {
+      mockTransportSend.mockResolvedValue({
+        success: true,
+        messageId: 'verify-xss-id',
+      });
+
+      await EmailService.sendVerificationEmail(
+        'verify@example.com',
+        '<script>alert(1)</script>',
+        'token-123'
+      );
+
+      const html = mockTransportSend.mock.calls[0][0].html as string;
+      expect(html).not.toContain('<script>alert(1)</script>');
+      expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
     });
   });
 
@@ -242,6 +297,145 @@ describe('Communications EmailService (modules/email)', () => {
           idempotencyKey: key,
         })
       );
+    });
+
+    it('overwrites retry failure state when a thrown error follows a failed return', async () => {
+      jest.useFakeTimers();
+      try {
+        mockTransportSend
+          .mockResolvedValueOnce({
+            success: false,
+            error: 'first-return-error',
+            retryable: true,
+            statusCode: 503,
+          })
+          .mockRejectedValue(
+            Object.assign(new Error('second-thrown-error'), {
+              code: 'ECONNRESET',
+            })
+          );
+
+        const promise = EmailService.sendTransactional({
+          to: 'user@test.com',
+          subject: 'Retry Test',
+          html: '<p>Test</p>',
+          emailType: 'transactional',
+        });
+
+        await jest.runAllTimersAsync();
+        const result = await promise;
+
+        expect(result).toEqual({
+          success: false,
+          error: 'second-thrown-error',
+        });
+        expect(mockEmailLogUpdate).toHaveBeenCalledWith({
+          where: { id: 'log-id-123' },
+          data: expect.objectContaining({
+            status: 'failed',
+            errorMessage: 'second-thrown-error',
+            errorCode: 'ECONNRESET',
+          }),
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('overwrites retry failure state when a failed return follows a thrown error', async () => {
+      jest.useFakeTimers();
+      try {
+        mockTransportSend
+          .mockRejectedValueOnce(
+            Object.assign(new Error('first-thrown-error'), {
+              code: 'ECONNRESET',
+            })
+          )
+          .mockResolvedValueOnce({
+            success: false,
+            error: 'second-return-error',
+            retryable: false,
+            statusCode: 400,
+          });
+
+        const promise = EmailService.sendTransactional({
+          to: 'user@test.com',
+          subject: 'Retry Test Reverse',
+          html: '<p>Test</p>',
+          emailType: 'transactional',
+        });
+
+        await jest.runAllTimersAsync();
+        const result = await promise;
+
+        expect(result).toEqual({
+          success: false,
+          error: 'second-return-error',
+        });
+        expect(mockEmailLogUpdate).toHaveBeenCalledWith({
+          where: { id: 'log-id-123' },
+          data: expect.objectContaining({
+            status: 'failed',
+            errorMessage: 'second-return-error',
+            errorCode: '400',
+            retryCount: 1,
+          }),
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('creates a recovery sent EmailLog when pre-send create fails and send succeeds', async () => {
+      mockEmailLogCreate
+        .mockRejectedValueOnce(new Error('DB temporarily down'))
+        .mockResolvedValueOnce({ id: 'recovered-log-id' });
+      mockTransportSend.mockResolvedValueOnce({
+        success: true,
+        messageId: 're_rec_123',
+      });
+
+      const result = await EmailService.sendTransactional({
+        to: 'user@test.com',
+        subject: 'Recovery Test',
+        html: '<p>Hello</p>',
+        emailType: 'welcome',
+        userId: 'user-rec-1',
+      });
+
+      expect(result).toEqual({ success: true, messageId: 're_rec_123' });
+      expect(mockEmailLogCreate).toHaveBeenCalledTimes(2);
+      expect(mockEmailLogCreate).toHaveBeenNthCalledWith(2, {
+        data: expect.objectContaining({
+          emailType: 'welcome',
+          recipientEmail: 'user@test.com',
+          status: 'sent',
+          providerMessageId: 're_rec_123',
+          retryCount: 0,
+          userId: 'user-rec-1',
+          sentAt: expect.any(Date),
+        }),
+      });
+      expect(mockEmailLogUpdate).not.toHaveBeenCalled();
+    });
+
+    it('still returns success when both pre-send and recovery EmailLog creates fail', async () => {
+      mockEmailLogCreate.mockRejectedValue(new Error('DB down'));
+      mockTransportSend.mockResolvedValueOnce({
+        success: true,
+        messageId: 're_rec_456',
+      });
+
+      const result = await EmailService.sendTransactional({
+        to: 'user@test.com',
+        subject: 'Recovery Best Effort',
+        html: '<p>Hello</p>',
+        emailType: 'welcome',
+      });
+
+      expect(result).toEqual({ success: true, messageId: 're_rec_456' });
+      expect(mockEmailLogCreate).toHaveBeenCalledTimes(2);
+      expect(mockEmailLogUpdate).not.toHaveBeenCalled();
     });
   });
 });

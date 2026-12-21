@@ -13,6 +13,7 @@
  * and may attach an EmailAuditObserver at app bootstrap.
  */
 
+import crypto from 'crypto';
 import nodemailer, { Transporter } from 'nodemailer';
 import { Resend } from 'resend';
 import { logger } from '../utils/logger';
@@ -22,19 +23,39 @@ export const VERIFIED_EMAIL_DOMAIN = 'notify.thumpiks.com';
 export const DEFAULT_SMTP_PORT = 587;
 export const SMTPS_PORT = 465;
 
+const HTTP_REQUEST_TIMEOUT = 408;
+const HTTP_CONFLICT = 409;
 const HTTP_TOO_MANY_REQUESTS = 429;
 const HTTP_CLIENT_ERROR_MIN = 400;
 const HTTP_SERVER_ERROR_MIN = 500;
 const HTTP_SERVER_ERROR_MAX = 600;
+const SMTP_TEMP_ERROR_MIN = 400;
+const SMTP_TEMP_ERROR_MAX = 500;
+const SMTP_BAD_SEQUENCE_CODE = 503;
 const SMTP_POOL_MAX_CONNECTIONS = 3;
 const SMTP_POOL_MAX_MESSAGES = 100;
 const SMTP_RATE_LIMIT_PER_SEC = 5;
+
+const NON_RETRYABLE_RESEND_429_NAMES = new Set([
+  'daily_quota_exceeded',
+  'monthly_quota_exceeded',
+]);
+
+const RETRYABLE_RESEND_409_NAMES = new Set([
+  'concurrent_idempotent_requests',
+  'resource_locked',
+]);
 
 const RETRYABLE_NODE_CODES = new Set([
   'ECONNREFUSED',
   'ETIMEDOUT',
   'ENOTFOUND',
   'ECONNRESET',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ECONNECTION',
+  'ESOCKET',
+  'EDNS',
 ]);
 
 export const EMAIL_ADDRESSES = {
@@ -118,40 +139,114 @@ export function stripHtmlToText(html: string): string {
     .trim();
 }
 
-export function isRetryableEmailError(
-  error: unknown,
-  explicitStatusCode?: number
-): boolean {
-  if (explicitStatusCode !== undefined) {
-    if (
-      explicitStatusCode === HTTP_TOO_MANY_REQUESTS ||
-      (explicitStatusCode >= HTTP_SERVER_ERROR_MIN &&
-        explicitStatusCode < HTTP_SERVER_ERROR_MAX)
-    ) {
-      return true;
-    }
-    if (explicitStatusCode >= HTTP_CLIENT_ERROR_MIN) {
-      return false;
-    }
-  }
-
+/**
+ * Classify Nodemailer / RFC 5321 SMTP errors for retry safety.
+ *
+ * IMPORTANT: SMTP reply codes are INVERTED vs HTTP status codes:
+ * - SMTP 4xx (421, 450, 451, 452) and 503 are TRANSIENT (retryable).
+ * - SMTP 5xx (500, 535, 550, 552, 554) are PERMANENT (never retry).
+ * - No-reply socket/timeout errors during `command === 'DATA'` are NOT retried
+ *   because the server may already have queued the message (avoiding duplicates).
+ */
+export function isRetryableSmtpError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
   }
 
   const errObj = error as {
     code?: string;
-    statusCode?: number;
-    status?: number;
+    originalCode?: string;
+    responseCode?: number;
+    permanent?: boolean;
+    command?: string;
   };
 
-  if (errObj.code && RETRYABLE_NODE_CODES.has(errObj.code)) {
+  // Post-DATA transport failure without an SMTP reply is ambiguous (may already be accepted).
+  if (
+    errObj.command?.toUpperCase() === 'DATA' &&
+    typeof errObj.responseCode !== 'number'
+  ) {
+    return false;
+  }
+
+  if (typeof errObj.permanent === 'boolean') {
+    return !errObj.permanent;
+  }
+
+  if (typeof errObj.responseCode === 'number') {
+    return (
+      (errObj.responseCode >= SMTP_TEMP_ERROR_MIN &&
+        errObj.responseCode < SMTP_TEMP_ERROR_MAX) ||
+      errObj.responseCode === SMTP_BAD_SEQUENCE_CODE
+    );
+  }
+
+  const errorCode = errObj.code ?? errObj.originalCode;
+  return Boolean(errorCode && RETRYABLE_NODE_CODES.has(errorCode));
+}
+
+export function isRetryableEmailError(
+  error: unknown,
+  explicitStatusCode?: number
+): boolean {
+  const errObj =
+    error && typeof error === 'object'
+      ? (error as {
+          code?: string;
+          originalCode?: string;
+          statusCode?: number;
+          status?: number;
+          responseCode?: number;
+          permanent?: boolean;
+          command?: string;
+          name?: string;
+        })
+      : undefined;
+
+  if (explicitStatusCode !== undefined) {
+    if (
+      explicitStatusCode >= HTTP_SERVER_ERROR_MIN &&
+      explicitStatusCode < HTTP_SERVER_ERROR_MAX
+    ) {
+      return true;
+    }
+    if (explicitStatusCode === HTTP_REQUEST_TIMEOUT) {
+      return true;
+    }
+    if (explicitStatusCode === HTTP_TOO_MANY_REQUESTS) {
+      return !(errObj?.name && NON_RETRYABLE_RESEND_429_NAMES.has(errObj.name));
+    }
+    if (explicitStatusCode === HTTP_CONFLICT) {
+      return Boolean(
+        errObj?.name && RETRYABLE_RESEND_409_NAMES.has(errObj.name)
+      );
+    }
+    if (explicitStatusCode >= HTTP_CLIENT_ERROR_MIN) {
+      return false;
+    }
+  }
+
+  if (!errObj) {
+    return false;
+  }
+
+  // Delegate SMTP errors (including ambiguous post-DATA drops) to RFC 5321 semantics (inverted vs HTTP!)
+  if (
+    typeof errObj.permanent === 'boolean' ||
+    typeof errObj.responseCode === 'number' ||
+    errObj.command?.toUpperCase() === 'DATA'
+  ) {
+    return isRetryableSmtpError(errObj);
+  }
+
+  const errorCode = errObj.code ?? errObj.originalCode;
+  if (errorCode && RETRYABLE_NODE_CODES.has(errorCode)) {
     return true;
   }
 
   const statusCode = errObj.statusCode ?? errObj.status;
   if (typeof statusCode === 'number') {
-    return isRetryableEmailError(undefined, statusCode);
+    return isRetryableEmailError(errObj, statusCode);
   }
 
   return false;
@@ -321,6 +416,11 @@ export class SmtpTransport implements EmailTransport {
 
     const recipients = normalizeRecipients(options.to);
     const from = options.from || resolveDefaultFrom();
+    // Derive a deterministic Message-ID from idempotencyKey for tracing/MUA correlation.
+    // Note: RFC 5321 SMTP has no protocol-level idempotency guarantee (dev/local fallback only).
+    const messageId = options.idempotencyKey
+      ? `<${crypto.createHash('sha256').update(options.idempotencyKey).digest('hex').slice(0, 32)}@${VERIFIED_EMAIL_DOMAIN}>`
+      : undefined;
 
     try {
       const result = await this.transporter.sendMail({
@@ -330,6 +430,7 @@ export class SmtpTransport implements EmailTransport {
         html: options.html,
         text: options.text || stripHtmlToText(options.html),
         replyTo: options.replyTo,
+        ...(messageId ? { messageId } : {}),
       });
 
       logger.info('Email sent via SMTP', {
@@ -348,7 +449,7 @@ export class SmtpTransport implements EmailTransport {
       return {
         success: false,
         error: errorMsg,
-        retryable: isRetryableEmailError(error),
+        retryable: isRetryableSmtpError(error),
       };
     }
   }

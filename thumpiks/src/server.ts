@@ -112,6 +112,10 @@ if (isProductionLike()) {
 
 const app = express();
 const PORT = Number(process.env.PORT) || 8550;
+let shuttingDown = false;
+
+const HTTP_DRAIN_TIMEOUT_MS = 10_000;
+const SHUTDOWN_RETRY_AFTER_SECONDS = '5';
 
 // Unconditionally suppress Express fingerprint header
 app.disable('x-powered-by');
@@ -121,6 +125,20 @@ app.disable('x-powered-by');
 if (isProductionLike()) {
   app.set('trust proxy', 1);
 }
+
+// Reject new HTTP/SSE requests arriving over existing keep-alives during drain
+app.use((_req, res, next) => {
+  if (shuttingDown) {
+    res.setHeader('Connection', 'close');
+    res.setHeader('Retry-After', SHUTDOWN_RETRY_AFTER_SECONDS);
+    res.status(503).json({
+      status: 'SHUTTING_DOWN',
+      message: 'Server is shutting down',
+    });
+    return;
+  }
+  next();
+});
 
 // Single source of truth for security & performance feature flags
 const featureFlags = resolveSecurityFeatureFlags();
@@ -166,6 +184,12 @@ if (featureFlags.enableCompression) {
 
 // Rate limiting with security-focused configuration
 if (featureFlags.enableRateLimiting) {
+  if (isProductionLike() && !process.env.API_PROXY_SECRET) {
+    logger.error(
+      'Rate limiting enabled in production/staging without API_PROXY_SECRET — proxied Netlify traffic will share egress IP buckets until API_PROXY_SECRET is set in both Netlify and Railway'
+    );
+  }
+
   // General API rate limiting
   app.use('/api/', createGeneralRateLimit(rateLimitConfig));
 
@@ -545,7 +569,6 @@ if (require.main === module) {
   const serverPromise = initializeServer();
 
   // Graceful shutdown (shared, re-entrancy guarded)
-  let shuttingDown = false;
   const gracefulShutdown = async (signal: string) => {
     if (shuttingDown) {
       return;
@@ -554,13 +577,34 @@ if (require.main === module) {
     logger.info(`Received ${signal}, shutting down gracefully`);
 
     const server = await serverPromise;
-    await new Promise<void>(resolve => {
+
+    // 1. Stop accepting new TCP connections (do NOT await yet — open SSE streams block close())
+    const serverClosed = new Promise<void>(resolve => {
       server.close(() => {
-        logger.info('Process terminated');
+        logger.info('HTTP server closed');
         resolve();
       });
     });
 
+    // 2. Actively end long-lived SSE streams so server.close() can complete
+    getService('sse').shutdown();
+
+    // 3. Close any keep-alive sockets that are now idle
+    server.closeIdleConnections?.();
+
+    // 4. Wait for active HTTP requests with a bounded timeout fallback
+    const drainTimer = setTimeout(() => {
+      logger.warn(
+        'HTTP drain timeout reached; forcing remaining sockets closed'
+      );
+      server.closeAllConnections?.();
+    }, HTTP_DRAIN_TIMEOUT_MS);
+    drainTimer.unref();
+
+    await serverClosed;
+    clearTimeout(drainTimer);
+
+    // 5. Tear down downstream dependencies after HTTP traffic has drained
     stopDigestScheduler();
 
     const replicateQueue = getReplicateQueue();
@@ -573,7 +617,6 @@ if (require.main === module) {
       await aiQueue.shutdown();
     }
 
-    getService('sse').shutdown();
     await getService('email').disconnect();
     await closeRateLimitRedis();
 

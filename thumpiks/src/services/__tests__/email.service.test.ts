@@ -37,6 +37,7 @@ import {
   SmtpTransport,
   createEmailTransport,
   isRetryableEmailError,
+  isRetryableSmtpError,
   resolveDefaultFrom,
   stripHtmlToText,
 } from '../email.service';
@@ -234,6 +235,98 @@ describe('EmailService & Transports', () => {
       expect(res.success).toBe(false);
       expect(res.retryable).toBe(false);
     });
+
+    it('sets deterministic messageId when idempotencyKey is supplied', async () => {
+      const transport = new SmtpTransport({
+        EMAIL_HOST: 'smtp.local',
+        EMAIL_PORT: '587',
+        EMAIL_USER: 'user',
+        EMAIL_PASSWORD: 'secret',
+      });
+
+      await transport.send({
+        to: 'u@test.com',
+        subject: 'Digest',
+        html: '<p>Hi</p>',
+        idempotencyKey: 'weekly-digest/2026-12-20/abc',
+      });
+      await transport.send({
+        to: 'u@test.com',
+        subject: 'Digest',
+        html: '<p>Hi</p>',
+        idempotencyKey: 'weekly-digest/2026-12-20/abc',
+      });
+      await transport.send({
+        to: 'u@test.com',
+        subject: 'Digest',
+        html: '<p>Hi</p>',
+        idempotencyKey: 'weekly-digest/2026-12-20/xyz',
+      });
+      await transport.send({
+        to: 'u@test.com',
+        subject: 'No Key',
+        html: '<p>Hi</p>',
+      });
+
+      const firstId = mockSendMail.mock.calls[0][0].messageId;
+      const secondId = mockSendMail.mock.calls[1][0].messageId;
+      const thirdId = mockSendMail.mock.calls[2][0].messageId;
+      const fourthPayload = mockSendMail.mock.calls[3][0];
+
+      expect(firstId).toMatch(/^<[a-f0-9]{32}@notify\.thumpiks\.com>$/);
+      expect(secondId).toBe(firstId);
+      expect(thirdId).not.toBe(firstId);
+      expect(fourthPayload).not.toHaveProperty('messageId');
+    });
+
+    it('classifies SMTP errors with RFC 5321 semantics (421 retryable, 550 permanent)', async () => {
+      const transport = new SmtpTransport({
+        EMAIL_HOST: 'smtp.local',
+        EMAIL_PORT: '587',
+        EMAIL_USER: 'user',
+        EMAIL_PASSWORD: 'secret',
+      });
+
+      mockSendMail.mockRejectedValueOnce(
+        Object.assign(new Error('Service not available'), {
+          responseCode: 421,
+        })
+      );
+      const r421 = await transport.send({
+        to: 'u@test.com',
+        subject: 'S',
+        html: 'H',
+      });
+      expect(r421.success).toBe(false);
+      expect(r421.retryable).toBe(true);
+
+      mockSendMail.mockRejectedValueOnce(
+        Object.assign(new Error('Mailbox unavailable'), {
+          responseCode: 550,
+        })
+      );
+      const r550 = await transport.send({
+        to: 'u@test.com',
+        subject: 'S',
+        html: 'H',
+      });
+      expect(r550.success).toBe(false);
+      expect(r550.retryable).toBe(false);
+
+      mockSendMail.mockRejectedValueOnce(
+        Object.assign(new Error('Timeout during DATA'), {
+          command: 'DATA',
+          code: 'ETIMEDOUT',
+        })
+      );
+      const rDataTimeout = await transport.send({
+        to: 'u@test.com',
+        subject: 'S',
+        html: 'H',
+      });
+      expect(rDataTimeout.success).toBe(false);
+      expect(rDataTimeout.retryable).toBe(false);
+    });
   });
 
   describe('createEmailTransport selection', () => {
@@ -314,12 +407,81 @@ describe('EmailService & Transports', () => {
       );
     });
 
-    it('isRetryableEmailError classifies HTTP and network codes correctly', () => {
+    it('isRetryableSmtpError applies RFC 5321 retry semantics', () => {
+      // Transient SMTP reply codes (4xx and 503)
+      for (const code of [421, 450, 451, 452, 503]) {
+        expect(isRetryableSmtpError({ responseCode: code })).toBe(true);
+      }
+
+      // Permanent SMTP 5xx reply codes
+      for (const code of [500, 535, 550, 552, 554]) {
+        expect(isRetryableSmtpError({ responseCode: code })).toBe(false);
+      }
+
+      // Explicit permanent flag takes precedence
+      expect(isRetryableSmtpError({ permanent: true, responseCode: 421 })).toBe(
+        false
+      );
+      expect(
+        isRetryableSmtpError({ permanent: false, responseCode: 550 })
+      ).toBe(true);
+
+      // Post-DATA transport failure without SMTP reply is ambiguous (no retry)
+      expect(isRetryableSmtpError({ command: 'DATA', code: 'ETIMEDOUT' })).toBe(
+        false
+      );
+      expect(
+        isRetryableSmtpError({ command: 'data', code: 'ECONNRESET' })
+      ).toBe(false);
+
+      // Pre-DATA network failures and originalCode are retryable
+      expect(
+        isRetryableSmtpError({ command: 'CONN', code: 'ECONNREFUSED' })
+      ).toBe(true);
+      expect(
+        isRetryableSmtpError({ command: 'MAIL FROM', code: 'ETIMEDOUT' })
+      ).toBe(true);
+      expect(isRetryableSmtpError({ originalCode: 'ECONNRESET' })).toBe(true);
+
+      // Non-objects are non-retryable
+      expect(isRetryableSmtpError(null)).toBe(false);
+      expect(isRetryableSmtpError(undefined)).toBe(false);
+      expect(isRetryableSmtpError('boom')).toBe(false);
+    });
+
+    it('isRetryableEmailError classifies HTTP, SMTP, and network codes correctly', () => {
+      // HTTP status codes
+      expect(isRetryableEmailError(undefined, 408)).toBe(true);
       expect(isRetryableEmailError(undefined, 429)).toBe(true);
+      expect(isRetryableEmailError({ name: 'daily_quota_exceeded' }, 429)).toBe(
+        false
+      );
+      expect(
+        isRetryableEmailError({ name: 'monthly_quota_exceeded' }, 429)
+      ).toBe(false);
+      expect(
+        isRetryableEmailError({ name: 'concurrent_idempotent_requests' }, 409)
+      ).toBe(true);
+      expect(isRetryableEmailError({ name: 'resource_locked' }, 409)).toBe(
+        true
+      );
+      expect(
+        isRetryableEmailError({ name: 'invalid_idempotent_request' }, 409)
+      ).toBe(false);
+      expect(isRetryableEmailError(undefined, 409)).toBe(false);
+      expect(isRetryableEmailError(undefined, 500)).toBe(true);
       expect(isRetryableEmailError(undefined, 503)).toBe(true);
       expect(isRetryableEmailError(undefined, 400)).toBe(false);
       expect(isRetryableEmailError(undefined, 401)).toBe(false);
-      expect(isRetryableEmailError(undefined, 409)).toBe(false);
+      expect(isRetryableEmailError(undefined, 403)).toBe(false);
+
+      // Delegates SMTP reply/permanent errors without inverting codes
+      expect(isRetryableEmailError({ responseCode: 421 })).toBe(true);
+      expect(isRetryableEmailError({ responseCode: 550 })).toBe(false);
+      expect(isRetryableEmailError({ permanent: true })).toBe(false);
+      expect(isRetryableEmailError({ permanent: false })).toBe(true);
+
+      // Network codes and null
       expect(isRetryableEmailError({ code: 'ECONNRESET' })).toBe(true);
       expect(isRetryableEmailError(null)).toBe(false);
     });

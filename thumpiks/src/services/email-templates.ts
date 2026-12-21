@@ -18,12 +18,15 @@ const APP_NAME = 'ThumPiks';
 const BRAND_COLOR = '#6366f1'; // Indigo-500
 
 function baseLayout(content: string, preheader?: string): string {
+  const safePreheader = preheader
+    ? escapeHtml(preheader.replace(/[\r\n]+/g, ' ').trim())
+    : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  ${preheader ? `<span style="display:none;max-height:0;overflow:hidden">${preheader}</span>` : ''}
+  ${safePreheader ? `<span style="display:none;max-height:0;overflow:hidden">${safePreheader}</span>` : ''}
 </head>
 <body style="margin:0;padding:0;background-color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4f4f5">
@@ -106,7 +109,7 @@ export function feedbackSubmittedEmail(data: FeedbackNotificationData): string {
       <tr>
         <td style="padding:8px 0;border-bottom:1px solid #f3f4f6">
           <strong style="color:#374151">Priority:</strong>
-          <span style="display:inline-block;padding:2px 8px;border-radius:12px;background-color:${priorityColor}20;color:${priorityColor};font-size:12px;font-weight:600;margin-left:8px">${data.priority}</span>
+          <span style="display:inline-block;padding:2px 8px;border-radius:12px;background-color:${priorityColor}20;color:${priorityColor};font-size:12px;font-weight:600;margin-left:8px">${escapeHtml(data.priority)}</span>
         </td>
       </tr>
       ${
@@ -150,19 +153,21 @@ export function feedbackSubmittedEmail(data: FeedbackNotificationData): string {
         : ''
     }
 
-    ${
-      data.screenshotUrl
-        ? `
+    ${(() => {
+      const safeUrl = sanitizeEmailUrl(data.screenshotUrl);
+      if (!safeUrl) {
+        return '';
+      }
+      return `
     <div style="margin-bottom:20px">
       <strong style="color:#374151;font-size:12px">Attached Screenshot:</strong>
       <div style="margin-top:8px">
-        <img src="${escapeHtml(data.screenshotUrl)}" alt="Screenshot" style="max-width:100%;border-radius:6px;border:1px solid #e5e7eb">
+        <img src="${safeUrl}" alt="Screenshot" style="max-width:100%;border-radius:6px;border:1px solid #e5e7eb">
       </div>
-    </div>`
-        : ''
-    }
+    </div>`;
+    })()}
 
-    <p style="margin:0;font-size:13px;color:#9ca3af">Feedback ID: ${data.feedbackId}</p>
+    <p style="margin:0;font-size:13px;color:#9ca3af">Feedback ID: ${escapeHtml(data.feedbackId)}</p>
   `;
 
   return baseLayout(content, `New ${typeLabel} feedback from ${data.userName}`);
@@ -201,7 +206,7 @@ export function ticketStatusEmail(data: TicketStatusData): string {
       </p>
       <p style="margin:0 0 8px">
         <strong style="color:#374151">Status:</strong>
-        <span style="display:inline-block;padding:2px 10px;border-radius:12px;background-color:${statusColor}20;color:${statusColor};font-size:12px;font-weight:600;margin-left:8px">${data.status.replace(/_/g, ' ')}</span>
+        <span style="display:inline-block;padding:2px 10px;border-radius:12px;background-color:${statusColor}20;color:${statusColor};font-size:12px;font-weight:600;margin-left:8px">${escapeHtml(data.status.replace(/_/g, ' '))}</span>
       </p>
       ${
         data.assignee
@@ -226,7 +231,7 @@ export function ticketStatusEmail(data: TicketStatusData): string {
         : ''
     }
 
-    <p style="margin:0;font-size:13px;color:#9ca3af">Ticket ID: ${data.ticketId}</p>
+    <p style="margin:0;font-size:13px;color:#9ca3af">Ticket ID: ${escapeHtml(data.ticketId)}</p>
   `;
 
   return baseLayout(content, `Ticket ${data.status}: ${data.subject}`);
@@ -270,7 +275,7 @@ export function contactAutoResponseEmail(
         ? `
     <div style="margin-bottom:20px;padding:12px 16px;background-color:#f0fdf4;border-radius:6px">
       <p style="margin:0;color:#374151;font-size:14px">
-        A support ticket has been created for your request${data.ticketId ? ` (Ref: <strong>${data.ticketId.slice(0, 8)}</strong>)` : ''}.
+        A support ticket has been created for your request${data.ticketId ? ` (Ref: <strong>${escapeHtml(data.ticketId.slice(0, 8))}</strong>)` : ''}.
         Our team will follow up with you directly.
       </p>
     </div>`
@@ -333,7 +338,7 @@ export function contactAdminNotificationEmail(
       <tr>
         <td style="padding:8px 0;border-bottom:1px solid #f3f4f6">
           <strong style="color:#374151">Status:</strong>
-          <span style="color:#6b7280;margin-left:8px">${data.status}</span>
+          <span style="color:#6b7280;margin-left:8px">${escapeHtml(data.status)}</span>
         </td>
       </tr>
     </table>
@@ -361,19 +366,21 @@ export function contactAdminNotificationEmail(
       </div>
     </div>
 
-    ${
-      data.screenshotUrl
-        ? `
+    ${(() => {
+      const safeUrl = sanitizeEmailUrl(data.screenshotUrl);
+      if (!safeUrl) {
+        return '';
+      }
+      return `
     <div style="margin-bottom:20px">
       <strong style="color:#374151;font-size:12px">Attached Screenshot:</strong>
       <div style="margin-top:8px">
-        <img src="${escapeHtml(data.screenshotUrl)}" alt="Screenshot" style="max-width:100%;border-radius:6px;border:1px solid #e5e7eb">
+        <img src="${safeUrl}" alt="Screenshot" style="max-width:100%;border-radius:6px;border:1px solid #e5e7eb">
       </div>
-    </div>`
-        : ''
-    }
+    </div>`;
+    })()}
 
-    <p style="margin:0;font-size:13px;color:#9ca3af">Submission ID: ${data.submissionId}</p>
+    <p style="margin:0;font-size:13px;color:#9ca3af">Submission ID: ${escapeHtml(data.submissionId)}</p>
   `;
 
   return baseLayout(content, `Contact form: ${data.subject} from ${data.name}`);
@@ -383,11 +390,47 @@ export function contactAdminNotificationEmail(
 // UTILITY
 // ============================================
 
-function escapeHtml(str: string): string {
-  return str
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function hasControlChar(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate and HTML-escape a URL for email `src`/`href` attributes.
+ * Rejects control characters, relative/protocol-relative URLs, and any scheme
+ * outside `https:` and `http:` (blocking `javascript:`, `data:`, `vbscript:`, etc.).
+ */
+export function sanitizeEmailUrl(
+  raw: string | null | undefined
+): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlChar(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return escapeHtml(parsed.href);
+  } catch {
+    return null;
+  }
 }
