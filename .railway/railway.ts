@@ -31,6 +31,7 @@ export default defineRailway((ctx) => {
     healthcheckTimeout: 300,
     replicas: { "us-west2": 1 },
     deploy: {
+      drainingSeconds: 30,
       preDeployTimeoutSeconds: 300,
       restartPolicyType: "ON_FAILURE",
       restartPolicyMaxRetries: 10,
