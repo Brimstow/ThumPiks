@@ -156,9 +156,9 @@ export class VisionService {
       throw new Error('Insufficient credits for vision analysis');
     }
 
-    // Call OpenRouter Gemini vision model
+    // Call OpenRouter vision model
     const visionModel =
-      process.env.OPENROUTER_MODEL_VISION || 'google/gemini-2.5-flash';
+      process.env.OPENROUTER_MODEL_VISION || 'qwen/qwen3.8-flash';
 
     // Validate image URL against SSRF before passing to external vision models.
     // Localhost-to-base64 conversion is strictly restricted to local development.

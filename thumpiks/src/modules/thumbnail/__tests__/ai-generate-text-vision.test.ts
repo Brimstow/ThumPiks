@@ -163,7 +163,9 @@ describe('aiGenerateText - vision-aware mode', () => {
   // =========================================================================
   describe('text-only mode (backwards compat)', () => {
     it('generates text suggestions from prompt only', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({ prompt: 'Epic gaming moments' });
       const res = makeRes();
 
@@ -177,8 +179,10 @@ describe('aiGenerateText - vision-aware mode', () => {
       expect(body.fallbackUsed).toBeUndefined();
     });
 
-    it('uses text model (GPT-4.1 Nano) when no image provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('uses text model (GPT-5 Nano) when no image provided', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({ prompt: 'Test' });
       const res = makeRes();
 
@@ -186,7 +190,7 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       const fetchCall = mockFetch.mock.calls[0];
       const requestBody = JSON.parse(fetchCall[1].body);
-      expect(requestBody.model).toBe('openai/gpt-4.1-nano');
+      expect(requestBody.model).toBe('openai/gpt-5-nano');
       // User message should be plain string, not multimodal array
       expect(typeof requestBody.messages[1].content).toBe('string');
     });
@@ -216,7 +220,9 @@ describe('aiGenerateText - vision-aware mode', () => {
   // =========================================================================
   describe('vision mode with imageUrl', () => {
     it('uses vision model when imageUrl is provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Gaming thumbnail',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -233,12 +239,14 @@ describe('aiGenerateText - vision-aware mode', () => {
       // Should use vision model, not text model
       const fetchCall = mockFetch.mock.calls[0];
       const requestBody = JSON.parse(fetchCall[1].body);
-      // Default tier is flash → vision model is qwen/qwen3.5-flash
-      expect(requestBody.model).toBe('qwen/qwen3.5-flash');
+      // Default tier is flash → vision model is qwen/qwen3.7-flash
+      expect(requestBody.model).toBe('qwen/qwen3.7-flash');
     });
 
     it('builds multimodal content array when imageUrl is provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Gaming thumbnail',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -255,13 +263,17 @@ describe('aiGenerateText - vision-aware mode', () => {
       expect(Array.isArray(userMsg.content)).toBe(true);
       expect(userMsg.content).toHaveLength(2);
       expect(userMsg.content[0].type).toBe('image_url');
-      expect(userMsg.content[0].image_url.url).toBe('https://example.com/thumb.jpg');
+      expect(userMsg.content[0].image_url.url).toBe(
+        'https://example.com/thumb.jpg'
+      );
       expect(userMsg.content[1].type).toBe('text');
       expect(userMsg.content[1].text).toBe('Gaming thumbnail');
     });
 
     it('includes vision instructions in system prompt', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -285,7 +297,9 @@ describe('aiGenerateText - vision-aware mode', () => {
   // =========================================================================
   describe('vision mode with imageBase64', () => {
     it('uses vision model when imageBase64 is provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageBase64: 'data:image/jpeg;base64,/9j/4AAQ...',
@@ -300,7 +314,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('defaults prompt when only image is provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         imageUrl: 'https://example.com/thumb.jpg',
       });
@@ -314,7 +330,9 @@ describe('aiGenerateText - vision-aware mode', () => {
       const requestBody = JSON.parse(fetchCall[1].body);
       const userContent = requestBody.messages[1].content;
       const textPart = userContent.find((c: any) => c.type === 'text');
-      expect(textPart.text).toBe('Generate click-worthy text for this YouTube thumbnail');
+      expect(textPart.text).toBe(
+        'Generate click-worthy text for this YouTube thumbnail'
+      );
     });
   });
 
@@ -322,8 +340,10 @@ describe('aiGenerateText - vision-aware mode', () => {
   // TIER SELECTION - vision models per tier
   // =========================================================================
   describe('vision model selection by tier', () => {
-    it('selects Qwen 3.5 Flash for flash tier', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('selects Qwen 3.7 Flash VL for flash tier', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -334,11 +354,13 @@ describe('aiGenerateText - vision-aware mode', () => {
       await aiGenerateText(req, res);
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(requestBody.model).toBe('qwen/qwen3.5-flash');
+      expect(requestBody.model).toBe('qwen/qwen3.7-flash');
     });
 
-    it('selects Gemini 2.5 Flash for standard tier', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('selects DeepSeek V4.1 Flash for standard tier', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -349,11 +371,13 @@ describe('aiGenerateText - vision-aware mode', () => {
       await aiGenerateText(req, res);
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(requestBody.model).toBe('google/gemini-2.5-flash');
+      expect(requestBody.model).toBe('deepseek/deepseek-v4.1-flash');
     });
 
-    it('selects Grok 4.1 Fast for pro tier', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('selects Qwen 3.8 Flash VL for pro tier', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -364,7 +388,7 @@ describe('aiGenerateText - vision-aware mode', () => {
       await aiGenerateText(req, res);
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(requestBody.model).toBe('x-ai/grok-4.1-fast');
+      expect(requestBody.model).toBe('qwen/qwen3.8-flash');
     });
   });
 
@@ -372,28 +396,14 @@ describe('aiGenerateText - vision-aware mode', () => {
   // RESPONSE FORMAT COMPATIBILITY
   // =========================================================================
   describe('response_format compatibility', () => {
-    it('uses json_schema for Google vision models (standard tier)', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('uses json_object for DeepSeek vision models (standard tier)', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
-        tier: 'standard', // google/gemini-2.5-flash
-      });
-      const res = makeRes();
-
-      await aiGenerateText(req, res);
-
-      const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(requestBody.response_format.type).toBe('json_schema');
-      expect(requestBody.response_format.json_schema).toBeDefined();
-    });
-
-    it('uses json_object for Qwen vision models (flash tier)', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
-      const req = makeAuthRequest({
-        prompt: 'Test',
-        imageUrl: 'https://example.com/thumb.jpg',
-        tier: 'flash', // qwen/qwen3.5-flash
+        tier: 'standard', // deepseek/deepseek-v4.1-flash
       });
       const res = makeRes();
 
@@ -403,12 +413,31 @@ describe('aiGenerateText - vision-aware mode', () => {
       expect(requestBody.response_format.type).toBe('json_object');
     });
 
-    it('uses json_object for xAI vision models (pro tier)', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+    it('uses json_object for Qwen vision models (flash tier)', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
-        tier: 'pro', // x-ai/grok-4.1-fast
+        tier: 'flash', // qwen/qwen3.7-flash
+      });
+      const res = makeRes();
+
+      await aiGenerateText(req, res);
+
+      const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(requestBody.response_format.type).toBe('json_object');
+    });
+
+    it('uses json_object for Qwen vision models (pro tier)', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
+      const req = makeAuthRequest({
+        prompt: 'Test',
+        imageUrl: 'https://example.com/thumb.jpg',
+        tier: 'pro', // qwen/qwen3.8-flash
       });
       const res = makeRes();
 
@@ -419,7 +448,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('adds JSON format instructions to system prompt for non-schema models', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -431,7 +462,9 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
       const systemPrompt = requestBody.messages[0].content;
-      expect(systemPrompt).toContain('You MUST respond with a valid JSON object');
+      expect(systemPrompt).toContain(
+        'You MUST respond with a valid JSON object'
+      );
     });
   });
 
@@ -441,9 +474,13 @@ describe('aiGenerateText - vision-aware mode', () => {
   describe('vision fallback on failure', () => {
     it('falls back to text-only model when vision model fails', async () => {
       // First call: vision model fails
-      mockFetch.mockResolvedValueOnce(makeMockResponse({ error: 'model unavailable' }, 503));
+      mockFetch.mockResolvedValueOnce(
+        makeMockResponse({ error: 'model unavailable' }, 503)
+      );
       // Second call: text model succeeds
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
 
       const req = makeAuthRequest({
         prompt: 'Test fallback',
@@ -465,13 +502,15 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       // Second call should use text model
       const fallbackBody = JSON.parse(mockFetch.mock.calls[1][1].body);
-      expect(fallbackBody.model).toBe('openai/gpt-4.1-nano');
+      expect(fallbackBody.model).toBe('openai/gpt-5-nano');
       // And should NOT include image in messages
       expect(typeof fallbackBody.messages[1].content).toBe('string');
     });
 
     it('does NOT fallback when text-only mode fails', async () => {
-      mockFetch.mockResolvedValueOnce(makeMockResponse({ error: { message: 'rate limited' } }, 429));
+      mockFetch.mockResolvedValueOnce(
+        makeMockResponse({ error: { message: 'rate limited' } }, 429)
+      );
       const req = makeAuthRequest({ prompt: 'Test', tier: 'flash' });
       const res = makeRes();
 
@@ -489,7 +528,8 @@ describe('aiGenerateText - vision-aware mode', () => {
   describe('image size validation', () => {
     it('rejects base64 images exceeding 10MB', async () => {
       // Create a string that simulates a >10MB base64 image
-      const largeBase64 = 'data:image/jpeg;base64,' + 'A'.repeat(15 * 1024 * 1024);
+      const largeBase64 =
+        'data:image/jpeg;base64,' + 'A'.repeat(15 * 1024 * 1024);
       const req = makeAuthRequest({
         prompt: 'Test',
         imageBase64: largeBase64,
@@ -511,7 +551,9 @@ describe('aiGenerateText - vision-aware mode', () => {
   // =========================================================================
   describe('analytics event', () => {
     it('includes visionMode=true and image source in analytics', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -534,7 +576,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('includes visionMode=false for text-only requests', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({ prompt: 'Test' });
       const res = makeRes();
 
@@ -553,7 +597,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('tracks base64 image source', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageBase64: 'data:image/png;base64,abc123',
@@ -579,7 +625,9 @@ describe('aiGenerateText - vision-aware mode', () => {
   // =========================================================================
   describe('credit handling', () => {
     it('deducts credits with vision label when image provided', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -596,7 +644,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('uses same credit cost for vision and text-only', async () => {
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
@@ -630,7 +680,9 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('refunds credits when API call fails', async () => {
-      mockFetch.mockResolvedValueOnce(makeMockResponse({ error: { message: 'API fail' } }, 500));
+      mockFetch.mockResolvedValueOnce(
+        makeMockResponse({ error: { message: 'API fail' } }, 500)
+      );
       const req = makeAuthRequest({ prompt: 'Test' });
       const res = makeRes();
 
@@ -650,10 +702,14 @@ describe('aiGenerateText - vision-aware mode', () => {
         ok: true,
         status: 200,
         headers: { get: jest.fn().mockReturnValue('image/jpeg') },
-        arrayBuffer: jest.fn().mockResolvedValue(Buffer.from('fake-image-data')),
+        arrayBuffer: jest
+          .fn()
+          .mockResolvedValue(Buffer.from('fake-image-data')),
       } as any);
       // Second fetch: AI API call
-      mockFetch.mockResolvedValueOnce(makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS));
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
 
       const req = makeAuthRequest({
         prompt: 'Test',
@@ -665,7 +721,9 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       expect(res.status).toHaveBeenCalledWith(200);
       // First call should fetch the localhost image
-      expect(mockFetch.mock.calls[0][0]).toBe('http://localhost:8550/uploads/test.jpg');
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        'http://localhost:8550/uploads/test.jpg'
+      );
       // Second call should have the base64 image in the message
       const aiBody = JSON.parse(mockFetch.mock.calls[1][1].body);
       const imageContent = aiBody.messages[1].content[0];

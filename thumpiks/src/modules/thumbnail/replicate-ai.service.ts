@@ -271,7 +271,10 @@ export class ReplicateAIService {
       }
 
       // Handle individual_masks array
-      if (samOutput.individual_masks && Array.isArray(samOutput.individual_masks)) {
+      if (
+        samOutput.individual_masks &&
+        Array.isArray(samOutput.individual_masks)
+      ) {
         samOutput.individual_masks.forEach((maskUrl: string, index: number) => {
           masks.push({
             url: maskUrl,
@@ -370,7 +373,7 @@ export class ReplicateAIService {
     if (prediction.output) {
       const output = prediction.output;
       if (Array.isArray(output)) {
-        (output as unknown[]).forEach((maskUrl) => {
+        (output as unknown[]).forEach(maskUrl => {
           if (typeof maskUrl === 'string') {
             masks.push({ url: maskUrl });
           }
@@ -433,7 +436,11 @@ export class ReplicateAIService {
       maskUrl = output;
     } else if (Array.isArray(output) && output.length > 0) {
       maskUrl = output[0] as string;
-    } else if (output && typeof output === 'object' && (output as ReplicateSamOutput).mask) {
+    } else if (
+      output &&
+      typeof output === 'object' &&
+      (output as ReplicateSamOutput).mask
+    ) {
       maskUrl = (output as ReplicateSamOutput).mask!;
     } else {
       throw new Error(
@@ -509,11 +516,15 @@ export class ReplicateAIService {
     const model = this.getModelForTool('upscale');
     const imageUrl = this.ensureDataUrl(imageBase64);
 
-    const input: Record<string, unknown> = {
-      image: imageUrl,
-      scale,
-      face_enhance: faceEnhance,
-    };
+    const input: Record<string, unknown> = model.includes(
+      'recraft-crisp-upscale'
+    )
+      ? { image: imageUrl }
+      : {
+          image: imageUrl,
+          scale,
+          face_enhance: faceEnhance,
+        };
 
     const prediction = await this.runPrediction(model, input);
 
@@ -625,7 +636,11 @@ export class ReplicateAIService {
         lastError = error instanceof Error ? error : new Error(String(error));
 
         // Extract retry-after from error metadata if available
-        const enrichedError = error as { retryAfter?: number; statusCode?: number; isRetryable?: boolean };
+        const enrichedError = error as {
+          retryAfter?: number;
+          statusCode?: number;
+          isRetryable?: boolean;
+        };
         if (enrichedError.retryAfter !== undefined) {
           lastRetryAfter = enrichedError.retryAfter;
         } else {
@@ -646,24 +661,22 @@ export class ReplicateAIService {
 
         // Explicitly non-retryable (e.g., prediction failed/canceled terminal states)
         if (enrichedError.isRetryable === false) {
-          logger.error(
-            'Replicate: Terminal error (not retryable)',
-            lastError
-          );
+          logger.error('Replicate: Terminal error (not retryable)', lastError);
           throw lastError;
         }
 
         // Check if this is a retryable error
         const isRetryable =
-          (enrichedError.statusCode && RETRYABLE_STATUS_CODES.has(enrichedError.statusCode)) ||
+          (enrichedError.statusCode &&
+            RETRYABLE_STATUS_CODES.has(enrichedError.statusCode)) ||
           enrichedError.isRetryable === true;
 
         if (!isRetryable && attempt === 0) {
           // First attempt failed with unknown error - try once more
-          logger.warn(
-            'Replicate: Attempt failed, will retry',
-            { attempt: attempt + 1, error: lastError.message }
-          );
+          logger.warn('Replicate: Attempt failed, will retry', {
+            attempt: attempt + 1,
+            error: lastError.message,
+          });
         } else if (!isRetryable) {
           // Not a retryable error after first retry
           logger.error(
@@ -673,19 +686,18 @@ export class ReplicateAIService {
           );
           throw lastError;
         } else {
-          logger.warn(
-            'Replicate: Attempt failed with retryable error',
-            { attempt: attempt + 1, statusCode: enrichedError.statusCode || 'unknown', error: lastError.message }
-          );
+          logger.warn('Replicate: Attempt failed with retryable error', {
+            attempt: attempt + 1,
+            statusCode: enrichedError.statusCode || 'unknown',
+            error: lastError.message,
+          });
         }
       }
     }
 
-    logger.error(
-      'Replicate: All attempts failed',
-      undefined,
-      { totalAttempts: MAX_RETRIES + 1 }
-    );
+    logger.error('Replicate: All attempts failed', undefined, {
+      totalAttempts: MAX_RETRIES + 1,
+    });
     throw lastError || new Error('Replicate prediction failed after retries');
   }
 
@@ -737,10 +749,9 @@ export class ReplicateAIService {
       );
       const latestVersion = await this.resolveLatestVersion(model);
       if (latestVersion) {
-        logger.info(
-          'Replicate: Retrying with versioned endpoint',
-          { version: latestVersion.substring(0, 12) }
-        );
+        logger.info('Replicate: Retrying with versioned endpoint', {
+          version: latestVersion.substring(0, 12),
+        });
         const fallbackResponse = await fetch(`${this.baseUrl}/predictions`, {
           method: 'POST',
           headers: {
@@ -752,7 +763,9 @@ export class ReplicateAIService {
         });
 
         if (fallbackResponse.ok) {
-          return this.handlePredictionResponse(await fallbackResponse.json() as ReplicatePrediction);
+          return this.handlePredictionResponse(
+            (await fallbackResponse.json()) as ReplicatePrediction
+          );
         }
 
         // Fallback also failed — fall through to normal error handling with its response
@@ -765,7 +778,9 @@ export class ReplicateAIService {
       return this.handleCreateError(createResponse);
     }
 
-    return this.handlePredictionResponse(await createResponse.json() as ReplicatePrediction);
+    return this.handlePredictionResponse(
+      (await createResponse.json()) as ReplicatePrediction
+    );
   }
 
   /**
@@ -818,7 +833,9 @@ export class ReplicateAIService {
    * Handle a prediction response: return immediately if succeeded,
    * otherwise poll until completion.
    */
-  private async handlePredictionResponse(prediction: ReplicatePrediction): Promise<ReplicatePrediction> {
+  private async handlePredictionResponse(
+    prediction: ReplicatePrediction
+  ): Promise<ReplicatePrediction> {
     if (prediction.status === 'succeeded') {
       return prediction;
     }
@@ -874,10 +891,11 @@ export class ReplicateAIService {
         }
         const retryAfter =
           parseRetryAfter(statusResponse as unknown as Response) || 5;
-        logger.warn(
-          'Replicate: Rate limited during poll',
-          { retryAfter, attempt: pollRetries, maxRetries: MAX_POLL_RETRIES }
-        );
+        logger.warn('Replicate: Rate limited during poll', {
+          retryAfter,
+          attempt: pollRetries,
+          maxRetries: MAX_POLL_RETRIES,
+        });
         await this.sleep(retryAfter * 1000);
         continue;
       }
@@ -885,10 +903,9 @@ export class ReplicateAIService {
       if (!statusResponse.ok) {
         if (statusResponse.status >= 500 && pollRetries < MAX_POLL_RETRIES) {
           pollRetries++;
-          logger.warn(
-            'Replicate: Server error during poll, retrying',
-            { status: statusResponse.status }
-          );
+          logger.warn('Replicate: Server error during poll, retrying', {
+            status: statusResponse.status,
+          });
           await this.sleep(2000);
           continue;
         }
@@ -898,7 +915,7 @@ export class ReplicateAIService {
       }
 
       pollRetries = 0;
-      prediction = await statusResponse.json() as ReplicatePrediction;
+      prediction = (await statusResponse.json()) as ReplicatePrediction;
     }
 
     if (prediction.status === 'failed') {
@@ -929,7 +946,9 @@ export class ReplicateAIService {
         headers: { Authorization: `Bearer ${this.apiKey}` },
       });
       if (!response.ok) return undefined;
-      const data = await response.json() as { latest_version?: { id?: string } };
+      const data = (await response.json()) as {
+        latest_version?: { id?: string };
+      };
       return data.latest_version?.id;
     } catch {
       return undefined;
@@ -1413,7 +1432,9 @@ export class ReplicateAIService {
       throw new Error('SAM segmentation returned no masks');
     }
 
-    logger.info('[Decompose] SAM 2 returned masks', { count: segResult.masks.length });
+    logger.info('[Decompose] SAM 2 returned masks', {
+      count: segResult.masks.length,
+    });
 
     const originalBuffer = this.base64ToBuffer(imageBase64);
     const originalMeta = await sharp(originalBuffer).metadata();
@@ -1440,10 +1461,10 @@ export class ReplicateAIService {
       try {
         const maskResponse = await fetch(mask.url);
         if (!maskResponse.ok) {
-          logger.warn(
-            '[Decompose] Failed to fetch mask',
-            { index: i, status: maskResponse.status }
-          );
+          logger.warn('[Decompose] Failed to fetch mask', {
+            index: i,
+            status: maskResponse.status,
+          });
           continue;
         }
         const maskArrayBuffer = await maskResponse.arrayBuffer();
@@ -1468,10 +1489,10 @@ export class ReplicateAIService {
         });
 
         if (coveragePercent < MIN_COVERAGE_PERCENT) {
-          logger.info(
-            '[Decompose] Skipping mask below coverage threshold',
-            { index: i, threshold: MIN_COVERAGE_PERCENT }
-          );
+          logger.info('[Decompose] Skipping mask below coverage threshold', {
+            index: i,
+            threshold: MIN_COVERAGE_PERCENT,
+          });
           continue;
         }
 
@@ -1482,7 +1503,10 @@ export class ReplicateAIService {
           coveragePercent,
         });
       } catch (fetchError) {
-        logger.warn('[Decompose] Error fetching mask', { index: i, error: String(fetchError) });
+        logger.warn('[Decompose] Error fetching mask', {
+          index: i,
+          error: String(fetchError),
+        });
       }
     }
 
@@ -1495,10 +1519,10 @@ export class ReplicateAIService {
     maskCandidates.sort((a, b) => b.opaquePixels - a.opaquePixels);
     const topMasks = maskCandidates.slice(0, maxLayers);
 
-    logger.info(
-      '[Decompose] Masks passed filter',
-      { total: maskCandidates.length, selected: topMasks.length }
-    );
+    logger.info('[Decompose] Masks passed filter', {
+      total: maskCandidates.length,
+      selected: topMasks.length,
+    });
 
     const layers: Array<{
       name: string;
@@ -1570,7 +1594,10 @@ export class ReplicateAIService {
           score: areaScore,
         });
       } catch (layerError) {
-        logger.warn('[Decompose] Error processing layer', { index: li, error: (layerError as Error).message });
+        logger.warn('[Decompose] Error processing layer', {
+          index: li,
+          error: (layerError as Error).message,
+        });
       }
     }
 
@@ -1578,7 +1605,9 @@ export class ReplicateAIService {
       throw new Error('Decomposition produced no valid layers');
     }
 
-    logger.info('[Decompose] Successfully created layers', { count: layers.length });
+    logger.info('[Decompose] Successfully created layers', {
+      count: layers.length,
+    });
 
     return {
       layers,

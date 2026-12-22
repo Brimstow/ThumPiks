@@ -146,7 +146,9 @@ export class GlobalChatService {
       return;
     }
     if (session.status === 'escalated') {
-      send('error', { message: 'This session has been escalated to a support ticket' });
+      send('error', {
+        message: 'This session has been escalated to a support ticket',
+      });
       return;
     }
 
@@ -163,7 +165,8 @@ export class GlobalChatService {
 
     // Auto-generate title from first user message
     if (!session.title && lastUserMessage.content) {
-      const title = lastUserMessage.content.slice(0, 80) +
+      const title =
+        lastUserMessage.content.slice(0, 80) +
         (lastUserMessage.content.length > 80 ? '...' : '');
       await this.prisma.chatSession.update({
         where: { id: sessionId },
@@ -205,7 +208,7 @@ export class GlobalChatService {
     }
 
     const model =
-      process.env.OPENROUTER_MODEL_GLOBAL_CHAT || 'qwen/qwen3-vl-32b';
+      process.env.OPENROUTER_MODEL_GLOBAL_CHAT || 'qwen/qwen3.8-flash';
 
     const requestBody = {
       model,
@@ -227,7 +230,9 @@ export class GlobalChatService {
         body: JSON.stringify(requestBody),
       });
     } catch (err: unknown) {
-      logger.error(`Failed to connect to OpenRouter: ${err instanceof Error ? err.message : String(err)}`);
+      logger.error(
+        `Failed to connect to OpenRouter: ${err instanceof Error ? err.message : String(err)}`
+      );
       send('error', { message: 'Failed to connect to AI service' });
       return;
     }
@@ -310,7 +315,9 @@ export class GlobalChatService {
           });
         }
       } catch (err: unknown) {
-        logger.error(`Escalation failed: ${err instanceof Error ? err.message : String(err)}`);
+        logger.error(
+          `Escalation failed: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     }
 
@@ -383,9 +390,7 @@ export class GlobalChatService {
       },
     });
 
-    logger.info(
-      `Chat session ${sessionId} escalated to ticket ${ticket.id}`
-    );
+    logger.info(`Chat session ${sessionId} escalated to ticket ${ticket.id}`);
 
     return { ticketId: ticket.id, feedbackId: feedback.id };
   }

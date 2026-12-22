@@ -12,26 +12,34 @@ describe('model-tiers.config', () => {
   // resolveVisionModelFromTier
   // =========================================================================
   describe('resolveVisionModelFromTier', () => {
-    it('returns Qwen 3.5 Flash for flash tier generate-text', () => {
-      expect(resolveVisionModelFromTier('flash', 'generate-text')).toBe('qwen/qwen3.5-flash');
+    it('returns Qwen 3.7 Flash VL for flash tier generate-text', () => {
+      expect(resolveVisionModelFromTier('flash', 'generate-text')).toBe(
+        'qwen/qwen3.7-flash'
+      );
     });
 
-    it('returns Gemini 2.5 Flash for standard tier generate-text', () => {
-      expect(resolveVisionModelFromTier('standard', 'generate-text')).toBe('google/gemini-2.5-flash');
+    it('returns DeepSeek V4.1 Flash for standard tier generate-text', () => {
+      expect(resolveVisionModelFromTier('standard', 'generate-text')).toBe(
+        'deepseek/deepseek-v4.1-flash'
+      );
     });
 
-    it('returns Grok 4.1 Fast for pro tier generate-text', () => {
-      expect(resolveVisionModelFromTier('pro', 'generate-text')).toBe('x-ai/grok-4.1-fast');
+    it('returns Qwen 3.8 Flash VL for pro tier generate-text', () => {
+      expect(resolveVisionModelFromTier('pro', 'generate-text')).toBe(
+        'qwen/qwen3.8-flash'
+      );
     });
 
     it('returns default tier vision model when tier is undefined', () => {
       // Default tier for generate-text is flash
       const result = resolveVisionModelFromTier(undefined, 'generate-text');
-      expect(result).toBe('qwen/qwen3.5-flash');
+      expect(result).toBe('qwen/qwen3.7-flash');
     });
 
     it('returns undefined for invalid tier', () => {
-      expect(resolveVisionModelFromTier('ultra', 'generate-text')).toBeUndefined();
+      expect(
+        resolveVisionModelFromTier('ultra', 'generate-text')
+      ).toBeUndefined();
     });
 
     it('returns undefined for tools without vision models', () => {
@@ -42,7 +50,9 @@ describe('model-tiers.config', () => {
     });
 
     it('returns undefined for invalid tool', () => {
-      expect(resolveVisionModelFromTier('flash', 'non-existent' as any)).toBeUndefined();
+      expect(
+        resolveVisionModelFromTier('flash', 'non-existent' as any)
+      ).toBeUndefined();
     });
   });
 
@@ -50,16 +60,22 @@ describe('model-tiers.config', () => {
   // resolveModelFromTier (existing — regression check)
   // =========================================================================
   describe('resolveModelFromTier', () => {
-    it('returns GPT-4.1 Nano for flash tier generate-text', () => {
-      expect(resolveModelFromTier('flash', 'generate-text')).toBe('openai/gpt-4.1-nano');
+    it('returns GPT-5 Nano for flash tier generate-text', () => {
+      expect(resolveModelFromTier('flash', 'generate-text')).toBe(
+        'openai/gpt-5-nano'
+      );
     });
 
-    it('returns GPT-4.1 Mini for standard tier generate-text', () => {
-      expect(resolveModelFromTier('standard', 'generate-text')).toBe('openai/gpt-4.1-mini');
+    it('returns GPT-5.4 Nano for standard tier generate-text', () => {
+      expect(resolveModelFromTier('standard', 'generate-text')).toBe(
+        'openai/gpt-5.4-nano'
+      );
     });
 
-    it('returns GPT-4.1 for pro tier generate-text', () => {
-      expect(resolveModelFromTier('pro', 'generate-text')).toBe('openai/gpt-4.1');
+    it('returns GPT-5 Mini for pro tier generate-text', () => {
+      expect(resolveModelFromTier('pro', 'generate-text')).toBe(
+        'openai/gpt-5-mini'
+      );
     });
 
     it('returns undefined when tier is undefined', () => {
@@ -145,8 +161,8 @@ describe('model-tiers.config', () => {
       const tier = getDefaultTier('generate-text');
       expect(tier).toBeDefined();
       expect(tier!.id).toBe('flash');
-      expect(tier!.modelId).toBe('openai/gpt-4.1-nano');
-      expect(tier!.visionModelId).toBe('qwen/qwen3.5-flash');
+      expect(tier!.modelId).toBe('openai/gpt-5-nano');
+      expect(tier!.visionModelId).toBe('qwen/qwen3.7-flash');
     });
   });
 
@@ -154,7 +170,12 @@ describe('model-tiers.config', () => {
   // Non-generate-text tools should NOT have vision models (regression)
   // =========================================================================
   describe('non-text tools have no vision models', () => {
-    const nonTextTools = ['generate', 'inpaint', 'face-swap', 'upscale'] as const;
+    const nonTextTools = [
+      'generate',
+      'inpaint',
+      'face-swap',
+      'upscale',
+    ] as const;
 
     for (const toolId of nonTextTools) {
       it(`${toolId} tiers have no visionModelId`, () => {

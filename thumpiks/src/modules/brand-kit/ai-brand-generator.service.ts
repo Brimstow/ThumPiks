@@ -59,7 +59,7 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
 const OPENROUTER_API_URL =
   process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1';
 const OPENROUTER_MODEL =
-  process.env.OPENROUTER_MODEL_CHAT || 'google/gemini-2.5-flash';
+  process.env.OPENROUTER_MODEL_CHAT || 'deepseek/deepseek-v4.1-flash';
 
 // Color palette mappings for generation guidance
 const colorPaletteMap: Record<string, { primary: string; shades: string[] }> = {
@@ -246,13 +246,13 @@ async function callOpenRouter(prompt: string): Promise<string> {
     throw new Error(`OpenRouter API error (${response.status}): ${errorText}`);
   }
 
-  const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
   return data.choices?.[0]?.message?.content || '';
 }
 
-function parseAIResponse(
-  response: string
-): Array<{
+function parseAIResponse(response: string): Array<{
   name: string;
   description: string;
   moodKeywords: string[];
@@ -392,7 +392,9 @@ function generateFonts(
 export async function generateBrandSuggestions(
   input: BrandGeneratorInput
 ): Promise<BrandGeneratorResult> {
-  logger.info('[AI Brand Generator] Starting generation', { brandName: input.brandName });
+  logger.info('[AI Brand Generator] Starting generation', {
+    brandName: input.brandName,
+  });
 
   try {
     // Build and send prompt to OpenRouter
@@ -404,7 +406,9 @@ export async function generateBrandSuggestions(
 
     // Parse AI suggestions
     const aiSuggestions = parseAIResponse(aiResponse);
-    logger.info('[AI Brand Generator] Parsed suggestions', { count: aiSuggestions.length });
+    logger.info('[AI Brand Generator] Parsed suggestions', {
+      count: aiSuggestions.length,
+    });
 
     // Build full suggestions with colors and fonts
     const suggestions: GeneratedBrandSuggestion[] = aiSuggestions.map(
@@ -431,7 +435,10 @@ export async function generateBrandSuggestions(
       generatedAt: new Date().toISOString(),
     };
   } catch (error) {
-    logger.error('[AI Brand Generator] Error', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      '[AI Brand Generator] Error',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     // Fallback: generate suggestions without AI
     logger.info('[AI Brand Generator] Using fallback generation');
