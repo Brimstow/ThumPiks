@@ -10,6 +10,22 @@ jest.mock('node-fetch', () => jest.fn());
 import fetch from 'node-fetch';
 const mockFetch = fetch as jest.MockedFunction<typeof fetch>;
 
+// Mock safe-fetch (keep real SafeUrlError)
+jest.mock('../../../utils/safe-fetch.util', () => {
+  const actual = jest.requireActual('../../../utils/safe-fetch.util');
+  return {
+    ...actual,
+    safeFetchExternalUrl: jest.fn(),
+  };
+});
+import {
+  safeFetchExternalUrl,
+  SafeUrlError,
+} from '../../../utils/safe-fetch.util';
+const mockSafeFetch = safeFetchExternalUrl as jest.MockedFunction<
+  typeof safeFetchExternalUrl
+>;
+
 // Mock prisma-factory
 jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: jest.fn(() => mockPrisma),
@@ -40,20 +56,29 @@ describe('EmbeddingService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.JINA_API_KEY = 'test-jina-key';
-    process.env.JINA_API_URL = 'https://api.jina.ai/v1/embeddings';
+    process.env.OPENROUTER_API_KEY = 'test-openrouter-key';
+    process.env.OPENROUTER_API_URL = 'https://openrouter.ai/api/v1';
+    delete process.env.OPENROUTER_EMBED_MODEL_INDEX;
+    delete process.env.OPENROUTER_EMBED_MODEL_QUERY;
+    mockSafeFetch.mockResolvedValue({
+      buffer: Buffer.from([137, 80, 78, 71]),
+      contentType: 'image/png',
+      finalUrl: 'https://example.com/img.jpg',
+      status: 200,
+    });
     service = new EmbeddingService({ cache: mockCache });
   });
 
   afterEach(() => {
-    delete process.env.JINA_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
+    delete process.env.OPENROUTER_API_URL;
   });
 
   describe('embedImage', () => {
-    it('should generate embedding from image URL', async () => {
+    it('should fetch remote URL via safeFetchExternalUrl, convert to data URL, and use index model', async () => {
       mockCache.get.mockResolvedValue(null);
 
-      const mockVector = new Array(768).fill(0.1);
+      const mockVector = new Array(1024).fill(0.1);
       mockFetch.mockResolvedValue({
         ok: true,
         json: jest.fn().mockResolvedValue({
@@ -63,33 +88,75 @@ describe('EmbeddingService', () => {
 
       const result = await service.embedImage('https://example.com/img.jpg');
 
-      expect(result.vector).toHaveLength(768);
-      expect(result.dimensions).toBe(768);
+      expect(result.vector).toHaveLength(1024);
+      expect(result.dimensions).toBe(1024);
+      expect(mockSafeFetch).toHaveBeenCalledWith(
+        'https://example.com/img.jpg',
+        expect.objectContaining({ timeoutMs: 15_000 })
+      );
       expect(mockFetch).toHaveBeenCalledWith(
-        'https://api.jina.ai/v1/embeddings',
+        'https://openrouter.ai/api/v1/embeddings',
         expect.objectContaining({
           method: 'POST',
           headers: expect.objectContaining({
-            Authorization: 'Bearer test-jina-key',
+            Authorization: 'Bearer test-openrouter-key',
           }),
         })
       );
 
-      // Verify body contains jina-clip-v2 model and image input
       const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
-      expect(callBody.model).toBe('jina-clip-v2');
-      expect(callBody.input[0].image).toBe('https://example.com/img.jpg');
+      expect(callBody.model).toBe('cohere/embed-5-pro');
+      expect(callBody.dimensions).toBe(1024);
+      expect(callBody.encoding_format).toBe('float');
+      expect(callBody.input_type).toBe('search_document');
+      expect(callBody.input[0].content[0].type).toBe('image_url');
+      expect(callBody.input[0].content[0].image_url.url).toMatch(
+        /^data:image\/png;base64,/
+      );
 
       // Verify caching (24h TTL)
       expect(mockCache.set).toHaveBeenCalledWith(
-        expect.stringContaining('embedding:image:'),
+        expect.stringContaining('embedding:image:cohere/embed-5-pro:'),
         result,
         86400
       );
     });
 
+    it('should use query model and skip safeFetch for valid data URLs', async () => {
+      mockCache.get.mockResolvedValue(null);
+      const dataUrl =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+      const mockVector = new Array(1024).fill(0.2);
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: jest.fn().mockResolvedValue({
+          data: [{ embedding: mockVector }],
+        }),
+      } as any);
+
+      const result = await service.embedImage(dataUrl, 'query');
+
+      expect(result.dimensions).toBe(1024);
+      expect(mockSafeFetch).not.toHaveBeenCalled();
+
+      const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+      expect(callBody.model).toBe('cohere/embed-5-fast');
+      expect(callBody.input_type).toBe('search_query');
+      expect(callBody.input[0].content[0].image_url.url).toBe(dataUrl);
+    });
+
+    it('should reject invalid image data URLs with SafeUrlError', async () => {
+      mockCache.get.mockResolvedValue(null);
+
+      await expect(
+        service.embedImage('data:image/svg+xml;base64,PHN2Zz4=')
+      ).rejects.toThrow(SafeUrlError);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
     it('should return cached embedding when available', async () => {
-      const cached = { vector: new Array(768).fill(0.2), dimensions: 768 };
+      const cached = { vector: new Array(1024).fill(0.2), dimensions: 1024 };
       mockCache.get.mockResolvedValue(cached);
 
       const result = await service.embedImage('https://example.com/cached.jpg');
@@ -98,16 +165,16 @@ describe('EmbeddingService', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('should throw error when Jina API key is missing', async () => {
-      delete process.env.JINA_API_KEY;
+    it('should throw error when OpenRouter API key is missing', async () => {
+      delete process.env.OPENROUTER_API_KEY;
       const noKeyService = new EmbeddingService({ cache: mockCache });
 
       await expect(
         noKeyService.embedImage('https://example.com/img.jpg')
-      ).rejects.toThrow('Jina API key not configured');
+      ).rejects.toThrow('OpenRouter API key not configured');
     });
 
-    it('should throw error on Jina API failure', async () => {
+    it('should throw error on OpenRouter API failure', async () => {
       mockCache.get.mockResolvedValue(null);
       mockFetch.mockResolvedValue({
         ok: false,
@@ -117,15 +184,15 @@ describe('EmbeddingService', () => {
 
       await expect(
         service.embedImage('https://example.com/img.jpg')
-      ).rejects.toThrow('Jina embedding failed (429): Rate limited');
+      ).rejects.toThrow('OpenRouter embedding failed (429): Rate limited');
     });
   });
 
   describe('embedText', () => {
-    it('should generate embedding from text', async () => {
+    it('should generate embedding from text using query model', async () => {
       mockCache.get.mockResolvedValue(null);
 
-      const mockVector = new Array(768).fill(0.3);
+      const mockVector = new Array(1024).fill(0.3);
       mockFetch.mockResolvedValue({
         ok: true,
         json: jest.fn().mockResolvedValue({
@@ -135,14 +202,17 @@ describe('EmbeddingService', () => {
 
       const result = await service.embedText('gaming thumbnail');
 
-      expect(result.vector).toHaveLength(768);
+      expect(result.vector).toHaveLength(1024);
 
       const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
-      expect(callBody.input[0].text).toBe('gaming thumbnail');
+      expect(callBody.model).toBe('cohere/embed-5-fast');
+      expect(callBody.dimensions).toBe(1024);
+      expect(callBody.input_type).toBe('search_query');
+      expect(callBody.input).toBe('gaming thumbnail');
 
       // Text cache is 1 hour
       expect(mockCache.set).toHaveBeenCalledWith(
-        expect.stringContaining('embedding:text:'),
+        expect.stringContaining('embedding:text:cohere/embed-5-fast:'),
         result,
         3600
       );
@@ -172,19 +242,32 @@ describe('QdrantService', () => {
       );
     });
 
-    it('should create collection if not exists', async () => {
+    it('should create collection and tenant userId index if not exists', async () => {
       mockFetch
         .mockResolvedValueOnce({ ok: false } as any) // Check returns 404
-        .mockResolvedValueOnce({ ok: true } as any); // Create succeeds
+        .mockResolvedValueOnce({ ok: true } as any) // Create collection succeeds
+        .mockResolvedValueOnce({ ok: true } as any); // Create userId index succeeds
 
       await service.ensureCollection();
 
-      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
       const createCall = mockFetch.mock.calls[1]!;
       const body = JSON.parse((createCall[1] as any).body);
-      // Jina CLIP v2 outputs 1024 dimensions (upgraded from v1's 768)
       expect(body.vectors.size).toBe(1024);
       expect(body.vectors.distance).toBe('Cosine');
+
+      const indexCall = mockFetch.mock.calls[2]!;
+      expect(indexCall[0]).toBe(
+        'http://localhost:6333/collections/thumbnails/index'
+      );
+      const indexBody = JSON.parse((indexCall[1] as any).body);
+      expect(indexBody).toEqual({
+        field_name: 'userId',
+        field_schema: {
+          type: 'keyword',
+          is_tenant: true,
+        },
+      });
     });
   });
 
@@ -220,13 +303,16 @@ describe('QdrantService', () => {
         json: jest.fn().mockResolvedValue(mockResults),
       } as any);
 
-      const vector = new Array(768).fill(0.1);
-      const results = await service.search(vector, 20, 0.5);
+      const vector = new Array(1024).fill(0.1);
+      const results = await service.search(vector, 20);
 
       expect(results).toHaveLength(2);
       expect(results[0]!.score).toBe(0.95);
       expect(results[0]!.thumbnailId).toBe('thumb-1');
       expect(results[1]!.score).toBe(0.82);
+
+      const searchBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+      expect(searchBody.score_threshold).toBeUndefined();
     });
   });
 
@@ -248,8 +334,14 @@ describe('VisualSearchService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.JINA_API_KEY = 'test-jina-key';
+    process.env.OPENROUTER_API_KEY = 'test-openrouter-key';
     process.env.QDRANT_URL = 'http://localhost:6333';
+    mockSafeFetch.mockResolvedValue({
+      buffer: Buffer.from([137, 80, 78, 71]),
+      contentType: 'image/png',
+      finalUrl: 'https://example.com/query.jpg',
+      status: 200,
+    });
 
     service = new VisualSearchService({
       prisma: mockPrisma,
@@ -258,17 +350,17 @@ describe('VisualSearchService', () => {
   });
 
   afterEach(() => {
-    delete process.env.JINA_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
   });
 
   describe('searchByImage', () => {
-    it('should embed image and search Qdrant', async () => {
-      const mockVector = new Array(768).fill(0.1);
+    it('should embed image with query model and search Qdrant', async () => {
+      const mockVector = new Array(1024).fill(0.1);
 
       // ensureCollection check
       mockFetch.mockResolvedValueOnce({ ok: true } as any);
 
-      // embedImage - cache miss then Jina API
+      // embedImage - cache miss then OpenRouter API
       mockCache.get.mockResolvedValue(null);
       mockFetch.mockResolvedValueOnce({
         ok: true,
@@ -296,18 +388,23 @@ describe('VisualSearchService', () => {
         }),
       } as any);
 
-      const result = await service.searchByImage('https://example.com/query.jpg');
+      const result = await service.searchByImage(
+        'https://example.com/query.jpg'
+      );
 
       expect(result.matches).toHaveLength(1);
       expect(result.matches[0]!.score).toBe(0.9);
       expect(result.total).toBe(1);
       expect(result.query.imageUrl).toBe('https://example.com/query.jpg');
+
+      const embedBody = JSON.parse((mockFetch.mock.calls[1]![1] as any).body);
+      expect(embedBody.model).toBe('cohere/embed-5-fast');
     });
   });
 
   describe('indexThumbnail', () => {
-    it('should fetch thumbnail, embed, and upsert to Qdrant', async () => {
-      const mockVector = new Array(768).fill(0.1);
+    it('should fetch thumbnail, embed with index model, and upsert to Qdrant', async () => {
+      const mockVector = new Array(1024).fill(0.1);
 
       // ensureCollection
       mockFetch.mockResolvedValueOnce({ ok: true } as any);
@@ -337,9 +434,13 @@ describe('VisualSearchService', () => {
         where: { id: 'thumb-1' },
       });
 
-      // Verify Qdrant upsert was called
-      const upsertCall = mockFetch.mock.calls[2]!; // 3rd fetch call
-      expect((upsertCall[0] as string)).toContain('/collections/thumbnails/points');
+      const embedBody = JSON.parse((mockFetch.mock.calls[1]![1] as any).body);
+      expect(embedBody.model).toBe('cohere/embed-5-pro');
+
+      const upsertCall = mockFetch.mock.calls[2]!;
+      expect(upsertCall[0] as string).toContain(
+        '/collections/thumbnails/points'
+      );
     });
 
     it('should throw when thumbnail not found', async () => {
@@ -349,6 +450,20 @@ describe('VisualSearchService', () => {
       await expect(service.indexThumbnail('nonexistent')).rejects.toThrow(
         'Thumbnail not found: nonexistent'
       );
+    });
+  });
+
+  describe('healthCheck', () => {
+    it('should return qdrant, embeddings, and backward-compatible jina flags', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true } as any);
+
+      const health = await service.healthCheck();
+
+      expect(health).toEqual({
+        qdrant: true,
+        embeddings: true,
+        jina: true,
+      });
     });
   });
 });

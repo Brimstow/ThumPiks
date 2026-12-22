@@ -110,7 +110,7 @@ const IMAGE_ACTIONS: QuickAction[] = [
   { id: 'enhance', label: 'Enhance', icon: 'Enhance', enabled: true, loading: false, tooltip: 'AI image enhancement' },
   { id: 'replace', label: 'Replace', icon: 'Replace', enabled: true, loading: false, tooltip: 'Replace object with AI' },
   { id: 'expand', label: 'Expand', icon: 'Expand', enabled: true, loading: false, tooltip: 'Generatively expand image' },
-  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Split image into layers (3 credits)' },
+  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Split image into layers (10 credits)' },
 ];
 
 const TEXT_ACTIONS: QuickAction[] = [

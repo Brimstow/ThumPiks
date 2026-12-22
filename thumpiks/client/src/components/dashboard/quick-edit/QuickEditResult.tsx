@@ -845,8 +845,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
             onClick={handleRemoveBackground}
             disabled={loading || !resultImageUrl}
             type="button"
-            title="Remove background - free, runs locally"
-            aria-label="Remove background - free, runs locally"
+            title="Remove background with AI (4 credits)"
+            aria-label="Remove background with AI (4 credits)"
             className="flex items-center gap-3 px-4 py-3 rounded-xl
                        bg-emerald-600/10 border border-emerald-500/30
                        hover:border-emerald-500/50 hover:bg-emerald-600/20
@@ -856,7 +856,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
             <Eraser className="w-5 h-5 text-emerald-400 group-hover:text-emerald-300 flex-shrink-0" />
             <span className="flex-1 text-left">Remove Background</span>
             <span className="text-[10px] text-emerald-500 bg-emerald-900/40 px-1.5 py-0.5 rounded border border-emerald-800/60 flex-shrink-0">
-              Free
+              4 credits
             </span>
           </button>
 

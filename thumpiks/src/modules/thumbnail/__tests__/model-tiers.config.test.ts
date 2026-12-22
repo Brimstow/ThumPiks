@@ -5,6 +5,9 @@ import {
   getDefaultTier,
   TOOL_TIER_CONFIG,
   TIERED_TOOL_IDS,
+  FLAT_TOOL_CONFIG,
+  getFlatToolCreditCost,
+  buildTierAPIResponse,
 } from '../model-tiers.config';
 
 describe('model-tiers.config', () => {
@@ -12,26 +15,34 @@ describe('model-tiers.config', () => {
   // resolveVisionModelFromTier
   // =========================================================================
   describe('resolveVisionModelFromTier', () => {
-    it('returns Qwen 3.5 Flash for flash tier generate-text', () => {
-      expect(resolveVisionModelFromTier('flash', 'generate-text')).toBe('qwen/qwen3.5-flash');
+    it('returns Qwen 3.7 Flash VL for flash tier generate-text', () => {
+      expect(resolveVisionModelFromTier('flash', 'generate-text')).toBe(
+        'qwen/qwen3.7-flash'
+      );
     });
 
-    it('returns Gemini 2.5 Flash for standard tier generate-text', () => {
-      expect(resolveVisionModelFromTier('standard', 'generate-text')).toBe('google/gemini-2.5-flash');
+    it('returns DeepSeek V4.1 Flash for standard tier generate-text', () => {
+      expect(resolveVisionModelFromTier('standard', 'generate-text')).toBe(
+        'deepseek/deepseek-v4.1-flash'
+      );
     });
 
-    it('returns Grok 4.1 Fast for pro tier generate-text', () => {
-      expect(resolveVisionModelFromTier('pro', 'generate-text')).toBe('x-ai/grok-4.1-fast');
+    it('returns Qwen 3.8 Flash VL for pro tier generate-text', () => {
+      expect(resolveVisionModelFromTier('pro', 'generate-text')).toBe(
+        'qwen/qwen3.8-flash'
+      );
     });
 
     it('returns default tier vision model when tier is undefined', () => {
       // Default tier for generate-text is flash
       const result = resolveVisionModelFromTier(undefined, 'generate-text');
-      expect(result).toBe('qwen/qwen3.5-flash');
+      expect(result).toBe('qwen/qwen3.7-flash');
     });
 
     it('returns undefined for invalid tier', () => {
-      expect(resolveVisionModelFromTier('ultra', 'generate-text')).toBeUndefined();
+      expect(
+        resolveVisionModelFromTier('ultra', 'generate-text')
+      ).toBeUndefined();
     });
 
     it('returns undefined for tools without vision models', () => {
@@ -42,7 +53,9 @@ describe('model-tiers.config', () => {
     });
 
     it('returns undefined for invalid tool', () => {
-      expect(resolveVisionModelFromTier('flash', 'non-existent' as any)).toBeUndefined();
+      expect(
+        resolveVisionModelFromTier('flash', 'non-existent' as any)
+      ).toBeUndefined();
     });
   });
 
@@ -50,16 +63,22 @@ describe('model-tiers.config', () => {
   // resolveModelFromTier (existing — regression check)
   // =========================================================================
   describe('resolveModelFromTier', () => {
-    it('returns GPT-4.1 Nano for flash tier generate-text', () => {
-      expect(resolveModelFromTier('flash', 'generate-text')).toBe('openai/gpt-4.1-nano');
+    it('returns GPT-5 Nano for flash tier generate-text', () => {
+      expect(resolveModelFromTier('flash', 'generate-text')).toBe(
+        'openai/gpt-5-nano'
+      );
     });
 
-    it('returns GPT-4.1 Mini for standard tier generate-text', () => {
-      expect(resolveModelFromTier('standard', 'generate-text')).toBe('openai/gpt-4.1-mini');
+    it('returns GPT-5.4 Nano for standard tier generate-text', () => {
+      expect(resolveModelFromTier('standard', 'generate-text')).toBe(
+        'openai/gpt-5.4-nano'
+      );
     });
 
-    it('returns GPT-4.1 for pro tier generate-text', () => {
-      expect(resolveModelFromTier('pro', 'generate-text')).toBe('openai/gpt-4.1');
+    it('returns GPT-5 Mini for pro tier generate-text', () => {
+      expect(resolveModelFromTier('pro', 'generate-text')).toBe(
+        'openai/gpt-5-mini'
+      );
     });
 
     it('returns undefined when tier is undefined', () => {
@@ -114,10 +133,10 @@ describe('model-tiers.config', () => {
       }
     });
 
-    it('preserves credit costs (1/2/3)', () => {
+    it('preserves credit costs (1/2/4)', () => {
       expect(config.tiers[0]!.credits).toBe(1); // flash
       expect(config.tiers[1]!.credits).toBe(2); // standard
-      expect(config.tiers[2]!.credits).toBe(3); // pro
+      expect(config.tiers[2]!.credits).toBe(4); // pro
     });
   });
 
@@ -128,7 +147,17 @@ describe('model-tiers.config', () => {
     it('returns correct costs for generate-text tiers', () => {
       expect(getCreditCostForTier('flash', 'generate-text')).toBe(1);
       expect(getCreditCostForTier('standard', 'generate-text')).toBe(2);
-      expect(getCreditCostForTier('pro', 'generate-text')).toBe(3);
+      expect(getCreditCostForTier('pro', 'generate-text')).toBe(4);
+    });
+
+    it('returns aligned 4/10/20 costs for image tools and 8/25 for upscale', () => {
+      for (const tool of ['generate', 'inpaint', 'face-swap'] as const) {
+        expect(getCreditCostForTier('flash', tool)).toBe(4);
+        expect(getCreditCostForTier('standard', tool)).toBe(10);
+        expect(getCreditCostForTier('pro', tool)).toBe(20);
+      }
+      expect(getCreditCostForTier('standard', 'upscale')).toBe(8);
+      expect(getCreditCostForTier('pro', 'upscale')).toBe(25);
     });
 
     it('returns default tier cost when tier is undefined', () => {
@@ -145,8 +174,8 @@ describe('model-tiers.config', () => {
       const tier = getDefaultTier('generate-text');
       expect(tier).toBeDefined();
       expect(tier!.id).toBe('flash');
-      expect(tier!.modelId).toBe('openai/gpt-4.1-nano');
-      expect(tier!.visionModelId).toBe('qwen/qwen3.5-flash');
+      expect(tier!.modelId).toBe('openai/gpt-5-nano');
+      expect(tier!.visionModelId).toBe('qwen/qwen3.7-flash');
     });
   });
 
@@ -154,7 +183,12 @@ describe('model-tiers.config', () => {
   // Non-generate-text tools should NOT have vision models (regression)
   // =========================================================================
   describe('non-text tools have no vision models', () => {
-    const nonTextTools = ['generate', 'inpaint', 'face-swap', 'upscale'] as const;
+    const nonTextTools = [
+      'generate',
+      'inpaint',
+      'face-swap',
+      'upscale',
+    ] as const;
 
     for (const toolId of nonTextTools) {
       it(`${toolId} tiers have no visionModelId`, () => {
@@ -176,6 +210,39 @@ describe('model-tiers.config', () => {
       expect(TIERED_TOOL_IDS).toContain('inpaint');
       expect(TIERED_TOOL_IDS).toContain('face-swap');
       expect(TIERED_TOOL_IDS).toContain('upscale');
+    });
+  });
+
+  // =========================================================================
+  // FLAT_TOOL_CONFIG & getFlatToolCreditCost
+  // =========================================================================
+  describe('FLAT_TOOL_CONFIG & getFlatToolCreditCost', () => {
+    const expectedCredits = {
+      'remove-bg': 4,
+      enhance: 4,
+      expand: 10,
+      segment: 3,
+      decompose: 10,
+      vision: 2,
+    } as const;
+
+    it('exposes valid metadata and expected credit costs for all flat AI tools', () => {
+      for (const [toolId, credits] of Object.entries(expectedCredits)) {
+        const key = toolId as keyof typeof expectedCredits;
+        const cfg = FLAT_TOOL_CONFIG[key];
+        expect(cfg).toBeDefined();
+        expect(cfg.toolId).toBe(key);
+        expect(cfg.credits).toBe(credits);
+        expect(getFlatToolCreditCost(key)).toBe(credits);
+        expect(cfg.modelLabel.length).toBeGreaterThan(0);
+        expect(cfg.estimatedTime.length).toBeGreaterThan(0);
+      }
+    });
+
+    it('includes flatTools in buildTierAPIResponse payload', () => {
+      const response = buildTierAPIResponse(true);
+      expect(response.configured).toBe(true);
+      expect(response.flatTools).toEqual(FLAT_TOOL_CONFIG);
     });
   });
 });

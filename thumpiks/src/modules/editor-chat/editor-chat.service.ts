@@ -3,7 +3,10 @@ import {
   TARGETING_RULES,
   buildContextMessage,
 } from '../editor-command/action-catalog';
-import { EDITOR_TOOLS, buildToolsSystemPrompt } from '../editor-command/tool-definitions';
+import {
+  EDITOR_TOOLS,
+  buildToolsSystemPrompt,
+} from '../editor-command/tool-definitions';
 import { getFrontendUrl } from '../../utils/env';
 import type { CanvasContext } from '../editor-command/action-catalog';
 import type { ChatMessagePayload, PlatformPresetContext } from './types';
@@ -116,8 +119,7 @@ export class EditorChatService {
       }
     }
 
-    const model =
-      process.env.OPENROUTER_MODEL_EDITOR || 'google/gemini-3-flash-preview';
+    const model = process.env.OPENROUTER_MODEL_EDITOR || 'openai/gpt-5.4-nano';
 
     const requestBody = {
       model,
@@ -197,7 +199,8 @@ export class EditorChatService {
               const acc = toolCalls.get(idx)!;
               if (tc.id) acc.id = tc.id;
               if (tc.function?.name) acc.functionName = tc.function.name;
-              if (tc.function?.arguments) acc.argumentsJson += tc.function.arguments;
+              if (tc.function?.arguments)
+                acc.argumentsJson += tc.function.arguments;
             }
           }
         } catch {
@@ -230,8 +233,18 @@ export class EditorChatService {
    */
   private toolCallsToActions(
     toolCalls: Map<number, ToolCallAccumulator>
-  ): Array<{ action: string; target: string; description: string; params: Record<string, unknown> }> {
-    const actions: Array<{ action: string; target: string; description: string; params: Record<string, unknown> }> = [];
+  ): Array<{
+    action: string;
+    target: string;
+    description: string;
+    params: Record<string, unknown>;
+  }> {
+    const actions: Array<{
+      action: string;
+      target: string;
+      description: string;
+      params: Record<string, unknown>;
+    }> = [];
 
     for (const [, tc] of toolCalls) {
       try {
@@ -243,7 +256,12 @@ export class EditorChatService {
         actions.push({
           action: tc.functionName,
           target,
-          description: `${tc.functionName}: ${Object.values(params).filter(v => typeof v === 'string').slice(0, 2).join(', ') || 'execute'}`,
+          description: `${tc.functionName}: ${
+            Object.values(params)
+              .filter(v => typeof v === 'string')
+              .slice(0, 2)
+              .join(', ') || 'execute'
+          }`,
           params,
         });
       } catch {

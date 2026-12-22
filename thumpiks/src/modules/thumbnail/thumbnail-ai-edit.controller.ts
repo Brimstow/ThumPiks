@@ -12,6 +12,7 @@ import { getFaceSwapService } from './replicate-face-swap.service';
 import {
   resolveModelFromTier,
   getCreditCostForTier,
+  getFlatToolCreditCost,
   getDefaultTier,
   getTierCapability,
 } from './model-tiers.config';
@@ -24,7 +25,7 @@ import { watermarkImageUrls } from './watermark.service';
 
 /**
  * Inpaint - edit specific areas of an image with mask + prompt
- * Model: google/gemini-3-pro-image-preview (configurable via OPENROUTER_MODEL_INPAINT)
+ * Model: google/gemini-nano-banana-3 (configurable via OPENROUTER_MODEL_INPAINT)
  */
 export const aiInpaint = async (req: AuthRequest, res: Response) => {
   try {
@@ -50,7 +51,11 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
     const resolvedModel =
       modelOverride || resolveModelFromTier(effectiveTier, 'inpaint');
     const model = resolvedModel || openRouterService.getModelForTool('inpaint');
-    logger.info('AI Inpaint using model', { model, tier: effectiveTier, override: modelOverride || 'none' });
+    logger.info('AI Inpaint using model', {
+      model,
+      tier: effectiveTier,
+      override: modelOverride || 'none',
+    });
 
     // Credit check & deduction (before API call)
     const creditCost = getCreditCostForTier(tier, 'inpaint');
@@ -95,7 +100,12 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
           provider: 'openrouter',
           model,
           tier: tier || 'default',
-          payload: { image: imageBase64, mask: mask || '', prompt, model: resolvedModel },
+          payload: {
+            image: imageBase64,
+            mask: mask || '',
+            prompt,
+            model: resolvedModel,
+          },
           toolTimeout: 60000,
         };
         const result = await aiQueue.executeViaQueue(jobParams, directExecutor);
@@ -126,7 +136,10 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI inpaint', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI inpaint',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI inpaint failed',
     });
@@ -135,20 +148,16 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
 
 /**
  * Face swap — replace face in target image with face from source image.
- * Engine: mertguvencli/face-swap-with-indexes (InsightFace inswapper, Replicate)
- * Pro tier: adds Reve Remix polish step for cinematic quality.
+ * Flash tier: Replicate InsightFace pixel swap (when REPLICATE_API_KEY is set).
+ * Standard / Pro tiers (default): OpenRouter multi-reference transfer
+ *   (Seedream 5.5 / Nano Banana 3) for natural expressions and rim lighting.
  */
 export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
   try {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const {
-      sourceImage,
-      targetImage,
-      targetFaceIndex = 0,
-      tier,
-    } = req.body;
+    const { sourceImage, targetImage, targetFaceIndex = 0, tier } = req.body;
 
     if (!sourceImage || !targetImage) {
       return res.status(400).json({
@@ -156,11 +165,15 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const effectiveTier = tier || getDefaultTier('face-swap')?.id || 'standard';
     const faceSwapService = getFaceSwapService();
+    const useReplicateInsightFace =
+      effectiveTier === 'flash' && faceSwapService.isConfigured();
 
-    if (!faceSwapService.isConfigured()) {
+    if (!useReplicateInsightFace && !openRouterService.isConfigured()) {
       return res.status(503).json({
-        error: 'Face swap service not configured. Please set REPLICATE_API_KEY.',
+        error:
+          'Face swap service not configured. Please set OPENROUTER_API_KEY (or REPLICATE_API_KEY for Flash pixel swap).',
       });
     }
 
@@ -169,7 +182,7 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
     const deducted = await deductCredits(
       user.id,
       creditCost,
-      `AI face-swap - ${tier || 'default'} tier`
+      `AI face-swap - ${effectiveTier} tier`
     );
     if (!deducted) {
       return res.status(402).json({
@@ -179,35 +192,58 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
     }
 
     try {
-      // Ensure source and target are HTTP URLs (upload base64 to Cloudinary if needed)
-      const sourceUrl = await ensureUrl(sourceImage);
-      const targetUrl = await ensureUrl(targetImage);
+      let imageUrls: string[];
+      let pipeline: string;
 
-      const result = await faceSwapService.swapFace(sourceUrl, targetUrl, {
-        targetFaceIndex: Number(targetFaceIndex) || 0,
-        tier: tier === 'pro' ? 'pro' : 'standard',
-      });
+      if (useReplicateInsightFace) {
+        // Ensure source and target are HTTP URLs (upload base64 to Cloudinary if needed)
+        const sourceUrl = await ensureUrl(sourceImage);
+        const targetUrl = await ensureUrl(targetImage);
+
+        const result = await faceSwapService.swapFace(sourceUrl, targetUrl, {
+          targetFaceIndex: Number(targetFaceIndex) || 0,
+          tier: 'standard',
+        });
+        imageUrls = [result.url];
+        pipeline = result.pipeline;
+      } else {
+        const sourceBase64 = await ensureBase64(sourceImage);
+        const targetBase64 = await ensureBase64(targetImage);
+        const resolvedModel =
+          effectiveTier === 'flash'
+            ? openRouterService.getModelForTool('faceSwap')
+            : resolveModelFromTier(effectiveTier, 'face-swap') ||
+              openRouterService.getModelForTool('faceSwap');
+
+        imageUrls = await openRouterService.faceSwapImage(
+          sourceBase64,
+          targetBase64,
+          '',
+          resolvedModel
+        );
+        pipeline = `openrouter:${resolvedModel}`;
+      }
 
       logger.info('Face swap pipeline complete', {
-        pipeline: result.pipeline,
-        tier: tier || 'standard',
+        pipeline,
+        tier: effectiveTier,
         userId: user.id,
       });
 
       // Emit analytics event
       emitAnalyticsEvent(user.id, 'ai-tool', 'face-swap', 'ai-face-swap', {
-        pipeline: result.pipeline,
-        tier: tier || 'standard',
+        pipeline,
+        tier: effectiveTier,
       });
 
       // Watermark free-tier outputs (download-time only — see watermark.service)
-      const wmResult = await watermarkImageUrls(user.id, [result.url]);
+      const wmResult = await watermarkImageUrls(user.id, imageUrls);
 
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
         originals: wmResult.originalUrls,
-        pipeline: result.pipeline,
+        pipeline,
       });
     } catch (apiError) {
       // Refund credits on API failure
@@ -215,7 +251,10 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI face swap', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI face swap',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI face swap failed',
     });
@@ -251,7 +290,8 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
     const maxScale = getTierCapability(effectiveTier, 'upscale', 'maxScale');
     if (maxScale && scale === '4x' && maxScale !== '4x') {
       return res.status(400).json({
-        error: '4x upscale requires the Pro tier. Please select ThumPiks Pro for 4K output.',
+        error:
+          '4x upscale requires the Pro tier. Please select ThumPiks Pro for 4K output.',
         code: 'SCALE_TIER_MISMATCH',
       });
     }
@@ -270,19 +310,23 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
 
     const provider = useReplicate ? 'replicate' : 'openrouter';
     let model: string;
+    let resolvedOpenRouterModel: string | undefined;
 
     if (useReplicate) {
       model = replicateService.getModelForTool('upscale');
     } else {
-      const resolvedModel =
+      resolvedOpenRouterModel =
         modelOverride || resolveModelFromTier(tier, 'upscale');
-      model = resolvedModel || openRouterService.getModelForTool('upscale');
+      model =
+        resolvedOpenRouterModel || openRouterService.getModelForTool('upscale');
     }
 
     logger.info('AI Upscale using provider', { provider, model, scale });
 
     // Credit check & deduction
-    const creditCost = useReplicate ? 1 : getCreditCostForTier(tier, 'upscale');
+    const creditCost = useReplicate
+      ? getCreditCostForTier('standard', 'upscale')
+      : getCreditCostForTier(tier, 'upscale');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -308,7 +352,7 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
         imageUrls = await openRouterService.upscaleImage(
           imageBase64,
           scale,
-          modelOverride || undefined
+          resolvedOpenRouterModel || undefined
         );
       }
 
@@ -336,7 +380,10 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI upscale', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI upscale',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI upscale failed',
     });
@@ -377,8 +424,8 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       : openRouterService.getModelForTool('inpaint');
     logger.info('AI Remove Background using provider', { provider, model });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('remove-bg');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -429,15 +476,14 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(
-        user.id,
-        creditCost,
-        'AI remove-background failed'
-      );
+      await refundCredits(user.id, creditCost, 'AI remove-background failed');
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI remove background', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI remove background',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error:
         error instanceof Error ? error.message : 'AI remove background failed',
@@ -447,7 +493,7 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
 
 /**
  * Enhance - improve image quality (color, sharpness, noise reduction)
- * Model: google/gemini-3-pro-image-preview (uses inpaint model for quality)
+ * Model: microsoft/mai-image-2.7-flash (configurable via OPENROUTER_MODEL_ENHANCE)
  */
 export const aiEnhance = async (req: AuthRequest, res: Response) => {
   try {
@@ -476,11 +522,11 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const model = openRouterService.getModelForTool('inpaint');
+    const model = openRouterService.getModelForTool('enhance');
     logger.info('AI Enhance using model', { model, enhancementType });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('enhance');
     const deducted = await deductCredits(user.id, creditCost, 'AI enhance');
     if (!deducted) {
       return res.status(402).json({
@@ -520,7 +566,10 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI enhance', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI enhance',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI enhance failed',
     });
@@ -573,8 +622,8 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
     const model = replicateService.getModelForTool(modelType);
     logger.info('AI Segment', { mode, model, clickCount: clicks?.length || 0 });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('segment');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -617,17 +666,11 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
         const result = await replicateService.segment(image, options);
 
         // Emit analytics event
-        emitAnalyticsEvent(
-          user.id,
-          'ai-tool',
-          'segment',
-          'ai-segment-auto',
-          {
-            model,
-            maskCount: result.masks.length,
-            pointsPerSide: options?.pointsPerSide || 32,
-          }
-        );
+        emitAnalyticsEvent(user.id, 'ai-tool', 'segment', 'ai-segment-auto', {
+          model,
+          maskCount: result.masks.length,
+          pointsPerSide: options?.pointsPerSide || 32,
+        });
 
         return res.status(200).json({
           success: true,
@@ -644,7 +687,10 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI segment', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI segment',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI segment failed',
     });
@@ -676,8 +722,8 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Credit check & deduction - 3 credits (heavier operation than single segment)
-    const creditCost = 3;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('decompose');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -691,7 +737,11 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
     }
 
     try {
-      const result = await replicateService.decompose(image, maxLayers, openRouterService);
+      const result = await replicateService.decompose(
+        image,
+        maxLayers,
+        openRouterService
+      );
 
       // Emit analytics event
       emitAnalyticsEvent(user.id, 'ai-tool', 'decompose', 'ai-decompose', {
@@ -712,7 +762,10 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI decompose', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI decompose',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI decompose failed',
     });
@@ -764,8 +817,8 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
 
     logger.info('AI Expand', { direction, pixels, model });
 
-    // Credit check & deduction - 2 credits (similar complexity to upscale)
-    const creditCost = 2;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('expand');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -814,7 +867,10 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
       throw apiError;
     }
   } catch (error) {
-    logger.error('Error in AI expand', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error in AI expand',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       error: error instanceof Error ? error.message : 'AI expand failed',
     });

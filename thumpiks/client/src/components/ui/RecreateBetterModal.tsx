@@ -180,7 +180,7 @@ export const RecreateBetterModal: React.FC<RecreateBetterModalProps> = ({
       const response = await authPost('/api/thumbnails/ai/generate', {
         prompt: improvedPrompt,
         aspectRatio: '16:9',
-        tier: 'balanced',
+        tier: 'standard',
       }, { signal: controller.signal });
 
       clearTimeout(timeoutId);
@@ -371,7 +371,7 @@ export const RecreateBetterModal: React.FC<RecreateBetterModalProps> = ({
           {/* Credit Cost */}
           <div className="flex items-center justify-between p-3 bg-slate-800/50 rounded-lg">
             <span className="text-sm text-slate-400">Generation Cost</span>
-            <span className="text-sm font-medium text-purple-400">1 credit</span>
+            <span className="text-sm font-medium text-purple-400">{creditCost} credits</span>
           </div>
 
           {/* Generate Button */}

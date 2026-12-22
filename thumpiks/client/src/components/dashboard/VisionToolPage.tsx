@@ -29,6 +29,7 @@ import ThumbnailActionBar from '../ui/ThumbnailActionBar';
 import RecreateBetterModal from '../ui/RecreateBetterModal';
 import type { ImageActionContext } from '../../types/image-actions.types';
 import { CircularProgress } from '../ui/AnimatedCharts';
+import { useModelTiers } from '../../features/ai-tools';
 
 // ============================================
 // TYPES
@@ -59,6 +60,8 @@ const CTR_SUB_SCORES: { key: keyof CTRFactors; label: string; icon: React.FC<{ c
 // ============================================
 
 const VisionToolPage: React.FC = () => {
+  const modelTiers = useModelTiers();
+  const visionConfig = modelTiers.getFlatConfig('vision');
   // State
   const [activeTab, setActiveTab] = useState<TabId>('upload');
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
@@ -920,12 +923,14 @@ const VisionToolPage: React.FC = () => {
               </p>
               <div className="mt-6 grid grid-cols-3 gap-2 sm:gap-4 text-center">
                 <div>
-                  <div className="text-2xl font-bold text-cyan-400">1</div>
-                  <div className="text-xs text-slate-500 mt-1">Credit per analysis</div>
+                  <div className="text-2xl font-bold text-cyan-400">{visionConfig?.credits ?? 2}</div>
+                  <div className="text-xs text-slate-500 mt-1">
+                    {(visionConfig?.credits ?? 2) === 1 ? 'Credit per analysis' : 'Credits per analysis'}
+                  </div>
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-cyan-400">AI</div>
-                  <div className="text-xs text-slate-500 mt-1">Gemini Vision</div>
+                  <div className="text-xs text-slate-500 mt-1">{visionConfig?.modelLabel ?? 'Gemini 3.8 Flash'}</div>
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-cyan-400">7</div>

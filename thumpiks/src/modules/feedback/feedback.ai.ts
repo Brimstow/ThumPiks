@@ -19,7 +19,7 @@ import type { FeedbackAIAnalysis, FeedbackType } from './types';
 const OPENROUTER_API_URL =
   process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1';
 const OPENROUTER_MODEL =
-  process.env.OPENROUTER_MODEL_FEEDBACK || 'google/gemini-2.5-flash';
+  process.env.OPENROUTER_MODEL_FEEDBACK || 'z-ai/glm-5.3-flash';
 
 /**
  * Analyze feedback text with AI. Returns enrichment data.
@@ -71,7 +71,9 @@ export async function analyzeFeedback(
       return defaultAnalysis();
     }
 
-    const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
     const content = data.choices?.[0]?.message?.content?.trim();
 
     if (!content) {
@@ -81,11 +83,10 @@ export async function analyzeFeedback(
 
     return parseAnalysis(content);
   } catch (error) {
-    logger.error(
-      'Feedback AI analysis failed',
-      error as Error,
-      { type, subject }
-    );
+    logger.error('Feedback AI analysis failed', error as Error, {
+      type,
+      subject,
+    });
     return defaultAnalysis();
   }
 }

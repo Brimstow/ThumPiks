@@ -29,6 +29,25 @@ export type TieredToolId =
   | 'face-swap'
   | 'upscale';
 
+export type FlatToolId =
+  | 'remove-bg'
+  | 'enhance'
+  | 'expand'
+  | 'segment'
+  | 'decompose'
+  | 'vision';
+
+/**
+ * Configuration for a non-tiered AI tool that uses a single fixed model
+ * and flat credit cost.
+ */
+export interface FlatToolConfig {
+  toolId: FlatToolId;
+  credits: number;
+  modelLabel: string;
+  estimatedTime: string;
+}
+
 /**
  * A single tier definition with all UI metadata.
  * This is exactly what the frontend receives and renders.
@@ -78,6 +97,8 @@ export interface ToolTierConfig {
 export interface AIToolModelsAPIResponse {
   /** Per-tool tier configurations (the primary payload) */
   tiers: Record<TieredToolId, ToolTierConfig>;
+  /** Non-tiered AI tools with fixed model and flat credit cost */
+  flatTools: Record<FlatToolId, FlatToolConfig>;
   /** Whether the AI service is configured (has API key) */
   configured: boolean;
   /** Set of tool IDs that support tier selection */
@@ -111,9 +132,9 @@ const PROVIDER_MODELS: Record<AIProvider, Record<ModelTierId, string>> = {
     pro: 'google/gemini-3-pro-image-preview',
   },
   openrouter: {
-    flash: 'google/gemini-2.5-flash-image',
-    standard: 'google/gemini-2.5-flash-image',
-    pro: 'google/gemini-3-pro-image-preview',
+    flash: 'black-forest-labs/flux-3-1-image',
+    standard: 'bytedance-seed/seedream-5-5',
+    pro: 'google/gemini-nano-banana-3',
   },
 };
 
@@ -133,9 +154,9 @@ const PROVIDER_MODEL_LABELS: Record<AIProvider, Record<ModelTierId, string>> = {
     pro: 'Gemini 3 Pro Image',
   },
   openrouter: {
-    flash: 'Gemini 2.5 Flash Image',
-    standard: 'Gemini 2.5 Flash Image',
-    pro: 'Gemini 3 Pro Image',
+    flash: 'FLUX 3.1 Fast',
+    standard: 'Seedream 5.5',
+    pro: 'Nano Banana 3',
   },
 };
 
@@ -143,16 +164,12 @@ const PROVIDER_MODEL_LABELS: Record<AIProvider, Record<ModelTierId, string>> = {
  * Global tier-to-provider mapping (SINGLE SOURCE OF TRUTH)
  *
  * Change ONE line here to switch ALL tools using that tier to a different provider.
- *
- * Example: To switch all Flash tiers from Comet to ZenMux:
- *   flash: 'comet' → flash: 'zenmux'
- *
- * This will automatically update generate, inpaint, face-swap, and upscale Flash tiers.
+ * All three tiers run through OpenRouter's unified API (single OPENROUTER_API_KEY).
  */
 const TIER_PROVIDER_MAP: Record<ModelTierId, AIProvider> = {
-  flash: 'comet', // Fast, cost-effective - uses Comet FLUX Schnell
-  standard: 'openrouter', // Balanced - uses OpenRouter Gemini 2.5
-  pro: 'openrouter', // Best quality - uses OpenRouter Gemini 3 Pro
+  flash: 'openrouter', // Fast, low-cost - FLUX 3.1 Image (low quality)
+  standard: 'openrouter', // Balanced - ByteDance Seedream 5.5
+  pro: 'openrouter', // Frontier quality - Google Nano Banana 3
 };
 
 // ============================================
@@ -163,20 +180,20 @@ const TIER_PROVIDER_MAP: Record<ModelTierId, AIProvider> = {
  * Vision-capable models for text generation when an image is provided.
  * These models can analyze images and generate text suggestions in a single call.
  *
- * Flash    → Qwen 3.5 Flash: cheapest VL model, native vision-language (Chinese)
- * Standard → Gemini 2.5 Flash: proven, already used in vision service
- * Pro      → Grok 4.1 Fast: excellent quality, 2M context, very capable
+ * Flash    → Qwen 3.7 Flash VL: ultra-low-cost multimodal ($0.03/$0.13 per 1M)
+ * Standard → DeepSeek V4.1 Flash: native vision + strong reasoning ($0.13/$0.59 per 1M)
+ * Pro      → Qwen 3.8 Flash VL: flagship fast multimodal ($0.15/$0.47 per 1M)
  */
 const VISION_TEXT_MODELS: Record<ModelTierId, string> = {
-  flash: 'qwen/qwen3.5-flash',
-  standard: 'google/gemini-2.5-flash',
-  pro: 'x-ai/grok-4.1-fast',
+  flash: 'qwen/qwen3.7-flash',
+  standard: 'deepseek/deepseek-v4.1-flash',
+  pro: 'qwen/qwen3.8-flash',
 };
 
 const VISION_TEXT_MODEL_LABELS: Record<ModelTierId, string> = {
-  flash: 'Qwen 3.5 Flash VL',
-  standard: 'Gemini 2.5 Flash',
-  pro: 'Grok 4.1 Fast',
+  flash: 'Qwen 3.7 Flash VL',
+  standard: 'DeepSeek V4.1 Flash',
+  pro: 'Qwen 3.8 Flash VL',
 };
 
 /**
@@ -253,7 +270,7 @@ const generateTiers: ToolTierConfig = {
       tagline: 'Fast iterations, good quality',
       modelId: getModelForTier('flash'),
       modelLabel: getModelLabelForTier('flash'),
-      credits: 1,
+      credits: 4,
       estimatedTime: '~3s',
     },
     {
@@ -261,7 +278,7 @@ const generateTiers: ToolTierConfig = {
       tagline: 'Balanced quality and speed',
       modelId: getModelForTier('standard'),
       modelLabel: getModelLabelForTier('standard'),
-      credits: 2,
+      credits: 10,
       estimatedTime: '~8s',
       isDefault: true,
       badge: 'Most Popular',
@@ -271,7 +288,7 @@ const generateTiers: ToolTierConfig = {
       tagline: 'Best quality, 2K/4K output',
       modelId: getModelForTier('pro'),
       modelLabel: getModelLabelForTier('pro'),
-      credits: 5,
+      credits: 20,
       estimatedTime: '~15s',
       badge: 'Best Quality',
     },
@@ -281,11 +298,11 @@ const generateTiers: ToolTierConfig = {
 /**
  * Inpainting / image editing tiers.
  *
- * Flash    → FLUX Schnell (Comet): fast, decent contextual edits
- * Standard → Gemini 3 Pro Image (OpenRouter): strong context understanding (default)
- * Pro      → GPT-5 Image (OpenRouter): premium editing precision
+ * Flash    → MAI-Image 2.7 Flash (OpenRouter): #8 Editing Elo at ~$0.01/img
+ * Standard → Seedream 5.5 (OpenRouter): cinematic blending & lighting (default)
+ * Pro      → Nano Banana 3 (OpenRouter): frontier precision + typography
  *
- * NOTE: Model IDs are resolved via TIER_PROVIDER_MAP.
+ * NOTE: Standard/Pro model IDs are resolved via TIER_PROVIDER_MAP.
  */
 const inpaintTiers: ToolTierConfig = {
   toolId: 'inpaint',
@@ -294,9 +311,9 @@ const inpaintTiers: ToolTierConfig = {
     {
       ...TIER_BASE.flash,
       tagline: 'Quick edits, good for text overlays',
-      modelId: getModelForTier('flash'),
-      modelLabel: getModelLabelForTier('flash'),
-      credits: 1,
+      modelId: 'microsoft/mai-image-2.7-flash', // Special case: #8 Editing Elo at $0.01/img
+      modelLabel: 'MAI-Image 2.7 Flash',
+      credits: 4,
       estimatedTime: '~5s',
     },
     {
@@ -304,7 +321,7 @@ const inpaintTiers: ToolTierConfig = {
       tagline: 'Context-aware, natural blending',
       modelId: getModelForTier('standard'),
       modelLabel: getModelLabelForTier('standard'),
-      credits: 3,
+      credits: 10,
       estimatedTime: '~10s',
       isDefault: true,
       badge: 'Recommended',
@@ -312,10 +329,10 @@ const inpaintTiers: ToolTierConfig = {
     {
       ...TIER_BASE.pro,
       tagline: 'Premium precision editing',
-      modelId: 'openai/gpt-5-image', // Special case: Pro tier uses GPT-5 for inpainting
-      modelLabel: 'GPT-5 Image',
-      credits: 6,
-      estimatedTime: '~18s',
+      modelId: getModelForTier('pro'),
+      modelLabel: getModelLabelForTier('pro'),
+      credits: 20,
+      estimatedTime: '~15s',
       badge: 'Most Precise',
     },
   ],
@@ -325,11 +342,8 @@ const inpaintTiers: ToolTierConfig = {
  * Face swap tiers.
  *
  * Flash    → InsightFace inswapper (Replicate): fast landmark-based swap, ~3s
- * Standard → InsightFace inswapper (Replicate): same model, standard billing tier (default)
- * Pro      → InsightFace inswapper + Reve Remix polish (Replicate): cinematic output, ~13s
- *
- * All tiers route through ReplicateFaceSwapService (replicate-face-swap.service.ts).
- * The controller passes `tier` to the service; `pro` triggers the Reve Remix step.
+ * Standard → Seedream 5.5 (OpenRouter multi-ref): natural lighting & expressions (default)
+ * Pro      → Nano Banana 3 (OpenRouter multi-ref): frontier likeness & rim lighting
  */
 const faceSwapTiers: ToolTierConfig = {
   toolId: 'face-swap',
@@ -338,27 +352,27 @@ const faceSwapTiers: ToolTierConfig = {
     {
       ...TIER_BASE.flash,
       tagline: 'Fast landmark-based face swap',
-      modelId: 'mertguvencli/face-swap-with-indexes',
+      modelId: 'mertguvencli/face-swap-with-indexes', // Special case: pixel swap via Replicate
       modelLabel: 'InsightFace inswapper',
-      credits: 1,
+      credits: 4,
       estimatedTime: '~3s',
     },
     {
       ...TIER_BASE.standard,
-      tagline: 'Precise face swap with index targeting',
-      modelId: 'mertguvencli/face-swap-with-indexes',
-      modelLabel: 'InsightFace inswapper',
-      credits: 2,
-      estimatedTime: '~3s',
+      tagline: 'Natural lighting and expression transfer',
+      modelId: getModelForTier('standard'),
+      modelLabel: getModelLabelForTier('standard'),
+      credits: 10,
+      estimatedTime: '~8s',
       isDefault: true,
       badge: 'Best for Faces',
     },
     {
       ...TIER_BASE.pro,
-      tagline: 'Face swap + cinematic Reve polish',
-      modelId: 'mertguvencli/face-swap-with-indexes+reve/remix',
-      modelLabel: 'InsightFace + Reve Remix',
-      credits: 5,
+      tagline: 'Frontier likeness & cinematic blending',
+      modelId: getModelForTier('pro'),
+      modelLabel: getModelLabelForTier('pro'),
+      credits: 20,
       estimatedTime: '~13s',
       badge: 'Most Realistic',
     },
@@ -382,7 +396,7 @@ const upscaleTiers: ToolTierConfig = {
       tagline: 'Fast upscaling, good detail',
       modelId: getModelForTier('standard'),
       modelLabel: getModelLabelForTier('standard'),
-      credits: 1,
+      credits: 8,
       estimatedTime: '~5s',
       isDefault: true,
       capabilities: { maxScale: '2x' },
@@ -392,7 +406,7 @@ const upscaleTiers: ToolTierConfig = {
       tagline: 'Native 2K/4K, maximum detail',
       modelId: getModelForTier('pro'),
       modelLabel: getModelLabelForTier('pro'),
-      credits: 4,
+      credits: 25,
       estimatedTime: '~12s',
       badge: 'Sharpest',
       capabilities: { maxScale: '4x' },
@@ -404,18 +418,14 @@ const upscaleTiers: ToolTierConfig = {
  * AI text generation tiers (chat completions).
  *
  * Text-only models (default):
- *   Flash    → GPT-4.1 Nano: fastest, cheapest, excellent JSON compliance
- *   Standard → GPT-4.1 Mini: best quality-per-dollar, mature structured output
- *   Pro      → GPT-4.1: premium quality, highest accuracy, native structured output
+ *   Flash    → GPT-5 Nano: ultra-fast, strict JSON compliance ($0.05/$0.40 per 1M)
+ *   Standard → GPT-5.4 Nano: strong creativity & JSON ($0.20/$1.25 per 1M)
+ *   Pro      → GPT-5 Mini: premium quality & structured output ($0.25/$2.00 per 1M)
  *
  * Vision models (auto-selected when image is provided):
- *   Flash    → Qwen 3.5 Flash VL: cheapest multimodal, native vision-language
- *   Standard → Gemini 2.5 Flash: proven quality, excellent image understanding
- *   Pro      → Grok 4.1 Fast: 2M context, exceptional quality
- *
- * NOTE: Text-only model IDs are defined directly (not via TIER_PROVIDER_MAP)
- * since the image provider map doesn't apply to text generation.
- * Vision model IDs come from the VISION_TEXT_MODELS catalog above.
+ *   Flash    → Qwen 3.7 Flash VL: ultra-low-cost multimodal ($0.03/$0.13 per 1M)
+ *   Standard → DeepSeek V4.1 Flash: native vision + reasoning ($0.13/$0.59 per 1M)
+ *   Pro      → Qwen 3.8 Flash VL: flagship fast multimodal ($0.15/$0.47 per 1M)
  */
 const generateTextTiers: ToolTierConfig = {
   toolId: 'generate-text',
@@ -424,8 +434,8 @@ const generateTextTiers: ToolTierConfig = {
     {
       ...TIER_BASE.flash,
       tagline: 'Quick text ideas',
-      modelId: 'openai/gpt-4.1-nano',
-      modelLabel: 'GPT-4.1 Nano',
+      modelId: 'openai/gpt-5-nano',
+      modelLabel: 'GPT-5 Nano',
       credits: 1,
       estimatedTime: '~2s',
       isDefault: true,
@@ -436,10 +446,10 @@ const generateTextTiers: ToolTierConfig = {
     {
       ...TIER_BASE.standard,
       tagline: 'Smarter, more creative suggestions',
-      modelId: 'openai/gpt-4.1-mini',
-      modelLabel: 'GPT-4.1 Mini',
+      modelId: 'openai/gpt-5.4-nano',
+      modelLabel: 'GPT-5.4 Nano',
       credits: 2,
-      estimatedTime: '~5s',
+      estimatedTime: '~4s',
       badge: 'More Creative',
       visionModelId: VISION_TEXT_MODELS.standard,
       visionModelLabel: VISION_TEXT_MODEL_LABELS.standard,
@@ -448,9 +458,9 @@ const generateTextTiers: ToolTierConfig = {
     {
       ...TIER_BASE.pro,
       tagline: 'Premium AI, best text quality',
-      modelId: 'openai/gpt-4.1',
-      modelLabel: 'GPT-4.1',
-      credits: 3,
+      modelId: 'openai/gpt-5-mini',
+      modelLabel: 'GPT-5 Mini',
+      credits: 4,
       estimatedTime: '~4s',
       badge: 'Best Quality',
       visionModelId: VISION_TEXT_MODELS.pro,
@@ -480,7 +490,7 @@ export const TOOL_TIER_CONFIG: Record<TieredToolId, ToolTierConfig> = {
 
 /**
  * All tool IDs that support tier selection.
- * Tools NOT in this set use local/free processing and don't need tier UI.
+ * Tools NOT in this set use a single fixed AI model and flat credit cost (see FLAT_TOOL_CONFIG).
  */
 export const TIERED_TOOL_IDS: TieredToolId[] = [
   'generate',
@@ -489,6 +499,55 @@ export const TIERED_TOOL_IDS: TieredToolId[] = [
   'face-swap',
   'upscale',
 ];
+
+/**
+ * Single source of truth for non-tiered AI tools with a fixed model and flat credit cost.
+ */
+export const FLAT_TOOL_CONFIG: Record<FlatToolId, FlatToolConfig> = {
+  'remove-bg': {
+    toolId: 'remove-bg',
+    credits: 4,
+    modelLabel: 'RMBG 2.0',
+    estimatedTime: '~4s',
+  },
+  enhance: {
+    toolId: 'enhance',
+    credits: 4,
+    modelLabel: 'MAI-Image 2.7 Flash',
+    estimatedTime: '~5s',
+  },
+  expand: {
+    toolId: 'expand',
+    credits: 10,
+    modelLabel: 'FLUX Fill Outpaint',
+    estimatedTime: '~10s',
+  },
+  segment: {
+    toolId: 'segment',
+    credits: 3,
+    modelLabel: 'SAM 2',
+    estimatedTime: '~5s',
+  },
+  decompose: {
+    toolId: 'decompose',
+    credits: 10,
+    modelLabel: 'SAM 2 Auto-Layer',
+    estimatedTime: '~12s',
+  },
+  vision: {
+    toolId: 'vision',
+    credits: 2,
+    modelLabel: 'Gemini 3.8 Flash',
+    estimatedTime: '~2s',
+  },
+};
+
+/**
+ * Get the flat credit cost for a non-tiered AI tool.
+ */
+export function getFlatToolCreditCost(toolId: FlatToolId): number {
+  return FLAT_TOOL_CONFIG[toolId].credits;
+}
 
 // ============================================
 // HELPER FUNCTIONS
@@ -588,6 +647,7 @@ export function buildTierAPIResponse(
 ): AIToolModelsAPIResponse {
   return {
     tiers: TOOL_TIER_CONFIG,
+    flatTools: FLAT_TOOL_CONFIG,
     configured: isConfigured,
     tieredToolIds: TIERED_TOOL_IDS,
   };

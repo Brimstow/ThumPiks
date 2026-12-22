@@ -228,7 +228,7 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
 
     // Resolve model and credit cost from tier config
     const textModel =
-      resolveModelFromTier(tier, 'generate-text') || 'openai/gpt-4.1-nano';
+      resolveModelFromTier(tier, 'generate-text') || 'openai/gpt-5-nano';
     const creditCost = getCreditCostForTier(tier, 'generate-text');
     const deducted = await deductCredits(
       user.id,

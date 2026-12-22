@@ -50,7 +50,8 @@ const VisualSearchPage: React.FC = () => {
   const [isDragging, setIsDragging] = useState(false);
   const [healthStatus, setHealthStatus] = useState<{
     qdrant: boolean;
-    jina: boolean;
+    embeddings?: boolean;
+    jina?: boolean;
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -351,7 +352,7 @@ const VisualSearchPage: React.FC = () => {
         setHealthStatus(data);
       }
     } catch {
-      setHealthStatus({ qdrant: false, jina: false });
+      setHealthStatus({ qdrant: false, embeddings: false, jina: false });
     }
   }, []);
 
@@ -393,7 +394,9 @@ const VisualSearchPage: React.FC = () => {
         </div>
 
         {/* Status indicators */}
-        {healthStatus && (
+        {healthStatus && (() => {
+          const embeddingsReady = healthStatus.embeddings ?? healthStatus.jina ?? false;
+          return (
           <div className="mt-4 flex gap-4">
             <div className="flex items-center gap-2 text-sm">
               <div
@@ -405,14 +408,15 @@ const VisualSearchPage: React.FC = () => {
             </div>
             <div className="flex items-center gap-2 text-sm">
               <div
-                className={`w-2 h-2 rounded-full ${healthStatus.jina ? 'bg-green-500' : 'bg-red-500'}`}
+                className={`w-2 h-2 rounded-full ${embeddingsReady ? 'bg-green-500' : 'bg-red-500'}`}
               />
               <span className="text-slate-400">
-                Jina CLIP: {healthStatus.jina ? 'Configured' : 'Not configured'}
+                Embeddings (Cohere 5): {embeddingsReady ? 'Ready' : 'Not configured'}
               </span>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {indexStatus && (
           <div className="mt-4 flex items-center gap-2 p-3 bg-green-500/10 border border-green-500/30 rounded-xl text-green-400 text-sm">
@@ -563,7 +567,7 @@ const VisualSearchPage: React.FC = () => {
 
                 <div className="p-3 bg-violet-500/10 border border-violet-500/30 rounded-xl">
                   <p className="text-xs text-slate-400">
-                    Text search uses CLIP's cross-modal understanding to match
+                    Text search uses Cohere Embed 5&apos;s multimodal understanding to match
                     your description against thumbnail embeddings. Results may
                     vary in accuracy compared to image search.
                   </p>
@@ -679,22 +683,22 @@ const VisualSearchPage: React.FC = () => {
               </p>
               <div className="mt-6 grid grid-cols-3 gap-4 text-center">
                 <div>
-                  <div className="text-2xl font-bold text-violet-400">1024</div>
+                  <div className="text-2xl font-bold text-violet-400">Free</div>
                   <div className="text-xs text-slate-500 mt-1">
-                    Dimensions
+                    Included
                   </div>
                 </div>
                 <div>
-                  <div className="text-2xl font-bold text-violet-400">CLIP</div>
+                  <div className="text-2xl font-bold text-violet-400">Embed 5</div>
                   <div className="text-xs text-slate-500 mt-1">
-                    Jina v2
+                    Cohere Multimodal
                   </div>
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-violet-400">
-                    Cosine
+                    1024d
                   </div>
-                  <div className="text-xs text-slate-500 mt-1">Similarity</div>
+                  <div className="text-xs text-slate-500 mt-1">Shared Catalog</div>
                 </div>
               </div>
             </div>

@@ -145,66 +145,90 @@ export class OpenRouterAIService {
   private apiUrl: string;
   private defaultImageModel: string;
 
-  // Available image generation models on OpenRouter (updated Jan 2026)
+  // Available image generation models on OpenRouter (updated Dec 2026)
   static readonly IMAGE_MODELS = {
-    // Google Nano Banana models (Gemini-based, best for thumbnails)
-    NANO_BANANA: 'google/gemini-2.5-flash-image', // GA - Best value, fast
-    NANO_BANANA_PRO: 'google/gemini-3-pro-image-preview', // Highest quality, 2K/4K support
-    // OpenAI GPT-5 Image models
-    GPT_5_IMAGE: 'openai/gpt-5-image', // Premium OpenAI quality
-    GPT_5_IMAGE_MINI: 'openai/gpt-5-image-mini', // Cheaper, still great
-    // Black Forest Labs FLUX.2 family
-    FLUX_PRO: 'black-forest-labs/flux-pro', // Top quality
-    FLUX_DEV: 'black-forest-labs/flux-dev', // Good balance
-    FLUX_SCHNELL: 'black-forest-labs/flux-schnell', // Fastest, cheapest
-    // ByteDance Seedream
-    SEEDREAM_4_5: 'bytedance-seed/seedream-4.5', // Good for portraits
-    // Sourceful Riverflow (unified text-to-image and image-to-image)
+    // Dedicated /api/v1/images frontier models (recommended)
+    FLUX_3_1: 'black-forest-labs/flux-3-1-image', // Fast Flash tier (~$0.008–$0.015)
+    SEEDREAM_5_5: 'bytedance-seed/seedream-5-5', // Best-value all-rounder (~$0.020)
+    MAI_IMAGE_2_7_FLASH: 'microsoft/mai-image-2.7-flash', // #8 Editing Elo (~$0.010)
+    MAI_IMAGE_2_7: 'microsoft/mai-image-2.7', // #1 Editing Elo (~$0.035)
+    NANO_BANANA_3: 'google/gemini-nano-banana-3', // Frontier Pro tier (~$0.034–$0.046)
+    // Legacy chat-completions image models (kept for backwards compatibility)
+    NANO_BANANA: 'google/gemini-2.5-flash-image',
+    NANO_BANANA_PRO: 'google/gemini-3-pro-image-preview',
+    SEEDREAM_4_5: 'bytedance-seed/seedream-4.5',
+    FLUX_PRO: 'black-forest-labs/flux-pro',
+    FLUX_DEV: 'black-forest-labs/flux-dev',
+    FLUX_SCHNELL: 'black-forest-labs/flux-schnell',
     RIVERFLOW_V2_MAX: 'sourceful/riverflow-v2-max-preview',
     RIVERFLOW_V2_STANDARD: 'sourceful/riverflow-v2-standard-preview',
     RIVERFLOW_V2_FAST: 'sourceful/riverflow-v2-fast-preview',
   } as const;
 
+  // Prefixes routed to OpenRouter's Dedicated Image API (POST /api/v1/images)
+  private static readonly DEDICATED_IMAGE_PREFIXES = [
+    'black-forest-labs/flux-3',
+    'bytedance-seed/seedream-5',
+    'microsoft/mai-image-',
+    'meta/muse-image',
+    'qwen/qwen-image-',
+    'google/gemini-nano-banana-',
+    'openai/gpt-image-2',
+    'recraft/recraft-v4',
+    'tencent/hy-image-',
+    'minimax/minimax-h3-image',
+  ] as const;
+
+  static usesDedicatedImagesEndpoint(model: string): boolean {
+    return OpenRouterAIService.DEDICATED_IMAGE_PREFIXES.some(prefix =>
+      model.startsWith(prefix)
+    );
+  }
+
   // Recommended models for each AI tool type
   // These can be overridden via environment variables
   static readonly TOOL_MODELS = {
-    // Text-to-image generation - fast, good for thumbnails
+    // Text-to-image generation
     generate: {
-      primary: 'google/gemini-2.5-flash-image',
-      fallback: 'black-forest-labs/flux.2-pro',
+      primary: 'bytedance-seed/seedream-5-5',
+      fallback: 'black-forest-labs/flux-3-1-image',
       envVar: 'OPENROUTER_MODEL_GENERATE',
     },
-    // Inpainting - needs contextual understanding
+    // Inpainting / editing
     inpaint: {
-      primary: 'google/gemini-3-pro-image-preview',
-      fallback: 'black-forest-labs/flux.2-flex',
+      primary: 'bytedance-seed/seedream-5-5',
+      fallback: 'microsoft/mai-image-2.7-flash',
       envVar: 'OPENROUTER_MODEL_INPAINT',
     },
-    // Face swap - needs identity preservation and facial feature detection
-    // ByteDance Seedream 4.5 is specifically optimized for face swapping operations
+    // Image enhancement (color, sharpen, denoise, HDR)
+    enhance: {
+      primary: 'microsoft/mai-image-2.7-flash',
+      fallback: 'bytedance-seed/seedream-5-5',
+      envVar: 'OPENROUTER_MODEL_ENHANCE',
+    },
+    // Face swap / multi-reference likeness transfer
     faceSwap: {
-      primary: 'bytedance-seed/seedream-4.5',
-      fallback: 'google/gemini-3-pro-image-preview',
+      primary: 'bytedance-seed/seedream-5-5',
+      fallback: 'google/gemini-nano-banana-3',
       envVar: 'OPENROUTER_MODEL_FACESWAP',
     },
-    // Upscaling - needs detail preservation
-    // Using Gemini which supports 2K/4K output via image_size
+    // Upscaling / high-resolution regeneration
     upscale: {
-      primary: 'google/gemini-2.5-flash-image',
-      fallback: 'google/gemini-3-pro-image-preview',
+      primary: 'google/gemini-nano-banana-3',
+      fallback: 'bytedance-seed/seedream-5-5',
       envVar: 'OPENROUTER_MODEL_UPSCALE',
     },
     // Object detection (Gemini) - returns JSON with labeled bounding boxes
-    // Used by trybrid decompose pipeline alongside Reka Edge
+    // Used by hybrid decompose pipeline alongside Reka Edge
     detect: {
-      primary: 'google/gemini-3-flash-preview',
-      fallback: 'google/gemini-2.5-flash',
+      primary: 'google/gemini-3.1-flash-lite',
+      fallback: 'qwen/qwen3.8-flash',
       envVar: 'OPENROUTER_MODEL_DETECT',
     },
     // Object detection (Reka Edge) - uses native Detect: format
     // Best-in-class spatial detection (RefCOCO-A: 93.13), runs parallel with Gemini
     detectReka: {
-      primary: 'rekaai/reka-edge', // Correct OpenRouter slug (reka/reka-edge was removed)
+      primary: 'rekaai/reka-edge',
       fallback: 'rekaai/reka-flash-3',
       envVar: 'OPENROUTER_MODEL_DETECT_REKA',
     },
@@ -228,10 +252,10 @@ export class OpenRouterAIService {
     this.apiKey = process.env.OPENROUTER_API_KEY || '';
     this.apiUrl =
       process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1';
-    // Default to Gemini 2.5 Flash Image for balance of speed and quality
+    // Default to Seedream 5.5 for best quality/cost balance
     this.defaultImageModel =
       process.env.OPENROUTER_IMAGE_MODEL ||
-      OpenRouterAIService.IMAGE_MODELS.NANO_BANANA;
+      OpenRouterAIService.IMAGE_MODELS.SEEDREAM_5_5;
 
     if (!this.apiKey) {
       logger.warn(
@@ -395,6 +419,163 @@ export class OpenRouterAIService {
   }
 
   /**
+   * Call OpenRouter's Dedicated Image API (POST /api/v1/images).
+   * Used by FLUX 3.1, Seedream 5.x, MAI-Image 2.7, Nano Banana 3, Qwen Image 3, etc.
+   */
+  private async executeDedicatedImageRequest(
+    prompt: string,
+    model: string,
+    aspectRatio: string = '16:9',
+    imageSize?: '1K' | '2K' | '4K',
+    referenceImages?: string[],
+    toolType?: string
+  ): Promise<string[]> {
+    const timeout = getToolTimeout(toolType);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
+
+    try {
+      const requestBody: Record<string, unknown> = {
+        model,
+        prompt,
+        aspect_ratio: aspectRatio,
+      };
+
+      // MAI-Image models do not expose a resolution parameter
+      const supportsResolution = !model.startsWith('microsoft/mai-image-');
+      if (supportsResolution && imageSize) {
+        // Seedream 5.5 caps resolution at 2K on OpenRouter
+        const clampedSize =
+          model.startsWith('bytedance-seed/seedream-5-5') && imageSize === '4K'
+            ? '2K'
+            : imageSize;
+        requestBody.resolution = clampedSize;
+      }
+
+      // FLUX 3.1 supports quality: 'low' | 'high'; use 'low' for Flash generation cost control
+      if (
+        model.startsWith('black-forest-labs/flux-3-1-image') &&
+        toolType === 'generate' &&
+        (!imageSize || imageSize === '1K')
+      ) {
+        requestBody.quality = 'low';
+      }
+
+      if (referenceImages && referenceImages.length > 0) {
+        requestBody.input_references = referenceImages.map(img => {
+          const url =
+            img.startsWith('data:') ||
+            img.startsWith('http://') ||
+            img.startsWith('https://')
+              ? img
+              : `data:image/png;base64,${img}`;
+          return {
+            type: 'image_url',
+            image_url: { url },
+          };
+        });
+      }
+
+      const response = await fetch(`${this.apiUrl}/images`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+          'HTTP-Referer': getFrontendUrl(),
+          'X-Title': 'ThumPiks Canvas Editor',
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal as unknown as NodeFetchAbortSignal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        let errorData: OpenRouterErrorResponse = {};
+        try {
+          errorData = JSON.parse(errorText);
+        } catch {
+          // Not JSON
+        }
+        if (response.status === 401) {
+          throw new Error('OpenRouter API key is invalid or expired');
+        }
+        if (response.status === 402) {
+          throw new Error(
+            'OpenRouter: Insufficient credits or payment required'
+          );
+        }
+        if (response.status === 429) {
+          const retryAfter: string | null | undefined =
+            response.headers?.get?.('Retry-After');
+          const retryAfterSec = retryAfter ? parseInt(retryAfter, 10) : NaN;
+          const waitHint = !isNaN(retryAfterSec)
+            ? ` Retry after ${retryAfterSec}s.`
+            : '';
+          throw new Error(
+            `OpenRouter rate limit exceeded.${waitHint} Please try again later.`
+          );
+        }
+        const errorMsg = errorData.error?.message || errorText;
+        throw new Error(
+          `OpenRouter API error (${response.status}): ${errorMsg}`
+        );
+      }
+
+      const data = (await response.json()) as {
+        data?: Array<{ b64_json?: string; media_type?: string; url?: string }>;
+        usage?: { cost?: number };
+      };
+
+      if (data.usage?.cost !== undefined) {
+        logger.info('OpenRouter /images usage cost', {
+          model,
+          toolType: toolType || 'generate',
+          costUsd: data.usage.cost,
+        });
+      }
+
+      const items = data.data;
+      if (!Array.isArray(items) || items.length === 0) {
+        throw new Error('No images returned from OpenRouter /images API');
+      }
+
+      const images: string[] = [];
+      for (const item of items) {
+        if (item.b64_json) {
+          const mediaType = item.media_type || 'image/png';
+          images.push(`data:${mediaType};base64,${item.b64_json}`);
+        } else if (item.url) {
+          images.push(item.url);
+        }
+      }
+
+      if (images.length === 0) {
+        throw new Error(
+          'No image payloads found in OpenRouter /images response'
+        );
+      }
+
+      return images;
+    } catch (error) {
+      clearTimeout(timeoutId);
+
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error(
+          `OpenRouter: Request timed out after ${timeout / 1000}s. Image generation may take longer - please try again.`
+        );
+      }
+      if (error instanceof Error && error.message.startsWith('OpenRouter')) {
+        throw error;
+      }
+      throw new Error(
+        `OpenRouter AI generation failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  /**
    * Execute a single image generation request with timeout
    */
   private async executeImageRequest(
@@ -404,6 +585,17 @@ export class OpenRouterAIService {
     imageSize?: '1K' | '2K' | '4K',
     toolType?: string
   ): Promise<string[]> {
+    if (OpenRouterAIService.usesDedicatedImagesEndpoint(model)) {
+      return this.executeDedicatedImageRequest(
+        prompt,
+        model,
+        aspectRatio,
+        imageSize,
+        undefined,
+        toolType
+      );
+    }
+
     // JJ: Per-tool timeout instead of flat 120s
     const timeout = getToolTimeout(toolType);
     const controller = new AbortController();
@@ -894,7 +1086,7 @@ export class OpenRouterAIService {
       throw new Error('OpenRouter API key not configured');
     }
 
-    const model = this.getModelForTool('inpaint'); // Pro model for quality
+    const model = this.getModelForTool('enhance');
 
     let enhancementDesc: string;
     switch (enhancementType) {
@@ -1655,6 +1847,45 @@ Rules:
     // (caused by keepAliveTimeout connection reuse) kills the entire operation.
     // A second attempt almost always succeeds on a fresh connection.
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      if (OpenRouterAIService.usesDedicatedImagesEndpoint(model)) {
+        try {
+          if (attempt > 0) {
+            logger.info('OpenRouter (/images with image): Retry attempt', {
+              attempt,
+              maxRetries: MAX_RETRIES,
+            });
+            await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
+          }
+          return await this.executeDedicatedImageRequest(
+            prompt,
+            model,
+            aspectRatio,
+            imageSize,
+            [imageBase64],
+            toolType
+          );
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+          const noRetryErrors = [
+            'API key',
+            'credits',
+            'Invalid',
+            'timed out',
+            '400',
+            '401',
+            '402',
+          ];
+          if (noRetryErrors.some(e => lastError!.message.includes(e))) {
+            throw lastError;
+          }
+          logger.warn('OpenRouter (/images with image) attempt failed', {
+            attempt: attempt + 1,
+            error: lastError.message,
+          });
+          continue;
+        }
+      }
+
       // JJ: Per-tool timeout instead of flat 120s
       const timeout = getToolTimeout(toolType);
       const controller = new AbortController();
@@ -1795,6 +2026,45 @@ Rules:
     // Face-swap is especially vulnerable: it sends two large base64 images,
     // making the request payload larger and more likely to hit Railway proxy issues.
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      if (OpenRouterAIService.usesDedicatedImagesEndpoint(model)) {
+        try {
+          if (attempt > 0) {
+            logger.info('OpenRouter (/images multi-image): Retry attempt', {
+              attempt,
+              maxRetries: MAX_RETRIES,
+            });
+            await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
+          }
+          return await this.executeDedicatedImageRequest(
+            prompt,
+            model,
+            '16:9',
+            undefined,
+            imagesBase64,
+            toolType
+          );
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+          const noRetryErrors = [
+            'API key',
+            'credits',
+            'Invalid',
+            'timed out',
+            '400',
+            '401',
+            '402',
+          ];
+          if (noRetryErrors.some(e => lastError!.message.includes(e))) {
+            throw lastError;
+          }
+          logger.warn('OpenRouter (/images multi-image) attempt failed', {
+            attempt: attempt + 1,
+            error: lastError.message,
+          });
+          continue;
+        }
+      }
+
       const timeout = getToolTimeout(toolType);
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeout);

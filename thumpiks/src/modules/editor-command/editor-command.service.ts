@@ -80,8 +80,7 @@ export class EditorCommandService {
     }
 
     // Use the shared editor model with native function calling
-    const model =
-      process.env.OPENROUTER_MODEL_EDITOR || 'google/gemini-3-flash-preview';
+    const model = process.env.OPENROUTER_MODEL_EDITOR || 'openai/gpt-5.4-nano';
 
     const requestBody = {
       model,

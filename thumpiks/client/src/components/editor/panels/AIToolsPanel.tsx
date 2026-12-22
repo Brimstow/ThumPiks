@@ -509,7 +509,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 402) {
-          throw new Error('Insufficient credits. 3 credits required.');
+          throw new Error('Insufficient credits. 10 credits required.');
         }
         throw new Error(data.error || `Decompose failed (${response.status})`);
       }
@@ -820,7 +820,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Eraser /> Remove Background</>
                   )}
                 </button>
-                <p className="ai-hint">1 credit per removal</p>
+                <p className="ai-hint">4 credits per removal</p>
               </>
             )}
           </div>
@@ -1008,7 +1008,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Maximize /> Apply Enhancement</>
                   )}
                 </button>
-                <p className="ai-hint">1 credit per enhancement</p>
+                <p className="ai-hint">4 credits per enhancement</p>
               </>
             )}
           </div>
@@ -1100,7 +1100,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Expand /> Expand Image</>
                   )}
                 </button>
-                <p className="ai-hint">2 credits per expansion</p>
+                <p className="ai-hint">10 credits per expansion</p>
                 
                 {error && currentOperation === 'expand' && (
                   <div className="ai-tools-error">
@@ -1146,7 +1146,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Layers /> Decompose into Layers</>
                   )}
                 </button>
-                <p className="ai-hint">3 credits • Detects up to 14 elements</p>
+                <p className="ai-hint">10 credits • Detects up to 14 elements</p>
                 
                 {decomposeError && (
                   <div className="ai-tools-error">
@@ -1271,7 +1271,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
             <div className="ai-tool-info">
               <Icons.Eye />
               <div>
-                <h4>Gemini Vision Analysis</h4>
+                <h4>AI Vision Analysis</h4>
                 <p>Deep analysis with design elements, colors, and AI prompt suggestions.</p>
               </div>
             </div>
@@ -1298,7 +1298,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Eye /> Analyze with Vision AI</>
                   )}
                 </button>
-                <p className="ai-hint">1 credit per analysis</p>
+                <p className="ai-hint">2 credits per analysis</p>
                 
                 {visionError && (
                   <div className="ai-tools-error">
@@ -1548,11 +1548,13 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       {/* Credit Cost Indicator */}
       <div className="ai-cost-indicator">
         <span>
-          {activeTab === 'analyze' ? 'Free • Local analysis' : 
-           activeTab === 'vision' ? '1 credit • Gemini Vision' :
+          {activeTab === 'analyze' ? 'Free • Local analysis' :
+           activeTab === 'vision' ? '2 credits • Gemini 3.8 Flash' :
            activeTab === 'vision-search' ? 'Free • Web search' :
-           activeTab === 'ai-text' ? '1 credit • AI text generation' :
-           activeTab === 'decompose' ? '3 credits • SAM auto-decomposition' :
+           activeTab === 'ai-text' ? '1–4 credits • AI text generation' :
+           activeTab === 'remove-bg' || activeTab === 'enhance' ? '4 credits • AI powered' :
+           activeTab === 'expand' ? '10 credits • AI outpaint' :
+           activeTab === 'decompose' ? '10 credits • SAM auto-decomposition' :
            'Uses credits • Billed per operation'}
         </span>
       </div>

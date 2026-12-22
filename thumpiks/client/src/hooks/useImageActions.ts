@@ -359,9 +359,9 @@ export function enhancePromptFromAnalysis(analysis: VisionAnalysisResult): {
  * Calculate estimated credit cost for Recreate Better
  */
 export function calculateRecreateBetterCost(hasExistingAnalysis: boolean): number {
-  // Vision analysis: 1 credit (skip if already analyzed)
-  // Generation: 1 credit
-  return hasExistingAnalysis ? 1 : 2;
+  // Vision analysis: 2 credits (skip if already analyzed)
+  // Generation (standard tier): 10 credits
+  return hasExistingAnalysis ? 10 : 12;
 }
 
 export default useImageActions;

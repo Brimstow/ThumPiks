@@ -181,8 +181,12 @@ describe('CreditService', () => {
         'https://checkout.example.com/sess_1'
       );
 
-      // starter_pack: 50 credits, $9
-      await createCreditPackCheckout('user-123', 'test@test.com', 'starter_pack');
+      // starter_pack: 300 credits, $9
+      await createCreditPackCheckout(
+        'user-123',
+        'test@test.com',
+        'starter_pack'
+      );
 
       expect(mbp().createCreditPackCheckout).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -190,7 +194,7 @@ describe('CreditService', () => {
           email: 'test@test.com',
           packId: 'starter_pack',
           packName: 'Starter Pack',
-          credits: 50,
+          credits: 300,
           price: 9,
         })
       );
@@ -245,17 +249,17 @@ describe('CreditService', () => {
 
       await addPurchasedCredits('user-123', 'starter_pack', 'sess_1', 'stripe');
 
-      // starter_pack = Starter Pack, 50 credits
+      // starter_pack = Starter Pack, 300 credits
       expect(mp().subscription.update).toHaveBeenCalledWith({
         where: { id: 'sub-1' },
-        data: { creditsBalance: { increment: 50 } },
+        data: { creditsBalance: { increment: 300 } },
       });
 
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: {
           userId: 'user-123',
           type: 'purchase',
-          amount: 50,
+          amount: 300,
           description: 'Purchased Starter Pack',
           stripePaymentId: 'sess_1',
         },
@@ -267,7 +271,12 @@ describe('CreditService', () => {
       mp().subscription.update.mockResolvedValue({});
       mp().creditTransaction.create.mockResolvedValue({});
 
-      await addPurchasedCredits('user-123', 'starter_pack', 'order_polar_1', 'polar');
+      await addPurchasedCredits(
+        'user-123',
+        'starter_pack',
+        'order_polar_1',
+        'polar'
+      );
 
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
@@ -359,6 +368,86 @@ describe('CreditService', () => {
         deductCredits('user-123', 10, 'AI generation')
       ).rejects.toThrow('DB error');
       expect(logger.error).toHaveBeenCalled();
+    });
+
+    it('overflows from plan credits into addon credits when plan balance is partially sufficient', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 5,
+        addonCreditsBalance: 300,
+      });
+      mp().subscription.update.mockResolvedValue({});
+      mp().creditTransaction.create.mockResolvedValue({});
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(true);
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: {
+          creditsBalance: { decrement: 5 },
+          creditsUsed: { increment: 5 },
+          addonCreditsBalance: { decrement: 15 },
+          addonCreditsUsed: { increment: 15 },
+        },
+      });
+      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-123',
+          type: 'usage',
+          amount: -20,
+          description: 'AI generation - pro',
+          balanceBefore: 305,
+          balanceAfter: 285,
+        },
+      });
+    });
+
+    it('deducts entirely from addon credits when plan balance is 0', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 0,
+        addonCreditsBalance: 300,
+      });
+      mp().subscription.update.mockResolvedValue({});
+      mp().creditTransaction.create.mockResolvedValue({});
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(true);
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: {
+          creditsBalance: { decrement: 0 },
+          creditsUsed: { increment: 0 },
+          addonCreditsBalance: { decrement: 20 },
+          addonCreditsUsed: { increment: 20 },
+        },
+      });
+      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-123',
+          type: 'usage',
+          amount: -20,
+          description: 'AI generation - pro',
+          balanceBefore: 300,
+          balanceAfter: 280,
+        },
+      });
+    });
+
+    it('returns false when combined plan and addon credits are still insufficient', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 5,
+        addonCreditsBalance: 10,
+      });
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(false);
+      expect(mp().subscription.update).not.toHaveBeenCalled();
+      expect(mp().creditTransaction.create).not.toHaveBeenCalled();
     });
   });
 
