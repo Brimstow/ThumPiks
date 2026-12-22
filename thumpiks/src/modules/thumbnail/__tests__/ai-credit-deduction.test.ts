@@ -640,6 +640,11 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         mockOpenRouter.upscaleImage
       );
       expect(mockReplicate.upscale).not.toHaveBeenCalled();
+      expect(mockOpenRouter.upscaleImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        '2x',
+        'bytedance-seed/seedream-5-5'
+      );
       expect(res.status).toHaveBeenCalledWith(200);
     });
 
@@ -662,6 +667,11 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         mockOpenRouter.upscaleImage
       );
       expect(mockReplicate.upscale).not.toHaveBeenCalled();
+      expect(mockOpenRouter.upscaleImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        '4x',
+        'google/gemini-nano-banana-3'
+      );
       expect(res.status).toHaveBeenCalledWith(200);
     });
 

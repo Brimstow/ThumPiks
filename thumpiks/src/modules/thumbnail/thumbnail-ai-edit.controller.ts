@@ -310,13 +310,15 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
 
     const provider = useReplicate ? 'replicate' : 'openrouter';
     let model: string;
+    let resolvedOpenRouterModel: string | undefined;
 
     if (useReplicate) {
       model = replicateService.getModelForTool('upscale');
     } else {
-      const resolvedModel =
+      resolvedOpenRouterModel =
         modelOverride || resolveModelFromTier(tier, 'upscale');
-      model = resolvedModel || openRouterService.getModelForTool('upscale');
+      model =
+        resolvedOpenRouterModel || openRouterService.getModelForTool('upscale');
     }
 
     logger.info('AI Upscale using provider', { provider, model, scale });
@@ -350,7 +352,7 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
         imageUrls = await openRouterService.upscaleImage(
           imageBase64,
           scale,
-          modelOverride || undefined
+          resolvedOpenRouterModel || undefined
         );
       }
 
