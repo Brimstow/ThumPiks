@@ -12,7 +12,11 @@
 
 import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { authenticateAdmin, requireAdmin } from '../admin/admin-auth.middleware';
+import { getTrustedClientIp } from '../../middleware/security.middleware';
+import {
+  authenticateAdmin,
+  requireAdmin,
+} from '../admin/admin-auth.middleware';
 import { AuthRequest } from '../../types/auth';
 import { getService } from '../../utils/service-factory';
 
@@ -23,17 +27,21 @@ const router = Router();
  * Uses cookie-based auth via authenticateToken.
  * Client connects with native EventSource({ withCredentials: true }).
  */
-router.get('/stream', authenticateToken, (req: Request, res: Response): void => {
-  const userId = (req as AuthRequest).user?.id;
-  if (!userId) {
-    res.status(401).json({ error: 'User ID not found' });
-    return;
-  }
+router.get(
+  '/stream',
+  authenticateToken,
+  (req: Request, res: Response): void => {
+    const userId = (req as AuthRequest).user?.id;
+    if (!userId) {
+      res.status(401).json({ error: 'User ID not found' });
+      return;
+    }
 
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const sse = getService('sse');
-  sse.registerUserConnection(userId, ip, req, res);
-});
+    const ip = getTrustedClientIp(req);
+    const sse = getService('sse');
+    sse.registerUserConnection(userId, ip, req, res);
+  }
+);
 
 export default router;
 
@@ -49,8 +57,8 @@ adminSSERouter.get(
   authenticateAdmin,
   requireAdmin,
   (req: Request, res: Response) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = getTrustedClientIp(req);
     const sse = getService('sse');
     sse.registerAdminConnection(ip, req, res);
-  },
+  }
 );

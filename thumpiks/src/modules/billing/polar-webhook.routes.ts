@@ -2,7 +2,8 @@
  * Polar Webhook Routes
  *
  * Handles incoming Polar webhook events for subscription and order lifecycle.
- * Uses the @polar-sh/sdk validateEvent() for signature verification.
+ * Uses @polar-sh/sdk validateEvent() for signature verification and persists
+ * `webhook-id` in `ProcessedWebhookEvent` for cross-replica idempotency.
  *
  * POST /api/polar/webhook
  */
@@ -18,8 +19,13 @@ import {
   handlePolarSubscriptionActive,
   handlePolarSubscriptionCancelled,
   handlePolarSubscriptionRenewed,
+  handlePolarSubscriptionUpdated,
 } from '../subscription/subscription.service';
-import { addPurchasedCredits } from '../credit/credit.service';
+import {
+  addPurchasedCredits,
+  isPrismaUniqueConstraintError,
+} from '../credit/credit.service';
+import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 
 interface PolarWebhookEvent {
@@ -32,6 +38,16 @@ interface PolarWebhookEvent {
     customerId?: string;
     subscription_id?: string;
     subscriptionId?: string;
+    product_id?: string;
+    productId?: string;
+    billing_reason?: string;
+    billingReason?: string;
+    current_period_start?: string;
+    currentPeriodStart?: string;
+    current_period_end?: string;
+    currentPeriodEnd?: string;
+    cancel_at_period_end?: boolean;
+    cancelAtPeriodEnd?: boolean;
   };
 }
 
@@ -40,6 +56,12 @@ interface RawBodyRequest extends Request {
 }
 
 const router = Router();
+
+function parseOptionalDate(value: string | undefined): Date | undefined {
+  if (!value) return undefined;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
 
 /**
  * POST /api/polar/webhook
@@ -58,11 +80,17 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
   }
 
   // Polar uses standard-webhook headers for signature verification
+  const webhookId = ((req.headers['webhook-id'] as string) || '').trim();
   const headers: Record<string, string> = {
-    'webhook-id': (req.headers['webhook-id'] as string) || '',
+    'webhook-id': webhookId,
     'webhook-timestamp': (req.headers['webhook-timestamp'] as string) || '',
     'webhook-signature': (req.headers['webhook-signature'] as string) || '',
   };
+
+  if (!webhookId) {
+    logger.warn('Rejected Polar webhook missing webhook-id header');
+    return res.status(400).json({ error: 'Missing webhook-id header' });
+  }
 
   // Use raw body for signature verification
   const rawBody = req.rawBody;
@@ -74,7 +102,11 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
   let event: PolarWebhookEvent;
 
   try {
-    event = validateEvent(rawBody.toString('utf-8'), headers, webhookSecret) as PolarWebhookEvent;
+    event = validateEvent(
+      rawBody.toString('utf-8'),
+      headers,
+      webhookSecret
+    ) as PolarWebhookEvent;
   } catch (err: unknown) {
     if (err instanceof WebhookVerificationError) {
       logger.error('Polar webhook signature verification failed', err as Error);
@@ -84,6 +116,31 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
     return res.status(400).json({ error: 'Invalid webhook payload' });
   }
 
+  // Durable idempotency claim (atomic unique constraint on [provider, webhookId])
+  const prisma = getPrisma();
+  try {
+    await prisma.processedWebhookEvent.create({
+      data: {
+        provider: 'polar',
+        webhookId,
+        eventType: event.type,
+      },
+    });
+  } catch (claimErr) {
+    if (isPrismaUniqueConstraintError(claimErr)) {
+      logger.info('Duplicate Polar webhook ignored (idempotent)', {
+        webhookId,
+        eventType: event.type,
+      });
+      return res.status(200).json({ received: true, duplicate: true });
+    }
+    logger.error('Failed to claim Polar webhook event', claimErr as Error, {
+      webhookId,
+      eventType: event.type,
+    });
+    return res.status(500).json({ error: 'Webhook processing failed' });
+  }
+
   try {
     switch (event.type) {
       // ── Checkout Events ─────────────────────────────────────────
@@ -91,7 +148,7 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
       case 'checkout.updated': {
         const checkout = event.data;
 
-        // Only act on successful checkouts
+        // Only act on successful subscription checkouts
         if (checkout.status !== 'succeeded') {
           logger.info('Polar checkout event (non-succeeded)', {
             status: checkout.status,
@@ -101,15 +158,25 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
         }
 
         const metadata = checkout.metadata || {};
+        if (metadata.type === 'credit_pack_purchase') {
+          logger.info(
+            'Skipping subscription activation for credit pack checkout',
+            {
+              checkoutId: checkout.id,
+            }
+          );
+          break;
+        }
+
         const userId = metadata.userId || '';
         const planId = metadata.planId || '';
         const billingCycle =
           (metadata.billingCycle as 'monthly' | 'annual') || 'monthly';
-        const customerId =
-          checkout.customer_id || checkout.customerId || '';
+        const customerId = checkout.customer_id || checkout.customerId || '';
         // subscription_id may be null on checkout.updated; subscription.active fills it later
         const subscriptionId =
           checkout.subscription_id || checkout.subscriptionId || '';
+        const productId = checkout.product_id || checkout.productId;
 
         if (!userId || !planId) {
           logger.error('Polar checkout.succeeded missing metadata', undefined, {
@@ -126,16 +193,20 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
           userId,
           planId,
           billingCycle,
+          polarProductId: productId,
         });
 
-        logger.info('Polar checkout.succeeded handled — subscription activated', {
-          checkoutId: checkout.id,
-          userId,
-          planId,
-          billingCycle,
-          customerId,
-          subscriptionId: subscriptionId || '(pending)',
-        });
+        logger.info(
+          'Polar checkout.succeeded handled — subscription activated',
+          {
+            checkoutId: checkout.id,
+            userId,
+            planId,
+            billingCycle,
+            customerId,
+            subscriptionId: subscriptionId || '(pending)',
+          }
+        );
         break;
       }
 
@@ -143,6 +214,13 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
       case 'subscription.active': {
         const sub = event.data;
         const metadata = sub.metadata || {};
+        const periodStart = parseOptionalDate(
+          sub.current_period_start || sub.currentPeriodStart
+        );
+        const periodEnd = parseOptionalDate(
+          sub.current_period_end || sub.currentPeriodEnd
+        );
+        const productId = sub.product_id || sub.productId;
 
         // If metadata exists, do full activation (fallback if checkout event missed)
         if (metadata.userId && metadata.planId) {
@@ -153,10 +231,21 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
             planId: metadata.planId,
             billingCycle:
               (metadata.billingCycle as 'monthly' | 'annual') || 'monthly',
+            periodStart,
+            periodEnd,
+            polarProductId: productId,
           });
         } else {
-          // No metadata — just store the subscription ID on an existing record
-          await handlePolarSubscriptionRenewed(sub.id);
+          // No metadata — sync status/period without blindly resetting credits
+          await handlePolarSubscriptionUpdated({
+            subscriptionId: sub.id,
+            status: sub.status || 'active',
+            cancelAtPeriodEnd:
+              sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
+            currentPeriodStart: periodStart,
+            currentPeriodEnd: periodEnd,
+            productId,
+          });
         }
 
         logger.info('Polar subscription.active handled', {
@@ -188,21 +277,32 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
 
       case 'subscription.updated': {
         const sub = event.data;
-        // subscription.updated fires on renewals and plan changes
-        if (sub.status === 'active') {
-          await handlePolarSubscriptionRenewed(sub.id);
+        await handlePolarSubscriptionUpdated({
+          subscriptionId: sub.id,
+          status: sub.status,
+          cancelAtPeriodEnd: sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
+          currentPeriodStart: parseOptionalDate(
+            sub.current_period_start || sub.currentPeriodStart
+          ),
+          currentPeriodEnd: parseOptionalDate(
+            sub.current_period_end || sub.currentPeriodEnd
+          ),
+          productId: sub.product_id || sub.productId,
+        });
 
-          logger.info('Polar subscription.updated (renewed) handled', {
-            subscriptionId: sub.id,
-          });
-        }
+        logger.info('Polar subscription.updated handled', {
+          subscriptionId: sub.id,
+          status: sub.status,
+        });
         break;
       }
 
-      // ── Order Events (Credit Pack Purchases) ────────────────────
+      // ── Order Events (Credit Packs & Subscription Renewals) ─────
       case 'order.paid': {
         const order = event.data;
         const metadata = order.metadata || {};
+        const billingReason = order.billing_reason || order.billingReason;
+        const subscriptionId = order.subscription_id || order.subscriptionId;
 
         if (
           metadata.type === 'credit_pack_purchase' &&
@@ -221,6 +321,21 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
             userId: metadata.userId,
             packId: metadata.packId,
           });
+        } else if (billingReason === 'subscription_cycle' && subscriptionId) {
+          await handlePolarSubscriptionRenewed(subscriptionId, {
+            orderId: order.id,
+            periodStart: parseOptionalDate(
+              order.current_period_start || order.currentPeriodStart
+            ),
+            periodEnd: parseOptionalDate(
+              order.current_period_end || order.currentPeriodEnd
+            ),
+          });
+
+          logger.info('Polar subscription cycle order handled', {
+            orderId: order.id,
+            subscriptionId,
+          });
         }
         break;
       }
@@ -231,7 +346,20 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
 
     return res.status(200).json({ received: true });
   } catch (error) {
+    // Release claim so Polar can retry transient failures
+    await prisma.processedWebhookEvent
+      .delete({
+        where: {
+          provider_webhookId: {
+            provider: 'polar',
+            webhookId,
+          },
+        },
+      })
+      .catch(() => {});
+
     logger.error('Polar webhook processing failed', error as Error, {
+      webhookId,
       eventType: event.type,
     });
     return res.status(500).json({ error: 'Webhook processing failed' });

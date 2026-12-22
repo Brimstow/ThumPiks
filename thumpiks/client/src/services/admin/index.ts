@@ -7,8 +7,6 @@
 export { adminApi, adminFetch, shouldUseMockData } from './adminApiClient';
 export type { AdminApiResponse, AdminRequestOptions } from './adminApiClient';
 export {
-  getAdminToken,
-  setAdminToken,
   getAdminUser,
   setAdminUser,
   clearAdminAuth,

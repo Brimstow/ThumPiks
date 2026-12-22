@@ -1,9 +1,14 @@
 import { Request, Response, NextFunction } from 'express';
+import { RateLimiterRedis, RateLimiterMemory } from 'rate-limiter-flexible';
 import {
   adminAuthService,
   AdminUser,
   ADMIN_PERMISSIONS,
 } from './admin-auth.service';
+import {
+  getTrustedClientIp,
+  getRateLimitRedis,
+} from '../../middleware/security.middleware';
 import { logger } from '../../utils/logger';
 
 // Extend Express Request interface to include admin user
@@ -25,9 +30,18 @@ export const authenticateAdmin = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const authHeader = req.headers.authorization;
+    // Read HttpOnly cookie first, fall back to Bearer header for CLI/API tooling
+    let token = (req as Request & { cookies?: Record<string, string> }).cookies
+      ?.admin_token;
 
-    if (!authHeader?.startsWith('Bearer ')) {
+    if (!token) {
+      const authHeader = req.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        token = authHeader.substring(7);
+      }
+    }
+
+    if (!token) {
       res.status(401).json({
         error: 'Admin authentication required',
         code: 'ADMIN_AUTH_REQUIRED',
@@ -35,7 +49,6 @@ export const authenticateAdmin = async (
       return;
     }
 
-    const token = authHeader.substring(7); // Remove 'Bearer ' prefix
     const adminUser = await adminAuthService.verifyAdminToken(token);
 
     if (!adminUser) {
@@ -58,14 +71,17 @@ export const authenticateAdmin = async (
       {
         endpoint: req.originalUrl,
         method: req.method,
-        ipAddress: req.ip,
+        ipAddress: getTrustedClientIp(req),
         userAgent: req.get('User-Agent'),
       }
     );
 
     next();
   } catch (error) {
-    logger.error('Admin authentication error', error instanceof Error ? error : undefined);
+    logger.error(
+      'Admin authentication error',
+      error instanceof Error ? error : undefined
+    );
     res.status(500).json({
       error: 'Authentication error',
       code: 'ADMIN_AUTH_ERROR',
@@ -193,7 +209,22 @@ export const adminRateLimit = (
   maxRequests: number = 100,
   windowMs: number = 15 * 60 * 1000
 ) => {
-  const requests = new Map<string, { count: number; resetTime: number }>();
+  const durationSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+  const memoryFallback = new RateLimiterMemory({
+    points: maxRequests,
+    duration: durationSeconds,
+    keyPrefix: 'rl:admin:action:',
+  });
+  const redis = getRateLimitRedis();
+  const limiter = redis
+    ? new RateLimiterRedis({
+        storeClient: redis,
+        points: maxRequests,
+        duration: durationSeconds,
+        keyPrefix: 'rl:admin:action:',
+        insuranceLimiter: memoryFallback,
+      })
+    : memoryFallback;
 
   return (req: Request, res: Response, next: NextFunction): void => {
     if (!req.adminUser) {
@@ -201,49 +232,53 @@ export const adminRateLimit = (
       return;
     }
 
-    const key = `admin:${req.adminUser.id}:${req.originalUrl}`;
-    const now = Date.now();
+    // Strip query strings so callers cannot bypass via ?x=1 cache-busting
+    const rawPath =
+      `${req.baseUrl || ''}${req.path || ''}` ||
+      (req.originalUrl || '').split('?')[0] ||
+      '/';
+    const routePath = rawPath.split('?')[0] || '/';
+    const key = `admin:${req.adminUser.id}:${routePath}`;
 
-    // Clean old entries - remove entries that have expired
-    for (const [requestKey, data] of requests.entries()) {
-      if (now > data.resetTime) {
-        requests.delete(requestKey);
-      }
-    }
+    limiter
+      .consume(key)
+      .then(() => {
+        next();
+      })
+      .catch(rlRes => {
+        if (rlRes instanceof Error) {
+          logger.error(
+            'Admin rate limiter error, blocking request (fail-closed)',
+            rlRes,
+            { endpoint: routePath }
+          );
+          res.status(503).json({
+            error: 'Service temporarily unavailable',
+            code: 'ADMIN_RATE_LIMIT_ERROR',
+          });
+          return;
+        }
 
-    const requestData = requests.get(key);
+        const retryAfter = Math.ceil(rlRes.msBeforeNext / 1000);
+        adminAuthService.logAdminAction(
+          req.adminUser!.id,
+          'ADMIN_RATE_LIMIT_EXCEEDED',
+          'security',
+          null,
+          {
+            endpoint: routePath,
+            maxRequests,
+            windowMs,
+            ipAddress: getTrustedClientIp(req),
+          },
+          'warning'
+        );
 
-    if (!requestData) {
-      requests.set(key, { count: 1, resetTime: now + windowMs });
-      next();
-      return;
-    }
-
-    if (requestData.count >= maxRequests) {
-      // Log rate limit exceeded
-      adminAuthService.logAdminAction(
-        req.adminUser.id,
-        'ADMIN_RATE_LIMIT_EXCEEDED',
-        'security',
-        null,
-        {
-          endpoint: req.originalUrl,
-          maxRequests,
-          windowMs,
-          ipAddress: req.ip,
-        },
-        'warning'
-      );
-
-      res.status(429).json({
-        error: 'Rate limit exceeded',
-        code: 'ADMIN_RATE_LIMIT_EXCEEDED',
-        retryAfter: Math.ceil((requestData.resetTime - now) / 1000),
+        res.status(429).json({
+          error: 'Rate limit exceeded',
+          code: 'ADMIN_RATE_LIMIT_EXCEEDED',
+          retryAfter,
+        });
       });
-      return;
-    }
-
-    requestData.count++;
-    next();
   };
 };

@@ -24,6 +24,7 @@ export const WEBHOOK_EXEMPT_PREFIXES: readonly string[] = [
   '/api/polar',
   '/api/auth/webhooks',
   '/api/billing/webhook',
+  '/api/subscription/webhook',
 ];
 
 // ---------------------------------------------------------------------------
@@ -80,9 +81,7 @@ function getRateLimitRedis(): Redis | null {
   }
 }
 
-/**
- * Gracefully close the shared rate-limiter Redis client (SIGTERM/SIGINT & tests).
- */
+export { getRateLimitRedis };
 export async function closeRateLimitRedis(): Promise<void> {
   if (!sharedRedisClient) {
     return;
@@ -126,7 +125,7 @@ interface LimiterConfig {
   failOpen?: boolean; // true = allow on error (default), false = block on error (auth/credit)
 }
 
-function createLimiter(
+export function createLimiter(
   config: LimiterConfig
 ): (req: Request, res: Response, next: NextFunction) => void {
   const memoryFallback = new RateLimiterMemory({
@@ -273,8 +272,13 @@ export function resolveTrustedClientIp(
   return req.ip || 'unknown';
 }
 
-const ipKey = (req: Request): string =>
-  resolveTrustedClientIp(req, process.env.API_PROXY_SECRET);
+export function getTrustedClientIp(
+  req: Pick<Request, 'headers' | 'ip'>
+): string {
+  return resolveTrustedClientIp(req, process.env.API_PROXY_SECRET);
+}
+
+const ipKey = (req: Request): string => getTrustedClientIp(req);
 const userKey = (req: Request): string =>
   (req as AuthRequest).user?.id || ipKey(req);
 

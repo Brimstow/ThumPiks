@@ -136,6 +136,22 @@ export class AuthService {
       // Generate token pair (user can explore but not save)
       const tokens = EnhancedJWTService.createTokens(user.id, user.email);
 
+      await Promise.resolve(
+        prisma.userSession?.create?.({
+          data: {
+            id: tokens.sessionId,
+            userId: user.id,
+            sessionId: tokens.sessionId,
+            isActive: true,
+          },
+        })
+      ).catch(err => {
+        logger.warn('Failed to persist user session on register', {
+          userId: user.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
       return {
         user: {
           id: user.id,
@@ -150,7 +166,11 @@ export class AuthService {
           'Registration successful. Please verify your email to unlock all features.',
       };
     } catch (error: unknown) {
-      logger.error('Registration failed', error instanceof Error ? error : new Error(String(error)), { email, username });
+      logger.error(
+        'Registration failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { email, username }
+      );
       throw error;
     }
   }
@@ -259,6 +279,14 @@ export class AuthService {
         throw new UnauthorizedError('Invalid credentials');
       }
 
+      if (user.isActive === false) {
+        logger.warn('Login attempt for deactivated account', {
+          userId: user.id,
+          identifier,
+        });
+        throw new UnauthorizedError('Account is deactivated');
+      }
+
       // Update last login
       await prisma.user.update({
         where: { id: user.id },
@@ -276,6 +304,24 @@ export class AuthService {
       // Generate token pair
       const tokens = EnhancedJWTService.createTokens(user.id, user.email);
 
+      await Promise.resolve(
+        prisma.userSession?.create?.({
+          data: {
+            id: tokens.sessionId,
+            userId: user.id,
+            sessionId: tokens.sessionId,
+            ipAddress: ipAddress || null,
+            userAgent: userAgent || null,
+            isActive: true,
+          },
+        })
+      ).catch(err => {
+        logger.warn('Failed to persist user session on login', {
+          userId: user.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
       return {
         user: {
           id: user.id,
@@ -289,7 +335,11 @@ export class AuthService {
         requiresVerification: !user.isVerified,
       };
     } catch (error: unknown) {
-      logger.error('Login failed', error instanceof Error ? error : new Error(String(error)), { identifier });
+      logger.error(
+        'Login failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { identifier }
+      );
       throw error;
     }
   }
@@ -299,13 +349,22 @@ export class AuthService {
    */
   async logout(userId: string, sessionId: string) {
     try {
+      await prisma.userSession?.updateMany({
+        where: { userId, sessionId, isActive: true },
+        data: { isActive: false, logoutAt: new Date() },
+      });
+
       logger.info('User logged out successfully', {
         userId,
         sessionId: sessionId ? `${sessionId.substring(0, 8)}...` : undefined,
       });
       return { success: true };
     } catch (error: unknown) {
-      logger.error('Logout failed in service', error instanceof Error ? error : new Error(String(error)), { userId });
+      logger.error(
+        'Logout failed in service',
+        error instanceof Error ? error : new Error(String(error)),
+        { userId }
+      );
       throw error;
     }
   }
@@ -356,7 +415,11 @@ export class AuthService {
         },
       };
     } catch (error: unknown) {
-      logger.error('Email verification failed', error instanceof Error ? error : new Error(String(error)), { token });
+      logger.error(
+        'Email verification failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { token }
+      );
       throw error;
     }
   }
@@ -426,7 +489,11 @@ export class AuthService {
         message: 'Verification email sent successfully',
       };
     } catch (error: unknown) {
-      logger.error('Resend verification failed', error instanceof Error ? error : new Error(String(error)), { email });
+      logger.error(
+        'Resend verification failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { email }
+      );
       throw error;
     }
   }
@@ -464,7 +531,11 @@ export class AuthService {
 
       // Send password reset email
       try {
-        await EmailService.sendPasswordResetEmail(user.email, resetToken, user.id);
+        await EmailService.sendPasswordResetEmail(
+          user.email,
+          resetToken,
+          user.id
+        );
       } catch (emailError) {
         logger.error(
           'Failed to send password reset email',
@@ -483,7 +554,11 @@ export class AuthService {
           'If your email is registered, you will receive a password reset link.',
       };
     } catch (error: unknown) {
-      logger.error('Password reset request failed', error instanceof Error ? error : new Error(String(error)), { email });
+      logger.error(
+        'Password reset request failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { email }
+      );
       throw new Error('Password reset request failed');
     }
   }
@@ -522,7 +597,10 @@ export class AuthService {
 
       return { message: 'Password successfully reset' };
     } catch (error: unknown) {
-      logger.error('Password reset failed', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Password reset failed',
+        error instanceof Error ? error : new Error(String(error))
+      );
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes('Password must be')) {
         throw error; // Re-throw validation errors
@@ -564,8 +642,43 @@ export class AuthService {
         throw new Error('Account is deactivated');
       }
 
-      // Generate new token pair
+      // Reject revoked sessions
+      if (decoded.sessionId && prisma.userSession?.findUnique) {
+        const existingSession = await prisma.userSession.findUnique({
+          where: { sessionId: decoded.sessionId },
+          select: { isActive: true },
+        });
+        if (existingSession?.isActive === false) {
+          throw new Error('Session has been revoked');
+        }
+      }
+
+      // Generate new token pair (rotates sessionId)
       const newTokens = EnhancedJWTService.createTokens(user.id, user.email);
+
+      if (decoded.sessionId && prisma.userSession?.updateMany) {
+        await Promise.resolve(
+          prisma.userSession.updateMany({
+            where: {
+              userId: user.id,
+              sessionId: decoded.sessionId,
+              isActive: true,
+            },
+            data: { isActive: false, logoutAt: new Date() },
+          })
+        ).catch(() => {});
+      }
+
+      await Promise.resolve(
+        prisma.userSession?.create?.({
+          data: {
+            id: newTokens.sessionId,
+            userId: user.id,
+            sessionId: newTokens.sessionId,
+            isActive: true,
+          },
+        })
+      ).catch(() => {});
 
       logger.info('Token refreshed successfully', {
         userId: user.id,
@@ -583,7 +696,10 @@ export class AuthService {
         ...newTokens,
       };
     } catch (error: unknown) {
-      logger.error('Token refresh failed', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Token refresh failed',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error('Invalid refresh token');
     }
   }
@@ -602,7 +718,10 @@ export class AuthService {
         suggestions,
       };
     } catch (error: unknown) {
-      logger.error('Username suggestion generation failed', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Username suggestion generation failed',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error('Failed to generate username suggestions');
     }
   }
@@ -619,7 +738,10 @@ export class AuthService {
         error: validation.error,
       };
     } catch (error: unknown) {
-      logger.error('Username availability check failed', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Username availability check failed',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error('Failed to check username availability');
     }
   }
@@ -647,7 +769,11 @@ export class AuthService {
         displayPreference: preference,
       };
     } catch (error: unknown) {
-      logger.error('Display preference update failed', error instanceof Error ? error : new Error(String(error)), { userId });
+      logger.error(
+        'Display preference update failed',
+        error instanceof Error ? error : new Error(String(error)),
+        { userId }
+      );
       throw new Error('Failed to update display preference');
     }
   }

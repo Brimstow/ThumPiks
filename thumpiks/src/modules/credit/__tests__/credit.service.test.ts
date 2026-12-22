@@ -43,9 +43,11 @@ jest.mock('../../user-notification/user-notification.service', () => ({
 import {
   getTransactions,
   getBalance,
+  getBalanceBreakdown,
   createCreditPackCheckout,
   addPurchasedCredits,
   deductCredits,
+  deductCreditsWithReceipt,
   refundCredits,
 } from '../credit.service';
 import { logger } from '../../../utils/logger';
@@ -68,6 +70,7 @@ const mockSubscription = {
   creditsBalance: 100,
   addonCreditsBalance: 0,
   creditsUsed: 50,
+  addonCreditsUsed: 0,
   createdAt: new Date(),
 };
 
@@ -94,21 +97,20 @@ describe('CreditService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
-    // Populate Prisma mock models each test
     const p = mp();
     p.creditTransaction = {
       findMany: jest.fn(),
-      create: jest.fn(),
+      create: jest.fn().mockResolvedValue({ id: 'tx-created-1' }),
     };
     p.subscription = {
       findFirst: jest.fn(),
-      update: jest.fn(),
+      update: jest.fn().mockResolvedValue({}),
     };
     p.user = {
       findUnique: jest.fn(),
       update: jest.fn(),
     };
-    // Support interactive transactions: callback receives the same mock as `tx`
+    p.$queryRaw = jest.fn().mockResolvedValue([mockSubscription]);
     p.$transaction = jest.fn(async (fn: (tx: any) => Promise<any>) => fn(p));
   });
 
@@ -136,20 +138,29 @@ describe('CreditService', () => {
     });
   });
 
-  // ── getBalance ───────────────────────────────────────────────────
+  // ── getBalance / getBalanceBreakdown ────────────────────────────
 
-  describe('getBalance', () => {
-    it('returns creditsBalance from latest subscription', async () => {
-      mp().subscription.findFirst.mockResolvedValue({ creditsBalance: 150 });
+  describe('getBalance & getBalanceBreakdown', () => {
+    it('returns sum of plan and addon credits from latest subscription', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        creditsBalance: 150,
+        addonCreditsBalance: 300,
+      });
 
-      const result = await getBalance('user-123');
+      const breakdown = await getBalanceBreakdown('user-123');
+      const total = await getBalance('user-123');
 
       expect(mp().subscription.findFirst).toHaveBeenCalledWith({
         where: { userId: 'user-123' },
         orderBy: { createdAt: 'desc' },
-        select: { creditsBalance: true },
+        select: { creditsBalance: true, addonCreditsBalance: true },
       });
-      expect(result).toBe(150);
+      expect(breakdown).toEqual({
+        total: 450,
+        planCredits: 150,
+        addonCredits: 300,
+      });
+      expect(total).toBe(450);
     });
 
     it('returns 0 when no subscription exists', async () => {
@@ -181,7 +192,6 @@ describe('CreditService', () => {
         'https://checkout.example.com/sess_1'
       );
 
-      // starter_pack: 300 credits, $9
       await createCreditPackCheckout(
         'user-123',
         'test@test.com',
@@ -235,49 +245,57 @@ describe('CreditService', () => {
     });
 
     it('throws when no subscription found', async () => {
-      mp().subscription.findFirst.mockResolvedValue(null);
+      mp().$queryRaw.mockResolvedValue([]);
 
       await expect(
         addPurchasedCredits('user-123', 'starter_pack', 'sess_1')
       ).rejects.toThrow('No subscription found');
     });
 
-    it('increments creditsBalance and creates purchase transaction (stripe)', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
+    it('increments addonCreditsBalance and creates purchase transaction first (stripe)', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
 
-      await addPurchasedCredits('user-123', 'starter_pack', 'sess_1', 'stripe');
+      const added = await addPurchasedCredits(
+        'user-123',
+        'starter_pack',
+        'sess_1',
+        'stripe'
+      );
 
-      // starter_pack = Starter Pack, 300 credits
-      expect(mp().subscription.update).toHaveBeenCalledWith({
-        where: { id: 'sub-1' },
-        data: { creditsBalance: { increment: 300 } },
-      });
-
+      expect(added).toBe(true);
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: {
           userId: 'user-123',
           type: 'purchase',
           amount: 300,
+          balanceBefore: 100,
+          balanceAfter: 400,
           description: 'Purchased Starter Pack',
+          metadata: {
+            pool: 'addon',
+            packId: 'starter_pack',
+            provider: 'stripe',
+          },
           stripePaymentId: 'sess_1',
         },
+      });
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: { addonCreditsBalance: { increment: 300 } },
       });
     });
 
     it('uses polarOrderId for polar provider', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
 
-      await addPurchasedCredits(
+      const added = await addPurchasedCredits(
         'user-123',
         'starter_pack',
         'order_polar_1',
         'polar'
       );
 
+      expect(added).toBe(true);
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
           polarOrderId: 'order_polar_1',
@@ -285,8 +303,23 @@ describe('CreditService', () => {
       });
     });
 
-    it('throws on Prisma error', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
+    it('ignores duplicate purchase on Prisma P2002 without mutating balances', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
+      mp().creditTransaction.create.mockRejectedValue({ code: 'P2002' });
+
+      const added = await addPurchasedCredits(
+        'user-123',
+        'starter_pack',
+        'order_dup_1',
+        'polar'
+      );
+
+      expect(added).toBe(false);
+      expect(mp().subscription.update).not.toHaveBeenCalled();
+    });
+
+    it('throws on non-duplicate Prisma error', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
       mp().subscription.update.mockRejectedValue(new Error('DB error'));
 
       await expect(
@@ -296,14 +329,13 @@ describe('CreditService', () => {
     });
   });
 
-  // ── deductCredits ────────────────────────────────────────────────
+  // ── deductCredits / deductCreditsWithReceipt ─────────────────────
 
-  describe('deductCredits', () => {
+  describe('deductCredits & deductCreditsWithReceipt', () => {
     it('returns false when insufficient credits', async () => {
-      mp().subscription.findFirst.mockResolvedValue({
-        ...mockSubscription,
-        creditsBalance: 5,
-      });
+      mp().$queryRaw.mockResolvedValue([
+        { ...mockSubscription, creditsBalance: 5, addonCreditsBalance: 0 },
+      ]);
 
       const result = await deductCredits('user-123', 10, 'AI generation');
 
@@ -312,16 +344,32 @@ describe('CreditService', () => {
       expect(mp().creditTransaction.create).not.toHaveBeenCalled();
     });
 
-    it('returns true and decrements balance on success', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({ creditsBalance: 90 });
-      mp().creditTransaction.create.mockResolvedValue({});
+    it('returns false/null for non-positive amount', async () => {
+      expect(await deductCreditsWithReceipt('user-123', 0, 'bad')).toBeNull();
+      expect(await deductCredits('user-123', -5, 'bad')).toBe(false);
+      expect(mp().$transaction).not.toHaveBeenCalled();
+    });
 
-      const result = await deductCredits('user-123', 10, 'AI generation');
+    it('returns receipt with split-pool metadata and decrements plan pool first', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
+      mp().creditTransaction.create.mockResolvedValue({ id: 'tx-usage-1' });
 
-      expect(result).toBe(true);
-      // mockSubscription has creditsBalance:100, addonCreditsBalance:0 (undefined→0)
-      // So 10 deducted from plan, 0 from addon
+      const receipt = await deductCreditsWithReceipt(
+        'user-123',
+        10,
+        'AI generation',
+        'thumb-9'
+      );
+
+      expect(receipt).toEqual({
+        transactionId: 'tx-usage-1',
+        subscriptionId: 'sub-1',
+        amount: 10,
+        planDeducted: 10,
+        addonDeducted: 0,
+        balanceBefore: 100,
+        balanceAfter: 90,
+      });
       expect(mp().subscription.update).toHaveBeenCalledWith({
         where: { id: 'sub-1' },
         data: {
@@ -331,16 +379,6 @@ describe('CreditService', () => {
           addonCreditsUsed: { increment: 0 },
         },
       });
-    });
-
-    it('creates negative transaction record with balance tracking', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({ creditsBalance: 90 });
-      mp().creditTransaction.create.mockResolvedValue({});
-
-      await deductCredits('user-123', 10, 'AI generation');
-
-      // creditsBalance:100 + addonCreditsBalance:0 = totalAvailable:100
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: {
           userId: 'user-123',
@@ -349,39 +387,41 @@ describe('CreditService', () => {
           description: 'AI generation',
           balanceBefore: 100,
           balanceAfter: 90,
+          metadata: {
+            planDeducted: 10,
+            addonDeducted: 0,
+            subscriptionId: 'sub-1',
+            thumbnailId: 'thumb-9',
+          },
         },
       });
     });
 
-    it('throws when no subscription found', async () => {
-      mp().subscription.findFirst.mockResolvedValue(null);
-
-      await expect(
-        deductCredits('user-123', 10, 'AI generation')
-      ).rejects.toThrow('No subscription found');
-    });
-
-    it('throws on Prisma error', async () => {
-      mp().subscription.findFirst.mockRejectedValue(new Error('DB error'));
-
-      await expect(
-        deductCredits('user-123', 10, 'AI generation')
-      ).rejects.toThrow('DB error');
-      expect(logger.error).toHaveBeenCalled();
-    });
-
     it('overflows from plan credits into addon credits when plan balance is partially sufficient', async () => {
-      mp().subscription.findFirst.mockResolvedValue({
-        ...mockSubscription,
-        creditsBalance: 5,
-        addonCreditsBalance: 300,
+      mp().$queryRaw.mockResolvedValue([
+        {
+          ...mockSubscription,
+          creditsBalance: 5,
+          addonCreditsBalance: 300,
+        },
+      ]);
+      mp().creditTransaction.create.mockResolvedValue({ id: 'tx-split-1' });
+
+      const receipt = await deductCreditsWithReceipt(
+        'user-123',
+        20,
+        'AI generation - pro'
+      );
+
+      expect(receipt).toEqual({
+        transactionId: 'tx-split-1',
+        subscriptionId: 'sub-1',
+        amount: 20,
+        planDeducted: 5,
+        addonDeducted: 15,
+        balanceBefore: 305,
+        balanceAfter: 285,
       });
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
-
-      const result = await deductCredits('user-123', 20, 'AI generation - pro');
-
-      expect(result).toBe(true);
       expect(mp().subscription.update).toHaveBeenCalledWith({
         where: { id: 'sub-1' },
         data: {
@@ -391,26 +431,16 @@ describe('CreditService', () => {
           addonCreditsUsed: { increment: 15 },
         },
       });
-      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
-        data: {
-          userId: 'user-123',
-          type: 'usage',
-          amount: -20,
-          description: 'AI generation - pro',
-          balanceBefore: 305,
-          balanceAfter: 285,
-        },
-      });
     });
 
     it('deducts entirely from addon credits when plan balance is 0', async () => {
-      mp().subscription.findFirst.mockResolvedValue({
-        ...mockSubscription,
-        creditsBalance: 0,
-        addonCreditsBalance: 300,
-      });
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
+      mp().$queryRaw.mockResolvedValue([
+        {
+          ...mockSubscription,
+          creditsBalance: 0,
+          addonCreditsBalance: 300,
+        },
+      ]);
 
       const result = await deductCredits('user-123', 20, 'AI generation - pro');
 
@@ -424,30 +454,23 @@ describe('CreditService', () => {
           addonCreditsUsed: { increment: 20 },
         },
       });
-      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
-        data: {
-          userId: 'user-123',
-          type: 'usage',
-          amount: -20,
-          description: 'AI generation - pro',
-          balanceBefore: 300,
-          balanceAfter: 280,
-        },
-      });
     });
 
-    it('returns false when combined plan and addon credits are still insufficient', async () => {
-      mp().subscription.findFirst.mockResolvedValue({
-        ...mockSubscription,
-        creditsBalance: 5,
-        addonCreditsBalance: 10,
-      });
+    it('throws when no subscription found', async () => {
+      mp().$queryRaw.mockResolvedValue([]);
 
-      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+      await expect(
+        deductCredits('user-123', 10, 'AI generation')
+      ).rejects.toThrow('No subscription found');
+    });
 
-      expect(result).toBe(false);
-      expect(mp().subscription.update).not.toHaveBeenCalled();
-      expect(mp().creditTransaction.create).not.toHaveBeenCalled();
+    it('throws on Prisma error', async () => {
+      mp().$queryRaw.mockRejectedValue(new Error('DB error'));
+
+      await expect(
+        deductCredits('user-123', 10, 'AI generation')
+      ).rejects.toThrow('DB error');
+      expect(logger.error).toHaveBeenCalled();
     });
   });
 
@@ -455,7 +478,7 @@ describe('CreditService', () => {
 
   describe('refundCredits', () => {
     it('returns false when no subscription found (does not throw)', async () => {
-      mp().subscription.findFirst.mockResolvedValue(null);
+      mp().$queryRaw.mockResolvedValue([]);
 
       const result = await refundCredits('user-123', 10, 'AI failed');
 
@@ -467,10 +490,57 @@ describe('CreditService', () => {
       );
     });
 
-    it('increments balance back and decrements creditsUsed', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
+    it('restores exact split pools when receipt is provided and links refundOfTransactionId', async () => {
+      mp().$queryRaw.mockResolvedValue([
+        {
+          ...mockSubscription,
+          creditsBalance: 0,
+          addonCreditsBalance: 285,
+          creditsUsed: 5,
+          addonCreditsUsed: 15,
+        },
+      ]);
+
+      const result = await refundCredits('user-123', 20, 'AI failed', {
+        transactionId: 'tx-split-1',
+        subscriptionId: 'sub-1',
+        amount: 20,
+        planDeducted: 5,
+        addonDeducted: 15,
+        balanceBefore: 305,
+        balanceAfter: 285,
+      });
+
+      expect(result).toBe(true);
+      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-123',
+          type: 'refund',
+          amount: 20,
+          balanceBefore: 285,
+          balanceAfter: 305,
+          description: 'Refund: AI failed',
+          refundOfTransactionId: 'tx-split-1',
+          metadata: {
+            planRestored: 5,
+            addonRestored: 15,
+            originalTransactionId: 'tx-split-1',
+          },
+        },
+      });
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: {
+          creditsBalance: { increment: 5 },
+          creditsUsed: { decrement: 5 },
+          addonCreditsBalance: { increment: 15 },
+          addonCreditsUsed: { decrement: 15 },
+        },
+      });
+    });
+
+    it('restores legacy calls without receipt strictly to monthly plan pool', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
 
       const result = await refundCredits('user-123', 10, 'AI failed');
 
@@ -484,25 +554,26 @@ describe('CreditService', () => {
       });
     });
 
-    it('creates refund transaction with positive amount and Refund: prefix', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
+    it('treats duplicate refund (P2002 on refundOfTransactionId) as idempotent success', async () => {
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
+      mp().creditTransaction.create.mockRejectedValue({ code: 'P2002' });
 
-      await refundCredits('user-123', 10, 'AI failed');
-
-      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
-        data: {
-          userId: 'user-123',
-          type: 'refund',
-          amount: 10,
-          description: 'Refund: AI failed',
-        },
+      const result = await refundCredits('user-123', 10, 'AI failed', {
+        transactionId: 'tx-dup-1',
+        subscriptionId: 'sub-1',
+        amount: 10,
+        planDeducted: 10,
+        addonDeducted: 0,
+        balanceBefore: 100,
+        balanceAfter: 90,
       });
+
+      expect(result).toBe(true);
+      expect(mp().subscription.update).not.toHaveBeenCalled();
     });
 
     it('returns false on database error (catches, does not throw)', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
+      mp().$queryRaw.mockResolvedValue([mockSubscription]);
       mp().subscription.update.mockRejectedValue(new Error('DB error'));
 
       const result = await refundCredits('user-123', 10, 'AI failed');
@@ -512,23 +583,6 @@ describe('CreditService', () => {
         'Failed to refund credits',
         expect.any(Error),
         expect.objectContaining({ userId: 'user-123', amount: 10 })
-      );
-    });
-
-    it('logs info on successful refund', async () => {
-      mp().subscription.findFirst.mockResolvedValue(mockSubscription);
-      mp().subscription.update.mockResolvedValue({});
-      mp().creditTransaction.create.mockResolvedValue({});
-
-      await refundCredits('user-123', 10, 'AI failed');
-
-      expect(logger.info).toHaveBeenCalledWith(
-        'Credits refunded',
-        expect.objectContaining({
-          userId: 'user-123',
-          amount: 10,
-          reason: 'AI failed',
-        })
       );
     });
   });

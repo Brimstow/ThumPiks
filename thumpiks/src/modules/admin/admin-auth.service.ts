@@ -1,7 +1,39 @@
 import { sign, verify, SignOptions } from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { getPrisma } from '../../utils/prisma-factory';
+import { isProductionLike } from '../../utils/env';
 import { logger } from '../../utils/logger';
+
+const ADMIN_JWT_ISSUER = 'thumbnail-maker-studio-admin';
+const ADMIN_JWT_AUDIENCE = 'thumbnail-maker-admins';
+
+/**
+ * Resolve the dedicated signing secret for admin JWTs.
+ * - Production/staging: requires ADMIN_JWT_SECRET (distinct from JWT_SECRET, >= 32 chars) — fails closed.
+ * - Dev/test: falls back to a distinct derived secret so user tokens can never verify as admin tokens.
+ */
+export function getAdminJwtSecret(): string {
+  const adminSecret = process.env.ADMIN_JWT_SECRET;
+  const userSecret = process.env.JWT_SECRET;
+
+  if (adminSecret) {
+    if (isProductionLike() && adminSecret === userSecret) {
+      throw new Error('ADMIN_JWT_SECRET must be different from JWT_SECRET');
+    }
+    return adminSecret;
+  }
+
+  if (isProductionLike()) {
+    throw new Error(
+      'ADMIN_JWT_SECRET environment variable is required in production/staging'
+    );
+  }
+
+  logger.warn(
+    'ADMIN_JWT_SECRET not set in dev/test — using derived secret distinct from JWT_SECRET'
+  );
+  return `${userSecret || 'dev-fallback'}:admin-jwt-secret`;
+}
 
 /** Shape of a row from prisma.adminRole queries */
 interface AdminRoleRow {
@@ -142,10 +174,20 @@ export class AdminAuthService {
         return null;
       }
 
-      // Get active roles and permissions
+      // Get active (non-expired) roles and permissions
+      const now = new Date();
       const roles = user.AdminRole.filter(
-        (role: AdminRoleRow) => !role.expiresAt || role.expiresAt > new Date()
+        (role: AdminRoleRow) => !role.expiresAt || role.expiresAt > now
       ).map((role: AdminRoleRow) => role.role as AdminRoles);
+
+      if (roles.length === 0) {
+        await this.logAdminAction(user.id, 'ADMIN_LOGIN_FAILED', 'auth', null, {
+          reason: 'All admin roles expired',
+          ipAddress,
+          userAgent,
+        });
+        return null;
+      }
 
       const permissions = this.getPermissionsForRoles(roles);
 
@@ -155,7 +197,7 @@ export class AdminAuthService {
         data: { lastLoginAt: new Date() },
       });
 
-      // Generate JWT token
+      // Generate admin-scoped JWT token (separate secret, issuer, audience)
       const tokenPayload = {
         userId: user.id,
         email: user.email,
@@ -164,14 +206,12 @@ export class AdminAuthService {
         type: 'admin',
       };
 
-      // secretlint-disable-next-line @secretlint/secretlint-rule-pattern
-      const secret = process.env.JWT_SECRET;
-      if (!secret) {
-        throw new Error('JWT_SECRET environment variable is required');
-      }
+      const secret = getAdminJwtSecret();
 
       const token = sign(tokenPayload, secret, {
         expiresIn: process.env.JWT_ACCESS_EXPIRY || '15m',
+        issuer: ADMIN_JWT_ISSUER,
+        audience: ADMIN_JWT_AUDIENCE,
       } as SignOptions);
 
       // Log successful login
@@ -191,7 +231,10 @@ export class AdminAuthService {
 
       return { user: adminUser, token };
     } catch (error) {
-      logger.error('Admin authentication error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Admin authentication error',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -201,13 +244,17 @@ export class AdminAuthService {
    */
   async verifyAdminToken(token: string): Promise<AdminUser | null> {
     try {
-      const decoded = verify(token, process.env.JWT_SECRET!) as AdminTokenPayload;
+      const secret = getAdminJwtSecret();
+      const decoded = verify(token, secret, {
+        issuer: ADMIN_JWT_ISSUER,
+        audience: ADMIN_JWT_AUDIENCE,
+      }) as AdminTokenPayload;
 
       if (decoded.type !== 'admin') {
         return null;
       }
 
-      // Fetch fresh user data to ensure roles haven't changed
+      // Fetch fresh user data to ensure roles haven't changed or expired
       const user = await prisma.user.findUnique({
         where: { id: decoded.userId },
         include: {
@@ -222,10 +269,15 @@ export class AdminAuthService {
         return null;
       }
 
-      // Check if roles have been updated since token was issued
+      // Check if roles have been updated or expired since token was issued
+      const now = new Date();
       const currentRoles = user.AdminRole.filter(
-        (role: AdminRoleRow) => !role.expiresAt || role.expiresAt > new Date()
+        (role: AdminRoleRow) => !role.expiresAt || role.expiresAt > now
       ).map((role: AdminRoleRow) => role.role as AdminRoles);
+
+      if (currentRoles.length === 0) {
+        return null;
+      }
 
       const currentPermissions = this.getPermissionsForRoles(currentRoles);
 
@@ -309,7 +361,10 @@ export class AdminAuthService {
 
       return true;
     } catch (error) {
-      logger.error('Error assigning admin role', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error assigning admin role',
+        error instanceof Error ? error : undefined
+      );
       return false;
     }
   }
@@ -341,7 +396,10 @@ export class AdminAuthService {
 
       return true;
     } catch (error) {
-      logger.error('Error removing admin role', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error removing admin role',
+        error instanceof Error ? error : undefined
+      );
       return false;
     }
   }
@@ -399,7 +457,10 @@ export class AdminAuthService {
         data: logData,
       });
     } catch (error) {
-      logger.error('Error logging admin action', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error logging admin action',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 

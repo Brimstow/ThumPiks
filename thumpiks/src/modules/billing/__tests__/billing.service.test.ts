@@ -36,6 +36,10 @@ import {
   getBillingHistory,
   createBillingPortalSession,
 } from '../billing.service';
+import {
+  getBillingProvider,
+  getBillingProviderByName,
+} from '../billing-provider.factory';
 import { logger } from '../../../utils/logger';
 
 // ── Accessors ────────────────────────────────────────────────────────
@@ -71,10 +75,32 @@ describe('BillingService', () => {
   // ── getPaymentMethods ──────────────────────────────────────────────
 
   describe('getPaymentMethods', () => {
-    it('returns mock data when user has no stripeCustomerId', async () => {
+    it('returns [] when real stripe/polar user has no customerId', async () => {
       mp().user.findUnique.mockResolvedValue({
         stripeCustomerId: null,
         polarCustomerId: null,
+      });
+
+      const result = await getPaymentMethods('user-123');
+
+      expect(result).toEqual([]);
+    });
+
+    it('returns [] when user is not found', async () => {
+      mp().user.findUnique.mockResolvedValue(null);
+
+      const result = await getPaymentMethods('user-123');
+
+      expect(result).toEqual([]);
+    });
+
+    it('returns demo mock payment methods when subscription billingProvider is demo in dev/test', async () => {
+      mp().user.findUnique.mockResolvedValue({
+        stripeCustomerId: null,
+        polarCustomerId: null,
+      });
+      mp().subscription.findFirst.mockResolvedValue({
+        billingProvider: 'demo',
       });
 
       const result = await getPaymentMethods('user-123');
@@ -88,15 +114,6 @@ describe('BillingService', () => {
           card: expect.objectContaining({ brand: 'visa', last4: '4242' }),
         })
       );
-    });
-
-    it('returns mock data when user is not found', async () => {
-      mp().user.findUnique.mockResolvedValue(null);
-
-      const result = await getPaymentMethods('user-123');
-
-      expect(result).toHaveLength(1);
-      expect(result[0]!.id).toBe('pm_mock_1');
     });
 
     it('fetches real payment methods from Stripe when customer exists', async () => {
@@ -238,7 +255,7 @@ describe('BillingService', () => {
   // ── getBillingHistory ──────────────────────────────────────────────
 
   describe('getBillingHistory', () => {
-    it('returns mock invoices when no stripeCustomerId', async () => {
+    it('returns [] when real stripe/polar user has no customerId and no credit purchases', async () => {
       mp().user.findUnique.mockResolvedValue({
         stripeCustomerId: null,
         polarCustomerId: null,
@@ -246,7 +263,20 @@ describe('BillingService', () => {
 
       const result = await getBillingHistory('user-123');
 
-      // Should have 2 mock invoices (no credit purchases since mock returns [])
+      expect(result).toEqual([]);
+    });
+
+    it('returns demo mock invoices for explicit demo subscription in dev/test', async () => {
+      mp().user.findUnique.mockResolvedValue({
+        stripeCustomerId: null,
+        polarCustomerId: null,
+      });
+      mp().subscription.findFirst.mockResolvedValue({
+        billingProvider: 'demo',
+      });
+
+      const result = await getBillingHistory('user-123');
+
       expect(result.length).toBeGreaterThanOrEqual(2);
       expect(result[0]).toEqual(
         expect.objectContaining({
@@ -361,7 +391,7 @@ describe('BillingService', () => {
 
       const creditItems = result.filter((r: any) => r.type === 'credit_pack');
       // Amounts derived from CREDIT_PACKS single source of truth (dollars * 100 -> cents)
-      expect(creditItems.find((c: any) => c.id === 'tx-1')!.amount).toBe(900);  // Starter Pack: $9
+      expect(creditItems.find((c: any) => c.id === 'tx-1')!.amount).toBe(900); // Starter Pack: $9
       expect(creditItems.find((c: any) => c.id === 'tx-2')!.amount).toBe(3500); // Pro Pack: $35
     });
 
@@ -393,11 +423,10 @@ describe('BillingService', () => {
       });
       mp().creditTransaction.findMany.mockRejectedValue(new Error('DB error'));
 
-      // Should still succeed with just Stripe/mock invoices
+      // Should still succeed with empty history (no fake mock invoices)
       const result = await getBillingHistory('user-123');
 
-      expect(result.length).toBeGreaterThanOrEqual(2);
-      expect(result.every((r: any) => r.type === 'subscription')).toBe(true);
+      expect(result).toEqual([]);
     });
 
     it('handles invoice with missing line items', async () => {
@@ -574,6 +603,46 @@ describe('BillingService', () => {
         ).rejects.toThrow('Failed to create billing portal session');
         expect(logger.error).toHaveBeenCalled();
       });
+    });
+  });
+
+  // ── Fail-closed factory behavior in production ─────────────────────
+
+  describe('getBillingProvider fail-closed guard', () => {
+    const savedEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...savedEnv };
+    });
+
+    it('throws in production when BILLING_PROVIDER=polar and POLAR_ACCESS_TOKEN is missing', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.BILLING_PROVIDER = 'polar';
+      delete process.env.POLAR_ACCESS_TOKEN;
+
+      expect(() => getBillingProvider()).toThrow(/POLAR_ACCESS_TOKEN/);
+      expect(() => getBillingProviderByName('polar')).toThrow(
+        /POLAR_ACCESS_TOKEN/
+      );
+    });
+
+    it('throws in production when STRIPE_SECRET_KEY is missing', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.BILLING_PROVIDER = 'stripe';
+      delete process.env.STRIPE_SECRET_KEY;
+
+      expect(() => getBillingProvider()).toThrow(/STRIPE_SECRET_KEY/);
+      expect(() => getBillingProviderByName('stripe')).toThrow(
+        /STRIPE_SECRET_KEY/
+      );
+    });
+
+    it('throws in production when demo provider is requested', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.BILLING_PROVIDER = 'demo';
+
+      expect(() => getBillingProvider()).toThrow(/disabled/i);
+      expect(() => getBillingProviderByName('demo')).toThrow(/disabled/i);
     });
   });
 });

@@ -85,7 +85,7 @@ router.post(
  * POST /api/auth/logout
  * Logout user by clearing cookies
  */
-router.post('/logout', logout as unknown as RequestHandler);
+router.post('/logout', authenticate, logout as unknown as RequestHandler);
 
 /**
  * GET /api/auth/verify-email/:token

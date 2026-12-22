@@ -1,85 +1,77 @@
-import { publicPost } from '../api';
-
-// Mock the config
 jest.mock('../../config/environment', () => ({
   __esModule: true,
-  default: {
-    apiBaseUrl: 'http://localhost:8550',
-  },
+  default: { apiBaseUrl: 'http://localhost:8550' },
 }));
 
-describe('API Utilities', () => {
+import { authFetch } from '../api';
+
+function mockResponse(body: unknown, status: number): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+  } as unknown as Response;
+}
+
+describe('authFetch concurrent 401 refresh deduplication', () => {
+  const originalFetch = global.fetch;
+
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
-  describe('publicPost', () => {
-    it('should make POST request with JSON body', async () => {
-      const mockResponse = { message: 'Success' };
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve(mockResponse),
-      });
+  afterAll(() => {
+    global.fetch = originalFetch;
+  });
 
-      const result = await publicPost('/api/test', { email: 'test@example.com' });
+  it('triggers only one refresh-token call for parallel 401 responses and retries all callers', async () => {
+    let refreshCalls = 0;
+    let firstAttempt = true;
+    const seenUrls = new Map<string, number>();
 
-      expect(fetch).toHaveBeenCalledWith('http://localhost:8550/api/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ email: 'test@example.com' }),
-      });
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/refresh-token')) {
+        refreshCalls++;
+        // Yield briefly so concurrent 401s overlap while refresh is in flight
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return mockResponse({ user: { id: 'u1' } }, 200);
+      }
 
-      expect(result.ok).toBe(true);
-    });
+      const count = (seenUrls.get(url) ?? 0) + 1;
+      seenUrls.set(url, count);
+      if (count === 1 && firstAttempt) {
+        return mockResponse({ code: 'TOKEN_INVALID' }, 401);
+      }
 
-    it('should handle relative endpoint paths', async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve({}),
-      });
+      firstAttempt = false;
+      return mockResponse({ ok: true, url }, 200);
+    }) as unknown as typeof fetch;
 
-      await publicPost('/api/auth/request-password-reset', { email: 'user@test.com' });
+    const [res1, res2, res3] = await Promise.all([
+      authFetch('/api/projects'),
+      authFetch('/api/thumbnails'),
+      authFetch('/api/credits/balance'),
+    ]);
 
-      expect(fetch).toHaveBeenCalledWith(
-        'http://localhost:8550/api/auth/request-password-reset',
-        expect.objectContaining({
-          method: 'POST',
-          body: JSON.stringify({ email: 'user@test.com' }),
-        })
-      );
-    });
+    expect(refreshCalls).toBe(1);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(res3.status).toBe(200);
+  });
 
-    it('should handle absolute URLs', async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        json: () => Promise.resolve({}),
-      });
+  it('returns 401 directly when refresh-token fails', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/refresh-token')) {
+        return mockResponse({ error: 'Invalid refresh token' }, 401);
+      }
+      return mockResponse({ code: 'TOKEN_INVALID' }, 401);
+    }) as unknown as typeof fetch;
 
-      await publicPost('https://api.external.com/endpoint', { data: 'test' });
-
-      expect(fetch).toHaveBeenCalledWith(
-        'https://api.external.com/endpoint',
-        expect.objectContaining({
-          method: 'POST',
-          body: JSON.stringify({ data: 'test' }),
-        })
-      );
-    });
-
-    it('should return response object for caller to handle', async () => {
-      const mockResponse = {
-        ok: false,
-        status: 400,
-        json: () => Promise.resolve({ error: 'Bad request' }),
-      };
-      global.fetch = jest.fn().mockResolvedValue(mockResponse);
-
-      const result = await publicPost('/api/test', { invalid: 'data' });
-
-      expect(result.ok).toBe(false);
-      expect(result.status).toBe(400);
-    });
+    const res = await authFetch('/api/projects');
+    expect(res.status).toBe(401);
   });
 });

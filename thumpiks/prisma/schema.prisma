@@ -154,22 +154,34 @@ model Subscription {
 }
 
 model CreditTransaction {
-  id              String   @id @default(uuid())
-  userId          String
-  type            String
-  amount          Int
-  balanceBefore   Int?
-  balanceAfter    Int?
-  description     String
-  stripePaymentId String?
-  polarOrderId    String?
-  metadata        Json?
-  createdAt       DateTime @default(now())
-  User            User     @relation(fields: [userId], references: [id])
+  id                    String   @id @default(uuid())
+  userId                String
+  type                  String
+  amount                Int
+  balanceBefore         Int?
+  balanceAfter          Int?
+  description           String
+  stripePaymentId       String?  @unique
+  polarOrderId          String?  @unique
+  refundOfTransactionId String?  @unique
+  metadata              Json?
+  createdAt             DateTime @default(now())
+  User                  User     @relation(fields: [userId], references: [id])
 
   @@index([userId])
   @@index([type])
   @@index([createdAt])
+}
+
+model ProcessedWebhookEvent {
+  id          String   @id @default(uuid())
+  provider    String
+  webhookId   String
+  eventType   String
+  processedAt DateTime @default(now())
+
+  @@unique([provider, webhookId])
+  @@index([processedAt])
 }
 
 model SystemHealth {

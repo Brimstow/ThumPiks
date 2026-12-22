@@ -1,15 +1,16 @@
 // Mock environment variables first
 process.env.JWT_SECRET = 'test-secret-key-that-is-32-chars-long!!';
+process.env.ADMIN_JWT_SECRET = 'test-admin-secret-key-32-chars-long!!';
 process.env.JWT_ACCESS_EXPIRY = '15m';
 
 // Mock dependencies before imports
 jest.mock('bcryptjs', () => ({
-  compare: jest.fn()
+  compare: jest.fn(),
 }));
 
 jest.mock('jsonwebtoken', () => ({
   sign: jest.fn(),
-  verify: jest.fn()
+  verify: jest.fn(),
 }));
 
 // Mock Prisma Client
@@ -17,24 +18,28 @@ const mockPrisma = {
   user: {
     findUnique: jest.fn(),
     update: jest.fn(),
-    count: jest.fn()
+    count: jest.fn(),
   },
   adminRole: {
     create: jest.fn(),
-    updateMany: jest.fn()
+    updateMany: jest.fn(),
   },
   auditLog: {
     create: jest.fn(),
-    findMany: jest.fn()
-  }
+    findMany: jest.fn(),
+  },
 };
 
 jest.mock('@prisma/client', () => ({
-  PrismaClient: jest.fn().mockImplementation(() => mockPrisma)
+  PrismaClient: jest.fn().mockImplementation(() => mockPrisma),
 }));
 
 // Now import the modules
-import { AdminAuthService, AdminRoles, ADMIN_PERMISSIONS } from '../admin-auth.service';
+import {
+  AdminAuthService,
+  AdminRoles,
+  ADMIN_PERMISSIONS,
+} from '../admin-auth.service';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 
@@ -44,7 +49,7 @@ describe('AdminAuthService', () => {
   beforeEach(() => {
     // Reset all mocks
     jest.clearAllMocks();
-    
+
     // Create fresh service instance
     adminAuthService = new AdminAuthService();
   });
@@ -62,9 +67,9 @@ describe('AdminAuthService', () => {
           {
             role: AdminRoles.ADMIN,
             isActive: true,
-            expiresAt: null
-          }
-        ]
+            expiresAt: null,
+          },
+        ],
       };
 
       // Setup mocks
@@ -85,6 +90,43 @@ describe('AdminAuthService', () => {
       expect(result?.user.email).toBe('admin@test.com');
       expect(result?.user.roles).toContain(AdminRoles.ADMIN);
       expect(result?.token).toBe('mock-jwt-token');
+      expect(jwt.sign).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'admin' }),
+        process.env.ADMIN_JWT_SECRET,
+        expect.objectContaining({
+          issuer: 'thumbnail-maker-studio-admin',
+          audience: 'thumbnail-maker-admins',
+        })
+      );
+    });
+
+    it('should reject admin whose roles are all expired', async () => {
+      const mockUser = {
+        id: 'user123',
+        email: 'expired@test.com',
+        name: 'Expired Admin',
+        passwordHash: 'hashedPassword',
+        isActive: true,
+        AdminRole: [
+          {
+            role: AdminRoles.ADMIN,
+            isActive: true,
+            expiresAt: new Date(Date.now() - 60_000),
+          },
+        ],
+      };
+
+      mockPrisma.user.findUnique.mockResolvedValue(mockUser);
+      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
+      mockPrisma.auditLog.create.mockResolvedValue({});
+
+      const result = await adminAuthService.authenticateAdmin(
+        'expired@test.com',
+        'password123'
+      );
+
+      expect(result).toBeNull();
+      expect(jwt.sign).not.toHaveBeenCalled();
     });
 
     it('should fail authentication with invalid password', async () => {
@@ -93,7 +135,7 @@ describe('AdminAuthService', () => {
         email: 'admin@test.com',
         passwordHash: 'hashedPassword',
         isActive: true,
-        AdminRole: [{ role: AdminRoles.ADMIN, isActive: true }]
+        AdminRole: [{ role: AdminRoles.ADMIN, isActive: true }],
       };
 
       mockPrisma.user.findUnique.mockResolvedValue(mockUser);
@@ -116,7 +158,7 @@ describe('AdminAuthService', () => {
         email: 'user@test.com',
         passwordHash: 'hashedPassword',
         isActive: true,
-        AdminRole: []
+        AdminRole: [],
       };
 
       mockPrisma.user.findUnique.mockResolvedValue(mockUser);
@@ -139,7 +181,7 @@ describe('AdminAuthService', () => {
         id: 'role123',
         userId: 'user123',
         role: AdminRoles.MODERATOR,
-        isActive: true
+        isActive: true,
       });
       mockPrisma.auditLog.create.mockResolvedValue({});
 
@@ -155,13 +197,15 @@ describe('AdminAuthService', () => {
           userId: 'user123',
           role: AdminRoles.MODERATOR,
           assignedBy: 'admin123',
-          isActive: true
-        })
+          isActive: true,
+        }),
       });
     });
 
     it('should handle errors when assigning role', async () => {
-      mockPrisma.adminRole.create.mockRejectedValue(new Error('Database error'));
+      mockPrisma.adminRole.create.mockRejectedValue(
+        new Error('Database error')
+      );
 
       const result = await adminAuthService.assignAdminRole(
         'user123',
@@ -186,8 +230,12 @@ describe('AdminAuthService', () => {
 
       expect(result).toBe(true);
       expect(mockPrisma.adminRole.updateMany).toHaveBeenCalledWith({
-        where: { userId: 'user123', role: AdminRoles.MODERATOR, isActive: true },
-        data: { isActive: false }
+        where: {
+          userId: 'user123',
+          role: AdminRoles.MODERATOR,
+          isActive: true,
+        },
+        data: { isActive: false },
       });
     });
   });
@@ -199,10 +247,16 @@ describe('AdminAuthService', () => {
         email: 'admin@test.com',
         name: 'Admin User',
         roles: [AdminRoles.ADMIN],
-        permissions: [ADMIN_PERMISSIONS.USERS_VIEW, ADMIN_PERMISSIONS.USERS_UPDATE]
+        permissions: [
+          ADMIN_PERMISSIONS.USERS_VIEW,
+          ADMIN_PERMISSIONS.USERS_UPDATE,
+        ],
       };
 
-      const result = adminAuthService.hasPermission(adminUser, ADMIN_PERMISSIONS.USERS_VIEW);
+      const result = adminAuthService.hasPermission(
+        adminUser,
+        ADMIN_PERMISSIONS.USERS_VIEW
+      );
       expect(result).toBe(true);
     });
 
@@ -212,10 +266,13 @@ describe('AdminAuthService', () => {
         email: 'admin@test.com',
         name: 'Admin User',
         roles: [AdminRoles.ANALYST],
-        permissions: [ADMIN_PERMISSIONS.ANALYTICS_VIEW]
+        permissions: [ADMIN_PERMISSIONS.ANALYTICS_VIEW],
       };
 
-      const result = adminAuthService.hasPermission(adminUser, ADMIN_PERMISSIONS.USERS_DELETE);
+      const result = adminAuthService.hasPermission(
+        adminUser,
+        ADMIN_PERMISSIONS.USERS_DELETE
+      );
       expect(result).toBe(false);
     });
   });
@@ -225,7 +282,7 @@ describe('AdminAuthService', () => {
       const mockDecoded = {
         userId: 'user123',
         email: 'admin@test.com',
-        type: 'admin'
+        type: 'admin',
       };
 
       const mockUser = {
@@ -237,9 +294,9 @@ describe('AdminAuthService', () => {
           {
             role: AdminRoles.ADMIN,
             isActive: true,
-            expiresAt: null
-          }
-        ]
+            expiresAt: null,
+          },
+        ],
       };
 
       (jwt.verify as jest.Mock).mockReturnValue(mockDecoded as any);
@@ -250,13 +307,58 @@ describe('AdminAuthService', () => {
       expect(result).toBeTruthy();
       expect(result?.email).toBe('admin@test.com');
       expect(result?.roles).toContain(AdminRoles.ADMIN);
+      expect(jwt.verify).toHaveBeenCalledWith(
+        'valid-token',
+        process.env.ADMIN_JWT_SECRET,
+        {
+          issuer: 'thumbnail-maker-studio-admin',
+          audience: 'thumbnail-maker-admins',
+        }
+      );
+    });
+
+    it('should reject verified token when all admin roles are expired', async () => {
+      (jwt.verify as jest.Mock).mockReturnValue({
+        userId: 'user123',
+        email: 'admin@test.com',
+        type: 'admin',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user123',
+        email: 'admin@test.com',
+        name: 'Expired Admin',
+        isActive: true,
+        AdminRole: [
+          {
+            role: AdminRoles.ADMIN,
+            isActive: true,
+            expiresAt: new Date(Date.now() - 60_000),
+          },
+        ],
+      });
+
+      const result = await adminAuthService.verifyAdminToken('valid-token');
+      expect(result).toBeNull();
+    });
+
+    it('should fail closed in production when ADMIN_JWT_SECRET is missing', async () => {
+      const savedNodeEnv = process.env.NODE_ENV;
+      const savedAdminSecret = process.env.ADMIN_JWT_SECRET;
+      process.env.NODE_ENV = 'production';
+      delete process.env.ADMIN_JWT_SECRET;
+
+      const result = await adminAuthService.verifyAdminToken('any-token');
+      expect(result).toBeNull();
+
+      process.env.NODE_ENV = savedNodeEnv;
+      process.env.ADMIN_JWT_SECRET = savedAdminSecret;
     });
 
     it('should reject non-admin token', async () => {
       const mockDecoded = {
         userId: 'user123',
         email: 'user@test.com',
-        type: 'user'
+        type: 'user',
       };
 
       (jwt.verify as jest.Mock).mockReturnValue(mockDecoded as any);
@@ -274,7 +376,7 @@ describe('AdminAuthService', () => {
         email: 'admin@test.com',
         name: 'Admin User',
         roles: [AdminRoles.ADMIN, AdminRoles.MODERATOR],
-        permissions: []
+        permissions: [],
       };
 
       const result = adminAuthService.hasRole(adminUser, [AdminRoles.ADMIN]);
@@ -287,10 +389,13 @@ describe('AdminAuthService', () => {
         email: 'admin@test.com',
         name: 'Admin User',
         roles: [AdminRoles.ANALYST],
-        permissions: []
+        permissions: [],
       };
 
-      const result = adminAuthService.hasRole(adminUser, [AdminRoles.ADMIN, AdminRoles.MODERATOR]);
+      const result = adminAuthService.hasRole(adminUser, [
+        AdminRoles.ADMIN,
+        AdminRoles.MODERATOR,
+      ]);
       expect(result).toBe(false);
     });
   });

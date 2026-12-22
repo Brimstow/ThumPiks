@@ -29,7 +29,10 @@ export async function getTransactions(
 /**
  * Get current credit balance
  */
-export async function getBalance(req: AuthRequest, res: Response): Promise<void> {
+export async function getBalance(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
   try {
     const userId = req.user?.id;
     if (!userId) {
@@ -37,8 +40,12 @@ export async function getBalance(req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    const balance = await creditService.getBalance(userId);
-    res.status(200).json({ balance });
+    const breakdown = await creditService.getBalanceBreakdown(userId);
+    res.status(200).json({
+      balance: breakdown.total,
+      planCredits: breakdown.planCredits,
+      addonCredits: breakdown.addonCredits,
+    });
   } catch (error) {
     logger.error('Failed to fetch credit balance', error as Error);
     res.status(500).json({ error: 'Failed to fetch balance' });

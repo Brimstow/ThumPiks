@@ -134,32 +134,37 @@ export async function authFetch(
 
   // Handle 401 Unauthorized - Token might be expired
   if (response.status === 401) {
-    // If we're already trying to refresh or this IS the refresh endpoint, don't retry
-    if (refreshPromise || endpoint.includes('/auth/refresh-token')) {
+    // Never recursively refresh the refresh endpoint itself
+    if (endpoint.includes('/auth/refresh-token')) {
       return response;
     }
 
-    // Start token refresh (or wait for existing refresh to complete)
-    refreshPromise = refreshAccessToken();
-    
-    try {
-      const refreshSuccess = await refreshPromise;
-      
-      if (refreshSuccess) {
-        // Retry the original request with the new token
-        response = await fetch(url, {
-          ...options,
-          headers,
-          credentials: 'include',
-          cache: options.cache || 'default',
-        });
-      }
-      // If refresh failed, return the original 401 response.
-      // The caller (AuthContext, ProtectedRoute) decides what to do.
-    } finally {
-      // Clear the refresh promise so future requests can trigger a new refresh
-      refreshPromise = null;
+    // Deduplicate concurrent 401s: reuse and await the single in-flight refresh promise
+    let pendingRefresh = refreshPromise;
+    if (!pendingRefresh) {
+      const started = refreshAccessToken();
+      refreshPromise = started;
+      pendingRefresh = started;
+      started.finally(() => {
+        if (refreshPromise === started) {
+          refreshPromise = null;
+        }
+      });
     }
+
+    const refreshSuccess = await pendingRefresh;
+
+    if (refreshSuccess) {
+      // Retry the original request with the refreshed HttpOnly cookie
+      response = await fetch(url, {
+        ...options,
+        headers,
+        credentials: 'include',
+        cache: options.cache || 'default',
+      });
+    }
+    // If refresh failed, return the original 401 response.
+    // The caller (AuthContext, ProtectedRoute) decides what to do.
   }
 
   return response;

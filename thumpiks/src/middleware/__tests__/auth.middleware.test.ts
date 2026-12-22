@@ -7,14 +7,18 @@ interface MockResponse {
 }
 import { AuthRequest } from '../../types/auth';
 
-// Mock Prisma user object
+// Mock Prisma user & session objects
 const mockUserFindUnique = jest.fn();
+const mockSessionFindUnique = jest.fn();
 
 // Mock dependencies BEFORE imports
 jest.mock('@prisma/client', () => ({
   PrismaClient: jest.fn().mockImplementation(() => ({
     user: {
       findUnique: mockUserFindUnique,
+    },
+    userSession: {
+      findUnique: mockSessionFindUnique,
     },
   })),
 }));
@@ -58,9 +62,14 @@ describe('Auth Middleware', () => {
   beforeEach(() => {
     // Reset the mock
     mockUserFindUnique.mockReset();
+    mockSessionFindUnique.mockReset();
+    mockSessionFindUnique.mockResolvedValue({ isActive: true });
     mockPrisma = {
       user: {
         findUnique: mockUserFindUnique,
+      },
+      userSession: {
+        findUnique: mockSessionFindUnique,
       },
     };
     mockReq = {
@@ -111,6 +120,7 @@ describe('Auth Middleware', () => {
           email: true,
           name: true,
           isVerified: true,
+          isActive: true,
         },
       });
       expect(mockReq.user).toEqual({
@@ -189,7 +199,7 @@ describe('Auth Middleware', () => {
         'Invalid token provided',
         expect.any(Object)
       );
-      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(mockRes.status).toHaveBeenCalledWith(401);
       expect(mockRes.json).toHaveBeenCalledWith({
         error: 'Invalid or expired token',
         code: 'TOKEN_INVALID',
@@ -391,6 +401,63 @@ describe('Auth Middleware', () => {
         lastActivity: expect.any(Date),
       });
     });
+
+    it('should return 401 when user account is deactivated (isActive === false)', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'session-123',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'banned@example.com',
+        name: 'Banned',
+        isVerified: true,
+        isActive: false,
+      });
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Account is deactivated',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should return 401 when session has been revoked', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'revoked-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue({ isActive: false });
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
   });
 
   describe('authenticateRefreshToken', () => {
@@ -423,6 +490,7 @@ describe('Auth Middleware', () => {
           id: true,
           email: true,
           name: true,
+          isActive: true,
         },
       });
       expect(mockReq.user).toEqual({
@@ -471,7 +539,7 @@ describe('Auth Middleware', () => {
         mockNext
       );
 
-      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(mockRes.status).toHaveBeenCalledWith(401);
       expect(mockRes.json).toHaveBeenCalledWith({
         error: 'Invalid refresh token',
         code: 'REFRESH_TOKEN_INVALID',
@@ -615,6 +683,31 @@ describe('Auth Middleware', () => {
       expect(mockRes.json).toHaveBeenCalledWith({
         error: 'Active subscription required',
         code: 'SUBSCRIPTION_REQUIRED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should reject when subscription is expired or cancelled', async () => {
+      mockReq.user = { id: 'user-123', email: 'test@example.com' };
+      mockGetCurrentSubscription.mockResolvedValue({
+        id: 'sub-1',
+        planType: 'pro',
+        creditsBalance: 100,
+        status: 'expired',
+      });
+
+      const middleware = requireFeature('abTesting');
+      await middleware(
+        mockReq as AuthRequest,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(403);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Active subscription required',
+        code: 'SUBSCRIPTION_INACTIVE',
+        status: 'expired',
       });
       expect(mockNext).not.toHaveBeenCalled();
     });

@@ -81,7 +81,9 @@ function getPolar(): Polar | null {
   if (polarInstance) return polarInstance;
   const accessToken = process.env.POLAR_ACCESS_TOKEN;
   if (!accessToken) {
-    logger.warn('POLAR_ACCESS_TOKEN not set — beta phase auto-detection disabled');
+    logger.warn(
+      'POLAR_ACCESS_TOKEN not set — beta phase auto-detection disabled'
+    );
     return null;
   }
   polarInstance = new Polar({
@@ -103,7 +105,17 @@ interface CachedDiscount {
 const CACHE_TTL_MS = 60_000;
 const discountCache = new Map<string, CachedDiscount>();
 
-async function fetchPolarDiscount(discountId: string): Promise<PolarDiscountInfo | null> {
+/**
+ * Clear cached Polar discount metadata and one-shot transition guards (for tests).
+ */
+export function clearPricingCache(): void {
+  discountCache.clear();
+  notifiedTransitions.clear();
+}
+
+async function fetchPolarDiscount(
+  discountId: string
+): Promise<PolarDiscountInfo | null> {
   if (!discountId) return null;
 
   const cached = discountCache.get(discountId);
@@ -125,7 +137,9 @@ async function fetchPolarDiscount(discountId: string): Promise<PolarDiscountInfo
     discountCache.set(discountId, { data: info, fetchedAt: Date.now() });
     return info;
   } catch (error) {
-    logger.error('Failed to fetch Polar discount', error as Error, { discountId });
+    logger.error('Failed to fetch Polar discount', error as Error, {
+      discountId,
+    });
     // Return stale cache if available rather than failing
     if (cached) return cached.data;
     return null;
@@ -138,7 +152,12 @@ async function fetchPolarDiscount(discountId: string): Promise<PolarDiscountInfo
 
 const notifiedTransitions = new Set<string>();
 
-async function sendSlackNotification(message: string, fromPhase: BetaPhase, toPhase: BetaPhase, reason: string): Promise<void> {
+async function sendSlackNotification(
+  message: string,
+  fromPhase: BetaPhase,
+  toPhase: BetaPhase,
+  reason: string
+): Promise<void> {
   const slackWebhookUrl = process.env.SLACK_WEBHOOK_URL;
   if (!slackWebhookUrl) return;
   try {
@@ -147,21 +166,29 @@ async function sendSlackNotification(message: string, fromPhase: BetaPhase, toPh
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: message,
-        blocks: [{
-          type: 'section',
-          text: {
-            type: 'mrkdwn',
-            text: `*Beta Phase Transition*\n${fromPhase.name} → ${toPhase.name}\nReason: ${reason === 'spots_exhausted' ? 'All spots filled' : 'Time limit reached'}`,
+        blocks: [
+          {
+            type: 'section',
+            text: {
+              type: 'mrkdwn',
+              text: `*Beta Phase Transition*\n${fromPhase.name} → ${toPhase.name}\nReason: ${reason === 'spots_exhausted' ? 'All spots filled' : 'Time limit reached'}`,
+            },
           },
-        }],
+        ],
       }),
     });
   } catch (err) {
-    logger.error('Failed to send Slack notification for phase transition', err as Error);
+    logger.error(
+      'Failed to send Slack notification for phase transition',
+      err as Error
+    );
   }
 }
 
-async function sendEmailNotification(message: string, toPhase: BetaPhase): Promise<void> {
+async function sendEmailNotification(
+  message: string,
+  toPhase: BetaPhase
+): Promise<void> {
   const notifyEmail = process.env.BETA_NOTIFY_EMAIL;
   const notifyEmailWebhook = process.env.BETA_NOTIFY_EMAIL_WEBHOOK;
   if (!notifyEmail || !notifyEmailWebhook) return;
@@ -176,7 +203,10 @@ async function sendEmailNotification(message: string, toPhase: BetaPhase): Promi
       }),
     });
   } catch (err) {
-    logger.error('Failed to send email notification for phase transition', err as Error);
+    logger.error(
+      'Failed to send email notification for phase transition',
+      err as Error
+    );
   }
 }
 
@@ -190,7 +220,11 @@ async function notifyPhaseTransition(
   notifiedTransitions.add(key);
 
   const message = `🚀 Beta phase transition: ${fromPhase.name} → ${toPhase.name} (reason: ${reason})`;
-  logger.info(message, { fromPhase: fromPhase.id, toPhase: toPhase.id, reason });
+  logger.info(message, {
+    fromPhase: fromPhase.id,
+    toPhase: toPhase.id,
+    reason,
+  });
 
   await Promise.all([
     sendSlackNotification(message, fromPhase, toPhase, reason),
@@ -206,7 +240,10 @@ async function notifyPhaseTransition(
  * Check whether a phase's limits have been hit.
  * Returns true if the phase is still active (not exhausted).
  */
-function isPhaseActive(phase: BetaPhase, discount: PolarDiscountInfo | null): boolean {
+function isPhaseActive(
+  phase: BetaPhase,
+  discount: PolarDiscountInfo | null
+): boolean {
   // Production phase is always active
   if (phase.id === 'production') return true;
 
@@ -214,7 +251,10 @@ function isPhaseActive(phase: BetaPhase, discount: PolarDiscountInfo | null): bo
   if (!discount) return true;
 
   // Check spots
-  if (discount.maxRedemptions !== null && discount.redemptionsCount >= discount.maxRedemptions) {
+  if (
+    discount.maxRedemptions !== null &&
+    discount.redemptionsCount >= discount.maxRedemptions
+  ) {
     return false;
   }
 
@@ -234,7 +274,10 @@ function isPhaseActive(phase: BetaPhase, discount: PolarDiscountInfo | null): bo
  * 2. Auto-detect by walking phases in order and checking Polar discount status
  * 3. Fallback to production if all else fails
  */
-function calcSpotsLeft(discount: PolarDiscountInfo | null, fallback: number | null): number | null {
+function calcSpotsLeft(
+  discount: PolarDiscountInfo | null,
+  fallback: number | null
+): number | null {
   if (discount && discount.maxRedemptions !== null) {
     return Math.max(0, discount.maxRedemptions - discount.redemptionsCount);
   }
@@ -266,16 +309,68 @@ const PRODUCTION_STATUS: PhaseStatus = {
   discountIdAnnual: null,
 };
 
-async function resolveManualOverride(envPhase: string): Promise<PhaseStatus | null> {
-  const phase = getBetaPhaseById(envPhase as BetaPhaseId);
-  if (!phase) {
-    logger.warn('Invalid POLAR_ACTIVE_PHASE value, falling back to auto', { envPhase });
+/**
+ * Fetch monthly + annual Polar discounts for a beta phase and sum their
+ * redemption counts so phase spot caps include annual buyers as well.
+ */
+async function fetchCombinedPhaseDiscount(
+  phase: BetaPhase,
+  discountIdMonthly: string | null,
+  discountIdAnnual: string | null
+): Promise<PolarDiscountInfo | null> {
+  const [monthly, annual] = await Promise.all([
+    discountIdMonthly
+      ? fetchPolarDiscount(discountIdMonthly)
+      : Promise.resolve(null),
+    discountIdAnnual
+      ? fetchPolarDiscount(discountIdAnnual)
+      : Promise.resolve(null),
+  ]);
+
+  if (!monthly && !annual) {
     return null;
   }
-  const discountIdMonthly = process.env[phase.polarDiscountIdMonthlyEnvVar] ?? null;
-  const discountIdAnnual = process.env[phase.polarDiscountIdAnnualEnvVar] ?? null;
-  // Use monthly discount for spots tracking (both share the same phase limits)
-  const discount = discountIdMonthly ? await fetchPolarDiscount(discountIdMonthly) : null;
+
+  const redemptionsCount =
+    (monthly?.redemptionsCount ?? 0) + (annual?.redemptionsCount ?? 0);
+  const maxRedemptions =
+    phase.maxSpots ?? monthly?.maxRedemptions ?? annual?.maxRedemptions ?? null;
+
+  let endsAt: Date | null = null;
+  if (monthly?.endsAt && annual?.endsAt) {
+    endsAt = monthly.endsAt < annual.endsAt ? monthly.endsAt : annual.endsAt;
+  } else {
+    endsAt = monthly?.endsAt ?? annual?.endsAt ?? null;
+  }
+
+  return {
+    id: monthly?.id ?? annual?.id ?? '',
+    redemptionsCount,
+    maxRedemptions,
+    endsAt,
+  };
+}
+
+async function resolveManualOverride(
+  envPhase: string
+): Promise<PhaseStatus | null> {
+  const phase = getBetaPhaseById(envPhase as BetaPhaseId);
+  if (!phase) {
+    logger.warn('Invalid POLAR_ACTIVE_PHASE value, falling back to auto', {
+      envPhase,
+    });
+    return null;
+  }
+  const discountIdMonthly =
+    process.env[phase.polarDiscountIdMonthlyEnvVar] ?? null;
+  const discountIdAnnual =
+    process.env[phase.polarDiscountIdAnnualEnvVar] ?? null;
+  // Combine monthly + annual redemptions so phase spot caps include annual buyers
+  const discount = await fetchCombinedPhaseDiscount(
+    phase,
+    discountIdMonthly,
+    discountIdAnnual
+  );
   return buildPhaseStatus(phase, discount, discountIdMonthly, discountIdAnnual);
 }
 
@@ -283,26 +378,42 @@ async function resolveAutoPhase(): Promise<PhaseStatus> {
   for (const phase of BETA_PHASES) {
     if (phase.id === 'production') return PRODUCTION_STATUS;
 
-    const discountIdMonthly = process.env[phase.polarDiscountIdMonthlyEnvVar] ?? null;
-    const discountIdAnnual = process.env[phase.polarDiscountIdAnnualEnvVar] ?? null;
+    const discountIdMonthly =
+      process.env[phase.polarDiscountIdMonthlyEnvVar] ?? null;
+    const discountIdAnnual =
+      process.env[phase.polarDiscountIdAnnualEnvVar] ?? null;
 
-    // No Polar discount configured → use static config (beta still active)
-    if (!discountIdMonthly) {
+    // No Polar discounts configured → use static config (beta still active)
+    if (!discountIdMonthly && !discountIdAnnual) {
       return buildPhaseStatus(phase, null, null, null);
     }
 
-    // Use monthly discount for spots/time tracking
-    const discount = await fetchPolarDiscount(discountIdMonthly);
+    // Combine monthly + annual redemptions for spots/time tracking
+    const discount = await fetchCombinedPhaseDiscount(
+      phase,
+      discountIdMonthly,
+      discountIdAnnual
+    );
     if (isPhaseActive(phase, discount)) {
-      return buildPhaseStatus(phase, discount, discountIdMonthly, discountIdAnnual);
+      return buildPhaseStatus(
+        phase,
+        discount,
+        discountIdMonthly,
+        discountIdAnnual
+      );
     }
 
     // Phase exhausted — fire notification and check next
     const nextPhase = getNextBetaPhase(phase.id);
     if (nextPhase) {
-      const spotsExhausted = discount?.maxRedemptions !== null &&
+      const spotsExhausted =
+        discount?.maxRedemptions !== null &&
         (discount?.redemptionsCount ?? 0) >= (discount?.maxRedemptions ?? 0);
-      notifyPhaseTransition(phase, nextPhase, spotsExhausted ? 'spots_exhausted' : 'time_expired').catch(() => {});
+      notifyPhaseTransition(
+        phase,
+        nextPhase,
+        spotsExhausted ? 'spots_exhausted' : 'time_expired'
+      ).catch(() => {});
     }
   }
   return PRODUCTION_STATUS;
@@ -336,17 +447,19 @@ export async function getCurrentPricing(): Promise<CurrentPricingResponse> {
   const { phase } = status;
   const basePlans = getPublicPlans();
 
-  const plans: PhasePricingPlan[] = basePlans.map((plan) => ({
+  const plans: PhasePricingPlan[] = basePlans.map(plan => ({
     ...plan,
     originalMonthlyPrice: plan.monthlyPrice,
     originalAnnualPrice: plan.annualPrice,
     hasDiscount: phase.discountPercentMonthly > 0 && plan.monthlyPrice > 0,
-    monthlyPrice: plan.monthlyPrice > 0
-      ? applyDiscount(plan.monthlyPrice, phase.discountPercentMonthly)
-      : 0,
-    annualPrice: plan.annualPrice > 0
-      ? applyDiscount(plan.annualPrice, phase.discountPercentAnnual)
-      : 0,
+    monthlyPrice:
+      plan.monthlyPrice > 0
+        ? applyDiscount(plan.monthlyPrice, phase.discountPercentMonthly)
+        : 0,
+    annualPrice:
+      plan.annualPrice > 0
+        ? applyDiscount(plan.annualPrice, phase.discountPercentAnnual)
+        : 0,
   }));
 
   return {
@@ -370,7 +483,11 @@ export async function getCurrentPricing(): Promise<CurrentPricingResponse> {
  * Get the Polar discount ID for the currently active phase and billing cycle.
  * Used by the checkout flow to auto-apply the beta discount.
  */
-export async function getActiveDiscountId(billingCycle: 'monthly' | 'annual'): Promise<string | null> {
+export async function getActiveDiscountId(
+  billingCycle: 'monthly' | 'annual'
+): Promise<string | null> {
   const status = await resolveCurrentPhase();
-  return billingCycle === 'annual' ? status.discountIdAnnual : status.discountIdMonthly;
+  return billingCycle === 'annual'
+    ? status.discountIdAnnual
+    : status.discountIdMonthly;
 }

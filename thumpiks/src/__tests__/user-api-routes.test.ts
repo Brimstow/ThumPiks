@@ -761,7 +761,7 @@ describe('User App API Routes Tests', () => {
         .get('/api/user/profile')
         .set('Authorization', 'Bearer invalid-token');
 
-      expect(response.status).toBe(403);
+      expect(response.status).toBe(401);
       expect(response.body).toHaveProperty('error');
     });
   });

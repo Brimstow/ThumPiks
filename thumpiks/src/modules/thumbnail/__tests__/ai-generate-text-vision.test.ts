@@ -19,6 +19,15 @@ const mockFetch = jest.fn();
 // Mock credit service
 jest.mock('../../credit/credit.service', () => ({
   deductCredits: jest.fn().mockResolvedValue(true),
+  deductCreditsWithReceipt: jest.fn().mockResolvedValue({
+    transactionId: 'tx-vision-1',
+    subscriptionId: 'sub-1',
+    amount: 1,
+    planDeducted: 1,
+    addonDeducted: 0,
+    balanceBefore: 100,
+    balanceAfter: 99,
+  }),
   refundCredits: jest.fn().mockResolvedValue(true),
 }));
 
@@ -85,7 +94,10 @@ jest.mock('../../../utils/service-factory', () => ({
   })),
 }));
 
-import { deductCredits, refundCredits } from '../../credit/credit.service';
+import {
+  deductCreditsWithReceipt,
+  refundCredits,
+} from '../../credit/credit.service';
 
 // ============================================
 // HELPERS
@@ -148,7 +160,17 @@ describe('aiGenerateText - vision-aware mode', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    (deductCredits as jest.Mock).mockResolvedValue(true);
+    (deductCreditsWithReceipt as jest.Mock).mockImplementation(
+      async (_uid: string, amount: number) => ({
+        transactionId: 'tx-vision-1',
+        subscriptionId: 'sub-1',
+        amount,
+        planDeducted: amount,
+        addonDeducted: 0,
+        balanceBefore: 100,
+        balanceAfter: 100 - amount,
+      })
+    );
     (refundCredits as jest.Mock).mockResolvedValue(true);
   });
 
@@ -636,7 +658,7 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       await aiGenerateText(req, res);
 
-      expect(deductCredits).toHaveBeenCalledWith(
+      expect(deductCreditsWithReceipt).toHaveBeenCalledWith(
         'test-user-123',
         1, // flash tier = 1 credit
         expect.stringContaining('(vision)')
@@ -656,7 +678,7 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       await aiGenerateText(req, res);
 
-      expect(deductCredits).toHaveBeenCalledWith(
+      expect(deductCreditsWithReceipt).toHaveBeenCalledWith(
         'test-user-123',
         4, // pro tier = 4 credits, same with or without image
         expect.any(String)
@@ -664,7 +686,7 @@ describe('aiGenerateText - vision-aware mode', () => {
     });
 
     it('returns 402 when insufficient credits', async () => {
-      (deductCredits as jest.Mock).mockResolvedValueOnce(false);
+      (deductCreditsWithReceipt as jest.Mock).mockResolvedValueOnce(null);
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',

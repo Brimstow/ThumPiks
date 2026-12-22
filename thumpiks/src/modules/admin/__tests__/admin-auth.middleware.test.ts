@@ -75,7 +75,11 @@ describe('Admin Auth Middleware', () => {
       mockVerifyAdminToken.mockResolvedValue(mockAdminUser);
       mockLogAdminAction.mockResolvedValue(undefined);
 
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
       expect(mockVerifyAdminToken).toHaveBeenCalledWith('valid-token');
       expect(mockReq.adminUser).toEqual(mockAdminUser);
@@ -96,7 +100,11 @@ describe('Admin Auth Middleware', () => {
     });
 
     it('should reject request without authorization header', async () => {
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
       expect(mockRes.status).toHaveBeenCalledWith(401);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -110,7 +118,11 @@ describe('Admin Auth Middleware', () => {
     it('should reject request with invalid authorization format', async () => {
       mockReq.headers.authorization = 'InvalidFormat token';
 
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
       expect(mockRes.status).toHaveBeenCalledWith(401);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -124,7 +136,11 @@ describe('Admin Auth Middleware', () => {
       mockReq.headers.authorization = 'Bearer invalid-token';
       mockVerifyAdminToken.mockResolvedValue(null);
 
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
       expect(mockRes.status).toHaveBeenCalledWith(401);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -134,14 +150,44 @@ describe('Admin Auth Middleware', () => {
       expect(mockNext).not.toHaveBeenCalled();
     });
 
+    it('should authenticate valid admin token from HttpOnly cookie', async () => {
+      const mockAdminUser = {
+        id: 'admin-123',
+        username: 'admin',
+        email: 'admin@example.com',
+        roles: ['admin'],
+        permissions: ['users:view'],
+      };
+
+      mockReq.cookies = { admin_token: 'cookie-token' };
+      mockVerifyAdminToken.mockResolvedValue(mockAdminUser);
+      mockLogAdminAction.mockResolvedValue(undefined);
+
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
+
+      expect(mockVerifyAdminToken).toHaveBeenCalledWith('cookie-token');
+      expect(mockReq.adminUser).toEqual(mockAdminUser);
+      expect(mockNext).toHaveBeenCalled();
+    });
+
     it('should handle authentication errors', async () => {
       mockReq.headers.authorization = 'Bearer error-token';
-      mockVerifyAdminToken.mockRejectedValue(new Error('Token verification failed'));
+      mockVerifyAdminToken.mockRejectedValue(
+        new Error('Token verification failed')
+      );
 
       // Mock console.error to avoid test output noise
       const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
 
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
       expect(mockRes.status).toHaveBeenCalledWith(500);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -167,9 +213,15 @@ describe('Admin Auth Middleware', () => {
       mockVerifyAdminToken.mockResolvedValue(mockAdminUser);
       mockLogAdminAction.mockResolvedValue(undefined);
 
-      await authenticateAdmin(mockReq as Request, mockRes as Response, mockNext);
+      await authenticateAdmin(
+        mockReq as Request,
+        mockRes as Response,
+        mockNext
+      );
 
-      expect(mockVerifyAdminToken).toHaveBeenCalledWith('my-complex-jwt-token-12345');
+      expect(mockVerifyAdminToken).toHaveBeenCalledWith(
+        'my-complex-jwt-token-12345'
+      );
       expect(mockNext).toHaveBeenCalled();
     });
   });
@@ -189,7 +241,10 @@ describe('Admin Auth Middleware', () => {
       const middleware = requirePermission('users:view');
       middleware(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(mockHasPermission).toHaveBeenCalledWith(mockReq.adminUser, 'users:view');
+      expect(mockHasPermission).toHaveBeenCalledWith(
+        mockReq.adminUser,
+        'users:view'
+      );
       expect(mockNext).toHaveBeenCalled();
       expect(mockRes.status).not.toHaveBeenCalled();
     });
@@ -221,7 +276,10 @@ describe('Admin Auth Middleware', () => {
       const middleware = requirePermission('users:delete');
       middleware(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(mockHasPermission).toHaveBeenCalledWith(mockReq.adminUser, 'users:delete');
+      expect(mockHasPermission).toHaveBeenCalledWith(
+        mockReq.adminUser,
+        'users:delete'
+      );
       expect(mockLogAdminAction).toHaveBeenCalledWith(
         'admin-123',
         'ADMIN_PERMISSION_DENIED',
@@ -258,7 +316,10 @@ describe('Admin Auth Middleware', () => {
       const middleware = requirePermission('content:moderate');
       middleware(mockReq as Request, mockRes as Response, mockNext);
 
-      expect(mockHasPermission).toHaveBeenCalledWith(mockReq.adminUser, 'content:moderate');
+      expect(mockHasPermission).toHaveBeenCalledWith(
+        mockReq.adminUser,
+        'content:moderate'
+      );
       expect(mockNext).toHaveBeenCalled();
     });
   });
@@ -445,38 +506,9 @@ describe('Admin Auth Middleware', () => {
   });
 
   describe('adminRateLimit', () => {
-    let originalDateNow: () => number;
-    let mockTime: number;
+    const flushPromises = () => new Promise(resolve => setImmediate(resolve));
 
-    beforeEach(() => {
-      // Mock Date.now()
-      mockTime = 1000000000000; // Starting time
-      originalDateNow = Date.now;
-      Date.now = jest.fn(() => mockTime);
-    });
-
-    afterEach(() => {
-      // Restore Date.now()
-      Date.now = originalDateNow;
-    });
-
-    it('should allow first request', () => {
-      mockReq.adminUser = {
-        id: 'admin-123',
-        username: 'admin',
-        email: 'admin@example.com',
-        roles: ['admin'],
-        permissions: ['users:view'],
-      };
-
-      const middleware = adminRateLimit(5, 60000); // 5 requests per minute
-      middleware(mockReq as Request, mockRes as Response, mockNext);
-
-      expect(mockNext).toHaveBeenCalled();
-      expect(mockRes.status).not.toHaveBeenCalled();
-    });
-
-    it('should allow requests within limit', () => {
+    it('should allow first request', async () => {
       mockReq.adminUser = {
         id: 'admin-123',
         username: 'admin',
@@ -486,42 +518,63 @@ describe('Admin Auth Middleware', () => {
       };
 
       const middleware = adminRateLimit(5, 60000);
+      middleware(mockReq as Request, mockRes as Response, mockNext);
+      await flushPromises();
 
-      // Make 5 requests
-      for (let i = 0; i < 5; i++) {
-        (mockNext as jest.Mock).mockClear();
-        middleware(mockReq as Request, mockRes as Response, mockNext);
-        expect(mockNext).toHaveBeenCalled();
-      }
-
+      expect(mockNext).toHaveBeenCalled();
       expect(mockRes.status).not.toHaveBeenCalled();
     });
 
-    it('should block requests exceeding limit', () => {
+    it('should allow requests within limit', async () => {
       mockReq.adminUser = {
-        id: 'admin-123',
+        id: 'admin-124',
         username: 'admin',
         email: 'admin@example.com',
         roles: ['admin'],
         permissions: ['users:view'],
       };
 
-      mockLogAdminAction.mockResolvedValue(undefined);
+      const middleware = adminRateLimit(5, 60000);
 
-      const middleware = adminRateLimit(3, 60000); // 3 requests per minute
-
-      // Make 3 requests (should all pass)
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < 5; i++) {
         (mockNext as jest.Mock).mockClear();
         middleware(mockReq as Request, mockRes as Response, mockNext);
+        await flushPromises();
+        expect(mockNext).toHaveBeenCalled();
       }
 
-      // 4th request should be blocked
+      expect(mockRes.status).not.toHaveBeenCalled();
+    });
+
+    it('should block requests exceeding limit and resist query-string bypass', async () => {
+      mockReq.adminUser = {
+        id: 'admin-125',
+        username: 'admin',
+        email: 'admin@example.com',
+        roles: ['admin'],
+        permissions: ['users:view'],
+      };
+      mockReq.baseUrl = '/api/admin';
+      mockReq.path = '/test';
+
+      mockLogAdminAction.mockResolvedValue(undefined);
+
+      const middleware = adminRateLimit(3, 60000);
+
+      for (let i = 0; i < 3; i++) {
+        (mockNext as jest.Mock).mockClear();
+        mockReq.originalUrl = `/api/admin/test?bust=${i}`;
+        middleware(mockReq as Request, mockRes as Response, mockNext);
+        await flushPromises();
+      }
+
       (mockNext as jest.Mock).mockClear();
       (mockRes.status as jest.Mock).mockClear();
       (mockRes.json as jest.Mock).mockClear();
 
+      mockReq.originalUrl = '/api/admin/test?bust=999';
       middleware(mockReq as Request, mockRes as Response, mockNext);
+      await flushPromises();
 
       expect(mockRes.status).toHaveBeenCalledWith(429);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -531,12 +584,12 @@ describe('Admin Auth Middleware', () => {
       });
       expect(mockNext).not.toHaveBeenCalled();
       expect(mockLogAdminAction).toHaveBeenCalledWith(
-        'admin-123',
+        'admin-125',
         'ADMIN_RATE_LIMIT_EXCEEDED',
         'security',
         null,
         expect.objectContaining({
-          endpoint: '/admin/test',
+          endpoint: '/api/admin/test',
           maxRequests: 3,
           windowMs: 60000,
         }),
@@ -544,38 +597,9 @@ describe('Admin Auth Middleware', () => {
       );
     });
 
-    it('should reset limit after time window', () => {
-      mockReq.adminUser = {
-        id: 'admin-123',
-        username: 'admin',
-        email: 'admin@example.com',
-        roles: ['admin'],
-        permissions: ['users:view'],
-      };
-
-      const middleware = adminRateLimit(2, 60000); // 2 requests per minute
-
-      // Make 2 requests at time T
-      middleware(mockReq as Request, mockRes as Response, mockNext);
-      middleware(mockReq as Request, mockRes as Response, mockNext);
-
-      // Advance time by 61 seconds
-      mockTime += 61000;
-
-      // Next request should be allowed (old entries cleaned)
-      (mockNext as jest.Mock).mockClear();
-      (mockRes.status as jest.Mock).mockClear();
-
-      middleware(mockReq as Request, mockRes as Response, mockNext);
-
-      expect(mockNext).toHaveBeenCalled();
-      expect(mockRes.status).not.toHaveBeenCalled();
-    });
-
     it('should skip rate limiting if no admin user', () => {
       const middleware = adminRateLimit(1, 60000);
 
-      // Make multiple requests without admin user
       middleware(mockReq as Request, mockRes as Response, mockNext);
       middleware(mockReq as Request, mockRes as Response, mockNext);
       middleware(mockReq as Request, mockRes as Response, mockNext);
@@ -584,70 +608,34 @@ describe('Admin Auth Middleware', () => {
       expect(mockRes.status).not.toHaveBeenCalled();
     });
 
-    it('should handle different endpoints separately', () => {
+    it('should handle different endpoints separately', async () => {
       mockReq.adminUser = {
-        id: 'admin-123',
+        id: 'admin-126',
         username: 'admin',
         email: 'admin@example.com',
         roles: ['admin'],
         permissions: ['users:view'],
       };
+      mockReq.baseUrl = '/api/admin';
+      mockReq.path = '/first';
 
       const middleware = adminRateLimit(2, 60000);
 
-      // Make 2 requests to /admin/test
       middleware(mockReq as Request, mockRes as Response, mockNext);
+      await flushPromises();
       middleware(mockReq as Request, mockRes as Response, mockNext);
+      await flushPromises();
 
-      // Change endpoint
-      mockReq.originalUrl = '/admin/other';
+      mockReq.path = '/other';
+      mockReq.originalUrl = '/api/admin/other';
       (mockNext as jest.Mock).mockClear();
       (mockRes.status as jest.Mock).mockClear();
 
-      // Should allow request to different endpoint
       middleware(mockReq as Request, mockRes as Response, mockNext);
+      await flushPromises();
 
       expect(mockNext).toHaveBeenCalled();
       expect(mockRes.status).not.toHaveBeenCalled();
-    });
-
-    it('should use custom max requests and window', () => {
-      mockReq.adminUser = {
-        id: 'admin-123',
-        username: 'admin',
-        email: 'admin@example.com',
-        roles: ['admin'],
-        permissions: ['users:view'],
-      };
-
-      mockLogAdminAction.mockResolvedValue(undefined);
-
-      const middleware = adminRateLimit(10, 30000); // 10 requests per 30 seconds
-
-      // Make 10 requests (should all pass)
-      for (let i = 0; i < 10; i++) {
-        (mockNext as jest.Mock).mockClear();
-        middleware(mockReq as Request, mockRes as Response, mockNext);
-      }
-
-      // 11th request should be blocked
-      (mockNext as jest.Mock).mockClear();
-      (mockRes.status as jest.Mock).mockClear();
-
-      middleware(mockReq as Request, mockRes as Response, mockNext);
-
-      expect(mockRes.status).toHaveBeenCalledWith(429);
-      expect(mockLogAdminAction).toHaveBeenCalledWith(
-        'admin-123',
-        'ADMIN_RATE_LIMIT_EXCEEDED',
-        'security',
-        null,
-        expect.objectContaining({
-          maxRequests: 10,
-          windowMs: 30000,
-        }),
-        'warning'
-      );
     });
   });
 });

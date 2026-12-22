@@ -15,7 +15,10 @@ import {
   getCreditCostForTier,
   getProviderForTier,
 } from './model-tiers.config';
-import { deductCredits, refundCredits } from '../credit/credit.service';
+import {
+  deductCreditsWithReceipt,
+  refundCredits,
+} from '../credit/credit.service';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -36,13 +39,12 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { prompt, style, tier, model: modelOverride } = req.body;
+    const { prompt, style, tier } = req.body;
 
     logger.info('AI Generate request', {
       prompt: prompt?.substring(0, 50),
       style,
       tier,
-      modelOverride,
     });
 
     if (!prompt) {
@@ -51,11 +53,12 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Determine which provider to use based on tier
-    const provider = tier ? getProviderForTier(tier) : 'openrouter';
+    // Determine which provider and model to use strictly from tier (prevents credit arbitrage)
+    const effectiveTier = tier || 'standard';
+    const provider = getProviderForTier(effectiveTier);
     logger.info('AI Generate resolved provider', {
       provider,
-      tier: tier || 'none',
+      tier: effectiveTier,
     });
 
     // Check if the required provider is configured
@@ -75,25 +78,23 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Resolve model: direct override takes priority, then tier-based lookup, then default
-    const resolvedModel =
-      modelOverride || resolveModelFromTier(tier, 'generate');
+    // Resolve model strictly from tier config (ignore client-supplied modelOverride)
+    const resolvedModel = resolveModelFromTier(effectiveTier, 'generate');
     const model =
       resolvedModel || openRouterService.getModelForTool('generate');
     logger.info('AI Generate using model', {
       model,
-      tier: tier || 'none',
-      override: modelOverride || 'none',
+      tier: effectiveTier,
     });
 
-    // Credit check & deduction (before API call)
-    const creditCost = getCreditCostForTier(tier, 'generate');
-    const deducted = await deductCredits(
+    // Credit check & atomic deduction (before API call)
+    const creditCost = getCreditCostForTier(effectiveTier, 'generate');
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI generate - ${tier || 'default'} tier`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -167,13 +168,13 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
         provider,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI generate failed`);
+      await refundCredits(user.id, creditCost, `AI generate failed`, receipt);
       throw apiError;
     }
   } catch (error) {
@@ -230,12 +231,12 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
     const textModel =
       resolveModelFromTier(tier, 'generate-text') || 'openai/gpt-5-nano';
     const creditCost = getCreditCostForTier(tier, 'generate-text');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI text generation - ${tier || 'flash'} tier${isVisionMode ? ' (vision)' : ''}`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -263,7 +264,12 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
             imageInput.startsWith('data:') &&
             imageInput.length > 10 * 1024 * 1024 * 1.37
           ) {
-            await refundCredits(user.id, creditCost, 'Image too large');
+            await refundCredits(
+              user.id,
+              creditCost,
+              'Image too large',
+              receipt
+            );
             return res.status(413).json({
               error:
                 'Image too large for vision analysis. Please use an image under 10MB.',
@@ -280,7 +286,12 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
             try {
               parsedUrl = new URL(imageInput);
             } catch {
-              await refundCredits(user.id, creditCost, 'Invalid image URL');
+              await refundCredits(
+                user.id,
+                creditCost,
+                'Invalid image URL',
+                receipt
+              );
               return res.status(400).json({ error: 'Invalid image URL' });
             }
 
@@ -320,7 +331,7 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
                   urlErr instanceof SafeUrlError
                     ? urlErr.message
                     : 'Invalid image URL';
-                await refundCredits(user.id, creditCost, msg);
+                await refundCredits(user.id, creditCost, msg, receipt);
                 return res.status(400).json({ error: msg });
               }
             }
@@ -523,7 +534,6 @@ Do not include any text outside the JSON object.`;
         const errData = (await response.json().catch(() => ({}))) as {
           error?: { message?: string };
         };
-        await refundCredits(user.id, creditCost, 'AI text generation failed');
         throw new Error(
           errData.error?.message || `OpenRouter API error (${response.status})`
         );
@@ -606,7 +616,8 @@ Do not include any text outside the JSON object.`;
         await refundCredits(
           user.id,
           creditCost,
-          'AI text generation returned no results'
+          'AI text generation returned no results',
+          receipt
         );
         return res
           .status(500)
@@ -635,7 +646,12 @@ Do not include any text outside the JSON object.`;
         ...(fallbackUsed && { fallbackUsed: true }),
       });
     } catch (apiError) {
-      await refundCredits(user.id, creditCost, 'AI text generation failed');
+      await refundCredits(
+        user.id,
+        creditCost,
+        'AI text generation failed',
+        receipt
+      );
       throw apiError;
     }
   } catch (error) {

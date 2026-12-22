@@ -512,7 +512,7 @@ describe('Security Config - Utility Functions', () => {
       expect(stagingFlags.enableRateLimiting).toBe(true);
     });
 
-    it('honors explicit "false" opt-out and BYPASS_RATE_LIMIT in production', () => {
+    it('honors explicit "false" opt-out and ignores BYPASS_RATE_LIMIT in production', () => {
       const { resolveSecurityFeatureFlags } = require('../security.config');
 
       const flags = resolveSecurityFeatureFlags({
@@ -529,7 +529,7 @@ describe('Security Config - Utility Functions', () => {
       expect(flags.enableHeaders).toBe(false);
       expect(flags.enableRateLimiting).toBe(false);
       expect(flags.enableSanitization).toBe(false);
-      expect(bypassed.enableRateLimiting).toBe(false);
+      expect(bypassed.enableRateLimiting).toBe(true);
     });
 
     it('defaults headers and rate limiting OFF in development unless explicitly enabled', () => {
@@ -672,25 +672,36 @@ describe('Security Config - Utility Functions', () => {
       }
     );
 
-    it.each(['production', 'staging', 'development'])(
-      'disables rate limiting and raises max limits to 999999 in %s when BYPASS_RATE_LIMIT=true',
+    it.each(['production', 'staging'])(
+      'ignores BYPASS_RATE_LIMIT=true in %s',
       nodeEnv => {
-        const expectedWindow = nodeEnv === 'development' ? 60000 : 900000;
         const cfg = resolveRateLimitConfig({
           NODE_ENV: nodeEnv,
           BYPASS_RATE_LIMIT: 'true',
-          FORCE_RATE_LIMITING: 'true',
         });
 
         expect(cfg).toEqual({
-          enabled: false,
-          windowMs: expectedWindow,
-          maxRequests: 999999,
-          authWindowMs: expectedWindow,
-          authMaxAttempts: 999999,
+          enabled: true,
+          ...PROD_RATE_LIMIT_DEFAULTS,
         });
       }
     );
+
+    it('disables rate limiting and raises max limits to 999999 in development when BYPASS_RATE_LIMIT=true', () => {
+      const cfg = resolveRateLimitConfig({
+        NODE_ENV: 'development',
+        BYPASS_RATE_LIMIT: 'true',
+        FORCE_RATE_LIMITING: 'true',
+      });
+
+      expect(cfg).toEqual({
+        enabled: false,
+        windowMs: 60000,
+        maxRequests: 999999,
+        authWindowMs: 60000,
+        authMaxAttempts: 999999,
+      });
+    });
   });
 
   describe('detectMisspelledSecurityEnvVars', () => {
