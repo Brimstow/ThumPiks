@@ -9,6 +9,7 @@ import {
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
 import { deductCredits } from '../credit/credit.service';
+import { getFlatToolCreditCost } from '../thumbnail/model-tiers.config';
 import { logger } from '../../utils/logger';
 import {
   VisionElements,
@@ -146,10 +147,10 @@ export class VisionService {
       throw new Error('OpenRouter API key not configured');
     }
 
-    // Deduct 1 credit for vision analysis
+    // Deduct credit for vision analysis from DRY flat tool config
     const creditDeducted = await deductCredits(
       userId,
-      1,
+      getFlatToolCreditCost('vision'),
       'Vision analysis - thumbnail reference'
     );
     if (!creditDeducted) {
@@ -158,7 +159,7 @@ export class VisionService {
 
     // Call OpenRouter vision model
     const visionModel =
-      process.env.OPENROUTER_MODEL_VISION || 'qwen/qwen3.8-flash';
+      process.env.OPENROUTER_MODEL_VISION || 'google/gemini-3.8-flash';
 
     // Validate image URL against SSRF before passing to external vision models.
     // Localhost-to-base64 conversion is strictly restricted to local development.

@@ -2,7 +2,7 @@ import fetch from 'node-fetch';
 import { SimilarityMatch, IndexedThumbnail } from './types';
 
 const COLLECTION_NAME = 'thumbnails';
-const VECTOR_SIZE = 1024; // Jina CLIP v2 output dimensions
+const VECTOR_SIZE = 1024; // Cohere Embed 5 Matryoshka output dimensions
 
 /**
  * Qdrant vector database client.
@@ -15,9 +15,10 @@ export class QdrantService {
   private apiKey: string;
 
   constructor() {
-    this.baseUrl = (
-      process.env.QDRANT_URL || 'http://localhost:6333'
-    ).replace(/\/$/, '');
+    this.baseUrl = (process.env.QDRANT_URL || 'http://localhost:6333').replace(
+      /\/$/,
+      ''
+    );
     this.apiKey = process.env.QDRANT_API_KEY || '';
   }
 
@@ -44,25 +45,45 @@ export class QdrantService {
     if (checkRes.ok) return; // Already exists
 
     // Create collection
-    const createRes = await fetch(`${this.baseUrl}/collections/${COLLECTION_NAME}`, {
-      method: 'PUT',
-      headers: this.headers,
-      body: JSON.stringify({
-        vectors: {
-          size: VECTOR_SIZE,
-          distance: 'Cosine',
-        },
-        optimizers_config: {
-          indexing_threshold: 1000,
-        },
-      }),
-    });
+    const createRes = await fetch(
+      `${this.baseUrl}/collections/${COLLECTION_NAME}`,
+      {
+        method: 'PUT',
+        headers: this.headers,
+        body: JSON.stringify({
+          vectors: {
+            size: VECTOR_SIZE,
+            distance: 'Cosine',
+          },
+          optimizers_config: {
+            indexing_threshold: 1000,
+          },
+        }),
+      }
+    );
 
     if (!createRes.ok) {
       const errorText = await createRes.text();
       throw new Error(
         `Failed to create Qdrant collection (${createRes.status}): ${errorText}`
       );
+    }
+
+    // Best-effort tenant-optimized keyword index on userId
+    try {
+      await fetch(`${this.baseUrl}/collections/${COLLECTION_NAME}/index`, {
+        method: 'PUT',
+        headers: this.headers,
+        body: JSON.stringify({
+          field_name: 'userId',
+          field_schema: {
+            type: 'keyword',
+            is_tenant: true,
+          },
+        }),
+      });
+    } catch {
+      // Non-fatal: collection is still usable without the optional payload index
     }
   }
 
@@ -132,8 +153,14 @@ export class QdrantService {
       );
     }
 
-    const data: { result?: Array<{ id?: unknown; score?: number; payload?: Record<string, unknown> }> } = await response.json();
-    return (data.result || []).map((point) => ({
+    const data: {
+      result?: Array<{
+        id?: unknown;
+        score?: number;
+        payload?: Record<string, unknown>;
+      }>;
+    } = await response.json();
+    return (data.result || []).map(point => ({
       id: String(point.id),
       score: point.score ?? 0,
       thumbnailId: (point.payload?.thumbnailId as string) || '',

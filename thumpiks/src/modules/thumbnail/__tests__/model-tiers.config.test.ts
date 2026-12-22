@@ -213,6 +213,7 @@ describe('model-tiers.config', () => {
       expand: 2,
       segment: 1,
       decompose: 3,
+      vision: 1,
     } as const;
 
     it('exposes valid metadata and expected credit costs for all flat AI tools', () => {

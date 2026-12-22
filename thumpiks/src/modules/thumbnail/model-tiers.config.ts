@@ -34,7 +34,8 @@ export type FlatToolId =
   | 'enhance'
   | 'expand'
   | 'segment'
-  | 'decompose';
+  | 'decompose'
+  | 'vision';
 
 /**
  * Configuration for a non-tiered AI tool that uses a single fixed model
@@ -532,6 +533,12 @@ export const FLAT_TOOL_CONFIG: Record<FlatToolId, FlatToolConfig> = {
     credits: 3,
     modelLabel: 'SAM 2 Auto-Layer',
     estimatedTime: '~12s',
+  },
+  vision: {
+    toolId: 'vision',
+    credits: 1,
+    modelLabel: 'Gemini 3.8 Flash',
+    estimatedTime: '~2s',
   },
 };
 

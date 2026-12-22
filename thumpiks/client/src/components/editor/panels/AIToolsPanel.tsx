@@ -1271,7 +1271,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
             <div className="ai-tool-info">
               <Icons.Eye />
               <div>
-                <h4>Gemini Vision Analysis</h4>
+                <h4>AI Vision Analysis</h4>
                 <p>Deep analysis with design elements, colors, and AI prompt suggestions.</p>
               </div>
             </div>
@@ -1549,7 +1549,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       <div className="ai-cost-indicator">
         <span>
           {activeTab === 'analyze' ? 'Free • Local analysis' :
-           activeTab === 'vision' ? '1 credit • AI Vision' :
+           activeTab === 'vision' ? '1 credit • Gemini 3.8 Flash' :
            activeTab === 'vision-search' ? 'Free • Web search' :
            activeTab === 'ai-text' ? '1 credit • AI text generation' :
            activeTab === 'remove-bg' || activeTab === 'enhance' ? '1 credit • AI powered' :

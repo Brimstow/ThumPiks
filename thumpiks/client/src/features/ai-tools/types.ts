@@ -26,7 +26,7 @@ export type TieredToolId = 'generate' | 'generate-text' | 'inpaint' | 'face-swap
 /**
  * Non-tiered AI tool identifiers with a fixed model and flat credit cost.
  */
-export type FlatToolId = 'remove-bg' | 'enhance' | 'expand' | 'segment' | 'decompose';
+export type FlatToolId = 'remove-bg' | 'enhance' | 'expand' | 'segment' | 'decompose' | 'vision';
 
 /**
  * Configuration for a non-tiered AI tool returned by the backend.

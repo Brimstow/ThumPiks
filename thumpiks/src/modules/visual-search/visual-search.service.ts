@@ -13,7 +13,7 @@ import {
 /**
  * Visual Search Service
  *
- * Orchestrates embedding generation (Jina CLIP v2) and
+ * Orchestrates embedding generation (Cohere Embed 5 via OpenRouter) and
  * similarity search (Qdrant) for thumbnail discovery.
  */
 export class VisualSearchService {
@@ -49,8 +49,8 @@ export class VisualSearchService {
   ): Promise<VisualSearchResult> {
     await this.ensureInitialized();
 
-    // Generate embedding for the query image
-    const embedding = await this.embeddingService.embedImage(imageUrl);
+    // Generate embedding for the query image (fast query model)
+    const embedding = await this.embeddingService.embedImage(imageUrl, 'query');
 
     // Search Qdrant for similar vectors
     const matches = await this.qdrantService.search(
@@ -108,7 +108,8 @@ export class VisualSearchService {
     }
 
     const embedding = await this.embeddingService.embedImage(
-      thumbnail.imageUrl
+      thumbnail.imageUrl,
+      'index'
     );
 
     const indexed: IndexedThumbnail = {
@@ -144,7 +145,8 @@ export class VisualSearchService {
     for (const thumbnail of thumbnails) {
       try {
         const embedding = await this.embeddingService.embedImage(
-          thumbnail.imageUrl
+          thumbnail.imageUrl,
+          'index'
         );
 
         const point: IndexedThumbnail = {
@@ -177,13 +179,13 @@ export class VisualSearchService {
    */
   async healthCheck(): Promise<{
     qdrant: boolean;
+    embeddings: boolean;
     jina: boolean;
   }> {
     const qdrant = await this.qdrantService.healthCheck();
+    const embeddings = this.embeddingService.isConfigured();
 
-    // Simple Jina check - just verify API key is configured
-    const jina = !!process.env.JINA_API_KEY;
-
-    return { qdrant, jina };
+    // Keep `jina` alias for backward compatibility with older clients
+    return { qdrant, embeddings, jina: embeddings };
   }
 }
