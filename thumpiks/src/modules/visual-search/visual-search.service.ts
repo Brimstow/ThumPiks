@@ -68,7 +68,7 @@ export class VisualSearchService {
 
   /**
    * Search for thumbnails using a text description.
-   * Leverages CLIP's cross-modal capabilities.
+   * Leverages Cohere Embed 5's multimodal understanding.
    */
   async searchByText(
     text: string,

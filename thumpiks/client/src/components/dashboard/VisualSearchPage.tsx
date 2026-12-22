@@ -567,7 +567,7 @@ const VisualSearchPage: React.FC = () => {
 
                 <div className="p-3 bg-violet-500/10 border border-violet-500/30 rounded-xl">
                   <p className="text-xs text-slate-400">
-                    Text search uses CLIP's cross-modal understanding to match
+                    Text search uses Cohere Embed 5&apos;s multimodal understanding to match
                     your description against thumbnail embeddings. Results may
                     vary in accuracy compared to image search.
                   </p>
