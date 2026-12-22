@@ -369,6 +369,86 @@ describe('CreditService', () => {
       ).rejects.toThrow('DB error');
       expect(logger.error).toHaveBeenCalled();
     });
+
+    it('overflows from plan credits into addon credits when plan balance is partially sufficient', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 5,
+        addonCreditsBalance: 300,
+      });
+      mp().subscription.update.mockResolvedValue({});
+      mp().creditTransaction.create.mockResolvedValue({});
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(true);
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: {
+          creditsBalance: { decrement: 5 },
+          creditsUsed: { increment: 5 },
+          addonCreditsBalance: { decrement: 15 },
+          addonCreditsUsed: { increment: 15 },
+        },
+      });
+      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-123',
+          type: 'usage',
+          amount: -20,
+          description: 'AI generation - pro',
+          balanceBefore: 305,
+          balanceAfter: 285,
+        },
+      });
+    });
+
+    it('deducts entirely from addon credits when plan balance is 0', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 0,
+        addonCreditsBalance: 300,
+      });
+      mp().subscription.update.mockResolvedValue({});
+      mp().creditTransaction.create.mockResolvedValue({});
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(true);
+      expect(mp().subscription.update).toHaveBeenCalledWith({
+        where: { id: 'sub-1' },
+        data: {
+          creditsBalance: { decrement: 0 },
+          creditsUsed: { increment: 0 },
+          addonCreditsBalance: { decrement: 20 },
+          addonCreditsUsed: { increment: 20 },
+        },
+      });
+      expect(mp().creditTransaction.create).toHaveBeenCalledWith({
+        data: {
+          userId: 'user-123',
+          type: 'usage',
+          amount: -20,
+          description: 'AI generation - pro',
+          balanceBefore: 300,
+          balanceAfter: 280,
+        },
+      });
+    });
+
+    it('returns false when combined plan and addon credits are still insufficient', async () => {
+      mp().subscription.findFirst.mockResolvedValue({
+        ...mockSubscription,
+        creditsBalance: 5,
+        addonCreditsBalance: 10,
+      });
+
+      const result = await deductCredits('user-123', 20, 'AI generation - pro');
+
+      expect(result).toBe(false);
+      expect(mp().subscription.update).not.toHaveBeenCalled();
+      expect(mp().creditTransaction.create).not.toHaveBeenCalled();
+    });
   });
 
   // ── refundCredits ────────────────────────────────────────────────

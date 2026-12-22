@@ -1,0 +1,1056 @@
+/**
+ * Unit tests for credit deduction, 402 insufficient-credit guards,
+ * and error refund behavior across all 9 AI thumbnail endpoints.
+ *
+ * NOTE: ./model-tiers.config is intentionally NOT mocked so that real
+ * aligned credit costs from the single source of truth are exercised.
+ */
+
+// ── Mocks (inline factories only — no TDZ references) ───────────────
+
+jest.mock('../thumbnail.shared', () => ({
+  openRouterService: {
+    isConfigured: jest.fn(() => true),
+    getModelForTool: jest.fn((tool: string) => `openrouter-default-${tool}`),
+    generateImages: jest.fn(),
+    inpaintImage: jest.fn(),
+    faceSwapImage: jest.fn(),
+    upscaleImage: jest.fn(),
+    removeBackground: jest.fn(),
+    enhanceImage: jest.fn(),
+  },
+  cometService: {
+    isConfigured: jest.fn(() => true),
+    generateImages: jest.fn(),
+  },
+  zenmuxService: {
+    isConfigured: jest.fn(() => true),
+    generateImages: jest.fn(),
+  },
+  replicateService: {
+    isConfigured: jest.fn(() => true),
+    getModelForTool: jest.fn((tool: string) => `replicate-default-${tool}`),
+    upscale: jest.fn(),
+    removeBackground: jest.fn(),
+    segment: jest.fn(),
+    segmentInteractive: jest.fn(),
+    decompose: jest.fn(),
+    expand: jest.fn(),
+  },
+  ensureBase64: jest.fn(async (input: string) => input),
+  ensureUrl: jest.fn(async (input: string) => input),
+}));
+
+jest.mock('../replicate-face-swap.service', () => {
+  const mockService = {
+    isConfigured: jest.fn(() => false),
+    swapFace: jest.fn(),
+  };
+  return {
+    getFaceSwapService: jest.fn(() => mockService),
+  };
+});
+
+jest.mock('../../credit/credit.service', () => ({
+  deductCredits: jest.fn(),
+  refundCredits: jest.fn(),
+}));
+
+jest.mock('../ai-priority-queue.service', () => ({
+  getAIPriorityQueue: jest.fn(() => ({
+    isReady: jest.fn(() => false),
+    executeViaQueue: jest.fn(),
+  })),
+}));
+
+jest.mock('../../subscription/subscription.service', () => ({
+  getCurrentSubscription: jest.fn(),
+}));
+
+jest.mock('../watermark.service', () => ({
+  watermarkImageUrls: jest.fn(async (_userId: string, urls: string[]) => ({
+    displayUrls: urls,
+    originalUrls: urls,
+  })),
+}));
+
+jest.mock('../../../events/event-emitter', () => ({
+  emitAnalyticsEvent: jest.fn(),
+}));
+
+jest.mock('../../../utils/logger', () => ({
+  logger: {
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    debug: jest.fn(),
+  },
+}));
+
+jest.mock('../../../middleware/auth.middleware', () => ({
+  requireUser: jest.fn((req: any) => req.user),
+}));
+
+// ── Imports (after mocks) ────────────────────────────────────────────
+
+import { aiGenerate } from '../thumbnail-ai-generate.controller';
+import {
+  aiInpaint,
+  aiFaceSwap,
+  aiUpscale,
+  aiRemoveBackground,
+  aiEnhance,
+  aiSegment,
+  aiDecompose,
+  aiExpand,
+} from '../thumbnail-ai-edit.controller';
+import {
+  openRouterService,
+  cometService,
+  zenmuxService,
+  replicateService,
+  ensureBase64,
+  ensureUrl,
+} from '../thumbnail.shared';
+import { getFaceSwapService } from '../replicate-face-swap.service';
+import { deductCredits, refundCredits } from '../../credit/credit.service';
+import { watermarkImageUrls } from '../watermark.service';
+import { getAIPriorityQueue } from '../ai-priority-queue.service';
+
+// ── Helpers ──────────────────────────────────────────────────────────
+
+const USER_ID = 'user-test-123';
+const SAMPLE_IMAGE = 'data:image/png;base64,fakeimage';
+const SAMPLE_OUT_URL = 'https://cdn.example.com/result.png';
+
+function makeReq(body: Record<string, unknown> = {}) {
+  return {
+    user: { id: USER_ID },
+    body,
+  } as any;
+}
+
+function makeRes() {
+  const res: any = {};
+  res.status = jest.fn().mockReturnValue(res);
+  res.json = jest.fn().mockReturnValue(res);
+  return res;
+}
+
+function expectDeductedBeforeProvider(
+  deductMock: jest.Mock,
+  providerMock: jest.Mock
+) {
+  expect(deductMock).toHaveBeenCalledTimes(1);
+  expect(providerMock).toHaveBeenCalledTimes(1);
+  const deductOrder = deductMock.mock.invocationCallOrder[0];
+  const providerOrder = providerMock.mock.invocationCallOrder[0];
+  expect(deductOrder).toBeLessThan(providerOrder);
+}
+
+// ── Test Suite ───────────────────────────────────────────────────────
+
+describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
+  const mockOpenRouter = openRouterService as jest.Mocked<
+    typeof openRouterService
+  >;
+  const mockComet = cometService as jest.Mocked<typeof cometService>;
+  const mockZenmux = zenmuxService as jest.Mocked<typeof zenmuxService>;
+  const mockReplicate = replicateService as jest.Mocked<
+    typeof replicateService
+  >;
+  const mockEnsureBase64 = ensureBase64 as jest.MockedFunction<
+    typeof ensureBase64
+  >;
+  const mockEnsureUrl = ensureUrl as jest.MockedFunction<typeof ensureUrl>;
+  const mockDeductCredits = deductCredits as jest.MockedFunction<
+    typeof deductCredits
+  >;
+  const mockRefundCredits = refundCredits as jest.MockedFunction<
+    typeof refundCredits
+  >;
+  const mockWatermark = watermarkImageUrls as jest.MockedFunction<
+    typeof watermarkImageUrls
+  >;
+  const mockQueueFactory = getAIPriorityQueue as jest.MockedFunction<
+    typeof getAIPriorityQueue
+  >;
+
+  let mockFaceSwapService: {
+    isConfigured: jest.Mock;
+    swapFace: jest.Mock;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockFaceSwapService = getFaceSwapService() as unknown as {
+      isConfigured: jest.Mock;
+      swapFace: jest.Mock;
+    };
+
+    mockOpenRouter.isConfigured.mockReturnValue(true);
+    mockOpenRouter.getModelForTool.mockImplementation(
+      (tool: string) => `openrouter-default-${tool}`
+    );
+    mockComet.isConfigured.mockReturnValue(true);
+    mockZenmux.isConfigured.mockReturnValue(true);
+    mockReplicate.isConfigured.mockReturnValue(true);
+    mockReplicate.getModelForTool.mockImplementation(
+      (tool: string) => `replicate-default-${tool}`
+    );
+    mockFaceSwapService.isConfigured.mockReturnValue(false);
+
+    mockEnsureBase64.mockImplementation(async (input: string) => input);
+    mockEnsureUrl.mockImplementation(async (input: string) => input);
+    mockDeductCredits.mockResolvedValue(true);
+    mockRefundCredits.mockResolvedValue(true);
+    mockWatermark.mockImplementation(async (_uid: string, urls: string[]) => ({
+      displayUrls: urls,
+      originalUrls: urls,
+    }));
+    mockQueueFactory.mockReturnValue({
+      isReady: () => false,
+      executeViaQueue: jest.fn(),
+    } as any);
+  });
+
+  // ── 1. aiGenerate ────────────────────────────────────────────────
+
+  describe('aiGenerate', () => {
+    it.each([
+      { label: 'flash', tier: 'flash', expectedCost: 4 },
+      { label: 'standard', tier: 'standard', expectedCost: 10 },
+      { label: 'pro', tier: 'pro', expectedCost: 20 },
+      { label: 'omitted (default)', tier: undefined, expectedCost: 10 },
+    ])(
+      'deducts $expectedCost credits before calling provider for $label tier',
+      async ({ tier, expectedCost }) => {
+        mockOpenRouter.generateImages.mockResolvedValue([SAMPLE_OUT_URL]);
+
+        const body: Record<string, unknown> = { prompt: 'Epic thumbnail' };
+        if (tier !== undefined) body.tier = tier;
+        const res = makeRes();
+
+        await aiGenerate(makeReq(body), res);
+
+        expect(mockDeductCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          expect.any(String)
+        );
+        expectDeductedBeforeProvider(
+          mockDeductCredits,
+          mockOpenRouter.generateImages
+        );
+        expect(res.status).toHaveBeenCalledWith(200);
+        expect(res.json).toHaveBeenCalledWith(
+          expect.objectContaining({
+            success: true,
+            images: [SAMPLE_OUT_URL],
+            originals: [SAMPLE_OUT_URL],
+          })
+        );
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+      { tier: undefined, expectedCost: 10 },
+    ])(
+      'returns 402 and does not call AI provider when credits are insufficient ($tier)',
+      async ({ tier, expectedCost }) => {
+        mockDeductCredits.mockResolvedValue(false);
+
+        const body: Record<string, unknown> = { prompt: 'Epic thumbnail' };
+        if (tier !== undefined) body.tier = tier;
+        const res = makeRes();
+
+        await aiGenerate(makeReq(body), res);
+
+        expect(res.status).toHaveBeenCalledWith(402);
+        expect(res.json).toHaveBeenCalledWith({
+          error: 'Insufficient credits',
+          required: expectedCost,
+        });
+        expect(mockOpenRouter.generateImages).not.toHaveBeenCalled();
+        expect(mockComet.generateImages).not.toHaveBeenCalled();
+        expect(mockZenmux.generateImages).not.toHaveBeenCalled();
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+      { tier: undefined, expectedCost: 10 },
+    ])(
+      'refunds exact $expectedCost credits when AI provider fails ($tier)',
+      async ({ tier, expectedCost }) => {
+        mockOpenRouter.generateImages.mockRejectedValue(
+          new Error('OpenRouter error')
+        );
+
+        const body: Record<string, unknown> = { prompt: 'Epic thumbnail' };
+        if (tier !== undefined) body.tier = tier;
+        const res = makeRes();
+
+        await aiGenerate(makeReq(body), res);
+
+        expect(mockRefundCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          'AI generate failed'
+        );
+        expect(res.status).toHaveBeenCalledWith(500);
+      }
+    );
+  });
+
+  // ── 2. aiInpaint ─────────────────────────────────────────────────
+
+  describe('aiInpaint', () => {
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+    ])(
+      'deducts $expectedCost credits before calling OpenRouter for $tier tier',
+      async ({ tier, expectedCost }) => {
+        mockOpenRouter.inpaintImage.mockResolvedValue([SAMPLE_OUT_URL]);
+        const res = makeRes();
+
+        await aiInpaint(
+          makeReq({
+            image: SAMPLE_IMAGE,
+            mask: 'mask-data',
+            prompt: 'Add hat',
+            tier,
+          }),
+          res
+        );
+
+        expect(mockDeductCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          expect.any(String)
+        );
+        expectDeductedBeforeProvider(
+          mockDeductCredits,
+          mockOpenRouter.inpaintImage
+        );
+        expect(res.status).toHaveBeenCalledWith(200);
+        expect(res.json).toHaveBeenCalledWith(
+          expect.objectContaining({
+            success: true,
+            images: [SAMPLE_OUT_URL],
+            originals: [SAMPLE_OUT_URL],
+          })
+        );
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+    ])(
+      'returns 402 and does not call OpenRouter when credits are insufficient ($tier)',
+      async ({ tier, expectedCost }) => {
+        mockDeductCredits.mockResolvedValue(false);
+        const res = makeRes();
+
+        await aiInpaint(
+          makeReq({ image: SAMPLE_IMAGE, prompt: 'Add hat', tier }),
+          res
+        );
+
+        expect(res.status).toHaveBeenCalledWith(402);
+        expect(res.json).toHaveBeenCalledWith({
+          error: 'Insufficient credits',
+          required: expectedCost,
+        });
+        expect(mockOpenRouter.inpaintImage).not.toHaveBeenCalled();
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+    ])(
+      'refunds $expectedCost credits when OpenRouter inpaint fails ($tier)',
+      async ({ tier, expectedCost }) => {
+        mockOpenRouter.inpaintImage.mockRejectedValue(
+          new Error('Inpaint API failed')
+        );
+        const res = makeRes();
+
+        await aiInpaint(
+          makeReq({ image: SAMPLE_IMAGE, prompt: 'Add hat', tier }),
+          res
+        );
+
+        expect(mockRefundCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          'AI inpaint failed'
+        );
+        expect(res.status).toHaveBeenCalledWith(500);
+      }
+    );
+  });
+
+  // ── 3. aiFaceSwap ────────────────────────────────────────────────
+
+  describe('aiFaceSwap', () => {
+    it('deducts 4 credits before calling Replicate InsightFace for flash tier when configured', async () => {
+      mockFaceSwapService.isConfigured.mockReturnValue(true);
+      mockFaceSwapService.swapFace.mockResolvedValue({
+        url: SAMPLE_OUT_URL,
+        pipeline: 'replicate:insightface',
+      });
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          tier: 'flash',
+        }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI face-swap - flash tier'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockFaceSwapService.swapFace
+      );
+      expect(mockOpenRouter.faceSwapImage).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          success: true,
+          images: [SAMPLE_OUT_URL],
+          pipeline: 'replicate:insightface',
+        })
+      );
+    });
+
+    it('deducts 4 credits and falls back to OpenRouter for flash tier when Replicate face swap is not configured', async () => {
+      mockFaceSwapService.isConfigured.mockReturnValue(false);
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          tier: 'flash',
+        }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI face-swap - flash tier'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockOpenRouter.faceSwapImage
+      );
+      expect(mockFaceSwapService.swapFace).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it.each([
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+    ])(
+      'deducts $expectedCost credits before calling OpenRouter for $tier tier',
+      async ({ tier, expectedCost }) => {
+        mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+        const res = makeRes();
+
+        await aiFaceSwap(
+          makeReq({
+            sourceImage: SAMPLE_IMAGE,
+            targetImage: SAMPLE_IMAGE,
+            tier,
+          }),
+          res
+        );
+
+        expect(mockDeductCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          `AI face-swap - ${tier} tier`
+        );
+        expectDeductedBeforeProvider(
+          mockDeductCredits,
+          mockOpenRouter.faceSwapImage
+        );
+        expect(mockFaceSwapService.swapFace).not.toHaveBeenCalled();
+        expect(res.status).toHaveBeenCalledWith(200);
+      }
+    );
+
+    it.each([
+      { tier: 'flash', replicateConfigured: true, expectedCost: 4 },
+      { tier: 'flash', replicateConfigured: false, expectedCost: 4 },
+      { tier: 'standard', replicateConfigured: false, expectedCost: 10 },
+      { tier: 'pro', replicateConfigured: false, expectedCost: 20 },
+    ])(
+      'returns 402 and does not call provider when credits are insufficient ($tier, replicate=$replicateConfigured)',
+      async ({ tier, replicateConfigured, expectedCost }) => {
+        mockFaceSwapService.isConfigured.mockReturnValue(replicateConfigured);
+        mockDeductCredits.mockResolvedValue(false);
+        const res = makeRes();
+
+        await aiFaceSwap(
+          makeReq({
+            sourceImage: SAMPLE_IMAGE,
+            targetImage: SAMPLE_IMAGE,
+            tier,
+          }),
+          res
+        );
+
+        expect(res.status).toHaveBeenCalledWith(402);
+        expect(res.json).toHaveBeenCalledWith({
+          error: 'Insufficient credits',
+          required: expectedCost,
+        });
+        expect(mockFaceSwapService.swapFace).not.toHaveBeenCalled();
+        expect(mockOpenRouter.faceSwapImage).not.toHaveBeenCalled();
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it('refunds 4 credits when Replicate InsightFace fails (flash)', async () => {
+      mockFaceSwapService.isConfigured.mockReturnValue(true);
+      mockFaceSwapService.swapFace.mockRejectedValue(
+        new Error('InsightFace failed')
+      );
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          tier: 'flash',
+        }),
+        res
+      );
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI face-swap failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+
+    it.each([
+      { tier: 'flash', expectedCost: 4 },
+      { tier: 'standard', expectedCost: 10 },
+      { tier: 'pro', expectedCost: 20 },
+    ])(
+      'refunds $expectedCost credits when OpenRouter face swap fails ($tier)',
+      async ({ tier, expectedCost }) => {
+        mockFaceSwapService.isConfigured.mockReturnValue(false);
+        mockOpenRouter.faceSwapImage.mockRejectedValue(
+          new Error('FaceSwap API failed')
+        );
+        const res = makeRes();
+
+        await aiFaceSwap(
+          makeReq({
+            sourceImage: SAMPLE_IMAGE,
+            targetImage: SAMPLE_IMAGE,
+            tier,
+          }),
+          res
+        );
+
+        expect(mockRefundCredits).toHaveBeenCalledWith(
+          USER_ID,
+          expectedCost,
+          'AI face-swap failed'
+        );
+        expect(res.status).toHaveBeenCalledWith(500);
+      }
+    );
+  });
+
+  // ── 4. aiUpscale ─────────────────────────────────────────────────
+
+  describe('aiUpscale', () => {
+    it('deducts 8 credits (standard upscale cost) on Replicate path when no tier or modelOverride is passed', async () => {
+      mockReplicate.upscale.mockResolvedValue(SAMPLE_OUT_URL);
+      const res = makeRes();
+
+      await aiUpscale(makeReq({ image: SAMPLE_IMAGE, scale: '2x' }), res);
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        8,
+        'AI upscale - replicate'
+      );
+      expectDeductedBeforeProvider(mockDeductCredits, mockReplicate.upscale);
+      expect(mockOpenRouter.upscaleImage).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          success: true,
+          images: [SAMPLE_OUT_URL],
+          provider: 'replicate',
+          scale: '2x',
+        })
+      );
+    });
+
+    it('deducts 8 credits on OpenRouter standard tier (2x)', async () => {
+      mockOpenRouter.upscaleImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiUpscale(
+        makeReq({ image: SAMPLE_IMAGE, tier: 'standard', scale: '2x' }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        8,
+        'AI upscale - openrouter'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockOpenRouter.upscaleImage
+      );
+      expect(mockReplicate.upscale).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('deducts 25 credits on OpenRouter pro tier (4x)', async () => {
+      mockOpenRouter.upscaleImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiUpscale(
+        makeReq({ image: SAMPLE_IMAGE, tier: 'pro', scale: '4x' }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        25,
+        'AI upscale - openrouter'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockOpenRouter.upscaleImage
+      );
+      expect(mockReplicate.upscale).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 400 SCALE_TIER_MISMATCH for standard tier + 4x without calling deductCredits or provider', async () => {
+      const res = makeRes();
+
+      await aiUpscale(
+        makeReq({ image: SAMPLE_IMAGE, tier: 'standard', scale: '4x' }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'SCALE_TIER_MISMATCH',
+        })
+      );
+      expect(mockDeductCredits).not.toHaveBeenCalled();
+      expect(mockReplicate.upscale).not.toHaveBeenCalled();
+      expect(mockOpenRouter.upscaleImage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'replicate default',
+        body: { image: SAMPLE_IMAGE, scale: '2x' },
+        expectedCost: 8,
+      },
+      {
+        label: 'openrouter standard 2x',
+        body: { image: SAMPLE_IMAGE, tier: 'standard', scale: '2x' },
+        expectedCost: 8,
+      },
+      {
+        label: 'openrouter pro 4x',
+        body: { image: SAMPLE_IMAGE, tier: 'pro', scale: '4x' },
+        expectedCost: 25,
+      },
+    ])(
+      'returns 402 and does not call provider when credits are insufficient ($label)',
+      async ({ body, expectedCost }) => {
+        mockDeductCredits.mockResolvedValue(false);
+        const res = makeRes();
+
+        await aiUpscale(makeReq(body), res);
+
+        expect(res.status).toHaveBeenCalledWith(402);
+        expect(res.json).toHaveBeenCalledWith({
+          error: 'Insufficient credits',
+          required: expectedCost,
+        });
+        expect(mockReplicate.upscale).not.toHaveBeenCalled();
+        expect(mockOpenRouter.upscaleImage).not.toHaveBeenCalled();
+        expect(mockRefundCredits).not.toHaveBeenCalled();
+      }
+    );
+
+    it('refunds 8 credits when Replicate upscale fails', async () => {
+      mockReplicate.upscale.mockRejectedValue(new Error('Replicate failed'));
+      const res = makeRes();
+
+      await aiUpscale(makeReq({ image: SAMPLE_IMAGE, scale: '2x' }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        8,
+        'AI upscale failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+
+    it('refunds 25 credits when OpenRouter pro 4x upscale fails', async () => {
+      mockOpenRouter.upscaleImage.mockRejectedValue(
+        new Error('OpenRouter failed')
+      );
+      const res = makeRes();
+
+      await aiUpscale(
+        makeReq({ image: SAMPLE_IMAGE, tier: 'pro', scale: '4x' }),
+        res
+      );
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        25,
+        'AI upscale failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 5. aiRemoveBackground ────────────────────────────────────────
+
+  describe('aiRemoveBackground', () => {
+    it('deducts 4 credits before calling Replicate when configured', async () => {
+      mockReplicate.removeBackground.mockResolvedValue(SAMPLE_OUT_URL);
+      const res = makeRes();
+
+      await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI remove-background'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockReplicate.removeBackground
+      );
+      expect(mockOpenRouter.removeBackground).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('deducts 4 credits and falls back to OpenRouter when Replicate is not configured', async () => {
+      mockReplicate.isConfigured.mockReturnValue(false);
+      mockOpenRouter.removeBackground.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI remove-background'
+      );
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockOpenRouter.removeBackground
+      );
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 402 and does not call either provider when credits are insufficient', async () => {
+      mockDeductCredits.mockResolvedValue(false);
+      const res = makeRes();
+
+      await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(res.status).toHaveBeenCalledWith(402);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Insufficient credits',
+        required: 4,
+      });
+      expect(mockReplicate.removeBackground).not.toHaveBeenCalled();
+      expect(mockOpenRouter.removeBackground).not.toHaveBeenCalled();
+      expect(mockRefundCredits).not.toHaveBeenCalled();
+    });
+
+    it('refunds 4 credits when Replicate removeBackground fails', async () => {
+      mockReplicate.removeBackground.mockRejectedValue(
+        new Error('Remove BG failed')
+      );
+      const res = makeRes();
+
+      await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI remove-background failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+
+    it('refunds 4 credits when OpenRouter fallback removeBackground fails', async () => {
+      mockReplicate.isConfigured.mockReturnValue(false);
+      mockOpenRouter.removeBackground.mockRejectedValue(
+        new Error('OpenRouter remove BG failed')
+      );
+      const res = makeRes();
+
+      await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI remove-background failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 6. aiEnhance ─────────────────────────────────────────────────
+
+  describe('aiEnhance', () => {
+    it('deducts 4 credits, calls getModelForTool("enhance"), and invokes enhanceImage', async () => {
+      mockOpenRouter.enhanceImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiEnhance(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockOpenRouter.getModelForTool).toHaveBeenCalledWith('enhance');
+      expect(mockDeductCredits).toHaveBeenCalledWith(USER_ID, 4, 'AI enhance');
+      expectDeductedBeforeProvider(
+        mockDeductCredits,
+        mockOpenRouter.enhanceImage
+      );
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 402 and does not call enhanceImage when credits are insufficient', async () => {
+      mockDeductCredits.mockResolvedValue(false);
+      const res = makeRes();
+
+      await aiEnhance(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(res.status).toHaveBeenCalledWith(402);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Insufficient credits',
+        required: 4,
+      });
+      expect(mockOpenRouter.enhanceImage).not.toHaveBeenCalled();
+      expect(mockRefundCredits).not.toHaveBeenCalled();
+    });
+
+    it('refunds 4 credits when enhanceImage fails', async () => {
+      mockOpenRouter.enhanceImage.mockRejectedValue(
+        new Error('Enhance API failed')
+      );
+      const res = makeRes();
+
+      await aiEnhance(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        'AI enhance failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 7. aiSegment ─────────────────────────────────────────────────
+
+  describe('aiSegment', () => {
+    it('deducts 3 credits before calling Replicate segment (auto)', async () => {
+      mockReplicate.segment.mockResolvedValue({
+        masks: ['mask-1'],
+        combinedMask: 'combined',
+        predictionId: 'pred-1',
+      });
+      const res = makeRes();
+
+      await aiSegment(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        3,
+        'AI segment (SAM auto)'
+      );
+      expectDeductedBeforeProvider(mockDeductCredits, mockReplicate.segment);
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 402 and does not call Replicate segment when credits are insufficient', async () => {
+      mockDeductCredits.mockResolvedValue(false);
+      const res = makeRes();
+
+      await aiSegment(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(res.status).toHaveBeenCalledWith(402);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Insufficient credits',
+        required: 3,
+      });
+      expect(mockReplicate.segment).not.toHaveBeenCalled();
+      expect(mockReplicate.segmentInteractive).not.toHaveBeenCalled();
+      expect(mockRefundCredits).not.toHaveBeenCalled();
+    });
+
+    it('refunds 3 credits when Replicate segment fails', async () => {
+      mockReplicate.segment.mockRejectedValue(new Error('SAM failed'));
+      const res = makeRes();
+
+      await aiSegment(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        3,
+        'AI segment failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 8. aiDecompose ───────────────────────────────────────────────
+
+  describe('aiDecompose', () => {
+    it('deducts 10 credits before calling Replicate decompose', async () => {
+      mockReplicate.decompose.mockResolvedValue({
+        layers: [{ id: 'layer-1', url: SAMPLE_OUT_URL }],
+        predictionId: 'pred-2',
+        pipeline: 'sam-2',
+      });
+      const res = makeRes();
+
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI decompose (auto-layer extraction)'
+      );
+      expectDeductedBeforeProvider(mockDeductCredits, mockReplicate.decompose);
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 402 and does not call Replicate decompose when credits are insufficient', async () => {
+      mockDeductCredits.mockResolvedValue(false);
+      const res = makeRes();
+
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(res.status).toHaveBeenCalledWith(402);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Insufficient credits',
+        required: 10,
+      });
+      expect(mockReplicate.decompose).not.toHaveBeenCalled();
+      expect(mockRefundCredits).not.toHaveBeenCalled();
+    });
+
+    it('refunds 10 credits when Replicate decompose fails', async () => {
+      mockReplicate.decompose.mockRejectedValue(new Error('Decompose failed'));
+      const res = makeRes();
+
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI decompose failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 9. aiExpand ──────────────────────────────────────────────────
+
+  describe('aiExpand', () => {
+    it('deducts 10 credits before calling Replicate expand', async () => {
+      mockReplicate.expand.mockResolvedValue(SAMPLE_OUT_URL);
+      const res = makeRes();
+
+      await aiExpand(
+        makeReq({
+          image: SAMPLE_IMAGE,
+          direction: 'all',
+          prompt: 'extend sky',
+        }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI expand - all'
+      );
+      expectDeductedBeforeProvider(mockDeductCredits, mockReplicate.expand);
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('returns 402 and does not call Replicate expand when credits are insufficient', async () => {
+      mockDeductCredits.mockResolvedValue(false);
+      const res = makeRes();
+
+      await aiExpand(makeReq({ image: SAMPLE_IMAGE, direction: 'all' }), res);
+
+      expect(res.status).toHaveBeenCalledWith(402);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Insufficient credits',
+        required: 10,
+      });
+      expect(mockReplicate.expand).not.toHaveBeenCalled();
+      expect(mockRefundCredits).not.toHaveBeenCalled();
+    });
+
+    it('refunds 10 credits when Replicate expand fails', async () => {
+      mockReplicate.expand.mockRejectedValue(new Error('Expand failed'));
+      const res = makeRes();
+
+      await aiExpand(makeReq({ image: SAMPLE_IMAGE, direction: 'all' }), res);
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI expand failed'
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+});
