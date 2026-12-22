@@ -69,19 +69,19 @@ interface AITool {
 const FLAT_TOOL_FALLBACKS: Partial<Record<AIToolId, FlatToolConfig>> = {
   'remove-bg': {
     toolId: 'remove-bg',
-    credits: 1,
+    credits: 4,
     modelLabel: 'RMBG 2.0',
     estimatedTime: '~4s',
   },
   enhance: {
     toolId: 'enhance',
-    credits: 1,
-    modelLabel: 'Nano Banana 3',
-    estimatedTime: '~8s',
+    credits: 4,
+    modelLabel: 'MAI-Image 2.7 Flash',
+    estimatedTime: '~5s',
   },
   expand: {
     toolId: 'expand',
-    credits: 2,
+    credits: 10,
     modelLabel: 'FLUX Fill Outpaint',
     estimatedTime: '~10s',
   },
@@ -272,8 +272,11 @@ const AIToolsPage: React.FC = () => {
   }, [recreateBetterUrlInput]);
 
   // Tool definitions
-  const segmentCredits = modelTiers.getFlatConfig('segment')?.credits ?? 1;
-  const inpaintDefaultCredits = modelTiers.getDefault('inpaint')?.credits ?? 3;
+  const segmentCredits = modelTiers.getFlatConfig('segment')?.credits ?? 3;
+  const inpaintDefaultCredits = modelTiers.getDefault('inpaint')?.credits ?? 10;
+  const visionCredits = modelTiers.getFlatConfig('vision')?.credits ?? 2;
+  const generateDefaultCredits = modelTiers.getDefault('generate')?.credits ?? 10;
+  const recreateBetterTotalCredits = visionCredits + generateDefaultCredits;
   const aiTools: AITool[] = [
     {
       id: 'generate',
@@ -289,7 +292,7 @@ const AIToolsPage: React.FC = () => {
         'Multiple variants',
       ],
       requiresImage: false,
-      creditLabel: formatTierCreditLabel(modelTiers.getConfig('generate'), '1–5 credits'),
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('generate'), '4–20 credits'),
     },
     {
       id: 'inpaint',
@@ -305,7 +308,7 @@ const AIToolsPage: React.FC = () => {
         'Precise control',
       ],
       requiresImage: true,
-      creditLabel: formatTierCreditLabel(modelTiers.getConfig('inpaint'), '1–6 credits'),
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('inpaint'), '4–20 credits'),
     },
     {
       id: 'remove-bg',
@@ -321,7 +324,7 @@ const AIToolsPage: React.FC = () => {
         'PNG export',
       ],
       requiresImage: true,
-      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('remove-bg'), 1),
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('remove-bg'), 4),
     },
     {
       id: 'face-swap',
@@ -336,7 +339,7 @@ const AIToolsPage: React.FC = () => {
         'Quick swap',
       ],
       requiresImage: true,
-      creditLabel: formatTierCreditLabel(modelTiers.getConfig('face-swap'), '1–5 credits'),
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('face-swap'), '4–20 credits'),
     },
     {
       id: 'enhance',
@@ -346,7 +349,7 @@ const AIToolsPage: React.FC = () => {
       color: 'from-yellow-500 to-orange-500',
       features: ['Auto enhance', 'Sharpen', 'Denoise', 'Color correction'],
       requiresImage: true,
-      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('enhance'), 1),
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('enhance'), 4),
     },
     {
       id: 'upscale',
@@ -362,7 +365,7 @@ const AIToolsPage: React.FC = () => {
         'Quality preservation',
       ],
       requiresImage: true,
-      creditLabel: formatTierCreditLabel(modelTiers.getConfig('upscale'), '1–4 credits'),
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('upscale'), '8–25 credits'),
     },
     {
       id: 'expand',
@@ -378,7 +381,7 @@ const AIToolsPage: React.FC = () => {
         'Custom prompts',
       ],
       requiresImage: true,
-      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('expand'), 2),
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('expand'), 10),
     },
     {
       id: 'object-removal',
@@ -410,7 +413,7 @@ const AIToolsPage: React.FC = () => {
         'One-click regeneration',
       ],
       requiresImage: true,
-      creditLabel: '2 credits (analyze + generate)',
+      creditLabel: `${recreateBetterTotalCredits} credits (analyze + generate)`,
     },
   ];
 
@@ -1616,7 +1619,9 @@ const AIToolsPage: React.FC = () => {
                   {/* Credit cost info */}
                   <div className="flex items-center justify-between p-3 bg-slate-800/50 rounded-lg">
                     <span className="text-sm text-slate-400">Cost</span>
-                    <span className="text-sm font-medium text-violet-400">2 credits (1 analysis + 1 generation)</span>
+                    <span className="text-sm font-medium text-violet-400">
+                      {recreateBetterTotalCredits} credits ({visionCredits} analysis + {generateDefaultCredits} generation)
+                    </span>
                   </div>
 
                   {/* Start button */}
@@ -1751,7 +1756,9 @@ const AIToolsPage: React.FC = () => {
                   {/* Cost info */}
                   <div className="flex items-center justify-between p-3 bg-slate-800/50 rounded-xl">
                     <span className="text-xs text-slate-400">Cost</span>
-                    <span className="text-xs font-medium text-violet-400">2 credits (1 analysis + 1 generation)</span>
+                    <span className="text-xs font-medium text-violet-400">
+                      {recreateBetterTotalCredits} credits ({visionCredits} analysis + {generateDefaultCredits} generation)
+                    </span>
                   </div>
 
                   {/* Analyze & Improve button */}

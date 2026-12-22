@@ -200,6 +200,12 @@ export class OpenRouterAIService {
       fallback: 'microsoft/mai-image-2.7-flash',
       envVar: 'OPENROUTER_MODEL_INPAINT',
     },
+    // Image enhancement (color, sharpen, denoise, HDR)
+    enhance: {
+      primary: 'microsoft/mai-image-2.7-flash',
+      fallback: 'bytedance-seed/seedream-5-5',
+      envVar: 'OPENROUTER_MODEL_ENHANCE',
+    },
     // Face swap / multi-reference likeness transfer
     faceSwap: {
       primary: 'bytedance-seed/seedream-5-5',
@@ -1080,7 +1086,7 @@ export class OpenRouterAIService {
       throw new Error('OpenRouter API key not configured');
     }
 
-    const model = this.getModelForTool('inpaint'); // Pro model for quality
+    const model = this.getModelForTool('enhance');
 
     let enhancementDesc: string;
     switch (enhancementType) {

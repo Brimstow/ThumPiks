@@ -181,8 +181,12 @@ describe('CreditService', () => {
         'https://checkout.example.com/sess_1'
       );
 
-      // starter_pack: 50 credits, $9
-      await createCreditPackCheckout('user-123', 'test@test.com', 'starter_pack');
+      // starter_pack: 300 credits, $9
+      await createCreditPackCheckout(
+        'user-123',
+        'test@test.com',
+        'starter_pack'
+      );
 
       expect(mbp().createCreditPackCheckout).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -190,7 +194,7 @@ describe('CreditService', () => {
           email: 'test@test.com',
           packId: 'starter_pack',
           packName: 'Starter Pack',
-          credits: 50,
+          credits: 300,
           price: 9,
         })
       );
@@ -245,17 +249,17 @@ describe('CreditService', () => {
 
       await addPurchasedCredits('user-123', 'starter_pack', 'sess_1', 'stripe');
 
-      // starter_pack = Starter Pack, 50 credits
+      // starter_pack = Starter Pack, 300 credits
       expect(mp().subscription.update).toHaveBeenCalledWith({
         where: { id: 'sub-1' },
-        data: { creditsBalance: { increment: 50 } },
+        data: { creditsBalance: { increment: 300 } },
       });
 
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: {
           userId: 'user-123',
           type: 'purchase',
-          amount: 50,
+          amount: 300,
           description: 'Purchased Starter Pack',
           stripePaymentId: 'sess_1',
         },
@@ -267,7 +271,12 @@ describe('CreditService', () => {
       mp().subscription.update.mockResolvedValue({});
       mp().creditTransaction.create.mockResolvedValue({});
 
-      await addPurchasedCredits('user-123', 'starter_pack', 'order_polar_1', 'polar');
+      await addPurchasedCredits(
+        'user-123',
+        'starter_pack',
+        'order_polar_1',
+        'polar'
+      );
 
       expect(mp().creditTransaction.create).toHaveBeenCalledWith({
         data: expect.objectContaining({

@@ -133,10 +133,10 @@ describe('model-tiers.config', () => {
       }
     });
 
-    it('preserves credit costs (1/2/3)', () => {
+    it('preserves credit costs (1/2/4)', () => {
       expect(config.tiers[0]!.credits).toBe(1); // flash
       expect(config.tiers[1]!.credits).toBe(2); // standard
-      expect(config.tiers[2]!.credits).toBe(3); // pro
+      expect(config.tiers[2]!.credits).toBe(4); // pro
     });
   });
 
@@ -147,7 +147,17 @@ describe('model-tiers.config', () => {
     it('returns correct costs for generate-text tiers', () => {
       expect(getCreditCostForTier('flash', 'generate-text')).toBe(1);
       expect(getCreditCostForTier('standard', 'generate-text')).toBe(2);
-      expect(getCreditCostForTier('pro', 'generate-text')).toBe(3);
+      expect(getCreditCostForTier('pro', 'generate-text')).toBe(4);
+    });
+
+    it('returns aligned 4/10/20 costs for image tools and 8/25 for upscale', () => {
+      for (const tool of ['generate', 'inpaint', 'face-swap'] as const) {
+        expect(getCreditCostForTier('flash', tool)).toBe(4);
+        expect(getCreditCostForTier('standard', tool)).toBe(10);
+        expect(getCreditCostForTier('pro', tool)).toBe(20);
+      }
+      expect(getCreditCostForTier('standard', 'upscale')).toBe(8);
+      expect(getCreditCostForTier('pro', 'upscale')).toBe(25);
     });
 
     it('returns default tier cost when tier is undefined', () => {
@@ -208,12 +218,12 @@ describe('model-tiers.config', () => {
   // =========================================================================
   describe('FLAT_TOOL_CONFIG & getFlatToolCreditCost', () => {
     const expectedCredits = {
-      'remove-bg': 1,
-      enhance: 1,
-      expand: 2,
-      segment: 1,
-      decompose: 3,
-      vision: 1,
+      'remove-bg': 4,
+      enhance: 4,
+      expand: 10,
+      segment: 3,
+      decompose: 10,
+      vision: 2,
     } as const;
 
     it('exposes valid metadata and expected credit costs for all flat AI tools', () => {

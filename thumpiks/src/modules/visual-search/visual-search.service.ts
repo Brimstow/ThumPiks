@@ -45,7 +45,7 @@ export class VisualSearchService {
   async searchByImage(
     imageUrl: string,
     limit: number = 20,
-    scoreThreshold: number = 0.5
+    scoreThreshold?: number
   ): Promise<VisualSearchResult> {
     await this.ensureInitialized();
 
@@ -73,7 +73,7 @@ export class VisualSearchService {
   async searchByText(
     text: string,
     limit: number = 20,
-    scoreThreshold: number = 0.3
+    scoreThreshold?: number
   ): Promise<VisualSearchResult> {
     await this.ensureInitialized();
 

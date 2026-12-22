@@ -130,19 +130,23 @@ export class QdrantService {
   async search(
     vector: number[],
     limit: number = 20,
-    scoreThreshold: number = 0.5
+    scoreThreshold?: number
   ): Promise<SimilarityMatch[]> {
+    const searchBody: Record<string, unknown> = {
+      vector,
+      limit,
+      with_payload: true,
+    };
+    if (scoreThreshold !== undefined && scoreThreshold > 0) {
+      searchBody.score_threshold = scoreThreshold;
+    }
+
     const response = await fetch(
       `${this.baseUrl}/collections/${COLLECTION_NAME}/points/search`,
       {
         method: 'POST',
         headers: this.headers,
-        body: JSON.stringify({
-          vector,
-          limit,
-          score_threshold: scoreThreshold,
-          with_payload: true,
-        }),
+        body: JSON.stringify(searchBody),
       }
     );
 

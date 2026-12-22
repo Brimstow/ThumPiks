@@ -923,8 +923,10 @@ const VisionToolPage: React.FC = () => {
               </p>
               <div className="mt-6 grid grid-cols-3 gap-2 sm:gap-4 text-center">
                 <div>
-                  <div className="text-2xl font-bold text-cyan-400">{visionConfig?.credits ?? 1}</div>
-                  <div className="text-xs text-slate-500 mt-1">Credit per analysis</div>
+                  <div className="text-2xl font-bold text-cyan-400">{visionConfig?.credits ?? 2}</div>
+                  <div className="text-xs text-slate-500 mt-1">
+                    {(visionConfig?.credits ?? 2) === 1 ? 'Credit per analysis' : 'Credits per analysis'}
+                  </div>
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-cyan-400">AI</div>

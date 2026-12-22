@@ -204,14 +204,14 @@ export const CREDIT_PACKS: CreditPack[] = [
   {
     id: 'starter_pack',
     name: 'Starter Pack',
-    credits: 50,
+    credits: 300,
     price: 9,
     polarProductId: process.env.POLAR_PRODUCT_STARTER_PACK,
   },
   {
     id: 'value_pack',
     name: 'Value Pack',
-    credits: 100,
+    credits: 600,
     price: 15,
     savings: 'Save $3',
     polarProductId: process.env.POLAR_PRODUCT_VALUE_PACK,
@@ -219,7 +219,7 @@ export const CREDIT_PACKS: CreditPack[] = [
   {
     id: 'pro_pack',
     name: 'Pro Pack',
-    credits: 250,
+    credits: 1500,
     price: 35,
     savings: 'Save $10',
     polarProductId: process.env.POLAR_PRODUCT_PRO_PACK,
@@ -227,7 +227,7 @@ export const CREDIT_PACKS: CreditPack[] = [
   {
     id: 'ultra_pack',
     name: 'Ultra Pack',
-    credits: 500,
+    credits: 3000,
     price: 60,
     savings: 'Save $30',
     polarProductId: process.env.POLAR_PRODUCT_ULTRA_PACK,
@@ -280,7 +280,7 @@ export const PRICING_FAQS: PricingFaq[] = [
       'Our Free plan gives you 150 AI thumbnail credits per month plus 1 watermark-free export — no credit card required. All paid plans include a 7-day free trial.',
   },
   {
-    question: 'What\'s the difference between monthly and annual billing?',
+    question: "What's the difference between monthly and annual billing?",
     answer:
       "Annual billing saves you up to 20% compared to monthly billing. You're billed once per year.",
   },
@@ -376,16 +376,18 @@ export const BETA_PHASES: BetaPhase[] = [
  * Look up a beta phase by ID.
  */
 export function getBetaPhaseById(phaseId: BetaPhaseId): BetaPhase | undefined {
-  return BETA_PHASES.find((p) => p.id === phaseId);
+  return BETA_PHASES.find(p => p.id === phaseId);
 }
 
 /**
  * Get the next phase after the given one, or null if already at production.
  */
-export function getNextBetaPhase(currentPhaseId: BetaPhaseId): BetaPhase | null {
+export function getNextBetaPhase(
+  currentPhaseId: BetaPhaseId
+): BetaPhase | null {
   const current = getBetaPhaseById(currentPhaseId);
   if (!current) return null;
-  return BETA_PHASES.find((p) => p.order === current.order + 1) ?? null;
+  return BETA_PHASES.find(p => p.order === current.order + 1) ?? null;
 }
 
 /**
@@ -486,9 +488,10 @@ export interface PublicSubscriptionPlan
  * Omits Stripe and Polar IDs; computes annualSavings for each plan.
  */
 export function getPublicPlans(): PublicSubscriptionPlan[] {
-  return Object.values(SUBSCRIPTION_PLANS).map((plan) => {
+  return Object.values(SUBSCRIPTION_PLANS).map(plan => {
     const { stripe, polar, ...publicFields } = plan;
-    void stripe; void polar;
+    void stripe;
+    void polar;
     return {
       ...publicFields,
       annualSavings: getAnnualSavings(plan.id),

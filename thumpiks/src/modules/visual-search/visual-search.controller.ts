@@ -56,12 +56,19 @@ export const searchByImage = async (req: AuthRequest, res: Response) => {
     }
 
     const limit = parseInt(req.query.limit as string) || 20;
-    const threshold = parseFloat(req.query.threshold as string) || 0.5;
+    const rawThreshold =
+      req.query.threshold !== undefined
+        ? parseFloat(req.query.threshold as string)
+        : undefined;
+    const threshold =
+      rawThreshold !== undefined && !Number.isNaN(rawThreshold)
+        ? Math.max(0, Math.min(rawThreshold, 1))
+        : undefined;
 
     const results = await getService().searchByImage(
       imageUrl,
       Math.min(limit, 50),
-      Math.max(0, Math.min(threshold, 1))
+      threshold
     );
 
     return res.status(200).json(results);
@@ -92,12 +99,19 @@ export const searchByText = async (req: AuthRequest, res: Response) => {
     }
 
     const limit = parseInt(req.query.limit as string) || 20;
-    const threshold = parseFloat(req.query.threshold as string) || 0.3;
+    const rawThreshold =
+      req.query.threshold !== undefined
+        ? parseFloat(req.query.threshold as string)
+        : undefined;
+    const threshold =
+      rawThreshold !== undefined && !Number.isNaN(rawThreshold)
+        ? Math.max(0, Math.min(rawThreshold, 1))
+        : undefined;
 
     const results = await getService().searchByText(
       text.trim(),
       Math.min(limit, 50),
-      Math.max(0, Math.min(threshold, 1))
+      threshold
     );
 
     return res.status(200).json(results);

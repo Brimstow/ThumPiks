@@ -109,6 +109,7 @@ export class EmbeddingService {
         model,
         dimensions: EMBEDDING_DIMENSIONS,
         encoding_format: 'float',
+        input_type: mode === 'query' ? 'search_query' : 'search_document',
         input: [
           {
             content: [
@@ -174,6 +175,7 @@ export class EmbeddingService {
         model: this.queryModel,
         dimensions: EMBEDDING_DIMENSIONS,
         encoding_format: 'float',
+        input_type: 'search_query',
         input: text,
       }),
     });

@@ -108,6 +108,7 @@ describe('EmbeddingService', () => {
       expect(callBody.model).toBe('cohere/embed-5-pro');
       expect(callBody.dimensions).toBe(1024);
       expect(callBody.encoding_format).toBe('float');
+      expect(callBody.input_type).toBe('search_document');
       expect(callBody.input[0].content[0].type).toBe('image_url');
       expect(callBody.input[0].content[0].image_url.url).toMatch(
         /^data:image\/png;base64,/
@@ -141,6 +142,7 @@ describe('EmbeddingService', () => {
 
       const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
       expect(callBody.model).toBe('cohere/embed-5-fast');
+      expect(callBody.input_type).toBe('search_query');
       expect(callBody.input[0].content[0].image_url.url).toBe(dataUrl);
     });
 
@@ -205,6 +207,7 @@ describe('EmbeddingService', () => {
       const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
       expect(callBody.model).toBe('cohere/embed-5-fast');
       expect(callBody.dimensions).toBe(1024);
+      expect(callBody.input_type).toBe('search_query');
       expect(callBody.input).toBe('gaming thumbnail');
 
       // Text cache is 1 hour
@@ -301,12 +304,15 @@ describe('QdrantService', () => {
       } as any);
 
       const vector = new Array(1024).fill(0.1);
-      const results = await service.search(vector, 20, 0.5);
+      const results = await service.search(vector, 20);
 
       expect(results).toHaveLength(2);
       expect(results[0]!.score).toBe(0.95);
       expect(results[0]!.thumbnailId).toBe('thumb-1');
       expect(results[1]!.score).toBe(0.82);
+
+      const searchBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+      expect(searchBody.score_threshold).toBeUndefined();
     });
   });
 

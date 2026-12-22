@@ -127,7 +127,7 @@ describe('VisionService', () => {
       // Verify credit was deducted
       expect(mockDeductCredits).toHaveBeenCalledWith(
         userId,
-        1,
+        2,
         'Vision analysis - thumbnail reference'
       );
 

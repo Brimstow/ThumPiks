@@ -322,7 +322,9 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
     logger.info('AI Upscale using provider', { provider, model, scale });
 
     // Credit check & deduction
-    const creditCost = useReplicate ? 1 : getCreditCostForTier(tier, 'upscale');
+    const creditCost = useReplicate
+      ? getCreditCostForTier('standard', 'upscale')
+      : getCreditCostForTier(tier, 'upscale');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -489,7 +491,7 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
 
 /**
  * Enhance - improve image quality (color, sharpness, noise reduction)
- * Model: google/gemini-nano-banana-3 (uses inpaint model for quality)
+ * Model: microsoft/mai-image-2.7-flash (configurable via OPENROUTER_MODEL_ENHANCE)
  */
 export const aiEnhance = async (req: AuthRequest, res: Response) => {
   try {
@@ -518,7 +520,7 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const model = openRouterService.getModelForTool('inpaint');
+    const model = openRouterService.getModelForTool('enhance');
     logger.info('AI Enhance using model', { model, enhancementType });
 
     // Credit check & deduction - flat credit cost from model-tiers.config

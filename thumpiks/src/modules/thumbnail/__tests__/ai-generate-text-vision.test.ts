@@ -658,7 +658,7 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       expect(deductCredits).toHaveBeenCalledWith(
         'test-user-123',
-        3, // pro tier = 3 credits, same with or without image
+        4, // pro tier = 4 credits, same with or without image
         expect.any(String)
       );
     });
