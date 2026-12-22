@@ -24,6 +24,7 @@ import { authGet } from '../../../utils/api';
 import type {
   ModelTierId,
   TieredToolId,
+  FlatToolConfig,
   ModelTier,
   ToolTierConfig,
   AIToolModelsResponse,
@@ -36,6 +37,9 @@ import type {
 export interface UseModelTiersReturn {
   /** Per-tool tier configurations (null while loading) */
   tiers: Record<string, ToolTierConfig> | null;
+
+  /** Non-tiered AI tool configs (null while loading or unavailable) */
+  flatTools: Record<string, FlatToolConfig> | null;
 
   /** List of tool IDs that support tier selection */
   tieredToolIds: string[];
@@ -54,6 +58,9 @@ export interface UseModelTiersReturn {
 
   /** Get tier config for a specific tool */
   getConfig: (toolId: string) => ToolTierConfig | null;
+
+  /** Get flat tool config for a non-tiered AI tool */
+  getFlatConfig: (toolId: string) => FlatToolConfig | null;
 
   /** Get the default tier for a tool */
   getDefault: (toolId: string) => ModelTier | null;
@@ -137,6 +144,9 @@ export function useModelTiers(): UseModelTiersReturn {
   const [tiers, setTiers] = useState<Record<string, ToolTierConfig> | null>(
     () => cachedResponse?.tiers ?? null
   );
+  const [flatTools, setFlatTools] = useState<Record<string, FlatToolConfig> | null>(
+    () => cachedResponse?.flatTools ?? null
+  );
   const [tieredToolIds, setTieredToolIds] = useState<string[]>(
     () => cachedResponse?.tieredToolIds ?? []
   );
@@ -150,6 +160,7 @@ export function useModelTiers(): UseModelTiersReturn {
   useEffect(() => {
     if (cachedResponse && !tiers) {
       setTiers(cachedResponse.tiers);
+      setFlatTools(cachedResponse.flatTools ?? null);
       setTieredToolIds(cachedResponse.tieredToolIds ?? []);
       setConfigured(cachedResponse.configured);
       setIsLoading(false);
@@ -175,6 +186,7 @@ export function useModelTiers(): UseModelTiersReturn {
       const data = await fetchTierConfig();
       if (mountedRef.current) {
         setTiers(data.tiers);
+        setFlatTools(data.flatTools ?? null);
         setTieredToolIds(data.tieredToolIds ?? []);
         setConfigured(data.configured);
       }
@@ -217,6 +229,14 @@ export function useModelTiers(): UseModelTiersReturn {
       return tiers[toolId];
     },
     [tiers]
+  );
+
+  const getFlatConfig = useCallback(
+    (toolId: string): FlatToolConfig | null => {
+      if (!flatTools || !flatTools[toolId]) return null;
+      return flatTools[toolId];
+    },
+    [flatTools]
   );
 
   const getDefault = useCallback(
@@ -268,12 +288,14 @@ export function useModelTiers(): UseModelTiersReturn {
 
   return {
     tiers,
+    flatTools,
     tieredToolIds,
     configured,
     isLoading,
     error,
     isTiered,
     getConfig,
+    getFlatConfig,
     getDefault,
     getDefaultId,
     resolveModel,

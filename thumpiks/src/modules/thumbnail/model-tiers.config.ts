@@ -29,6 +29,24 @@ export type TieredToolId =
   | 'face-swap'
   | 'upscale';
 
+export type FlatToolId =
+  | 'remove-bg'
+  | 'enhance'
+  | 'expand'
+  | 'segment'
+  | 'decompose';
+
+/**
+ * Configuration for a non-tiered AI tool that uses a single fixed model
+ * and flat credit cost.
+ */
+export interface FlatToolConfig {
+  toolId: FlatToolId;
+  credits: number;
+  modelLabel: string;
+  estimatedTime: string;
+}
+
 /**
  * A single tier definition with all UI metadata.
  * This is exactly what the frontend receives and renders.
@@ -78,6 +96,8 @@ export interface ToolTierConfig {
 export interface AIToolModelsAPIResponse {
   /** Per-tool tier configurations (the primary payload) */
   tiers: Record<TieredToolId, ToolTierConfig>;
+  /** Non-tiered AI tools with fixed model and flat credit cost */
+  flatTools: Record<FlatToolId, FlatToolConfig>;
   /** Whether the AI service is configured (has API key) */
   configured: boolean;
   /** Set of tool IDs that support tier selection */
@@ -469,7 +489,7 @@ export const TOOL_TIER_CONFIG: Record<TieredToolId, ToolTierConfig> = {
 
 /**
  * All tool IDs that support tier selection.
- * Tools NOT in this set use local/free processing and don't need tier UI.
+ * Tools NOT in this set use a single fixed AI model and flat credit cost (see FLAT_TOOL_CONFIG).
  */
 export const TIERED_TOOL_IDS: TieredToolId[] = [
   'generate',
@@ -478,6 +498,49 @@ export const TIERED_TOOL_IDS: TieredToolId[] = [
   'face-swap',
   'upscale',
 ];
+
+/**
+ * Single source of truth for non-tiered AI tools with a fixed model and flat credit cost.
+ */
+export const FLAT_TOOL_CONFIG: Record<FlatToolId, FlatToolConfig> = {
+  'remove-bg': {
+    toolId: 'remove-bg',
+    credits: 1,
+    modelLabel: 'RMBG 2.0',
+    estimatedTime: '~4s',
+  },
+  enhance: {
+    toolId: 'enhance',
+    credits: 1,
+    modelLabel: getModelLabelForTier('pro'),
+    estimatedTime: '~8s',
+  },
+  expand: {
+    toolId: 'expand',
+    credits: 2,
+    modelLabel: 'FLUX Fill Outpaint',
+    estimatedTime: '~10s',
+  },
+  segment: {
+    toolId: 'segment',
+    credits: 1,
+    modelLabel: 'SAM 2',
+    estimatedTime: '~5s',
+  },
+  decompose: {
+    toolId: 'decompose',
+    credits: 3,
+    modelLabel: 'SAM 2 Auto-Layer',
+    estimatedTime: '~12s',
+  },
+};
+
+/**
+ * Get the flat credit cost for a non-tiered AI tool.
+ */
+export function getFlatToolCreditCost(toolId: FlatToolId): number {
+  return FLAT_TOOL_CONFIG[toolId].credits;
+}
 
 // ============================================
 // HELPER FUNCTIONS
@@ -577,6 +640,7 @@ export function buildTierAPIResponse(
 ): AIToolModelsAPIResponse {
   return {
     tiers: TOOL_TIER_CONFIG,
+    flatTools: FLAT_TOOL_CONFIG,
     configured: isConfigured,
     tieredToolIds: TIERED_TOOL_IDS,
   };

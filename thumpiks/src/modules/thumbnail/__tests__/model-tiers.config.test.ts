@@ -5,6 +5,9 @@ import {
   getDefaultTier,
   TOOL_TIER_CONFIG,
   TIERED_TOOL_IDS,
+  FLAT_TOOL_CONFIG,
+  getFlatToolCreditCost,
+  buildTierAPIResponse,
 } from '../model-tiers.config';
 
 describe('model-tiers.config', () => {
@@ -197,6 +200,38 @@ describe('model-tiers.config', () => {
       expect(TIERED_TOOL_IDS).toContain('inpaint');
       expect(TIERED_TOOL_IDS).toContain('face-swap');
       expect(TIERED_TOOL_IDS).toContain('upscale');
+    });
+  });
+
+  // =========================================================================
+  // FLAT_TOOL_CONFIG & getFlatToolCreditCost
+  // =========================================================================
+  describe('FLAT_TOOL_CONFIG & getFlatToolCreditCost', () => {
+    const expectedCredits = {
+      'remove-bg': 1,
+      enhance: 1,
+      expand: 2,
+      segment: 1,
+      decompose: 3,
+    } as const;
+
+    it('exposes valid metadata and expected credit costs for all flat AI tools', () => {
+      for (const [toolId, credits] of Object.entries(expectedCredits)) {
+        const key = toolId as keyof typeof expectedCredits;
+        const cfg = FLAT_TOOL_CONFIG[key];
+        expect(cfg).toBeDefined();
+        expect(cfg.toolId).toBe(key);
+        expect(cfg.credits).toBe(credits);
+        expect(getFlatToolCreditCost(key)).toBe(credits);
+        expect(cfg.modelLabel.length).toBeGreaterThan(0);
+        expect(cfg.estimatedTime.length).toBeGreaterThan(0);
+      }
+    });
+
+    it('includes flatTools in buildTierAPIResponse payload', () => {
+      const response = buildTierAPIResponse(true);
+      expect(response.configured).toBe(true);
+      expect(response.flatTools).toEqual(FLAT_TOOL_CONFIG);
     });
   });
 });

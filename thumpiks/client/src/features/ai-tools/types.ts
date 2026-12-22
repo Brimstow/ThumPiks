@@ -18,15 +18,30 @@ export type ModelTierId = 'flash' | 'standard' | 'pro';
 
 /**
  * AI tool identifiers that support tier selection.
- * Tools using local/free processing (remove-bg, enhance) are excluded
- * since they don't route through paid API models.
+ * Non-tiered AI tools (remove-bg, enhance, expand, segment, decompose)
+ * use a single fixed AI model and flat credit cost via `flatTools`.
  */
 export type TieredToolId = 'generate' | 'generate-text' | 'inpaint' | 'face-swap' | 'upscale';
 
 /**
- * All AI tool identifiers (including non-tiered local tools).
+ * Non-tiered AI tool identifiers with a fixed model and flat credit cost.
  */
-export type AIToolId = TieredToolId | 'remove-bg' | 'enhance';
+export type FlatToolId = 'remove-bg' | 'enhance' | 'expand' | 'segment' | 'decompose';
+
+/**
+ * Configuration for a non-tiered AI tool returned by the backend.
+ */
+export interface FlatToolConfig {
+  toolId: FlatToolId;
+  credits: number;
+  modelLabel: string;
+  estimatedTime: string;
+}
+
+/**
+ * All AI tool identifiers (including non-tiered flat-cost AI tools).
+ */
+export type AIToolId = TieredToolId | FlatToolId;
 
 // ============================================
 // MODEL TIER DEFINITION
@@ -131,6 +146,8 @@ export interface TieredGenerateRequest {
 export interface AIToolModelsResponse {
   /** Per-tool tier configurations (the primary payload) */
   tiers: Record<TieredToolId, ToolTierConfig>;
+  /** Non-tiered AI tools with fixed model and flat credit cost */
+  flatTools?: Record<FlatToolId, FlatToolConfig>;
   /** Whether the AI service is configured (has API key) */
   configured: boolean;
   /** Set of tool IDs that support tier selection */

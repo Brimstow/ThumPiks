@@ -28,6 +28,8 @@ export type {
   ModelTierId,
   ModelTier,
   TieredToolId,
+  FlatToolId,
+  FlatToolConfig,
   AIToolId,
   ToolTierConfig,
   TieredGenerateRequest,

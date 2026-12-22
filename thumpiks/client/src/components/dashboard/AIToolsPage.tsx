@@ -26,6 +26,7 @@ import {
   FolderOpen,
   Link,
   Loader2,
+  Cpu,
 } from 'lucide-react';
 import ThumbnailActionBar from '../ui/ThumbnailActionBar';
 import RecreateBetterModal from '../ui/RecreateBetterModal';
@@ -35,7 +36,7 @@ import { config } from '../../config/environment';
 import { authPost, authGet, createAIToolAbortController } from '../../utils/api';
 import type { AIGenerateRequest } from '../../services/ai-providers';
 import { ModelTierSelector, useModelTiers } from '../../features/ai-tools';
-import type { ModelTierId } from '../../features/ai-tools';
+import type { ModelTierId, ToolTierConfig, FlatToolConfig } from '../../features/ai-tools';
 import ImageUploadZone from '../ui/ImageUploadZone';
 import Tooltip from '../ui/Tooltip';
 
@@ -62,7 +63,44 @@ interface AITool {
   color: string;
   features: string[];
   requiresImage: boolean;
-  apiCost: string;
+  creditLabel: string;
+}
+
+const FLAT_TOOL_FALLBACKS: Partial<Record<AIToolId, FlatToolConfig>> = {
+  'remove-bg': {
+    toolId: 'remove-bg',
+    credits: 1,
+    modelLabel: 'RMBG 2.0',
+    estimatedTime: '~4s',
+  },
+  enhance: {
+    toolId: 'enhance',
+    credits: 1,
+    modelLabel: 'Nano Banana 3',
+    estimatedTime: '~8s',
+  },
+  expand: {
+    toolId: 'expand',
+    credits: 2,
+    modelLabel: 'FLUX Fill Outpaint',
+    estimatedTime: '~10s',
+  },
+};
+
+function formatTierCreditLabel(config: ToolTierConfig | null, fallback: string): string {
+  if (!config || config.tiers.length === 0) return fallback;
+  const values = config.tiers.map(t => t.credits);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  if (min === max) {
+    return `${min} ${min === 1 ? 'credit' : 'credits'}`;
+  }
+  return `${min}–${max} credits`;
+}
+
+function formatFlatCreditLabel(config: FlatToolConfig | null, fallbackCredits: number): string {
+  const credits = config?.credits ?? fallbackCredits;
+  return `${credits} ${credits === 1 ? 'credit' : 'credits'} · AI`;
 }
 
 // ============================================
@@ -234,6 +272,8 @@ const AIToolsPage: React.FC = () => {
   }, [recreateBetterUrlInput]);
 
   // Tool definitions
+  const segmentCredits = modelTiers.getFlatConfig('segment')?.credits ?? 1;
+  const inpaintDefaultCredits = modelTiers.getDefault('inpaint')?.credits ?? 3;
   const aiTools: AITool[] = [
     {
       id: 'generate',
@@ -249,7 +289,7 @@ const AIToolsPage: React.FC = () => {
         'Multiple variants',
       ],
       requiresImage: false,
-      apiCost: '~$0.003/image',
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('generate'), '1–5 credits'),
     },
     {
       id: 'inpaint',
@@ -265,7 +305,7 @@ const AIToolsPage: React.FC = () => {
         'Precise control',
       ],
       requiresImage: true,
-      apiCost: '~$0.003/edit',
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('inpaint'), '1–6 credits'),
     },
     {
       id: 'remove-bg',
@@ -281,7 +321,7 @@ const AIToolsPage: React.FC = () => {
         'PNG export',
       ],
       requiresImage: true,
-      apiCost: 'Free (local)',
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('remove-bg'), 1),
     },
     {
       id: 'face-swap',
@@ -296,7 +336,7 @@ const AIToolsPage: React.FC = () => {
         'Quick swap',
       ],
       requiresImage: true,
-      apiCost: '~$0.002/swap',
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('face-swap'), '1–5 credits'),
     },
     {
       id: 'enhance',
@@ -306,7 +346,7 @@ const AIToolsPage: React.FC = () => {
       color: 'from-yellow-500 to-orange-500',
       features: ['Auto enhance', 'Sharpen', 'Denoise', 'Color correction'],
       requiresImage: true,
-      apiCost: 'Free (local)',
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('enhance'), 1),
     },
     {
       id: 'upscale',
@@ -322,7 +362,7 @@ const AIToolsPage: React.FC = () => {
         'Quality preservation',
       ],
       requiresImage: true,
-      apiCost: '~$0.0015/image',
+      creditLabel: formatTierCreditLabel(modelTiers.getConfig('upscale'), '1–4 credits'),
     },
     {
       id: 'expand',
@@ -338,7 +378,7 @@ const AIToolsPage: React.FC = () => {
         'Custom prompts',
       ],
       requiresImage: true,
-      apiCost: '2 credits/expand',
+      creditLabel: formatFlatCreditLabel(modelTiers.getFlatConfig('expand'), 2),
     },
     {
       id: 'object-removal',
@@ -354,7 +394,7 @@ const AIToolsPage: React.FC = () => {
         'Clean results',
       ],
       requiresImage: true,
-      apiCost: '2 credits/removal',
+      creditLabel: `${segmentCredits + inpaintDefaultCredits} credits (detect + remove)`,
     },
     {
       id: 'recreate-better',
@@ -370,7 +410,7 @@ const AIToolsPage: React.FC = () => {
         'One-click regeneration',
       ],
       requiresImage: true,
-      apiCost: '2 credits (analyze + generate)',
+      creditLabel: '2 credits (analyze + generate)',
     },
   ];
 
@@ -921,7 +961,7 @@ const AIToolsPage: React.FC = () => {
 
               {/* Cost & Action */}
               <div className="relative z-10 flex items-center justify-between">
-                <span className="text-xs text-slate-500">{tool.apiCost}</span>
+                <span className="text-xs text-slate-500">{tool.creditLabel}</span>
                 <span className="flex items-center gap-1 text-sm font-medium text-slate-300 group-hover:text-white transition-colors">
                   <span>Use Tool</span>
                   <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
@@ -1261,6 +1301,35 @@ const AIToolsPage: React.FC = () => {
                   disabled={ai.isLoading || isGenerating}
                 />
               )}
+
+              {/* Compact AI attribution & credit pill — shown for flat-cost AI tools */}
+              {selectedTool &&
+                (selectedTool === 'remove-bg' ||
+                  selectedTool === 'enhance' ||
+                  selectedTool === 'expand') && (() => {
+                  const flatConfig =
+                    modelTiers.getFlatConfig(selectedTool) ??
+                    FLAT_TOOL_FALLBACKS[selectedTool];
+                  if (!flatConfig) return null;
+                  return (
+                    <div className="flex items-center justify-between bg-slate-800/60 border border-slate-700/80 rounded-xl px-4 py-3">
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <Cpu className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
+                        <span>
+                          Powered by{' '}
+                          <span className="text-slate-200 font-medium">
+                            {flatConfig.modelLabel}
+                          </span>
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-slate-500">{flatConfig.estimatedTime}</span>
+                      </div>
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-700/70 text-slate-200 border border-slate-600/60">
+                        {flatConfig.credits} {flatConfig.credits === 1 ? 'credit' : 'credits'}
+                      </span>
+                    </div>
+                  );
+                })()}
 
               {/* Enhance Tool Options */}
               {selectedTool === 'enhance' && uploadedImage && (

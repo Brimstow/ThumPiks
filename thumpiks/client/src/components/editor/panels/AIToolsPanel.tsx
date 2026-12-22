@@ -1548,10 +1548,12 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       {/* Credit Cost Indicator */}
       <div className="ai-cost-indicator">
         <span>
-          {activeTab === 'analyze' ? 'Free • Local analysis' : 
-           activeTab === 'vision' ? '1 credit • Gemini Vision' :
+          {activeTab === 'analyze' ? 'Free • Local analysis' :
+           activeTab === 'vision' ? '1 credit • AI Vision' :
            activeTab === 'vision-search' ? 'Free • Web search' :
            activeTab === 'ai-text' ? '1 credit • AI text generation' :
+           activeTab === 'remove-bg' || activeTab === 'enhance' ? '1 credit • AI powered' :
+           activeTab === 'expand' ? '2 credits • AI outpaint' :
            activeTab === 'decompose' ? '3 credits • SAM auto-decomposition' :
            'Uses credits • Billed per operation'}
         </span>

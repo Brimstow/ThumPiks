@@ -12,6 +12,7 @@ import { getFaceSwapService } from './replicate-face-swap.service';
 import {
   resolveModelFromTier,
   getCreditCostForTier,
+  getFlatToolCreditCost,
   getDefaultTier,
   getTierCapability,
 } from './model-tiers.config';
@@ -24,7 +25,7 @@ import { watermarkImageUrls } from './watermark.service';
 
 /**
  * Inpaint - edit specific areas of an image with mask + prompt
- * Model: google/gemini-3-pro-image-preview (configurable via OPENROUTER_MODEL_INPAINT)
+ * Model: google/gemini-nano-banana-3 (configurable via OPENROUTER_MODEL_INPAINT)
  */
 export const aiInpaint = async (req: AuthRequest, res: Response) => {
   try {
@@ -419,8 +420,8 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       : openRouterService.getModelForTool('inpaint');
     logger.info('AI Remove Background using provider', { provider, model });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('remove-bg');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -488,7 +489,7 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
 
 /**
  * Enhance - improve image quality (color, sharpness, noise reduction)
- * Model: google/gemini-3-pro-image-preview (uses inpaint model for quality)
+ * Model: google/gemini-nano-banana-3 (uses inpaint model for quality)
  */
 export const aiEnhance = async (req: AuthRequest, res: Response) => {
   try {
@@ -520,8 +521,8 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
     const model = openRouterService.getModelForTool('inpaint');
     logger.info('AI Enhance using model', { model, enhancementType });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('enhance');
     const deducted = await deductCredits(user.id, creditCost, 'AI enhance');
     if (!deducted) {
       return res.status(402).json({
@@ -617,8 +618,8 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
     const model = replicateService.getModelForTool(modelType);
     logger.info('AI Segment', { mode, model, clickCount: clicks?.length || 0 });
 
-    // Credit check & deduction - flat 1 credit (non-tiered tool)
-    const creditCost = 1;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('segment');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -717,8 +718,8 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Credit check & deduction - 3 credits (heavier operation than single segment)
-    const creditCost = 3;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('decompose');
     const deducted = await deductCredits(
       user.id,
       creditCost,
@@ -812,8 +813,8 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
 
     logger.info('AI Expand', { direction, pixels, model });
 
-    // Credit check & deduction - 2 credits (similar complexity to upscale)
-    const creditCost = 2;
+    // Credit check & deduction - flat credit cost from model-tiers.config
+    const creditCost = getFlatToolCreditCost('expand');
     const deducted = await deductCredits(
       user.id,
       creditCost,
