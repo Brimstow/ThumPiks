@@ -57,6 +57,15 @@ jest.mock('../../subscription/subscription.service', () => ({
 // Mock credit service
 jest.mock('../../credit/credit.service', () => ({
   deductCredits: jest.fn().mockResolvedValue(true),
+  deductCreditsWithReceipt: jest.fn().mockResolvedValue({
+    transactionId: 'tx-queue-1',
+    subscriptionId: 'sub-1',
+    amount: 10,
+    planDeducted: 10,
+    addonDeducted: 0,
+    balanceBefore: 100,
+    balanceAfter: 90,
+  }),
   refundCredits: jest.fn().mockResolvedValue(true),
 }));
 

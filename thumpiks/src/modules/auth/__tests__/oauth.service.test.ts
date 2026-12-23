@@ -6,7 +6,7 @@ import { logger } from '../../../utils/logger';
 
 // Mock dependencies
 jest.mock('@prisma/client', () => {
-  const mockPrismaClient = {
+  const mockPrismaClient: any = {
     user: {
       findUnique: jest.fn(),
       create: jest.fn(),
@@ -16,6 +16,14 @@ jest.mock('@prisma/client', () => {
       findFirst: jest.fn(),
       create: jest.fn(),
     },
+    userSession: {
+      create: jest.fn(),
+      findUnique: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    $transaction: jest.fn(async (fn: (tx: any) => Promise<any>) =>
+      fn(mockPrismaClient)
+    ),
   };
   return {
     PrismaClient: jest.fn(() => mockPrismaClient),
@@ -39,6 +47,12 @@ describe('OAuthService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     process.env = { ...originalEnv };
+    mockPrisma.userSession.create.mockResolvedValue({ isActive: true });
+    mockPrisma.userSession.findUnique.mockResolvedValue({ isActive: true });
+    mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.$transaction.mockImplementation(
+      async (fn: (tx: any) => Promise<any>) => fn(mockPrisma)
+    );
   });
 
   afterAll(() => {
@@ -417,6 +431,7 @@ describe('OAuthService', () => {
       const mockTokens = {
         accessToken: 'mock-access-token',
         refreshToken: 'mock-refresh-token',
+        sessionId: 'oauth-session-123',
       };
 
       (EnhancedJWTService.createTokens as jest.Mock).mockReturnValue(
@@ -429,6 +444,16 @@ describe('OAuthService', () => {
         'user123',
         'oauth@example.com'
       );
+      expect(mockPrisma.userSession.create).toHaveBeenCalledWith({
+        data: {
+          id: 'oauth-session-123',
+          userId: 'user123',
+          sessionId: 'oauth-session-123',
+          ipAddress: null,
+          userAgent: null,
+          isActive: true,
+        },
+      });
       expect(result).toEqual({
         user: {
           id: 'user123',
@@ -439,11 +464,39 @@ describe('OAuthService', () => {
         },
         accessToken: 'mock-access-token',
         refreshToken: 'mock-refresh-token',
+        sessionId: 'oauth-session-123',
       });
       expect(logger.info).toHaveBeenCalledWith('OAuth tokens generated', {
         userId: 'user123',
         email: 'oauth@example.com',
       });
+    });
+
+    it('should fail closed when userSession.create rejects', async () => {
+      const user = {
+        id: 'user789',
+        email: 'session-fail@example.com',
+        name: 'Session Fail User',
+        isVerified: true,
+      };
+
+      (EnhancedJWTService.createTokens as jest.Mock).mockReturnValue({
+        accessToken: 'mock-access-token',
+        refreshToken: 'mock-refresh-token',
+        sessionId: 'oauth-session-fail',
+      });
+      const dbError = new Error('UserSession insert failed');
+      mockPrisma.userSession.create.mockRejectedValueOnce(dbError);
+
+      await expect(
+        OAuthService.generateTokensForOAuthUser(user)
+      ).rejects.toThrow('Failed to generate authentication tokens');
+
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to generate OAuth tokens',
+        dbError,
+        { userId: 'user789' }
+      );
     });
 
     it('should throw error when token generation fails', async () => {

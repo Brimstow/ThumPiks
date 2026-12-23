@@ -8,6 +8,7 @@ import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 import { EnhancedJWTService } from '../../services/jwt.enhanced.service';
 import { v4 as uuidv4 } from 'uuid';
+import { createUserSession } from './user-session.service';
 
 const prisma = getPrisma();
 
@@ -227,6 +228,11 @@ export class OAuthService {
   static async generateTokensForOAuthUser(user: OAuthUser) {
     try {
       const tokens = EnhancedJWTService.createTokens(user.id, user.email);
+
+      await createUserSession(prisma, {
+        userId: user.id,
+        sessionId: tokens.sessionId,
+      });
 
       logger.info('OAuth tokens generated', {
         userId: user.id,

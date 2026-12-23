@@ -16,7 +16,10 @@ import {
   getDefaultTier,
   getTierCapability,
 } from './model-tiers.config';
-import { deductCredits, refundCredits } from '../credit/credit.service';
+import {
+  deductCreditsWithReceipt,
+  refundCredits,
+} from '../credit/credit.service';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -32,7 +35,7 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { image, mask, prompt, tier, model: modelOverride } = req.body;
+    const { image, mask, prompt, tier } = req.body;
 
     if (!image || !prompt) {
       return res.status(400).json({
@@ -46,25 +49,23 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Resolve model: direct override takes priority, then tier-based lookup, then default tier
+    // Resolve model strictly from tier (never trust client modelOverride to prevent credit arbitrage)
     const effectiveTier = tier || getDefaultTier('inpaint')?.id || 'standard';
-    const resolvedModel =
-      modelOverride || resolveModelFromTier(effectiveTier, 'inpaint');
+    const resolvedModel = resolveModelFromTier(effectiveTier, 'inpaint');
     const model = resolvedModel || openRouterService.getModelForTool('inpaint');
     logger.info('AI Inpaint using model', {
       model,
       tier: effectiveTier,
-      override: modelOverride || 'none',
     });
 
-    // Credit check & deduction (before API call)
-    const creditCost = getCreditCostForTier(tier, 'inpaint');
-    const deducted = await deductCredits(
+    // Credit check & atomic deduction (before API call)
+    const creditCost = getCreditCostForTier(effectiveTier, 'inpaint');
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI inpaint - ${tier || 'default'} tier`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -127,12 +128,12 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI inpaint failed`);
+      await refundCredits(user.id, creditCost, `AI inpaint failed`, receipt);
       throw apiError;
     }
   } catch (error) {
@@ -177,14 +178,14 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Credit check & deduction (before API call)
+    // Credit check & atomic deduction (before API call)
     const creditCost = getCreditCostForTier(tier, 'face-swap');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI face-swap - ${effectiveTier} tier`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -242,12 +243,12 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         pipeline,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI face-swap failed`);
+      await refundCredits(user.id, creditCost, `AI face-swap failed`, receipt);
       throw apiError;
     }
   } catch (error) {
@@ -270,7 +271,7 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { image, scale = '2x', tier, model: modelOverride } = req.body;
+    const { image, scale = '2x', tier } = req.body;
 
     if (!image) {
       return res.status(400).json({
@@ -297,8 +298,8 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
     }
 
     // Prefer Replicate for upscale (purpose-built Real-ESRGAN model)
-    const useReplicate =
-      replicateService.isConfigured() && !modelOverride && !tier;
+    // Never accept client modelOverride to prevent credit arbitrage.
+    const useReplicate = replicateService.isConfigured() && !tier;
     const useOpenRouter = openRouterService.isConfigured();
 
     if (!useReplicate && !useOpenRouter) {
@@ -315,24 +316,23 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
     if (useReplicate) {
       model = replicateService.getModelForTool('upscale');
     } else {
-      resolvedOpenRouterModel =
-        modelOverride || resolveModelFromTier(tier, 'upscale');
+      resolvedOpenRouterModel = resolveModelFromTier(effectiveTier, 'upscale');
       model =
         resolvedOpenRouterModel || openRouterService.getModelForTool('upscale');
     }
 
     logger.info('AI Upscale using provider', { provider, model, scale });
 
-    // Credit check & deduction
+    // Credit check & atomic deduction
     const creditCost = useReplicate
       ? getCreditCostForTier('standard', 'upscale')
-      : getCreditCostForTier(tier, 'upscale');
-    const deducted = await deductCredits(
+      : getCreditCostForTier(effectiveTier, 'upscale');
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI upscale - ${provider}`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -369,14 +369,14 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
         scale,
         provider,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI upscale failed`);
+      await refundCredits(user.id, creditCost, `AI upscale failed`, receipt);
       throw apiError;
     }
   } catch (error) {
@@ -424,14 +424,14 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       : openRouterService.getModelForTool('inpaint');
     logger.info('AI Remove Background using provider', { provider, model });
 
-    // Credit check & deduction - flat credit cost from model-tiers.config
+    // Credit check & atomic deduction - flat credit cost from model-tiers.config
     const creditCost = getFlatToolCreditCost('remove-bg');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       'AI remove-background'
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -470,13 +470,18 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
         provider,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI remove-background failed');
+      await refundCredits(
+        user.id,
+        creditCost,
+        'AI remove-background failed',
+        receipt
+      );
       throw apiError;
     }
   } catch (error) {
@@ -525,10 +530,14 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
     const model = openRouterService.getModelForTool('enhance');
     logger.info('AI Enhance using model', { model, enhancementType });
 
-    // Credit check & deduction - flat credit cost from model-tiers.config
+    // Credit check & atomic deduction - flat credit cost from model-tiers.config
     const creditCost = getFlatToolCreditCost('enhance');
-    const deducted = await deductCredits(user.id, creditCost, 'AI enhance');
-    if (!deducted) {
+    const receipt = await deductCreditsWithReceipt(
+      user.id,
+      creditCost,
+      'AI enhance'
+    );
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -556,13 +565,13 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
         enhancementType,
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI enhance failed');
+      await refundCredits(user.id, creditCost, 'AI enhance failed', receipt);
       throw apiError;
     }
   } catch (error) {
@@ -622,14 +631,14 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
     const model = replicateService.getModelForTool(modelType);
     logger.info('AI Segment', { mode, model, clickCount: clicks?.length || 0 });
 
-    // Credit check & deduction - flat credit cost from model-tiers.config
+    // Credit check & atomic deduction - flat credit cost from model-tiers.config
     const creditCost = getFlatToolCreditCost('segment');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI segment (SAM ${mode})`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -683,7 +692,7 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
       }
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI segment failed');
+      await refundCredits(user.id, creditCost, 'AI segment failed', receipt);
       throw apiError;
     }
   } catch (error) {
@@ -722,14 +731,14 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Credit check & deduction - flat credit cost from model-tiers.config
+    // Credit check & atomic deduction - flat credit cost from model-tiers.config
     const creditCost = getFlatToolCreditCost('decompose');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       'AI decompose (auto-layer extraction)'
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -758,7 +767,7 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI decompose failed');
+      await refundCredits(user.id, creditCost, 'AI decompose failed', receipt);
       throw apiError;
     }
   } catch (error) {
@@ -817,14 +826,14 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
 
     logger.info('AI Expand', { direction, pixels, model });
 
-    // Credit check & deduction - flat credit cost from model-tiers.config
+    // Credit check & atomic deduction - flat credit cost from model-tiers.config
     const creditCost = getFlatToolCreditCost('expand');
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       `AI expand - ${direction}`
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -855,7 +864,7 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         images: wmResult.displayUrls,
-        originals: wmResult.originalUrls,
+        ...(wmResult.watermarked ? {} : { originals: wmResult.originalUrls }),
         model,
         direction,
         expandPixels: pixels,
@@ -863,7 +872,7 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI expand failed');
+      await refundCredits(user.id, creditCost, 'AI expand failed', receipt);
       throw apiError;
     }
   } catch (error) {

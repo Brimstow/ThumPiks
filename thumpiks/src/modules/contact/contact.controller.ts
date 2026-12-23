@@ -17,7 +17,13 @@ import { getPrisma } from '../../utils/prisma-factory';
 import { ContactService } from './contact.service';
 import { logger } from '../../utils/logger';
 import { AuthRequest } from '../../types/auth';
-import type { ContactFormInput, ContactSubject, ContactListQuery, ContactSubmissionStatus } from './types';
+import { getTrustedClientIp } from '../../middleware/security.middleware';
+import type {
+  ContactFormInput,
+  ContactSubject,
+  ContactListQuery,
+  ContactSubmissionStatus,
+} from './types';
 
 // ============================================
 // LAZY SERVICE INITIALIZATION
@@ -48,25 +54,8 @@ const getContactService = (): ContactService => {
  * Handles proxies, load balancers, and various hosting environments
  */
 const getClientIp = (req: Request): string | undefined => {
-  // Check common proxy headers first
-  const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) {
-    // x-forwarded-for can be a comma-separated list; take the first (original client)
-    const ips = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (ips) {
-      const firstIp = ips.split(',')[0]?.trim();
-      if (firstIp) return firstIp;
-    }
-  }
-
-  // Check other common headers
-  const realIp = req.headers['x-real-ip'];
-  if (realIp) {
-    return Array.isArray(realIp) ? realIp[0] : realIp;
-  }
-
-  // Fall back to connection remote address
-  return req.ip || req.socket.remoteAddress || undefined;
+  const ip = getTrustedClientIp(req);
+  return ip === 'unknown' ? undefined : ip;
 };
 
 // ============================================
@@ -119,12 +108,17 @@ export const submitContactForm = async (
     const statusCode = result.success ? 201 : 400;
     res.status(statusCode).json(result);
   } catch (error: unknown) {
-    logger.error('Contact form submission error', error instanceof Error ? error : new Error(String(error)), {
-      body: req.body,
-    });
+    logger.error(
+      'Contact form submission error',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        body: req.body,
+      }
+    );
     res.status(500).json({
       success: false,
-      message: 'An error occurred processing your request. Please try again later.',
+      message:
+        'An error occurred processing your request. Please try again later.',
     });
   }
 };
@@ -144,8 +138,12 @@ export const listContactSubmissions = async (
     const query: ContactListQuery = {
       page: parseInt(req.query.page as string) || 1,
       pageSize: parseInt(req.query.pageSize as string) || 20,
-      ...(req.query.status && { status: req.query.status as ContactSubmissionStatus }),
-      ...(req.query.subject && { subject: req.query.subject as ContactSubject }),
+      ...(req.query.status && {
+        status: req.query.status as ContactSubmissionStatus,
+      }),
+      ...(req.query.subject && {
+        subject: req.query.subject as ContactSubject,
+      }),
       sortBy: (req.query.sortBy as ContactListQuery['sortBy']) || 'createdAt',
       sortOrder: (req.query.sortOrder as 'asc' | 'desc') || 'desc',
       ...(req.query.search && { search: req.query.search as string }),
@@ -154,7 +152,10 @@ export const listContactSubmissions = async (
     const result = await getContactService().list(query);
     res.json(result);
   } catch (error: unknown) {
-    logger.error('Failed to list contact submissions', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Failed to list contact submissions',
+      error instanceof Error ? error : new Error(String(error))
+    );
     res.status(500).json({ error: 'Failed to list contact submissions' });
   }
 };
@@ -177,9 +178,13 @@ export const getContactSubmission = async (
 
     res.json(submission);
   } catch (error: unknown) {
-    logger.error('Failed to get contact submission', error instanceof Error ? error : new Error(String(error)), {
-      id: req.params.id,
-    });
+    logger.error(
+      'Failed to get contact submission',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        id: req.params.id,
+      }
+    );
     res.status(500).json({ error: 'Failed to get contact submission' });
   }
 };
@@ -196,7 +201,13 @@ export const updateContactStatus = async (
     const { status, ticketId } = req.body;
 
     // Validate status
-    const validStatuses = ['PENDING', 'TRIAGED', 'AUTO_RESOLVED', 'TICKET_CREATED', 'DISMISSED'];
+    const validStatuses = [
+      'PENDING',
+      'TRIAGED',
+      'AUTO_RESOLVED',
+      'TICKET_CREATED',
+      'DISMISSED',
+    ];
     if (!status || !validStatuses.includes(status)) {
       res.status(400).json({
         error: `Status must be one of: ${validStatuses.join(', ')}`,
@@ -204,7 +215,11 @@ export const updateContactStatus = async (
       return;
     }
 
-    const submission = await getContactService().updateStatus(id, status, ticketId);
+    const submission = await getContactService().updateStatus(
+      id,
+      status,
+      ticketId
+    );
 
     if (!submission) {
       res.status(404).json({ error: 'Contact submission not found' });
@@ -213,9 +228,13 @@ export const updateContactStatus = async (
 
     res.json(submission);
   } catch (error: unknown) {
-    logger.error('Failed to update contact submission status', error instanceof Error ? error : new Error(String(error)), {
-      id: req.params.id,
-    });
+    logger.error(
+      'Failed to update contact submission status',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        id: req.params.id,
+      }
+    );
     res.status(500).json({ error: 'Failed to update contact submission' });
   }
 };
@@ -231,7 +250,10 @@ export const getContactStats = async (
     const stats = await getContactService().getStats();
     res.json(stats);
   } catch (error: unknown) {
-    logger.error('Failed to get contact submission stats', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Failed to get contact submission stats',
+      error instanceof Error ? error : new Error(String(error))
+    );
     res.status(500).json({ error: 'Failed to get contact stats' });
   }
 };

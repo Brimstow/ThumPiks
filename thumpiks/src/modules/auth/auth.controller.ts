@@ -4,6 +4,7 @@ import { AuthService } from './auth.service';
 import { passwordResetService } from './password-reset.service';
 import { logger } from '../../utils/logger';
 import { isProductionLike, isDevelopmentEnv } from '../../utils/env';
+import { getTrustedClientIp } from '../../middleware/security.middleware';
 import {
   ValidationError,
   ConflictError,
@@ -60,11 +61,15 @@ export const register = async (req: Request, res: Response) => {
     const { accessToken, refreshToken, ...userResponse } = result;
     return res.status(201).json(userResponse);
   } catch (error: unknown) {
-    logger.error('Registration failed', error instanceof Error ? error : new Error(String(error)), {
-      username: req.body.username,
-      email: req.body.email,
-      userAgent: req.get('User-Agent'),
-    });
+    logger.error(
+      'Registration failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        username: req.body.username,
+        email: req.body.email,
+        userAgent: req.get('User-Agent'),
+      }
+    );
 
     // Handle typed errors with appropriate status codes
     if (error instanceof ConflictError) {
@@ -104,12 +109,16 @@ export const login = async (req: Request, res: Response) => {
       });
     }
 
-    // Get client IP and user agent for session tracking
-    const ipAddress =
-      (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || 'Unknown';
+    // Get client IP and user agent for session tracking (never trust raw X-Forwarded-For)
+    const ipAddress = getTrustedClientIp(req);
     const userAgent = req.headers['user-agent'] || 'Unknown';
 
-    const result = await authService.login(loginIdentifier, password, ipAddress, userAgent);
+    const result = await authService.login(
+      loginIdentifier,
+      password,
+      ipAddress,
+      userAgent
+    );
 
     // Cookie settings: sameSite=lax is safe because Netlify proxies API
     // requests to Railway (same-origin from browser's perspective).
@@ -145,13 +154,17 @@ export const login = async (req: Request, res: Response) => {
     const errStack = error instanceof Error ? error.stack : undefined;
     const errName = error instanceof Error ? error.name : undefined;
 
-    logger.error('Login failed', error instanceof Error ? error : new Error(String(error)), {
-      identifier: req.body.identifier || req.body.email,
-      userAgent: req.get('User-Agent'),
-      errorMessage: errMessage,
-      errorStack: errStack,
-      errorName: errName,
-    });
+    logger.error(
+      'Login failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        identifier: req.body.identifier || req.body.email,
+        userAgent: req.get('User-Agent'),
+        errorMessage: errMessage,
+        errorStack: errStack,
+        errorName: errName,
+      }
+    );
 
     // Log to structured logger for Railway logs
     logger.error('Login error', error instanceof Error ? error : undefined, {
@@ -180,7 +193,7 @@ export const login = async (req: Request, res: Response) => {
 export const logout = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.user?.id;
-    const sessionId = req.cookies?.token || req.headers['authorization']?.replace('Bearer ', '');
+    const sessionId = req.user?.sessionId;
 
     // Call service to terminate session if user is authenticated
     if (userId && sessionId) {
@@ -204,7 +217,10 @@ export const logout = async (req: AuthRequest, res: Response) => {
       message: 'Logged out successfully',
     });
   } catch (error: unknown) {
-    logger.error('Logout failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Logout failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({
       success: false,
       error: 'Logout failed. Please try again.',
@@ -230,15 +246,16 @@ export const verifyEmail = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Email verification failed', error instanceof Error ? error : new Error(String(error)), {
-      token: req.params.token,
-    });
+    logger.error(
+      'Email verification failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        token: req.params.token,
+      }
+    );
 
     const message = error instanceof Error ? error.message : String(error);
-    if (
-      message.includes('Invalid') ||
-      message.includes('expired')
-    ) {
+    if (message.includes('Invalid') || message.includes('expired')) {
       return res.status(400).json({
         error: message,
       });
@@ -269,9 +286,13 @@ export const resendVerification = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Resend verification failed', error instanceof Error ? error : new Error(String(error)), {
-      email: req.body.email,
-    });
+    logger.error(
+      'Resend verification failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        email: req.body.email,
+      }
+    );
 
     const message = error instanceof Error ? error.message : String(error);
     if (message === 'Email is already verified') {
@@ -301,9 +322,8 @@ export const requestPasswordReset = async (req: Request, res: Response) => {
       });
     }
 
-    // Get client IP and user agent for rate limiting and audit logging
-    const ipAddress =
-      (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
+    // Get client IP and user agent for rate limiting and audit logging (trusted IP only)
+    const ipAddress = getTrustedClientIp(req);
     const userAgent = req.headers['user-agent'];
 
     const result = await passwordResetService.requestPasswordReset(
@@ -319,9 +339,13 @@ export const requestPasswordReset = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Password reset request failed', error instanceof Error ? error : new Error(String(error)), {
-      email: req.body.email,
-    });
+    logger.error(
+      'Password reset request failed',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        email: req.body.email,
+      }
+    );
 
     return res.status(500).json({
       error: 'Password reset request failed',
@@ -346,9 +370,8 @@ export const resetPassword = async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'New password is required' });
     }
 
-    // Get client IP and user agent for audit logging
-    const ipAddress =
-      (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
+    // Get client IP and user agent for audit logging (trusted IP only)
+    const ipAddress = getTrustedClientIp(req);
     const userAgent = req.headers['user-agent'];
 
     const result = await passwordResetService.resetPassword(
@@ -365,7 +388,10 @@ export const resetPassword = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Password reset failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Password reset failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('Password')) {
@@ -422,9 +448,18 @@ export const refreshToken = async (req: AuthRequest, res: Response) => {
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
-    return res.status(200).json(result);
+    // Return user info without tokens in response body (HttpOnly cookies only)
+    const userResponse = {
+      user: result.user,
+      sessionId: result.sessionId,
+      expiresIn: result.expiresIn,
+    };
+    return res.status(200).json(userResponse);
   } catch (error: unknown) {
-    logger.error('Token refresh failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Token refresh failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     return res.status(401).json({
       error: 'Invalid refresh token',
@@ -454,7 +489,10 @@ export const suggestUsernames = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Username suggestion generation failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Username suggestion generation failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     return res.status(500).json({
       error: 'Failed to generate username suggestions',
@@ -480,7 +518,10 @@ export const checkUsername = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Username availability check failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Username availability check failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     return res.status(500).json({
       error: 'Failed to check username availability',
@@ -494,7 +535,10 @@ export const checkUsername = async (req: Request, res: Response) => {
  * Body: { preference } where preference is 'name' or 'username'
  * Requires authentication
  */
-export const updateDisplayPreference = async (req: AuthRequest, res: Response) => {
+export const updateDisplayPreference = async (
+  req: AuthRequest,
+  res: Response
+) => {
   try {
     const { preference } = req.body;
     const userId = req.user?.id; // Auth middleware sets req.user via AuthRequest
@@ -518,7 +562,10 @@ export const updateDisplayPreference = async (req: AuthRequest, res: Response) =
 
     return res.status(200).json(result);
   } catch (error: unknown) {
-    logger.error('Display preference update failed', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Display preference update failed',
+      error instanceof Error ? error : new Error(String(error))
+    );
 
     return res.status(500).json({
       error: 'Failed to update display preference',

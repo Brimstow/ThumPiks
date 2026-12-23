@@ -9,6 +9,7 @@ import { getBillingProviderByName } from '.';
 import type { BillingProviderName } from '.';
 import { CREDIT_PACKS } from '../credit/credit.service';
 import { getPrisma } from '../../utils/prisma-factory';
+import { isDemoBillingAllowed } from '../../utils/env';
 import { logger } from '../../utils/logger';
 
 const prisma = getPrisma();
@@ -33,17 +34,18 @@ export async function getPaymentMethods(userId: string) {
 
     const providerName = (subscription?.billingProvider ||
       'stripe') as BillingProviderName;
-    const provider = getBillingProviderByName(providerName);
-
     const customerId =
       providerName === 'polar' ? user?.polarCustomerId : user?.stripeCustomerId;
 
     if (!customerId) {
-      // No customer record -- return mock data via demo provider
-      const demo = getBillingProviderByName('demo');
-      return demo.getPaymentMethods('');
+      if (providerName === 'demo' && isDemoBillingAllowed()) {
+        const demo = getBillingProviderByName('demo');
+        return await demo.getPaymentMethods('');
+      }
+      return [];
     }
 
+    const provider = getBillingProviderByName(providerName);
     return await provider.getPaymentMethods(customerId);
   } catch (error) {
     logger.error('Failed to fetch payment methods', error as Error);
@@ -71,18 +73,22 @@ export async function getBillingHistory(userId: string) {
 
     const providerName = (subscription?.billingProvider ||
       'stripe') as BillingProviderName;
-    const provider = getBillingProviderByName(providerName);
-
     const customerId =
       providerName === 'polar' ? user?.polarCustomerId : user?.stripeCustomerId;
 
-    let providerInvoices = [];
+    let providerInvoices: Array<{ date: string; [key: string]: unknown }> = [];
     if (customerId) {
-      providerInvoices = await provider.getInvoices(customerId, 50);
-    } else {
-      // Demo mode fallback
+      const provider = getBillingProviderByName(providerName);
+      providerInvoices = (await provider.getInvoices(
+        customerId,
+        50
+      )) as unknown as Array<{ date: string; [key: string]: unknown }>;
+    } else if (providerName === 'demo' && isDemoBillingAllowed()) {
       const demo = getBillingProviderByName('demo');
-      providerInvoices = await demo.getInvoices('', 50);
+      providerInvoices = (await demo.getInvoices('', 50)) as unknown as Array<{
+        date: string;
+        [key: string]: unknown;
+      }>;
     }
 
     // Get credit pack purchases from database

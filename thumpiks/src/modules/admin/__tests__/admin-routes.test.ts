@@ -77,6 +77,7 @@ jest.mock('@prisma/client', () => ({
 import request from 'supertest';
 import { createServer } from 'http';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
@@ -89,6 +90,7 @@ import { userManagementService } from '../user-management.service';
 // Create test app
 const createTestApp = () => {
   const app = express();
+  app.use(cookieParser());
   app.use(express.json());
 
   // Add admin routes
@@ -191,9 +193,19 @@ describe('Admin Routing Tests', () => {
           });
 
         expect(response.status).toBe(200);
-        expect(response.body).toHaveProperty('token');
+        expect(response.body).not.toHaveProperty('token');
         expect(response.body).toHaveProperty('admin');
         expect(response.body.admin.email).toBe('admin@test.com');
+        const setCookies = response.headers['set-cookie'];
+        expect(setCookies).toBeDefined();
+        expect(
+          (Array.isArray(setCookies) ? setCookies : [setCookies]).some(
+            (c: string) =>
+              c.includes('admin_token=') &&
+              c.includes('HttpOnly') &&
+              c.includes('SameSite=Strict')
+          )
+        ).toBe(true);
       });
 
       it('should reject invalid credentials', async () => {

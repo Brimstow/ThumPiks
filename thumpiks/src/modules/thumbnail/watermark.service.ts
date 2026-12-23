@@ -7,11 +7,13 @@ import { logger } from '../../utils/logger';
 // Lazy imports to avoid pulling Prisma/billing at module parse time
 // (prevents test failures in image-processing tests that mock fs)
 const lazyGetCurrentSubscription = () =>
-  import('../subscription/subscription.service').then((m) => m.getCurrentSubscription);
+  import('../subscription/subscription.service').then(
+    m => m.getCurrentSubscription
+  );
 const lazyGetStorageService = () =>
-  import('../storage').then((m) => m.getStorageService);
+  import('../storage').then(m => m.getStorageService);
 const lazyGetPrisma = () =>
-  import('../../utils/prisma-factory').then((m) => m.getPrisma);
+  import('../../utils/prisma-factory').then(m => m.getPrisma);
 
 /** TTL in days for clean originals before they are eligible for cleanup. */
 const CLEAN_ORIGINAL_TTL_DAYS = 45;
@@ -27,6 +29,8 @@ export interface WatermarkResult {
   originalUrls: string[];
   /** Cloudinary public IDs for clean originals (for cleanup). Empty for paid users. */
   originalPublicIds: string[];
+  /** True when the user is on a watermarked tier (clean originals must NOT be exposed in JSON). */
+  watermarked: boolean;
 }
 
 export interface WatermarkFreeStatus {
@@ -144,6 +148,7 @@ export async function watermarkImageUrls(
       displayUrls: imageUrls,
       originalUrls: imageUrls,
       originalPublicIds: [],
+      watermarked: false,
     };
   }
 
@@ -181,24 +186,24 @@ export async function watermarkImageUrls(
         } else {
           // Fallback: base64 data URLs (no clean original storage)
           const wmBuffer = await applyFreemiumWatermark(cleanBuffer);
-          displayUrls[index] = `data:image/png;base64,${wmBuffer.toString('base64')}`;
-          originalUrls[index] = `data:image/png;base64,${cleanBuffer.toString('base64')}`;
+          displayUrls[index] =
+            `data:image/png;base64,${wmBuffer.toString('base64')}`;
+          originalUrls[index] =
+            `data:image/png;base64,${cleanBuffer.toString('base64')}`;
           originalPublicIds[index] = '';
         }
       } catch (error) {
-        logger.warn(
-          '[Watermark] Failed to watermark image, returning original',
-          { url, error: String(error) }
+        logger.error(
+          '[Watermark] Failed to apply mandatory free-tier watermark',
+          error instanceof Error ? error : new Error(String(error)),
+          { userId, url }
         );
-        // Degrade gracefully — don't break the user flow
-        displayUrls[index] = url;
-        originalUrls[index] = url;
-        originalPublicIds[index] = '';
+        throw new Error('Failed to apply watermark to generated image');
       }
     })
   );
 
-  return { displayUrls, originalUrls, originalPublicIds };
+  return { displayUrls, originalUrls, originalPublicIds, watermarked: true };
 }
 
 // =========================================================================
@@ -356,7 +361,9 @@ export async function cleanupExpiredOriginals(): Promise<number> {
     }
   }
 
-  logger.info(`[Cleanup] Cleaned ${cleaned}/${expired.length} expired originals`);
+  logger.info(
+    `[Cleanup] Cleaned ${cleaned}/${expired.length} expired originals`
+  );
   return cleaned;
 }
 

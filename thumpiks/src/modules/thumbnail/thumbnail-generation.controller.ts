@@ -4,9 +4,16 @@ import { requireUser } from '../../middleware/auth.middleware';
 import { logger } from '../../utils/logger';
 import { emitAnalyticsEvent } from '../../events/event-emitter';
 import { resolveModelFromTier } from './model-tiers.config';
-import { deductCredits, refundCredits } from '../credit/credit.service';
+import {
+  deductCreditsWithReceipt,
+  refundCredits,
+} from '../credit/credit.service';
 import { systemMonitoringService } from '../admin/system-monitoring.service';
-import { shouldApplyWatermark, getWatermarkFreeStatus, isCleanOriginalExpired } from './watermark.service';
+import {
+  shouldApplyWatermark,
+  getWatermarkFreeStatus,
+  isCleanOriginalExpired,
+} from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { getService } from '../../utils/service-factory';
 import {
@@ -24,8 +31,7 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { prompt, style, projectId, videoUrl, includeFace, tier, model } =
-      req.body;
+    const { prompt, style, projectId, videoUrl, includeFace, tier } = req.body;
 
     // Validate videoUrl if provided — prevent SSRF by enforcing known platform URLs
     if (videoUrl) {
@@ -40,19 +46,33 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       const isValidUrl = allowedPatterns.some(p => p.test(videoUrl));
       if (!isValidUrl) {
         return res.status(400).json({
-          error: 'Invalid video URL. Only YouTube, TikTok, Instagram, Twitter, Twitch and Vimeo links are supported.',
+          error:
+            'Invalid video URL. Only YouTube, TikTok, Instagram, Twitter, Twitch and Vimeo links are supported.',
+        });
+      }
+    } else {
+      // Validate prompt/style BEFORE deducting credits so bad requests don't burn balance
+      if (!prompt) {
+        return res.status(400).json({
+          error: 'Prompt is required',
+        });
+      }
+
+      if (style && !VALID_STYLES.includes(style.toLowerCase())) {
+        return res.status(400).json({
+          error: `Invalid style. Must be one of: ${VALID_STYLES.join(', ')}`,
         });
       }
     }
 
-    // Credit check & deduction - 1 credit for video URL generation
+    // Credit check & atomic deduction - 1 credit for video URL / generation
     const creditCost = 1;
-    const deducted = await deductCredits(
+    const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
       'Thumbnail generation from video URL'
     );
-    if (!deducted) {
+    if (!receipt) {
       return res.status(402).json({
         error: 'Insufficient credits',
         required: creditCost,
@@ -118,13 +138,15 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
 
         // Notify user of successful video thumbnail generation (fire-and-forget)
         const videoRouter = getService('notificationRouter');
-        videoRouter.routeToUser(user.id, {
-          type: 'thumbnail_ready',
-          title: 'Video Thumbnail Ready',
-          message: `Thumbnail generated from video: ${videoInfo.title.substring(0, 50)}`,
-          priority: 'normal',
-          actionUrl: `/dashboard/projects/${projectId || defaultProject.id}`,
-        }).catch(() => {});
+        videoRouter
+          .routeToUser(user.id, {
+            type: 'thumbnail_ready',
+            title: 'Video Thumbnail Ready',
+            message: `Thumbnail generated from video: ${videoInfo.title.substring(0, 50)}`,
+            priority: 'normal',
+            actionUrl: `/dashboard/projects/${projectId || defaultProject.id}`,
+          })
+          .catch(() => {});
 
         return res.status(201).json({
           thumbnailUrl: thumbnail.imageUrl,
@@ -134,8 +156,18 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
         });
       } catch (videoError) {
         // Refund credits on failure
-        await refundCredits(user.id, creditCost, 'Video URL generation failed');
-        logger.error('Error processing video URL', videoError instanceof Error ? videoError : new Error(String(videoError)));
+        await refundCredits(
+          user.id,
+          creditCost,
+          'Video URL generation failed',
+          receipt
+        );
+        logger.error(
+          'Error processing video URL',
+          videoError instanceof Error
+            ? videoError
+            : new Error(String(videoError))
+        );
         return res.status(400).json({
           success: false,
           error: 'Failed to process video URL',
@@ -191,7 +223,9 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
             updatedAt: new Date(),
           },
         });
-        logger.info('Created default AI project', { projectId: defaultProject.id });
+        logger.info('Created default AI project', {
+          projectId: defaultProject.id,
+        });
       }
       validProjectId = defaultProject.id;
     } else {
@@ -226,7 +260,9 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           });
         }
         validProjectId = defaultProject.id;
-        logger.info('Using default project instead of invalid projectId', { invalidProjectId: projectId });
+        logger.info('Using default project instead of invalid projectId', {
+          invalidProjectId: projectId,
+        });
       }
     }
 
@@ -234,15 +270,15 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
     if (aiService.isConfigured()) {
       // Use AI service to generate thumbnails
       try {
-        // Resolve the model: direct model override takes priority, then tier-based lookup
-        const resolvedModel = model || resolveModelFromTier(tier, 'generate');
+        // Resolve the model strictly from tier (ignore client modelOverride)
+        const resolvedModel = resolveModelFromTier(tier, 'generate');
 
         const imageUrls = await aiService.generateThumbnails({
           userId: user.id,
           prompt,
           style: style || 'bold',
           count: 3,
-          model: resolvedModel,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
         });
 
         // Generate 3 variations
@@ -265,14 +301,16 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
 
         // Notify user of successful generation (fire-and-forget)
         const router = getService('notificationRouter');
-        router.routeToUser(user.id, {
-          type: 'thumbnail_ready',
-          title: 'Thumbnails Ready',
-          message: `${thumbnails.length} thumbnail${thumbnails.length === 1 ? '' : 's'} generated successfully.`,
-          priority: 'normal',
-          actionUrl: `/dashboard/projects/${validProjectId}`,
-          metadata: { count: thumbnails.length, projectId: validProjectId },
-        }).catch(() => {});
+        router
+          .routeToUser(user.id, {
+            type: 'thumbnail_ready',
+            title: 'Thumbnails Ready',
+            message: `${thumbnails.length} thumbnail${thumbnails.length === 1 ? '' : 's'} generated successfully.`,
+            priority: 'normal',
+            actionUrl: `/dashboard/projects/${validProjectId}`,
+            metadata: { count: thumbnails.length, projectId: validProjectId },
+          })
+          .catch(() => {});
 
         return res.status(201).json({
           message: 'Thumbnails generated successfully with AI',
@@ -283,10 +321,18 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           aiError instanceof Error ? aiError.message : String(aiError);
         const errorStack = aiError instanceof Error ? aiError.stack : undefined;
 
-        logger.error('Error generating thumbnails with AI, falling back to placeholders', aiError instanceof Error ? aiError : new Error(String(aiError)));
+        logger.error(
+          'Error generating thumbnails with AI, falling back to placeholders',
+          aiError instanceof Error ? aiError : new Error(String(aiError))
+        );
 
         // Refund credits since AI generation failed
-        await refundCredits(user.id, creditCost, 'AI generation failed - placeholder fallback');
+        await refundCredits(
+          user.id,
+          creditCost,
+          'AI generation failed - placeholder fallback',
+          receipt
+        );
 
         // Log to admin monitoring system for tracking
         await systemMonitoringService.logError(
@@ -327,13 +373,16 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
 
         // Notify user of generation failure (fire-and-forget)
         const failRouter = getService('notificationRouter');
-        failRouter.routeToUser(user.id, {
-          type: 'thumbnail_failed',
-          title: 'Thumbnail Generation Failed',
-          message: 'AI generation failed. Your credits have been refunded. Please try again.',
-          priority: 'high',
-          actionUrl: `/dashboard/projects/${validProjectId}`,
-        }).catch(() => {});
+        failRouter
+          .routeToUser(user.id, {
+            type: 'thumbnail_failed',
+            title: 'Thumbnail Generation Failed',
+            message:
+              'AI generation failed. Your credits have been refunded. Please try again.',
+            priority: 'high',
+            actionUrl: `/dashboard/projects/${validProjectId}`,
+          })
+          .catch(() => {});
 
         return res.status(201).json({
           message:
@@ -348,7 +397,12 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       }
     } else {
       // Refund credits since AI service is not configured
-      await refundCredits(user.id, creditCost, 'AI service not configured');
+      await refundCredits(
+        user.id,
+        creditCost,
+        'AI service not configured',
+        receipt
+      );
 
       // Log to admin monitoring - AI service not configured is a critical setup issue
       await systemMonitoringService.logError(
@@ -398,7 +452,10 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       });
     }
   } catch (error) {
-    logger.error('Error generating thumbnails', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error generating thumbnails',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -442,7 +499,10 @@ export const downloadThumbnail = async (req: AuthRequest, res: Response) => {
       const wmStatus = await getWatermarkFreeStatus(user.id);
       watermarkFreeRemaining = wmStatus.remaining;
       // Provide clean original if available and not expired
-      if (thumbnail.originalImageUrl && !isCleanOriginalExpired(thumbnail.createdAt)) {
+      if (
+        thumbnail.originalImageUrl &&
+        !isCleanOriginalExpired(thumbnail.createdAt)
+      ) {
         cleanOriginalUrl = thumbnail.originalImageUrl;
       }
     }
@@ -456,7 +516,10 @@ export const downloadThumbnail = async (req: AuthRequest, res: Response) => {
       cleanOriginalUrl,
     });
   } catch (error) {
-    logger.error('Error downloading thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error downloading thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };

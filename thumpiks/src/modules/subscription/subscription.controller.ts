@@ -17,6 +17,7 @@ import {
 } from './subscription.config';
 import { getCurrentPricing } from './pricing.service';
 import { addPurchasedCredits } from '../credit/credit.service';
+import { executeIdempotentWebhook } from '../billing';
 import { logger } from '../../utils/logger';
 import {
   getWatermarkFreeStatus,
@@ -260,75 +261,119 @@ export const cancel = async (req: AuthRequest, res: Response) => {
  * Handles: checkout.session.completed, customer.subscription.updated, customer.subscription.deleted
  */
 export const webhook = async (req: Request, res: Response) => {
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    logger.error('STRIPE_WEBHOOK_SECRET is not configured');
+    return res.status(500).json({ error: 'Webhook secret not configured' });
+  }
+
+  const sig = req.headers['stripe-signature'];
+  if (!sig) {
+    return res.status(400).json({
+      error: 'Missing Stripe signature',
+    });
+  }
+
+  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+  if (!rawBody) {
+    logger.error('Raw body not available for Stripe webhook verification');
+    return res.status(400).json({
+      error: 'Raw body not available',
+    });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+  let event: {
+    id: string;
+    type: string;
+    data: { object: Record<string, unknown> };
+  };
+
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
-    const sig = req.headers['stripe-signature'];
+    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
+  } catch (err: unknown) {
+    const errMessage = err instanceof Error ? err.message : String(err);
+    logger.error(
+      'Webhook signature verification failed',
+      err instanceof Error ? err : new Error(errMessage)
+    );
+    return res.status(400).json({
+      error: `Webhook Error: ${errMessage}`,
+    });
+  }
 
-    if (!sig) {
-      return res.status(400).json({
-        error: 'Missing Stripe signature',
-      });
-    }
+  try {
+    const { duplicate } = await executeIdempotentWebhook({
+      provider: 'stripe',
+      webhookId: event.id,
+      eventType: event.type,
+      handler: async () => {
+        // Handle the event
+        switch (event.type) {
+          case 'checkout.session.completed': {
+            const session = event.data.object as {
+              id: string;
+              metadata?: Record<string, string>;
+            };
 
-    let event;
+            // Check if this is a credit pack purchase or subscription
+            if (session.metadata?.type === 'credit_pack_purchase') {
+              // Handle credit pack purchase
+              await addPurchasedCredits(
+                session.metadata.userId || '',
+                session.metadata.packId || '',
+                session.id,
+                'stripe'
+              );
+              logger.info('Credit pack purchase completed', {
+                userId: session.metadata.userId || '',
+                packId: session.metadata.packId || '',
+                credits: session.metadata.credits || '',
+              });
+            } else {
+              // Handle subscription checkout
+              await handleCheckoutComplete(
+                session as unknown as Parameters<
+                  typeof handleCheckoutComplete
+                >[0]
+              );
+            }
+            break;
+          }
 
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        sig,
-        process.env.STRIPE_WEBHOOK_SECRET
-      );
-    } catch (err: unknown) {
-      const errMessage = err instanceof Error ? err.message : String(err);
-      logger.error(
-        'Webhook signature verification failed',
-        err instanceof Error ? err : new Error(errMessage)
-      );
-      return res.status(400).json({
-        error: `Webhook Error: ${errMessage}`,
-      });
-    }
+          case 'customer.subscription.updated': {
+            const subscription = event.data.object;
+            await handleSubscriptionRenewed(
+              subscription as unknown as Parameters<
+                typeof handleSubscriptionRenewed
+              >[0]
+            );
+            break;
+          }
 
-    // Handle the event
-    switch (event.type) {
-      case 'checkout.session.completed': {
-        const session = event.data.object;
+          case 'customer.subscription.deleted': {
+            const subscription = event.data.object;
+            await handleSubscriptionCancelled(
+              subscription as unknown as Parameters<
+                typeof handleSubscriptionCancelled
+              >[0]
+            );
+            break;
+          }
 
-        // Check if this is a credit pack purchase or subscription
-        if (session.metadata?.type === 'credit_pack_purchase') {
-          // Handle credit pack purchase
-          await addPurchasedCredits(
-            session.metadata.userId,
-            session.metadata.packId,
-            session.id
-          );
-          logger.info('Credit pack purchase completed', {
-            userId: session.metadata.userId,
-            packId: session.metadata.packId,
-            credits: session.metadata.credits,
-          });
-        } else {
-          // Handle subscription checkout
-          await handleCheckoutComplete(session);
+          default:
+            logger.info('Unhandled webhook event type', { type: event.type });
         }
-        break;
-      }
+      },
+    });
 
-      case 'customer.subscription.updated': {
-        const subscription = event.data.object;
-        await handleSubscriptionRenewed(subscription);
-        break;
-      }
-
-      case 'customer.subscription.deleted': {
-        const subscription = event.data.object;
-        await handleSubscriptionCancelled(subscription);
-        break;
-      }
-
-      default:
-        logger.info('Unhandled webhook event type', { type: event.type });
+    if (duplicate) {
+      logger.info('Duplicate Stripe webhook ignored (idempotent)', {
+        webhookId: event.id,
+        eventType: event.type,
+      });
+      return res.status(200).json({ received: true, duplicate: true });
     }
 
     return res.status(200).json({ received: true });
@@ -337,7 +382,8 @@ export const webhook = async (req: Request, res: Response) => {
       'Webhook processing failed',
       error instanceof Error ? error : new Error(String(error)),
       {
-        eventType: req.body?.type,
+        webhookId: event.id,
+        eventType: event.type,
       }
     );
 

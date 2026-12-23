@@ -56,19 +56,11 @@ export function shouldUseMockData(forceMock?: boolean): boolean {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// TOKEN MANAGEMENT
+// SESSION METADATA (NO JWT TOKENS IN localStorage — HttpOnly cookie only)
 // ═══════════════════════════════════════════════════════════════════
 
-const TOKEN_KEY = 'adminToken';
+const LEGACY_TOKEN_KEY = 'adminToken';
 const USER_KEY = 'adminUser';
-
-export function getAdminToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-export function setAdminToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
-}
 
 export function getAdminUser(): Record<string, unknown> | null {
   const raw = localStorage.getItem(USER_KEY);
@@ -85,12 +77,13 @@ export function setAdminUser(user: Record<string, unknown>): void {
 }
 
 export function clearAdminAuth(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  // Also purge any legacy localStorage token from pre-cookie sessions
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
 }
 
 export function isAdminAuthenticated(): boolean {
-  return !!getAdminToken();
+  return !!getAdminUser();
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -128,15 +121,10 @@ export async function adminFetch<T = unknown>(
     });
   }
 
-  // Build headers
+  // Build headers (auth uses HttpOnly admin_token cookie via credentials: 'include')
   const requestHeaders: Record<string, string> = {
     ...headers,
   };
-
-  const token = getAdminToken();
-  if (token) {
-    requestHeaders['Authorization'] = `Bearer ${token}`;
-  }
 
   // Handle body
   let requestBody: string | FormData | undefined;
@@ -153,6 +141,7 @@ export async function adminFetch<T = unknown>(
       method,
       headers: requestHeaders,
       body: requestBody,
+      credentials: 'include',
       signal,
     });
 

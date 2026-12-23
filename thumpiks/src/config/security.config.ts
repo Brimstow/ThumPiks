@@ -158,7 +158,7 @@ export function resolveRateLimitConfig(
     ? PROD_DEFAULTS.rateLimiting
     : DEV_DEFAULTS.rateLimiting;
 
-  if (env.BYPASS_RATE_LIMIT === 'true') {
+  if (env.BYPASS_RATE_LIMIT === 'true' && !prodLike) {
     return {
       enabled: false,
       windowMs: defaults.windowMs,
@@ -209,9 +209,15 @@ function getRateLimitConfig(
   const resolved = resolveRateLimitConfig(process.env);
 
   if (process.env.BYPASS_RATE_LIMIT === 'true') {
-    logger.warn(
-      '⚠️ BYPASS_RATE_LIMIT=true: Rate limiting DISABLED for testing'
-    );
+    if (isProductionLike()) {
+      logger.warn(
+        '⚠️ BYPASS_RATE_LIMIT=true is IGNORED in production/staging environments'
+      );
+    } else {
+      logger.warn(
+        '⚠️ BYPASS_RATE_LIMIT=true: Rate limiting DISABLED for testing'
+      );
+    }
   } else if (isDevelopment && resolved.enabled) {
     const flag =
       process.env.FORCE_RATE_LIMITING === 'true'
@@ -627,6 +633,20 @@ function validateSecurityConfig(config: SecurityConfig): void {
       logger.warn('CORS origins should be restricted in production', {
         origins: config.cors.origins,
       });
+    }
+
+    // Separate ADMIN_JWT_SECRET: warn when missing (do not crash boot); throw if weak/reused
+    const adminJwtSecret = process.env.ADMIN_JWT_SECRET;
+    if (!adminJwtSecret) {
+      logger.warn(
+        'ADMIN_JWT_SECRET is not set in production/staging — admin authentication will fail closed until configured (>= 32 chars, distinct from JWT_SECRET)'
+      );
+    } else if (adminJwtSecret.length < 32) {
+      throw new Error(
+        'ADMIN_JWT_SECRET must be at least 32 characters in production/staging'
+      );
+    } else if (adminJwtSecret === config.jwt.secret) {
+      throw new Error('ADMIN_JWT_SECRET must be different from JWT_SECRET');
     }
   }
 

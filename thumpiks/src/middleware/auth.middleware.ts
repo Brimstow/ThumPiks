@@ -11,8 +11,32 @@ import {
 import { getPrisma } from '../utils/prisma-factory';
 import { getCurrentSubscription } from '../modules/subscription/subscription.service';
 import { getPlanById } from '../modules/subscription/subscription.config';
+import { isUserSessionActive } from '../modules/auth/user-session.service';
+import { getTrustedClientIp } from './security.middleware';
 
 const prisma = getPrisma();
+
+const DEFAULT_USER_PERMISSIONS: Permission[] = [
+  'thumbnails:read',
+  'thumbnails:write',
+  'projects:read',
+  'projects:write',
+];
+
+function buildSecureUser(
+  user: { id: string; email: string; name: string | null },
+  sessionId: string
+): SecureUser {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name || undefined,
+    role: 'user' as UserRole,
+    permissions: [...DEFAULT_USER_PERMISSIONS],
+    sessionId,
+    lastActivity: new Date(),
+  } as SecureUser;
+}
 
 // Enhanced authentication middleware with better security
 export const authenticateToken = async (
@@ -22,7 +46,8 @@ export const authenticateToken = async (
 ): Promise<Response | void> => {
   try {
     // Try to get token from cookie first (secure HttpOnly), then fallback to Authorization header
-    let token = (req as Request & { cookies?: Record<string, string> }).cookies?.token;
+    let token = (req as Request & { cookies?: Record<string, string> }).cookies
+      ?.token;
 
     // Fallback to Authorization header for backwards compatibility
     if (!token) {
@@ -32,7 +57,7 @@ export const authenticateToken = async (
 
     if (!token) {
       logger.warn('Authentication attempt without token', {
-        ip: req.ip,
+        ip: getTrustedClientIp(req),
         userAgent: req.get('User-Agent'),
         url: req.url,
       });
@@ -47,11 +72,11 @@ export const authenticateToken = async (
 
     if (!decoded) {
       logger.warn('Invalid token provided', {
-        ip: req.ip,
+        ip: getTrustedClientIp(req),
         userAgent: req.get('User-Agent'),
         url: req.url,
       });
-      return res.status(403).json({
+      return res.status(401).json({
         error: 'Invalid or expired token',
         code: 'TOKEN_INVALID',
       });
@@ -65,17 +90,45 @@ export const authenticateToken = async (
         email: true,
         name: true,
         isVerified: true,
+        isActive: true,
       },
     });
 
     if (!user) {
       logger.warn('Token valid but user not found', {
         userId: decoded.userId,
-        ip: req.ip,
+        ip: getTrustedClientIp(req),
       });
       return res.status(401).json({
         error: 'User not found',
         code: 'USER_NOT_FOUND',
+      });
+    }
+
+    if (user.isActive === false) {
+      logger.warn('Token valid but user account is deactivated', {
+        userId: user.id,
+        ip: getTrustedClientIp(req),
+      });
+      return res.status(401).json({
+        error: 'Account is deactivated',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+    }
+
+    // Reject missing, untracked, or revoked sessions (fail-closed)
+    if (
+      !decoded.sessionId ||
+      !(await isUserSessionActive(prisma, decoded.sessionId))
+    ) {
+      logger.warn('Rejected inactive or untracked session token', {
+        userId: user.id,
+        sessionId: decoded.sessionId,
+        ip: getTrustedClientIp(req),
+      });
+      return res.status(401).json({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
       });
     }
 
@@ -88,36 +141,27 @@ export const authenticateToken = async (
     }
 
     // Attach user to request with session info
-    (req as AuthRequest).user = {
-      id: user.id,
-      email: user.email,
-      name: user.name || undefined,
-      role: 'user' as UserRole, // Default role
-      permissions: [
-        'thumbnails:read',
-        'thumbnails:write',
-        'projects:read',
-        'projects:write',
-      ] as Permission[],
-      sessionId: decoded.sessionId || 'legacy-session',
-      lastActivity: new Date(),
-    } as SecureUser;
+    (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
 
     // Log successful authentication for security monitoring
     logger.info('User authenticated successfully', {
       userId: user.id,
       sessionId: decoded.sessionId,
-      ip: req.ip,
+      ip: getTrustedClientIp(req),
       url: req.url,
     });
 
     next();
   } catch (error: unknown) {
-    logger.error('Authentication middleware error', error instanceof Error ? error : new Error(String(error)), {
-      ip: req.ip,
-      userAgent: req.get('User-Agent'),
-      url: req.url,
-    });
+    logger.error(
+      'Authentication middleware error',
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        ip: getTrustedClientIp(req),
+        userAgent: req.get('User-Agent'),
+        url: req.url,
+      }
+    );
 
     return res.status(403).json({
       error: 'Authentication failed',
@@ -139,7 +183,8 @@ export const optionalAuth = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    let token = (req as Request & { cookies?: Record<string, string> }).cookies?.token;
+    let token = (req as Request & { cookies?: Record<string, string> }).cookies
+      ?.token;
     if (!token) {
       const authHeader = req.headers['authorization'];
       token = authHeader?.split(' ')[1];
@@ -157,24 +202,25 @@ export const optionalAuth = async (
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
-      select: { id: true, email: true, name: true, emailVerified: true },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        isVerified: true,
+        isActive: true,
+      },
     });
 
-    if (user) {
-      (req as AuthRequest).user = {
-        id: user.id,
-        email: user.email,
-        name: user.name || undefined,
-        role: 'user' as UserRole,
-        permissions: [
-          'thumbnails:read',
-          'thumbnails:write',
-          'projects:read',
-          'projects:write',
-        ] as Permission[],
-        sessionId: decoded.sessionId || 'legacy-session',
-        lastActivity: new Date(),
-      } as SecureUser;
+    if (user && user.isActive !== false) {
+      if (
+        !decoded.sessionId ||
+        !(await isUserSessionActive(prisma, decoded.sessionId))
+      ) {
+        next();
+        return;
+      }
+
+      (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
     }
   } catch {
     // Silently continue without auth
@@ -190,7 +236,8 @@ export const authenticateRefreshToken = async (
 ): Promise<Response | void> => {
   try {
     // Try to get refresh token from cookie first, then fallback to request body
-    let refreshToken = (req as Request & { cookies?: Record<string, string> }).cookies?.refreshToken;
+    let refreshToken = (req as Request & { cookies?: Record<string, string> })
+      .cookies?.refreshToken;
 
     // Fallback to request body for backwards compatibility
     if (!refreshToken) {
@@ -207,19 +254,20 @@ export const authenticateRefreshToken = async (
     const decoded = EnhancedJWTService.verifyRefreshToken(refreshToken);
 
     if (!decoded) {
-      return res.status(403).json({
+      return res.status(401).json({
         error: 'Invalid refresh token',
         code: 'REFRESH_TOKEN_INVALID',
       });
     }
 
-    // Verify user exists
+    // Verify user exists and is active
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       select: {
         id: true,
         email: true,
         name: true,
+        isActive: true,
       },
     });
 
@@ -230,24 +278,31 @@ export const authenticateRefreshToken = async (
       });
     }
 
-    req.user = {
-      id: user.id,
-      email: user.email,
-      name: user.name || undefined,
-      role: 'user' as UserRole,
-      permissions: [
-        'thumbnails:read',
-        'thumbnails:write',
-        'projects:read',
-        'projects:write',
-      ] as Permission[],
-      sessionId: decoded.sessionId || 'legacy-session',
-      lastActivity: new Date(),
-    } as SecureUser;
+    if (user.isActive === false) {
+      return res.status(401).json({
+        error: 'Account is deactivated',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+    }
+
+    if (
+      !decoded.sessionId ||
+      !(await isUserSessionActive(prisma, decoded.sessionId))
+    ) {
+      return res.status(401).json({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+    }
+
+    req.user = buildSecureUser(user, decoded.sessionId);
 
     next();
   } catch (error: unknown) {
-    logger.error('Refresh token middleware error', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Refresh token middleware error',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(403).json({
       error: 'Token refresh failed',
       code: 'REFRESH_ERROR',
@@ -280,6 +335,14 @@ export const requireFeature = (feature: FeatureKey) => {
         return res.status(403).json({
           error: 'Active subscription required',
           code: 'SUBSCRIPTION_REQUIRED',
+        });
+      }
+
+      if (subscription.status !== 'active') {
+        return res.status(403).json({
+          error: 'Active subscription required',
+          code: 'SUBSCRIPTION_INACTIVE',
+          status: subscription.status,
         });
       }
 
@@ -319,10 +382,14 @@ export const requireFeature = (feature: FeatureKey) => {
 
       next();
     } catch (error: unknown) {
-      logger.error('Feature gate middleware error', error instanceof Error ? error : new Error(String(error)), {
-        userId: authReq.user?.id,
-        feature,
-      });
+      logger.error(
+        'Feature gate middleware error',
+        error instanceof Error ? error : new Error(String(error)),
+        {
+          userId: authReq.user?.id,
+          feature,
+        }
+      );
       return res.status(500).json({
         error: 'Unable to verify subscription',
         code: 'SUBSCRIPTION_CHECK_ERROR',
@@ -343,7 +410,10 @@ export const authenticate = authenticateToken;
  *   if (!user) return;
  *   // user is now SecureUser (not undefined)
  */
-export function requireUser(req: AuthRequest, res: Response): SecureUser | null {
+export function requireUser(
+  req: AuthRequest,
+  res: Response
+): SecureUser | null {
   if (req.user) return req.user;
   res.status(401).json({ error: 'Unauthorized' });
   return null;

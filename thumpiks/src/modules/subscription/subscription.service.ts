@@ -5,11 +5,13 @@
  * Uses the BillingProvider abstraction to support Stripe, Polar, and Demo modes.
  */
 
+import crypto from 'crypto';
 import Stripe from 'stripe';
 import { getProviderProductId, getPlanById } from './subscription.config';
 import { getActiveDiscountId } from './pricing.service';
 import { getBillingProvider, getBillingProviderByName } from '../billing';
 import type { BillingProviderName } from '../billing';
+import { isPrismaUniqueConstraintError } from '../credit/credit.service';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 import { getClientUrl, isDemoBillingAllowed } from '../../utils/env';
@@ -37,6 +39,32 @@ export interface SubscriptionData {
   stripeSubscriptionId?: string | undefined;
   polarSubscriptionId?: string | undefined;
   billingProvider: string;
+}
+
+export interface PolarSubscriptionActiveData {
+  subscriptionId: string;
+  customerId: string;
+  userId: string;
+  planId: string;
+  billingCycle: 'monthly' | 'annual';
+  periodStart?: Date | undefined;
+  periodEnd?: Date | undefined;
+  polarProductId?: string | undefined;
+}
+
+export interface PolarSubscriptionUpdatedData {
+  subscriptionId: string;
+  status?: string | undefined;
+  cancelAtPeriodEnd?: boolean | undefined;
+  currentPeriodStart?: Date | undefined;
+  currentPeriodEnd?: Date | undefined;
+  productId?: string | undefined;
+}
+
+export interface PolarRenewalOptions {
+  periodStart?: Date | undefined;
+  periodEnd?: Date | undefined;
+  orderId?: string | undefined;
 }
 
 /**
@@ -99,7 +127,20 @@ export async function getCurrentSubscription(
     }
 
     const now = new Date();
-    const isActive = subscription.periodEnd > now;
+    let status: 'active' | 'cancelled' | 'expired';
+    if (
+      subscription.status === 'cancelled' ||
+      subscription.status === 'revoked'
+    ) {
+      status = 'cancelled';
+    } else if (
+      subscription.periodEnd <= now ||
+      subscription.status === 'expired'
+    ) {
+      status = 'expired';
+    } else {
+      status = 'active';
+    }
 
     return {
       id: subscription.id,
@@ -110,7 +151,7 @@ export async function getCurrentSubscription(
       addonCreditsUsed: subscription.addonCreditsUsed,
       periodStart: subscription.periodStart,
       periodEnd: subscription.periodEnd,
-      status: isActive ? 'active' : 'expired',
+      status,
       stripeSubscriptionId: subscription.stripeSubscriptionId || undefined,
       polarSubscriptionId: subscription.polarSubscriptionId || undefined,
       billingProvider: subscription.billingProvider,
@@ -164,16 +205,63 @@ export async function cancelSubscription(userId: string): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // deductCredits — re-exported from credit.service.ts (single source of truth)
-//
-// The canonical implementation lives in ../credit/credit.service.ts and supports:
-//   • Dual credit pools (plan credits consumed first, then addon credits)
-//   • Full transaction logging (creditTransaction table with balanceBefore/After)
-//   • Low-credit and depleted-credit user notifications
-//
-// This re-export exists so that any code importing from subscription.service
-// still gets the correct, production-grade implementation.
 // ---------------------------------------------------------------------------
-export { deductCredits } from '../credit/credit.service';
+export {
+  deductCredits,
+  deductCreditsWithReceipt,
+  type CreditDeductionReceipt,
+} from '../credit/credit.service';
+
+function computePeriodBounds(
+  billingCycle: 'monthly' | 'annual',
+  periodStart?: Date,
+  periodEnd?: Date
+): { periodStart: Date; periodEnd: Date } {
+  const start = periodStart ?? new Date();
+  if (periodEnd) {
+    return { periodStart: start, periodEnd };
+  }
+  const end = new Date(start);
+  if (billingCycle === 'annual') {
+    end.setFullYear(end.getFullYear() + 1);
+  } else {
+    end.setMonth(end.getMonth() + 1);
+  }
+  return { periodStart: start, periodEnd: end };
+}
+
+/**
+ * Find an existing subscription record safe to update in place for the given
+ * billing provider. Looks up by exact provider subscription ID first, then
+ * falls back ONLY to free/none/demo or same-provider rows so a checkout on
+ * one real provider never clobbers an active paid subscription on another.
+ */
+async function findUpdatableSubscription(
+  userId: string,
+  provider: 'stripe' | 'polar' | 'demo',
+  providerSubId?: string
+) {
+  if (providerSubId) {
+    const byProviderId = await prisma.subscription.findFirst({
+      where:
+        provider === 'polar'
+          ? { polarSubscriptionId: providerSubId }
+          : { stripeSubscriptionId: providerSubId },
+    });
+    if (byProviderId) {
+      return byProviderId;
+    }
+  }
+
+  const allowedProviders = Array.from(new Set([provider, 'none', 'demo']));
+  return prisma.subscription.findFirst({
+    where: {
+      userId,
+      OR: [{ billingProvider: { in: allowedProviders } }, { planType: 'free' }],
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+}
 
 // =========================================================================
 // Webhook Handlers (called by subscription.controller.ts)
@@ -187,7 +275,8 @@ export async function handleCheckoutComplete(
 ): Promise<void> {
   const userId = session.metadata?.userId;
   const planId = session.metadata?.planId;
-  const billingCycle = session.metadata?.billingCycle as 'monthly' | 'annual';
+  const billingCycle =
+    (session.metadata?.billingCycle as 'monthly' | 'annual') || 'monthly';
 
   if (!userId || !planId) {
     logger.error('Missing metadata in checkout session', undefined, {
@@ -202,50 +291,60 @@ export async function handleCheckoutComplete(
     return;
   }
 
-  const periodStart = new Date();
-  const periodEnd = new Date();
-  if (billingCycle === 'monthly') {
-    periodEnd.setMonth(periodEnd.getMonth() + 1);
-  } else {
-    periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-  }
+  const { periodStart, periodEnd } = computePeriodBounds(billingCycle);
+  const stripeSubId =
+    typeof session.subscription === 'string' && session.subscription.length > 0
+      ? session.subscription
+      : undefined;
 
   try {
-    const existingSub = await prisma.subscription.findFirst({
-      where: { userId, planType: planId },
-    });
+    const existingSub = await findUpdatableSubscription(
+      userId,
+      'stripe',
+      stripeSubId
+    );
 
     if (existingSub) {
       await prisma.subscription.update({
         where: { id: existingSub.id },
         data: {
+          planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
+          creditsUsed: 0,
           periodStart,
           periodEnd,
-          stripeSubscriptionId: session.subscription as string,
+          ...(stripeSubId ? { stripeSubscriptionId: stripeSubId } : {}),
           billingProvider: 'stripe',
         },
       });
     } else {
       await prisma.subscription.create({
         data: {
-          id: `sub_${Date.now()}`,
+          id: `sub_${crypto.randomUUID()}`,
           userId,
           planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
           creditsUsed: 0,
           periodStart,
           periodEnd,
-          stripeSubscriptionId: session.subscription as string,
+          ...(stripeSubId ? { stripeSubscriptionId: stripeSubId } : {}),
           billingProvider: 'stripe',
         },
       });
     }
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: { stripeSubscriptionId: session.subscription as string },
-    });
+    if (stripeSubId) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: { stripeSubscriptionId: stripeSubId },
+      });
+    }
 
     logger.info('Subscription created/updated from Stripe checkout', {
       userId,
@@ -346,7 +445,15 @@ export async function handleSubscriptionCancelled(
       return;
     }
 
-    logger.info('Subscription will expire at period end', {
+    await prisma.subscription.update({
+      where: { id: subscription.id },
+      data: {
+        cancelAtPeriodEnd: true,
+        status: 'cancelled',
+      },
+    });
+
+    logger.info('Subscription marked cancelled', {
       subscriptionId: subscription.id,
       periodEnd: subscription.periodEnd,
     });
@@ -361,16 +468,24 @@ export async function handleSubscriptionCancelled(
 // =========================================================================
 
 /**
- * Handle Polar subscription created/activated
+ * Handle Polar subscription created/activated.
+ * Updates the user's latest subscription (or matching polarSubscriptionId)
+ * in place so upgrades/downgrades never create duplicate rows or wipe
+ * non-expiring `addonCreditsBalance`.
  */
-export async function handlePolarSubscriptionActive(data: {
-  subscriptionId: string;
-  customerId: string;
-  userId: string;
-  planId: string;
-  billingCycle: 'monthly' | 'annual';
-}): Promise<void> {
-  const { subscriptionId, customerId, userId, planId, billingCycle } = data;
+export async function handlePolarSubscriptionActive(
+  data: PolarSubscriptionActiveData
+): Promise<void> {
+  const {
+    subscriptionId,
+    customerId,
+    userId,
+    planId,
+    billingCycle,
+    periodStart: providedStart,
+    periodEnd: providedEnd,
+    polarProductId,
+  } = data;
 
   const plan = getPlanById(planId);
   if (!plan) {
@@ -378,48 +493,66 @@ export async function handlePolarSubscriptionActive(data: {
     return;
   }
 
-  const periodStart = new Date();
-  const periodEnd = new Date();
-  if (billingCycle === 'monthly') {
-    periodEnd.setMonth(periodEnd.getMonth() + 1);
-  } else {
-    periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-  }
+  const normalizedSubId = subscriptionId?.trim() || undefined;
+  const normalizedCustomerId = customerId?.trim() || undefined;
+  const normalizedProductId = polarProductId?.trim() || undefined;
+  const { periodStart, periodEnd } = computePeriodBounds(
+    billingCycle,
+    providedStart,
+    providedEnd
+  );
 
   try {
-    // Store Polar customer ID
-    await prisma.user.update({
-      where: { id: userId },
-      data: { polarCustomerId: customerId },
-    });
+    if (normalizedCustomerId) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: { polarCustomerId: normalizedCustomerId },
+      });
+    }
 
-    const existingSub = await prisma.subscription.findFirst({
-      where: { userId, planType: planId },
-    });
+    const existingSub = await findUpdatableSubscription(
+      userId,
+      'polar',
+      normalizedSubId
+    );
 
     if (existingSub) {
       await prisma.subscription.update({
         where: { id: existingSub.id },
         data: {
+          planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
+          creditsUsed: 0,
           periodStart,
           periodEnd,
-          polarSubscriptionId: subscriptionId,
           billingProvider: 'polar',
+          ...(normalizedSubId ? { polarSubscriptionId: normalizedSubId } : {}),
+          ...(normalizedProductId
+            ? { polarProductId: normalizedProductId }
+            : {}),
         },
       });
     } else {
       await prisma.subscription.create({
         data: {
-          id: `sub_${Date.now()}`,
+          id: `sub_${crypto.randomUUID()}`,
           userId,
           planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
           creditsUsed: 0,
           periodStart,
           periodEnd,
-          polarSubscriptionId: subscriptionId,
           billingProvider: 'polar',
+          ...(normalizedSubId ? { polarSubscriptionId: normalizedSubId } : {}),
+          ...(normalizedProductId
+            ? { polarProductId: normalizedProductId }
+            : {}),
         },
       });
     }
@@ -427,7 +560,8 @@ export async function handlePolarSubscriptionActive(data: {
     logger.info('Subscription created/updated from Polar webhook', {
       userId,
       planId,
-      polarSubscriptionId: subscriptionId,
+      billingCycle,
+      polarSubscriptionId: normalizedSubId || '(pending)',
     });
 
     // Notify user of subscription activation (fire-and-forget)
@@ -446,6 +580,78 @@ export async function handlePolarSubscriptionActive(data: {
     logger.error('Failed to handle Polar subscription', error as Error, {
       userId,
       planId,
+    });
+    throw error;
+  }
+}
+
+/**
+ * Handle Polar subscription updates (cancel toggles, metadata edits, period syncs).
+ * NEVER resets monthly credits: Polar emits `subscription.cycled` /
+ * `subscription.updated` before payment settles, so paid credit renewals are
+ * driven exclusively by `order.paid` (`billing_reason === 'subscription_cycle'`).
+ */
+export async function handlePolarSubscriptionUpdated(
+  data: PolarSubscriptionUpdatedData
+): Promise<void> {
+  const {
+    subscriptionId,
+    status,
+    cancelAtPeriodEnd,
+    currentPeriodStart,
+    currentPeriodEnd,
+    productId,
+  } = data;
+
+  try {
+    const subscription = await prisma.subscription.findFirst({
+      where: { polarSubscriptionId: subscriptionId },
+    });
+
+    if (!subscription) {
+      logger.warn('Polar subscription not found for update', {
+        polarSubscriptionId: subscriptionId,
+      });
+      return;
+    }
+
+    let nextStatus = subscription.status;
+    if (status === 'canceled' || status === 'cancelled') {
+      nextStatus = 'cancelled';
+    } else if (status === 'revoked') {
+      nextStatus = 'revoked';
+    } else if (status === 'active') {
+      const willCancel =
+        cancelAtPeriodEnd ?? subscription.cancelAtPeriodEnd ?? false;
+      nextStatus = willCancel ? 'cancelling' : 'active';
+    }
+
+    await prisma.subscription.update({
+      where: { id: subscription.id },
+      data: {
+        status: nextStatus,
+        ...(typeof cancelAtPeriodEnd === 'boolean'
+          ? { cancelAtPeriodEnd }
+          : {}),
+        ...(productId ? { polarProductId: productId } : {}),
+        ...(currentPeriodStart instanceof Date
+          ? { periodStart: currentPeriodStart }
+          : {}),
+        ...(currentPeriodEnd instanceof Date
+          ? { periodEnd: currentPeriodEnd }
+          : {}),
+      },
+    });
+
+    logger.info('Polar subscription metadata updated (credits preserved)', {
+      subscriptionId: subscription.id,
+      polarSubscriptionId: subscriptionId,
+      status: nextStatus,
+      cancelAtPeriodEnd,
+    });
+  } catch (error) {
+    logger.error('Failed to handle Polar subscription update', error as Error, {
+      polarSubscriptionId: subscriptionId,
     });
     throw error;
   }
@@ -503,72 +709,128 @@ export async function handlePolarSubscriptionCancelled(
 }
 
 /**
- * Handle Polar subscription renewal / update (subscription.updated webhook).
- * Resets credits for the new billing period.
+ * Handle Polar subscription renewal from `order.paid` with
+ * `billing_reason === 'subscription_cycle'`.
+ * Strictly idempotent via unique `CreditTransaction.polarOrderId` (never gated
+ * on `periodEnd`, because `subscription.updated` can arrive before `order.paid`
+ * and advance the stored period dates before payment settles).
+ * Resets ONLY monthly `creditsBalance` — preserves `addonCreditsBalance`.
  */
 export async function handlePolarSubscriptionRenewed(
-  polarSubscriptionId: string
-): Promise<void> {
-  try {
-    const subscription = await prisma.subscription.findFirst({
-      where: { polarSubscriptionId },
-    });
-
-    if (!subscription) {
-      logger.error('Polar subscription not found for renewal', undefined, {
-        polarSubscriptionId,
-      });
-      return;
-    }
-
-    const plan = getPlanById(subscription.planType);
-    if (!plan) {
-      logger.error('Invalid plan type for Polar renewal', undefined, {
-        planType: subscription.planType,
-      });
-      return;
-    }
-
-    const periodStart = new Date();
-    const periodEnd = new Date();
-    if (subscription.billingCycle === 'annual') {
-      periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-    } else {
-      periodEnd.setMonth(periodEnd.getMonth() + 1);
-    }
-
-    await prisma.subscription.update({
-      where: { id: subscription.id },
-      data: {
-        creditsBalance: plan.credits,
-        creditsUsed: 0,
-        watermarkFreeUsed: 0,
-        watermarkFreeResetDate: periodStart,
-        periodStart,
-        periodEnd,
-        cancelAtPeriodEnd: false,
-        status: 'active',
-      },
-    });
-
-    logger.info('Polar subscription renewed', {
-      subscriptionId: subscription.id,
+  polarSubscriptionId: string,
+  options?: PolarRenewalOptions
+): Promise<boolean> {
+  const orderId = options?.orderId?.trim();
+  if (!orderId) {
+    logger.warn('Polar renewal skipped — missing orderId idempotency key', {
       polarSubscriptionId,
     });
+    return false;
+  }
 
-    // Notify user of subscription renewal (fire-and-forget)
+  try {
+    const renewedSub = await prisma.$transaction(async tx => {
+      const subscription = await tx.subscription.findFirst({
+        where: { polarSubscriptionId },
+      });
+
+      if (!subscription) {
+        logger.error('Polar subscription not found for renewal', undefined, {
+          polarSubscriptionId,
+        });
+        return null;
+      }
+
+      const plan = getPlanById(subscription.planType);
+      if (!plan) {
+        logger.error('Invalid plan type for Polar renewal', undefined, {
+          planType: subscription.planType,
+        });
+        return null;
+      }
+
+      const billingCycle =
+        subscription.billingCycle === 'annual' ? 'annual' : 'monthly';
+      const { periodStart, periodEnd } = computePeriodBounds(
+        billingCycle,
+        options?.periodStart,
+        options?.periodEnd
+      );
+
+      // Record unique renewal transaction FIRST — exact-once idempotency gate
+      const balanceBefore =
+        Math.max(0, subscription.creditsBalance) +
+        Math.max(0, subscription.addonCreditsBalance);
+      const balanceAfter =
+        plan.credits + Math.max(0, subscription.addonCreditsBalance);
+
+      await tx.creditTransaction.create({
+        data: {
+          userId: subscription.userId,
+          type: 'renewal',
+          amount: plan.credits,
+          balanceBefore,
+          balanceAfter,
+          description: `Subscription renewal (${plan.name})`,
+          polarOrderId: orderId,
+          metadata: {
+            pool: 'plan',
+            planId: plan.id,
+            polarSubscriptionId,
+          },
+        },
+      });
+
+      await tx.subscription.update({
+        where: { id: subscription.id },
+        data: {
+          creditsBalance: plan.credits,
+          creditsUsed: 0,
+          watermarkFreeUsed: 0,
+          watermarkFreeResetDate: periodStart,
+          periodStart,
+          periodEnd,
+          cancelAtPeriodEnd: false,
+          status: 'active',
+        },
+      });
+
+      return { subscription, plan };
+    });
+
+    if (!renewedSub) {
+      return false;
+    }
+
+    logger.info('Polar subscription renewed', {
+      subscriptionId: renewedSub.subscription.id,
+      polarSubscriptionId,
+      orderId: options?.orderId,
+    });
+
+    // Notify user of subscription renewal (fire-and-forget, post-commit)
     const renewRouter = getService('notificationRouter');
     renewRouter
-      .routeToUser(subscription.userId, {
+      .routeToUser(renewedSub.subscription.userId, {
         type: 'subscription_renewed',
         title: 'Subscription Renewed',
-        message: `Your subscription has been renewed. ${plan.credits} credits are now available.`,
+        message: `Your subscription has been renewed. ${renewedSub.plan.credits} credits are now available.`,
         priority: 'normal',
         actionUrl: '/dashboard/credits',
-        metadata: { credits: plan.credits },
+        metadata: { credits: renewedSub.plan.credits },
       })
       .catch(() => {});
+
+    return true;
   } catch (error) {
+    if (isPrismaUniqueConstraintError(error)) {
+      logger.info('Duplicate Polar renewal order ignored (idempotent)', {
+        polarSubscriptionId,
+        orderId: options?.orderId,
+      });
+      return false;
+    }
+
     logger.error('Failed to handle Polar subscription renewal', error as Error);
     throw error;
   }
@@ -596,26 +858,22 @@ export async function completeDemoCheckout(
     throw new Error(`Invalid plan ID: ${planId}`);
   }
 
-  const periodStart = new Date();
-  const periodEnd = new Date();
-  if (billingCycle === 'monthly') {
-    periodEnd.setMonth(periodEnd.getMonth() + 1);
-  } else {
-    periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-  }
-
-  const demoSubscriptionId = `demo_sub_${Date.now()}`;
+  const { periodStart, periodEnd } = computePeriodBounds(billingCycle);
+  const demoSubscriptionId = `demo_sub_${crypto.randomUUID()}`;
 
   try {
-    const existingSub = await prisma.subscription.findFirst({
-      where: { userId, planType: planId },
-    });
+    const existingSub = await findUpdatableSubscription(userId, 'demo');
 
     if (existingSub) {
       await prisma.subscription.update({
         where: { id: existingSub.id },
         data: {
+          planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
+          creditsUsed: 0,
           periodStart,
           periodEnd,
           stripeSubscriptionId: demoSubscriptionId,
@@ -625,9 +883,12 @@ export async function completeDemoCheckout(
     } else {
       await prisma.subscription.create({
         data: {
-          id: `sub_${Date.now()}`,
+          id: `sub_${crypto.randomUUID()}`,
           userId,
           planType: planId,
+          billingCycle,
+          status: 'active',
+          cancelAtPeriodEnd: false,
           creditsBalance: plan.credits,
           creditsUsed: 0,
           periodStart,

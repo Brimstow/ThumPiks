@@ -53,6 +53,7 @@ jest.mock('../replicate-face-swap.service', () => {
 
 jest.mock('../../credit/credit.service', () => ({
   deductCredits: jest.fn(),
+  deductCreditsWithReceipt: jest.fn(),
   refundCredits: jest.fn(),
 }));
 
@@ -71,6 +72,8 @@ jest.mock('../watermark.service', () => ({
   watermarkImageUrls: jest.fn(async (_userId: string, urls: string[]) => ({
     displayUrls: urls,
     originalUrls: urls,
+    originalPublicIds: [],
+    watermarked: false,
   })),
 }));
 
@@ -113,7 +116,10 @@ import {
   ensureUrl,
 } from '../thumbnail.shared';
 import { getFaceSwapService } from '../replicate-face-swap.service';
-import { deductCredits, refundCredits } from '../../credit/credit.service';
+import {
+  deductCreditsWithReceipt,
+  refundCredits,
+} from '../../credit/credit.service';
 import { watermarkImageUrls } from '../watermark.service';
 import { getAIPriorityQueue } from '../ai-priority-queue.service';
 
@@ -138,14 +144,16 @@ function makeRes() {
 }
 
 function expectDeductedBeforeProvider(
-  deductMock: jest.Mock,
-  providerMock: jest.Mock
+  deductMock: { mock: { invocationCallOrder: number[] } },
+  providerMock: { mock: { invocationCallOrder: number[] } }
 ) {
   expect(deductMock).toHaveBeenCalledTimes(1);
   expect(providerMock).toHaveBeenCalledTimes(1);
   const deductOrder = deductMock.mock.invocationCallOrder[0];
   const providerOrder = providerMock.mock.invocationCallOrder[0];
-  expect(deductOrder).toBeLessThan(providerOrder);
+  expect(deductOrder).toBeDefined();
+  expect(providerOrder).toBeDefined();
+  expect(deductOrder as number).toBeLessThan(providerOrder as number);
 }
 
 // ── Test Suite ───────────────────────────────────────────────────────
@@ -163,8 +171,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     typeof ensureBase64
   >;
   const mockEnsureUrl = ensureUrl as jest.MockedFunction<typeof ensureUrl>;
-  const mockDeductCredits = deductCredits as jest.MockedFunction<
-    typeof deductCredits
+  const mockDeductCredits = deductCreditsWithReceipt as jest.MockedFunction<
+    typeof deductCreditsWithReceipt
   >;
   const mockRefundCredits = refundCredits as jest.MockedFunction<
     typeof refundCredits
@@ -203,11 +211,23 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
 
     mockEnsureBase64.mockImplementation(async (input: string) => input);
     mockEnsureUrl.mockImplementation(async (input: string) => input);
-    mockDeductCredits.mockResolvedValue(true);
+    mockDeductCredits.mockImplementation(
+      async (_uid: string, amount: number) => ({
+        transactionId: 'tx-receipt-1',
+        subscriptionId: 'sub-1',
+        amount,
+        planDeducted: amount,
+        addonDeducted: 0,
+        balanceBefore: 100,
+        balanceAfter: 100 - amount,
+      })
+    );
     mockRefundCredits.mockResolvedValue(true);
     mockWatermark.mockImplementation(async (_uid: string, urls: string[]) => ({
       displayUrls: urls,
       originalUrls: urls,
+      originalPublicIds: [],
+      watermarked: false,
     }));
     mockQueueFactory.mockReturnValue({
       isReady: () => false,
@@ -263,7 +283,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     ])(
       'returns 402 and does not call AI provider when credits are insufficient ($tier)',
       async ({ tier, expectedCost }) => {
-        mockDeductCredits.mockResolvedValue(false);
+        mockDeductCredits.mockResolvedValue(null);
 
         const body: Record<string, unknown> = { prompt: 'Epic thumbnail' };
         if (tier !== undefined) body.tier = tier;
@@ -304,11 +324,56 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         expect(mockRefundCredits).toHaveBeenCalledWith(
           USER_ID,
           expectedCost,
-          'AI generate failed'
+          'AI generate failed',
+          expect.objectContaining({ transactionId: 'tx-receipt-1' })
         );
         expect(res.status).toHaveBeenCalledWith(500);
       }
     );
+    it('omits unwatermarked originals from JSON response for free-tier users', async () => {
+      mockOpenRouter.generateImages.mockResolvedValue([SAMPLE_OUT_URL]);
+      mockWatermark.mockResolvedValueOnce({
+        displayUrls: ['https://cdn.example.com/watermarked.png'],
+        originalUrls: ['https://cdn.example.com/clean-secret.png'],
+        originalPublicIds: ['orig-1'],
+        watermarked: true,
+      });
+
+      const res = makeRes();
+      await aiGenerate(makeReq({ prompt: 'Epic', tier: 'flash' }), res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      const payload = res.json.mock.calls[0][0];
+      expect(payload.images).toEqual([
+        'https://cdn.example.com/watermarked.png',
+      ]);
+      expect(payload).not.toHaveProperty('originals');
+    });
+
+    it('ignores client modelOverride so flash tier cannot invoke pro model', async () => {
+      mockOpenRouter.generateImages.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiGenerate(
+        makeReq({
+          prompt: 'Epic',
+          tier: 'flash',
+          model: 'google/gemini-nano-banana-3',
+        }),
+        res
+      );
+
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        4,
+        expect.any(String)
+      );
+      expect(mockOpenRouter.generateImages).toHaveBeenCalledWith(
+        'Epic',
+        'black-forest-labs/flux-3-1-image',
+        'thumbnail'
+      );
+    });
   });
 
   // ── 2. aiInpaint ─────────────────────────────────────────────────
@@ -362,7 +427,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     ])(
       'returns 402 and does not call OpenRouter when credits are insufficient ($tier)',
       async ({ tier, expectedCost }) => {
-        mockDeductCredits.mockResolvedValue(false);
+        mockDeductCredits.mockResolvedValue(null);
         const res = makeRes();
 
         await aiInpaint(
@@ -400,7 +465,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         expect(mockRefundCredits).toHaveBeenCalledWith(
           USER_ID,
           expectedCost,
-          'AI inpaint failed'
+          'AI inpaint failed',
+          expect.objectContaining({ transactionId: 'tx-receipt-1' })
         );
         expect(res.status).toHaveBeenCalledWith(500);
       }
@@ -515,7 +581,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       'returns 402 and does not call provider when credits are insufficient ($tier, replicate=$replicateConfigured)',
       async ({ tier, replicateConfigured, expectedCost }) => {
         mockFaceSwapService.isConfigured.mockReturnValue(replicateConfigured);
-        mockDeductCredits.mockResolvedValue(false);
+        mockDeductCredits.mockResolvedValue(null);
         const res = makeRes();
 
         await aiFaceSwap(
@@ -557,7 +623,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         4,
-        'AI face-swap failed'
+        'AI face-swap failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -587,7 +654,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         expect(mockRefundCredits).toHaveBeenCalledWith(
           USER_ID,
           expectedCost,
-          'AI face-swap failed'
+          'AI face-swap failed',
+          expect.objectContaining({ transactionId: 'tx-receipt-1' })
         );
         expect(res.status).toHaveBeenCalledWith(500);
       }
@@ -713,7 +781,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     ])(
       'returns 402 and does not call provider when credits are insufficient ($label)',
       async ({ body, expectedCost }) => {
-        mockDeductCredits.mockResolvedValue(false);
+        mockDeductCredits.mockResolvedValue(null);
         const res = makeRes();
 
         await aiUpscale(makeReq(body), res);
@@ -738,7 +806,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         8,
-        'AI upscale failed'
+        'AI upscale failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -757,7 +826,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         25,
-        'AI upscale failed'
+        'AI upscale failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -805,7 +875,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it('returns 402 and does not call either provider when credits are insufficient', async () => {
-      mockDeductCredits.mockResolvedValue(false);
+      mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
       await aiRemoveBackground(makeReq({ image: SAMPLE_IMAGE }), res);
@@ -831,7 +901,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         4,
-        'AI remove-background failed'
+        'AI remove-background failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -848,7 +919,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         4,
-        'AI remove-background failed'
+        'AI remove-background failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -873,7 +945,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it('returns 402 and does not call enhanceImage when credits are insufficient', async () => {
-      mockDeductCredits.mockResolvedValue(false);
+      mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
       await aiEnhance(makeReq({ image: SAMPLE_IMAGE }), res);
@@ -898,7 +970,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         4,
-        'AI enhance failed'
+        'AI enhance failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -909,7 +982,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
   describe('aiSegment', () => {
     it('deducts 3 credits before calling Replicate segment (auto)', async () => {
       mockReplicate.segment.mockResolvedValue({
-        masks: ['mask-1'],
+        masks: [{ url: 'mask-1', score: 0.99 }],
         combinedMask: 'combined',
         predictionId: 'pred-1',
       });
@@ -927,7 +1000,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it('returns 402 and does not call Replicate segment when credits are insufficient', async () => {
-      mockDeductCredits.mockResolvedValue(false);
+      mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
       await aiSegment(makeReq({ image: SAMPLE_IMAGE }), res);
@@ -951,7 +1024,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         3,
-        'AI segment failed'
+        'AI segment failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -962,9 +1036,16 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
   describe('aiDecompose', () => {
     it('deducts 10 credits before calling Replicate decompose', async () => {
       mockReplicate.decompose.mockResolvedValue({
-        layers: [{ id: 'layer-1', url: SAMPLE_OUT_URL }],
+        layers: [
+          {
+            name: 'layer-1',
+            imageBase64: SAMPLE_OUT_URL,
+            bounds: { x: 0, y: 0, width: 100, height: 100 },
+            score: 0.99,
+          },
+        ],
         predictionId: 'pred-2',
-        pipeline: 'sam-2',
+        pipeline: 'hybrid',
       });
       const res = makeRes();
 
@@ -980,7 +1061,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it('returns 402 and does not call Replicate decompose when credits are insufficient', async () => {
-      mockDeductCredits.mockResolvedValue(false);
+      mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
       await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
@@ -1003,7 +1084,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         10,
-        'AI decompose failed'
+        'AI decompose failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });
@@ -1035,7 +1117,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it('returns 402 and does not call Replicate expand when credits are insufficient', async () => {
-      mockDeductCredits.mockResolvedValue(false);
+      mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
       await aiExpand(makeReq({ image: SAMPLE_IMAGE, direction: 'all' }), res);
@@ -1058,7 +1140,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
         10,
-        'AI expand failed'
+        'AI expand failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);
     });

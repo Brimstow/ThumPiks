@@ -26,8 +26,6 @@ jest.mock('../adminApiClient', () => ({
   shouldUseMockData: jest.fn(() => mockShouldUseMock),
   adminApi: mockAdminApi,
   adminFetch: jest.fn().mockResolvedValue({ success: true, data: {} }),
-  getAdminToken: jest.fn(),
-  setAdminToken: jest.fn(),
   getAdminUser: jest.fn(),
   setAdminUser: jest.fn(),
   clearAdminAuth: jest.fn(),

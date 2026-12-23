@@ -215,6 +215,7 @@ router.get('/ai/models', cacheMiddleware({ ttl: 3600 }), (req, res) =>
 // Body: { prompt: string, style?: string, tier?: string, model?: string, aspectRatio?: string }
 router.post(
   '/ai/generate',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiGenerate(req as AuthRequest, res)
@@ -224,6 +225,7 @@ router.post(
 // Body: { image: base64, mask?: base64, prompt: string }
 router.post(
   '/ai/inpaint',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiInpaint(req as AuthRequest, res)
@@ -233,6 +235,7 @@ router.post(
 // Body: { sourceImage: base64, targetImage: base64, prompt?: string }
 router.post(
   '/ai/face-swap',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiFaceSwap(req as AuthRequest, res)
@@ -242,6 +245,7 @@ router.post(
 // Body: { image: base64, scale?: '2x' | '4x' }
 router.post(
   '/ai/upscale',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiUpscale(req as AuthRequest, res)
@@ -251,6 +255,7 @@ router.post(
 // Body: { image: base64, backgroundColor?: string }
 router.post(
   '/ai/remove-background',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiRemoveBackground(req as AuthRequest, res)
@@ -260,6 +265,7 @@ router.post(
 // Body: { image: base64, enhancementType?: 'auto' | 'color' | 'sharpen' | 'denoise' | 'hdr' }
 router.post(
   '/ai/enhance',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiEnhance(req as AuthRequest, res)
@@ -267,14 +273,18 @@ router.post(
 
 // Generate Text - AI-powered title/text suggestions (no cache invalidation needed)
 // Body: { prompt: string, context?: string, tone?: string, count?: number, maxLength?: number }
-router.post('/ai/generate-text', userAiRateLimit, (req, res) =>
-  aiGenerateText(req as AuthRequest, res)
+router.post(
+  '/ai/generate-text',
+  creditGenerationRateLimit,
+  userAiRateLimit,
+  (req, res) => aiGenerateText(req as AuthRequest, res)
 );
 
 // Segment - SAM 2 object segmentation via Replicate (invalidates thumbnail cache)
 // Body: { image: base64, points?: Array<{x, y, label}>, box?: [x1, y1, x2, y2] }
 router.post(
   '/ai/segment',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiSegment(req as AuthRequest, res)
@@ -284,6 +294,7 @@ router.post(
 // Body: { image: base64, maxLayers?: number }
 router.post(
   '/ai/decompose',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiDecompose(req as AuthRequest, res)
@@ -293,6 +304,7 @@ router.post(
 // Body: { image: base64, prompt?: string, direction?: 'left'|'right'|'top'|'bottom'|'all', expandPixels?: number }
 router.post(
   '/ai/expand',
+  creditGenerationRateLimit,
   userAiRateLimit,
   invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
   (req, res) => aiExpand(req as AuthRequest, res)

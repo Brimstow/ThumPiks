@@ -3,21 +3,28 @@ import { body, validationResult } from 'express-validator';
 import { adminAuthService, AdminRoles } from './admin-auth.service';
 import { isProductionLike } from '../../utils/env';
 import { logger } from '../../utils/logger';
-import rateLimit from 'express-rate-limit';
+import {
+  createLimiter,
+  getTrustedClientIp,
+} from '../../middleware/security.middleware';
 
-// Rate limiting for admin auth endpoints
-export const adminLoginRateLimit = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // 5 attempts per window
-  message: {
-    error: 'Too many admin login attempts',
-    code: 'ADMIN_LOGIN_RATE_LIMIT',
-    retryAfter: 15 * 60,
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-  // Remove custom keyGenerator to use default IP-based limiting
+const getAdminCookieOptions = () => ({
+  httpOnly: true,
+  secure: isProductionLike(),
+  sameSite: 'strict' as const,
+  path: '/',
+});
+
+// Redis-backed rate limiting for admin auth endpoints (fails closed)
+export const adminLoginRateLimit = createLimiter({
+  points: 5,
+  duration: 15 * 60, // 15 minutes
+  keyPrefix: 'rl:admin:login:',
+  message: 'Too many admin login attempts',
+  keyGenerator: getTrustedClientIp,
   skipSuccessfulRequests: true,
+  logLabel: 'Admin Login',
+  failOpen: false,
 });
 
 export class AdminAuthController {
@@ -38,7 +45,7 @@ export class AdminAuthController {
       }
 
       const { email, password } = req.body;
-      const ipAddress = req.ip;
+      const ipAddress = getTrustedClientIp(req);
       const userAgent = req.get('User-Agent');
 
       // Authenticate admin
@@ -59,11 +66,9 @@ export class AdminAuthController {
 
       const { user, token } = result;
 
-      // Set secure HTTP-only cookie for admin session
+      // Set secure HTTP-only cookie for admin session (NEVER return raw JWT in JSON body)
       res.cookie('admin_token', token, {
-        httpOnly: true,
-        secure: isProductionLike(),
-        sameSite: 'strict',
+        ...getAdminCookieOptions(),
         maxAge: 15 * 60 * 1000, // 15 minutes
       });
 
@@ -77,10 +82,12 @@ export class AdminAuthController {
           permissions: user.permissions,
           lastLoginAt: user.lastLoginAt,
         },
-        token,
       });
     } catch (error) {
-      logger.error('Admin login error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Admin login error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Authentication failed',
         code: 'ADMIN_LOGIN_ERROR',
@@ -101,21 +108,24 @@ export class AdminAuthController {
           'auth',
           null,
           {
-            ipAddress: req.ip,
+            ipAddress: getTrustedClientIp(req),
             userAgent: req.get('User-Agent'),
           }
         );
       }
 
-      // Clear admin session cookie
-      res.clearCookie('admin_token');
+      // Clear admin session cookie with matching attributes
+      res.clearCookie('admin_token', getAdminCookieOptions());
 
       res.json({
         success: true,
         message: 'Admin logged out successfully',
       });
     } catch (error) {
-      logger.error('Admin logout error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Admin logout error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Logout failed',
         code: 'ADMIN_LOGOUT_ERROR',
@@ -148,7 +158,10 @@ export class AdminAuthController {
         },
       });
     } catch (error) {
-      logger.error('Get current admin error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Get current admin error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Failed to get admin info',
         code: 'ADMIN_INFO_ERROR',
@@ -215,7 +228,10 @@ export class AdminAuthController {
         message: 'Admin role assigned successfully',
       });
     } catch (error) {
-      logger.error('Assign admin role error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Assign admin role error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Failed to assign admin role',
         code: 'ADMIN_ROLE_ASSIGNMENT_ERROR',
@@ -281,7 +297,10 @@ export class AdminAuthController {
         message: 'Admin role removed successfully',
       });
     } catch (error) {
-      logger.error('Remove admin role error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Remove admin role error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Failed to remove admin role',
         code: 'ADMIN_ROLE_REMOVAL_ERROR',
@@ -321,7 +340,10 @@ export class AdminAuthController {
         },
       });
     } catch (error) {
-      logger.error('Get admin activity logs error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Get admin activity logs error',
+        error instanceof Error ? error : undefined
+      );
       res.status(500).json({
         error: 'Failed to fetch activity logs',
         code: 'ADMIN_LOGS_ERROR',

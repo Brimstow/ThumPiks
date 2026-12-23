@@ -1,39 +1,35 @@
 /**
- * Tests for adminAuthService — Admin Authentication Service
- *
- * Verifies:
- * - Login flow delegates correctly and handles side effects (setAdminToken, setAdminUser)
- * - Logout clears auth state
- * - getCurrentAdmin calls correct endpoint/mock
- * - Mock vs real delegation via proxy factory
+ * Tests for adminAuthService — HttpOnly Cookie Admin Authentication Service
  */
 
-// Track localStorage calls
 const mockLocalStorage: Record<string, string> = {};
 const localStorageMock = {
   getItem: jest.fn((key: string) => mockLocalStorage[key] ?? null),
-  setItem: jest.fn((key: string, value: string) => { mockLocalStorage[key] = value; }),
-  removeItem: jest.fn((key: string) => { delete mockLocalStorage[key]; }),
-  clear: jest.fn(() => { Object.keys(mockLocalStorage).forEach(k => delete mockLocalStorage[k]); }),
-  get length() { return Object.keys(mockLocalStorage).length; },
+  setItem: jest.fn((key: string, value: string) => {
+    mockLocalStorage[key] = value;
+  }),
+  removeItem: jest.fn((key: string) => {
+    delete mockLocalStorage[key];
+  }),
+  clear: jest.fn(() => {
+    Object.keys(mockLocalStorage).forEach(k => delete mockLocalStorage[k]);
+  }),
+  get length() {
+    return Object.keys(mockLocalStorage).length;
+  },
   key: jest.fn((i: number) => Object.keys(mockLocalStorage)[i] ?? null),
 };
 Object.defineProperty(window, 'localStorage', { value: localStorageMock });
 
-// Mock environment config
 jest.mock('../../../config/environment', () => ({
   API_BASE_URL: 'http://localhost:8550',
   IS_DEVELOPMENT: true,
 }));
 
-// Control mock mode
 let mockShouldUseMock = true;
 jest.mock('../adminApiClient', () => {
   const actual: Record<string, unknown> = {};
-  // Re-implement token management with our localStorage mock
   actual.shouldUseMockData = jest.fn(() => mockShouldUseMock);
-  actual.getAdminToken = jest.fn(() => mockLocalStorage['adminToken'] ?? null);
-  actual.setAdminToken = jest.fn((token: string) => { mockLocalStorage['adminToken'] = token; });
   actual.getAdminUser = jest.fn(() => {
     const raw = mockLocalStorage['adminUser'];
     return raw ? JSON.parse(raw) : null;
@@ -45,7 +41,7 @@ jest.mock('../adminApiClient', () => {
     delete mockLocalStorage['adminToken'];
     delete mockLocalStorage['adminUser'];
   });
-  actual.isAdminAuthenticated = jest.fn(() => !!mockLocalStorage['adminToken']);
+  actual.isAdminAuthenticated = jest.fn(() => !!mockLocalStorage['adminUser']);
   actual.adminApi = {
     get: jest.fn().mockResolvedValue({ success: true, data: {} }),
     post: jest.fn().mockResolvedValue({ success: true, data: {} }),
@@ -56,13 +52,18 @@ jest.mock('../adminApiClient', () => {
   return actual;
 });
 
-// Mock the mock data functions
 jest.mock('../adminMockData', () => ({
   mockAdminLogin: jest.fn().mockResolvedValue({
     success: true,
     data: {
       token: 'mock-jwt-token',
-      user: { id: 'mock-1', email: 'admin@mock.com', name: 'Mock Admin', roles: ['admin'], permissions: ['users.view'] },
+      user: {
+        id: 'mock-1',
+        email: 'admin@mock.com',
+        name: 'Mock Admin',
+        roles: ['admin'],
+        permissions: ['users.view'],
+      },
     },
   }),
   mockAdminMe: jest.fn().mockResolvedValue({
@@ -72,7 +73,7 @@ jest.mock('../adminMockData', () => ({
 }));
 
 import { adminAuthService } from '../adminAuthService';
-import { setAdminToken, setAdminUser, clearAdminAuth, adminApi } from '../adminApiClient';
+import { setAdminUser, clearAdminAuth, adminApi } from '../adminApiClient';
 import { mockAdminLogin, mockAdminMe } from '../adminMockData';
 
 describe('adminAuthService', () => {
@@ -83,18 +84,24 @@ describe('adminAuthService', () => {
   });
 
   describe('login (mock mode)', () => {
-    it('calls mockAdminLogin and stores token/user on success', async () => {
-      const result = await adminAuthService.login('admin@test.com', 'password123');
+    it('stores only non-sensitive admin profile (never adminToken) on success', async () => {
+      const result = await adminAuthService.login(
+        'admin@test.com',
+        'password123'
+      );
 
-      expect(mockAdminLogin).toHaveBeenCalledWith('admin@test.com', 'password123');
+      expect(mockAdminLogin).toHaveBeenCalledWith(
+        'admin@test.com',
+        'password123'
+      );
       expect(result.success).toBe(true);
-      expect(setAdminToken).toHaveBeenCalledWith('mock-jwt-token');
       expect(setAdminUser).toHaveBeenCalledWith(
         expect.objectContaining({ email: 'admin@mock.com' })
       );
+      expect(mockLocalStorage['adminToken']).toBeUndefined();
     });
 
-    it('does not store token/user on failed login', async () => {
+    it('does not store user on failed login', async () => {
       (mockAdminLogin as jest.Mock).mockResolvedValueOnce({
         success: false,
         error: 'Invalid credentials',
@@ -103,20 +110,16 @@ describe('adminAuthService', () => {
       const result = await adminAuthService.login('bad@test.com', 'wrong');
 
       expect(result.success).toBe(false);
-      expect(setAdminToken).not.toHaveBeenCalled();
       expect(setAdminUser).not.toHaveBeenCalled();
     });
   });
 
   describe('login (real mode)', () => {
-    it('calls adminApi.post for real login', async () => {
+    it('normalizes cookie-based { success, admin } response without storing a token', async () => {
       mockShouldUseMock = false;
       (adminApi.post as jest.Mock).mockResolvedValueOnce({
         success: true,
-        data: {
-          token: 'real-jwt-token',
-          user: { id: 'real-1', email: 'admin@real.com', name: 'Real Admin' },
-        },
+        admin: { id: 'real-1', email: 'admin@real.com', name: 'Real Admin' },
       });
 
       const result = await adminAuthService.login('admin@real.com', 'realpass');
@@ -126,7 +129,13 @@ describe('adminAuthService', () => {
         password: 'realpass',
       });
       expect(result.success).toBe(true);
-      expect(setAdminToken).toHaveBeenCalledWith('real-jwt-token');
+      expect(result.data).toEqual(
+        expect.objectContaining({ email: 'admin@real.com' })
+      );
+      expect(setAdminUser).toHaveBeenCalledWith(
+        expect.objectContaining({ email: 'admin@real.com' })
+      );
+      expect(mockLocalStorage['adminToken']).toBeUndefined();
     });
   });
 
@@ -159,17 +168,18 @@ describe('adminAuthService', () => {
       expect(result.success).toBe(true);
     });
 
-    it('calls adminApi.get in real mode', async () => {
+    it('normalizes { success, admin } response from /auth/me in real mode', async () => {
       mockShouldUseMock = false;
       (adminApi.get as jest.Mock).mockResolvedValueOnce({
         success: true,
-        data: { id: 'real-1', email: 'admin@real.com' },
+        admin: { id: 'real-1', email: 'admin@real.com' },
       });
 
       const result = await adminAuthService.getCurrentAdmin();
 
       expect(adminApi.get).toHaveBeenCalledWith('/auth/me');
       expect(result.success).toBe(true);
+      expect(result.data).toEqual({ id: 'real-1', email: 'admin@real.com' });
     });
   });
 });

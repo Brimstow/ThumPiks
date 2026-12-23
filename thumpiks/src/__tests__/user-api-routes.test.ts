@@ -114,6 +114,8 @@ const mockPrisma = {
     count: jest.fn(),
   },
   userSession: {
+    create: jest.fn(),
+    findUnique: jest.fn(),
     updateMany: jest.fn(),
   },
   auditLog: {
@@ -188,6 +190,10 @@ describe('User App API Routes Tests', () => {
     mockCacheService.getOrSet.mockImplementation(async (_key, fn) => {
       return await fn();
     });
+
+    // Default active session mocks for fail-closed UserSession verification
+    mockPrisma.userSession.create.mockResolvedValue({ isActive: true });
+    mockPrisma.userSession.findUnique.mockResolvedValue({ isActive: true });
   });
 
   afterAll(async () => {
@@ -408,6 +414,7 @@ describe('User App API Routes Tests', () => {
       const mockDecoded = {
         userId: 'user123',
         email: 'user@test.com',
+        sessionId: 'session-123',
       };
 
       const mockUser = {
@@ -476,6 +483,7 @@ describe('User App API Routes Tests', () => {
       const mockDecoded = {
         userId: 'user123',
         email: 'user@test.com',
+        sessionId: 'session-123',
       };
 
       const mockUser = {
@@ -644,6 +652,7 @@ describe('User App API Routes Tests', () => {
       const mockDecoded = {
         userId: 'user123',
         email: 'user@test.com',
+        sessionId: 'session-123',
       };
 
       const mockUser = {
@@ -761,7 +770,7 @@ describe('User App API Routes Tests', () => {
         .get('/api/user/profile')
         .set('Authorization', 'Bearer invalid-token');
 
-      expect(response.status).toBe(403);
+      expect(response.status).toBe(401);
       expect(response.body).toHaveProperty('error');
     });
   });

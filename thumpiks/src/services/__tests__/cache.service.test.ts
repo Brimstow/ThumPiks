@@ -808,7 +808,10 @@ describe('CacheService', () => {
           isolatedCache = IsolatedCacheService.getInstance();
         });
 
-        const cache = isolatedCache as unknown as CacheService & {
+        const cache = isolatedCache as unknown as Pick<
+          CacheService,
+          'get' | 'cleanup'
+        > & {
           isRedisAvailable: boolean;
         };
 
