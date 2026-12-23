@@ -254,9 +254,9 @@ const TIER_BASE: Record<
 /**
  * Text-to-image generation tiers.
  *
- * Flash    → FLUX Schnell (Comet): fastest, cheapest, good for quick iterations
- * Standard → Gemini 2.5 Flash Image (OpenRouter): balanced quality and speed (default)
- * Pro      → Gemini 3 Pro Image (OpenRouter): highest quality, 2K/4K support, slower
+ * Flash    → FLUX 3.1 Fast (OpenRouter): fastest, low-cost, quick iterations
+ * Standard → Seedream 5.5 (OpenRouter): balanced quality and speed (default)
+ * Pro      → Nano Banana 3 (OpenRouter): frontier quality, 2K/4K support
  *
  * NOTE: Model IDs are resolved via TIER_PROVIDER_MAP. To change providers,
  * update TIER_PROVIDER_MAP at the top of this file.
@@ -382,8 +382,8 @@ const faceSwapTiers: ToolTierConfig = {
 /**
  * AI upscaling tiers.
  *
- * Standard → Gemini 2.5 Flash Image (OpenRouter): fast, good detail preservation (default)
- * Pro      → Gemini 3 Pro Image (OpenRouter): native 2K/4K, maximum detail
+ * Standard → Seedream 5.5 (OpenRouter): fast upscaling, good detail preservation (default)
+ * Pro      → Nano Banana 3 (OpenRouter): native 2K/4K, maximum detail
  *
  * NOTE: Upscale does not have a Flash tier. Only Standard and Pro.
  */

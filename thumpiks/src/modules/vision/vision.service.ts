@@ -147,21 +147,8 @@ export class VisionService {
       throw new Error('OpenRouter API key not configured');
     }
 
-    // Deduct credit for vision analysis from DRY flat tool config
-    const creditDeducted = await deductCredits(
-      userId,
-      getFlatToolCreditCost('vision'),
-      'Vision analysis - thumbnail reference'
-    );
-    if (!creditDeducted) {
-      throw new Error('Insufficient credits for vision analysis');
-    }
-
-    // Call OpenRouter vision model
-    const visionModel =
-      process.env.OPENROUTER_MODEL_VISION || 'google/gemini-3.8-flash';
-
-    // Validate image URL against SSRF before passing to external vision models.
+    // Validate image URL against SSRF BEFORE deducting credits so rejected
+    // URLs throw SafeUrlError (HTTP 400) without ever charging the user.
     // Localhost-to-base64 conversion is strictly restricted to local development.
     let resolvedImageUrl = imageUrl;
     if (!imageUrl.startsWith('data:')) {
@@ -195,6 +182,20 @@ export class VisionService {
         resolvedImageUrl = safeUrl.toString();
       }
     }
+
+    // Deduct credit for vision analysis from DRY flat tool config
+    const creditDeducted = await deductCredits(
+      userId,
+      getFlatToolCreditCost('vision'),
+      'Vision analysis - thumbnail reference'
+    );
+    if (!creditDeducted) {
+      throw new Error('Insufficient credits for vision analysis');
+    }
+
+    // Call OpenRouter vision model
+    const visionModel =
+      process.env.OPENROUTER_MODEL_VISION || 'google/gemini-3.8-flash';
 
     const requestBody = {
       model: visionModel,

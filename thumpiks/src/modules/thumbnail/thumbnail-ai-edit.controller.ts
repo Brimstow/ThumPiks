@@ -25,6 +25,20 @@ import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { emitAnalyticsEvent } from '../../events/event-emitter';
 import { watermarkImageUrls } from './watermark.service';
+import { SafeUrlError } from '../../utils/safe-fetch.util';
+
+function respondAiError(
+  res: Response,
+  error: unknown,
+  fallbackMessage: string
+): Response {
+  if (error instanceof SafeUrlError) {
+    return res.status(error.statusCode).json({ error: error.message });
+  }
+  return res.status(500).json({
+    error: error instanceof Error ? error.message : fallbackMessage,
+  });
+}
 
 /**
  * Inpaint - edit specific areas of an image with mask + prompt
@@ -141,9 +155,7 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       'Error in AI inpaint',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI inpaint failed',
-    });
+    return respondAiError(res, error, 'AI inpaint failed');
   }
 };
 
@@ -170,6 +182,13 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
     const faceSwapService = getFaceSwapService();
     const useReplicateInsightFace =
       effectiveTier === 'flash' && faceSwapService.isConfigured();
+
+    if (effectiveTier === 'flash' && !faceSwapService.isConfigured()) {
+      return res.status(503).json({
+        error:
+          'Flash face swap requires REPLICATE_API_KEY. Please select Standard or Pro tier.',
+      });
+    }
 
     if (!useReplicateInsightFace && !openRouterService.isConfigured()) {
       return res.status(503).json({
@@ -211,15 +230,21 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
         const sourceBase64 = await ensureBase64(sourceImage);
         const targetBase64 = await ensureBase64(targetImage);
         const resolvedModel =
-          effectiveTier === 'flash'
-            ? openRouterService.getModelForTool('faceSwap')
-            : resolveModelFromTier(effectiveTier, 'face-swap') ||
-              openRouterService.getModelForTool('faceSwap');
+          resolveModelFromTier(effectiveTier, 'face-swap') ||
+          openRouterService.getModelForTool('faceSwap');
+        const parsedFaceIndex = Math.max(0, Number(targetFaceIndex) || 0);
+        const faceSelectionPrompt =
+          parsedFaceIndex > 0 ||
+          (targetFaceIndex !== undefined &&
+            targetFaceIndex !== null &&
+            targetFaceIndex !== '')
+            ? `Target face #${parsedFaceIndex + 1} (ordered left to right) in the second image and preserve all other people unchanged.`
+            : '';
 
         imageUrls = await openRouterService.faceSwapImage(
           sourceBase64,
           targetBase64,
-          '',
+          faceSelectionPrompt,
           resolvedModel
         );
         pipeline = `openrouter:${resolvedModel}`;
@@ -256,9 +281,7 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       'Error in AI face swap',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI face swap failed',
-    });
+    return respondAiError(res, error, 'AI face swap failed');
   }
 };
 
@@ -384,9 +407,7 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
       'Error in AI upscale',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI upscale failed',
-    });
+    return respondAiError(res, error, 'AI upscale failed');
   }
 };
 
@@ -489,10 +510,7 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       'Error in AI remove background',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error:
-        error instanceof Error ? error.message : 'AI remove background failed',
-    });
+    return respondAiError(res, error, 'AI remove background failed');
   }
 };
 
@@ -579,9 +597,7 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       'Error in AI enhance',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI enhance failed',
-    });
+    return respondAiError(res, error, 'AI enhance failed');
   }
 };
 
@@ -880,8 +896,6 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
       'Error in AI expand',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI expand failed',
-    });
+    return respondAiError(res, error, 'AI expand failed');
   }
 };

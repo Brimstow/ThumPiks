@@ -1,4 +1,6 @@
 import { VisionService } from '../vision.service';
+import { describeImage, initializeServices } from '../vision.controller';
+import { SafeUrlError } from '../../../utils/safe-fetch.util';
 
 // Set NODE_ENV to test
 process.env.NODE_ENV = 'test';
@@ -18,6 +20,11 @@ jest.mock('../../../services/cache.service', () => ({
   CacheService: {
     getInstance: jest.fn(() => mockCache),
   },
+}));
+
+// Mock auth.middleware to prevent loading subscription/billing/stripe at import time (TDZ on mockPrisma)
+jest.mock('../../../middleware/auth.middleware', () => ({
+  requireUser: jest.fn((req: any) => req.user),
 }));
 
 // Mock credit service
@@ -265,6 +272,43 @@ describe('VisionService', () => {
           }),
         })
       );
+    });
+
+    it.each([
+      'http://169.254.169.254/latest/meta-data/',
+      'file:///etc/passwd',
+      'not-a-valid-url',
+    ])(
+      'rejects unsafe/invalid image URL (%s) with SafeUrlError without deducting credits',
+      async badUrl => {
+        await expect(service.analyzeImage(badUrl, userId)).rejects.toThrow(
+          SafeUrlError
+        );
+        expect(mockDeductCredits).not.toHaveBeenCalled();
+        expect(mockFetch).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe('describeImage controller SafeUrlError handling', () => {
+    it('returns HTTP 400 (not 500) on SafeUrlError without deducting credits', async () => {
+      initializeServices(mockPrisma, mockCache);
+      const req = {
+        user: { id: 'user-123' },
+        body: { imageUrl: 'http://169.254.169.254/latest/meta-data/' },
+      } as any;
+      const res: any = {
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn().mockReturnThis(),
+      };
+
+      await describeImage(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: expect.stringContaining('restricted IP'),
+      });
+      expect(mockDeductCredits).not.toHaveBeenCalled();
     });
   });
 

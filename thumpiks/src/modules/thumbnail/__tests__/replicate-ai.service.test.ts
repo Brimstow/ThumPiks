@@ -1,4 +1,5 @@
 import { ReplicateAIService } from '../replicate-ai.service';
+import { logger } from '../../../utils/logger';
 
 // Mock node-fetch
 jest.mock('node-fetch', () => jest.fn());
@@ -19,7 +20,11 @@ jest.mock('sharp', () => {
   return jest.fn(() => chain);
 });
 
-function makeMockFetchResponse(body: any, status = 200, headers?: Record<string, string>) {
+function makeMockFetchResponse(
+  body: any,
+  status = 200,
+  headers?: Record<string, string>
+) {
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -82,19 +87,25 @@ describe('ReplicateAIService', () => {
       const info = service.getServiceInfo();
       expect(info.name).toBe('Replicate AI');
       expect(info.configured).toBe(true);
-      expect(info.tools).toEqual(expect.arrayContaining(['segment', 'removeBg', 'upscale', 'expand']));
+      expect(info.tools).toEqual(
+        expect.arrayContaining(['segment', 'removeBg', 'upscale', 'expand'])
+      );
     });
   });
 
   describe('getModelForTool', () => {
     it('returns model from env var', () => {
       expect(service.getModelForTool('removeBg')).toBe('owner/rmbg:version123');
-      expect(service.getModelForTool('upscale')).toBe('owner/esrgan:version456');
+      expect(service.getModelForTool('upscale')).toBe(
+        'owner/esrgan:version456'
+      );
     });
 
     it('throws when model env var not set', () => {
       delete process.env.REPLICATE_MODEL_UPSCALE;
-      expect(() => service.getModelForTool('upscale')).toThrow('REPLICATE_MODEL_UPSCALE');
+      expect(() => service.getModelForTool('upscale')).toThrow(
+        'REPLICATE_MODEL_UPSCALE'
+      );
     });
   });
 
@@ -102,7 +113,9 @@ describe('ReplicateAIService', () => {
     it('throws when API key is not configured', async () => {
       delete process.env.REPLICATE_API_KEY;
       const noKeyService = new ReplicateAIService(noopSleep);
-      await expect(noKeyService.removeBackground('base64data')).rejects.toThrow('API key not configured');
+      await expect(noKeyService.removeBackground('base64data')).rejects.toThrow(
+        'API key not configured'
+      );
     });
 
     it('calls Replicate API with versioned model endpoint', async () => {
@@ -114,36 +127,46 @@ describe('ReplicateAIService', () => {
         expect.stringContaining('/predictions'),
         expect.objectContaining({
           method: 'POST',
-          headers: expect.objectContaining({ Authorization: 'Bearer test-replicate-key' }),
+          headers: expect.objectContaining({
+            Authorization: 'Bearer test-replicate-key',
+          }),
         })
       );
       expect(result).toBe('https://cdn.replicate.com/output/mask.png');
     });
 
     it('handles array output correctly', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: ['https://output.png', 'https://other.png'],
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: ['https://output.png', 'https://other.png'],
+        })
+      );
       const result = await service.removeBackground('base64data');
       expect(result).toBe('https://output.png');
     });
 
     it('handles string output correctly', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://output.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://output.png',
+        })
+      );
       const result = await service.removeBackground('base64data');
       expect(result).toBe('https://output.png');
     });
 
     it('throws when output is missing', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: null,
-      }));
-      await expect(service.removeBackground('base64data')).rejects.toThrow('No output image');
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: null,
+        })
+      );
+      await expect(service.removeBackground('base64data')).rejects.toThrow(
+        'No output image'
+      );
     });
 
     it('prepends data URL prefix if missing', async () => {
@@ -171,10 +194,12 @@ describe('ReplicateAIService', () => {
     });
 
     it('passes scale and faceEnhance to API', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://upscaled.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://upscaled.png',
+        })
+      );
 
       await service.upscale('base64data', 4, true);
 
@@ -184,16 +209,89 @@ describe('ReplicateAIService', () => {
     });
 
     it('defaults to scale=2, faceEnhance=false', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://upscaled.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://upscaled.png',
+        })
+      );
 
       await service.upscale('base64data');
 
       const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
       expect(callBody.input.scale).toBe(2);
       expect(callBody.input.face_enhance).toBe(false);
+    });
+
+    it('drops scale/face_enhance and logs a warning for exact recraft-crisp-upscale model with scale: 4', async () => {
+      process.env.REPLICATE_MODEL_UPSCALE = 'recraft-ai/recraft-crisp-upscale';
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://upscaled.png',
+        })
+      );
+
+      try {
+        await service.upscale('base64data', 4, true);
+
+        const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+        expect(callBody.input).not.toHaveProperty('scale');
+        expect(callBody.input).not.toHaveProperty('face_enhance');
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Recraft crisp upscale ignores requested scale factor',
+          expect.objectContaining({
+            model: 'recraft-ai/recraft-crisp-upscale',
+            requestedScale: 4,
+          })
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('drops scale/face_enhance for versioned recraft-crisp-upscale model', async () => {
+      process.env.REPLICATE_MODEL_UPSCALE =
+        'recraft-ai/recraft-crisp-upscale:abc123';
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://upscaled.png',
+        })
+      );
+
+      await service.upscale('base64data', 2, false);
+
+      const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+      expect(callBody.input).not.toHaveProperty('scale');
+      expect(callBody.input).not.toHaveProperty('face_enhance');
+    });
+
+    it('does NOT drop scale for an unrelated model containing the recraft-crisp-upscale substring', async () => {
+      process.env.REPLICATE_MODEL_UPSCALE =
+        'custom-owner/recraft-crisp-upscale-v2-custom';
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://upscaled.png',
+        })
+      );
+
+      try {
+        await service.upscale('base64data', 4, true);
+
+        const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+        expect(callBody.input.scale).toBe(4);
+        expect(callBody.input.face_enhance).toBe(true);
+        expect(warnSpy).not.toHaveBeenCalledWith(
+          'Recraft crisp upscale ignores requested scale factor',
+          expect.anything()
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 
@@ -205,10 +303,12 @@ describe('ReplicateAIService', () => {
     });
 
     it('applies all-direction padding when direction=all', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://expanded.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://expanded.png',
+        })
+      );
 
       await service.expand('base64data', 'extend naturally', 'all', 256);
 
@@ -220,10 +320,12 @@ describe('ReplicateAIService', () => {
     });
 
     it('applies single direction padding', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://expanded.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://expanded.png',
+        })
+      );
 
       await service.expand('base64data', 'extend right', 'right', 128);
 
@@ -233,10 +335,12 @@ describe('ReplicateAIService', () => {
     });
 
     it('uses default prompt when empty', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        ...succeededPrediction,
-        output: 'https://expanded.png',
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          ...succeededPrediction,
+          output: 'https://expanded.png',
+        })
+      );
 
       await service.expand('base64data', '');
 
@@ -247,47 +351,90 @@ describe('ReplicateAIService', () => {
 
   describe('API error handling', () => {
     it('throws non-retryable error on 401', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({ error: 'Unauthorized' }, 401));
-      await expect(service.removeBackground('data')).rejects.toThrow('invalid or expired');
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({ error: 'Unauthorized' }, 401)
+      );
+      await expect(service.removeBackground('data')).rejects.toThrow(
+        'invalid or expired'
+      );
     });
 
     it('throws on 402 insufficient credits', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({ error: 'Payment required' }, 402));
-      await expect(service.removeBackground('data')).rejects.toThrow('Insufficient credits');
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({ error: 'Payment required' }, 402)
+      );
+      await expect(service.removeBackground('data')).rejects.toThrow(
+        'Insufficient credits'
+      );
     });
 
     it('throws on 422 invalid input', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({ error: 'Bad input' }, 422));
-      await expect(service.removeBackground('data')).rejects.toThrow('Invalid input');
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({ error: 'Bad input' }, 422)
+      );
+      await expect(service.removeBackground('data')).rejects.toThrow(
+        'Invalid input'
+      );
     });
 
     it('throws when prediction fails immediately', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        id: 'pred-fail',
-        status: 'failed',
-        error: 'Model error',
-      }));
-      await expect(service.removeBackground('data')).rejects.toThrow('Model error');
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          id: 'pred-fail',
+          status: 'failed',
+          error: 'Model error',
+        })
+      );
+      await expect(service.removeBackground('data')).rejects.toThrow(
+        'Model error'
+      );
     });
 
     it('throws when prediction is cancelled', async () => {
       // Create returns processing, first poll returns canceled
       mockFetch
-        .mockResolvedValueOnce(makeMockFetchResponse({
-          id: 'pred-1',
-          status: 'processing',
-          urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' },
-        }, 201))
-        .mockResolvedValueOnce(makeMockFetchResponse({ id: 'pred-1', status: 'canceled' }));
+        .mockResolvedValueOnce(
+          makeMockFetchResponse(
+            {
+              id: 'pred-1',
+              status: 'processing',
+              urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' },
+            },
+            201
+          )
+        )
+        .mockResolvedValueOnce(
+          makeMockFetchResponse({ id: 'pred-1', status: 'canceled' })
+        );
 
-      await expect(service.removeBackground('data')).rejects.toThrow('canceled');
+      await expect(service.removeBackground('data')).rejects.toThrow(
+        'canceled'
+      );
     });
 
     it('polls until prediction succeeds', async () => {
       mockFetch
-        .mockResolvedValueOnce(makeMockFetchResponse({ id: 'pred-1', status: 'starting', urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' } }))
-        .mockResolvedValueOnce(makeMockFetchResponse({ id: 'pred-1', status: 'processing', urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' } }))
-        .mockResolvedValueOnce(makeMockFetchResponse({ id: 'pred-1', status: 'succeeded', output: 'https://result.png' }));
+        .mockResolvedValueOnce(
+          makeMockFetchResponse({
+            id: 'pred-1',
+            status: 'starting',
+            urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' },
+          })
+        )
+        .mockResolvedValueOnce(
+          makeMockFetchResponse({
+            id: 'pred-1',
+            status: 'processing',
+            urls: { get: 'https://api.replicate.com/v1/predictions/pred-1' },
+          })
+        )
+        .mockResolvedValueOnce(
+          makeMockFetchResponse({
+            id: 'pred-1',
+            status: 'succeeded',
+            output: 'https://result.png',
+          })
+        );
 
       const result = await service.removeBackground('data');
       expect(mockFetch).toHaveBeenCalledTimes(3);
@@ -303,14 +450,16 @@ describe('ReplicateAIService', () => {
     });
 
     it('parses combined_mask and individual_masks output', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        id: 'pred-seg',
-        status: 'succeeded',
-        output: {
-          combined_mask: 'https://combined.png',
-          individual_masks: ['https://mask1.png', 'https://mask2.png'],
-        },
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          id: 'pred-seg',
+          status: 'succeeded',
+          output: {
+            combined_mask: 'https://combined.png',
+            individual_masks: ['https://mask1.png', 'https://mask2.png'],
+          },
+        })
+      );
 
       const result = await service.segment('base64data');
 
@@ -320,11 +469,17 @@ describe('ReplicateAIService', () => {
     });
 
     it('falls back to array output format', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        id: 'pred-seg2',
-        status: 'succeeded',
-        output: ['https://mask1.png', 'https://mask2.png', 'https://mask3.png'],
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          id: 'pred-seg2',
+          status: 'succeeded',
+          output: [
+            'https://mask1.png',
+            'https://mask2.png',
+            'https://mask3.png',
+          ],
+        })
+      );
 
       const result = await service.segment('base64data');
       expect(result.masks).toHaveLength(3);
@@ -333,15 +488,19 @@ describe('ReplicateAIService', () => {
 
   describe('segmentInteractive', () => {
     it('throws when no clicks provided', async () => {
-      await expect(service.segmentInteractive('data', [])).rejects.toThrow('At least one click');
+      await expect(service.segmentInteractive('data', [])).rejects.toThrow(
+        'At least one click'
+      );
     });
 
     it('formats click coordinates correctly', async () => {
-      mockFetch.mockResolvedValue(makeMockFetchResponse({
-        id: 'pred-int',
-        status: 'succeeded',
-        output: ['https://mask.png'],
-      }));
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          id: 'pred-int',
+          status: 'succeeded',
+          output: ['https://mask.png'],
+        })
+      );
 
       await service.segmentInteractive('data', [
         { x: 100.7, y: 200.3, label: 1 },

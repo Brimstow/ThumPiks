@@ -213,7 +213,7 @@ class VideoProxyService {
     logger.info(`Registered video platform: ${config.name}`);
   }
 
-  detectPlatform(url: string): { platform: string; videoId: string } | null {
+  private normalizeVideoUrl(url: string): string | null {
     if (typeof url !== 'string' || !url.trim()) {
       return null;
     }
@@ -223,9 +223,23 @@ class VideoProxyService {
       return null;
     }
 
+    // Preserve explicit schemes (https:, http:, javascript:, file:, etc.) so
+    // non-http(s) protocols are strictly rejected; prepend https:// only when
+    // no scheme is present (e.g., "youtube.com/watch?v=...").
+    return /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+  }
+
+  detectPlatform(url: string): { platform: string; videoId: string } | null {
+    const normalized = this.normalizeVideoUrl(url);
+    if (!normalized) {
+      return null;
+    }
+
     let parsed: URL;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(normalized);
     } catch {
       return null;
     }
@@ -257,13 +271,17 @@ class VideoProxyService {
    */
   async validateVideoUrl(
     url: string
-  ): Promise<{ platform: string; videoId: string }> {
-    const detected = this.detectPlatform(url);
+  ): Promise<{ platform: string; videoId: string; normalizedUrl: string }> {
+    const normalizedUrl = this.normalizeVideoUrl(url);
+    if (!normalizedUrl) {
+      throw new SafeUrlError('Unsupported video URL or platform');
+    }
+    const detected = this.detectPlatform(normalizedUrl);
     if (!detected) {
       throw new SafeUrlError('Unsupported video URL or platform');
     }
-    await assertSafeExternalUrl(url, { allowHttp: true });
-    return detected;
+    await assertSafeExternalUrl(normalizedUrl, { allowHttp: true });
+    return { ...detected, normalizedUrl };
   }
 
   /**
