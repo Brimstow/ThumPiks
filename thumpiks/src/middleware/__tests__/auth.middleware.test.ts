@@ -48,6 +48,7 @@ jest.mock('../../modules/subscription/subscription.config', () => ({
 import {
   authenticateToken,
   authenticateRefreshToken,
+  optionalAuth,
   requireFeature,
 } from '../auth.middleware';
 import { EnhancedJWTService } from '../../services/jwt.enhanced.service';
@@ -318,12 +319,13 @@ describe('Auth Middleware', () => {
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should handle token without sessionId (legacy)', async () => {
+    it('should return 401 SESSION_REVOKED when token is missing sessionId', async () => {
       const mockUser = {
         id: 'user-123',
         email: 'test@example.com',
         name: 'Test User',
         isVerified: true,
+        isActive: true,
       };
 
       mockReq.headers.authorization = 'Bearer valid-token';
@@ -339,8 +341,42 @@ describe('Auth Middleware', () => {
         mockNext
       );
 
-      expect(mockReq.user.sessionId).toBe('legacy-session');
-      expect(mockNext).toHaveBeenCalled();
+      expect(mockSessionFindUnique).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should return 401 SESSION_REVOKED when session row is missing (null)', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'missing-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue(null);
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
     });
 
     it('should handle database errors gracefully', async () => {
@@ -619,11 +655,12 @@ describe('Auth Middleware', () => {
       expect(mockNext).toHaveBeenCalled();
     });
 
-    it('should handle refresh token without sessionId (legacy)', async () => {
+    it('should return 401 SESSION_REVOKED when refresh token is missing sessionId', async () => {
       const mockUser = {
         id: 'user-123',
         email: 'test@example.com',
         name: 'Test User',
+        isActive: true,
       };
 
       mockReq.body.refreshToken = 'valid-refresh-token';
@@ -639,8 +676,173 @@ describe('Auth Middleware', () => {
         mockNext
       );
 
-      expect(mockReq.user.sessionId).toBe('legacy-session');
-      expect(mockNext).toHaveBeenCalled();
+      expect(mockSessionFindUnique).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should return 401 SESSION_REVOKED when refresh session row is missing (null)', async () => {
+      mockReq.body.refreshToken = 'valid-refresh-token';
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'missing-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue(null);
+
+      await authenticateRefreshToken(
+        mockReq as AuthRequest,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should return 401 SESSION_REVOKED when refresh session is revoked', async () => {
+      mockReq.body.refreshToken = 'valid-refresh-token';
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'revoked-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue({ isActive: false });
+
+      await authenticateRefreshToken(
+        mockReq as AuthRequest,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('optionalAuth', () => {
+    it('should attach req.user when token has an active persisted session', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'session-123',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue({ isActive: true });
+
+      await optionalAuth(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockReq.user).toMatchObject({
+        id: 'user-123',
+        sessionId: 'session-123',
+      });
+      expect(mockNext).toHaveBeenCalledTimes(1);
+    });
+
+    it('should continue without req.user when session row is missing (null)', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'missing-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue(null);
+
+      await optionalAuth(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockReq.user).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+    });
+
+    it('should continue without req.user when session is revoked', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'revoked-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue({ isActive: false });
+
+      await optionalAuth(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockReq.user).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
+    });
+
+    it('should continue without req.user when decoded.sessionId is missing', async () => {
+      mockReq.headers.authorization = 'Bearer valid-token';
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+      });
+
+      await optionalAuth(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockSessionFindUnique).not.toHaveBeenCalled();
+      expect(mockReq.user).toBeUndefined();
+      expect(mockNext).toHaveBeenCalledTimes(1);
     });
   });
 

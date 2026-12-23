@@ -150,5 +150,181 @@ describe('PR B Auth, Rate-Limit & Webhook Hardening', () => {
         }
       }
     });
+
+    it('rejects refreshToken when UserSession row is missing (fail-closed)', async () => {
+      const prisma = getPrisma() as any;
+      const origUserFind = prisma.user.findUnique;
+      const origSessionFind = prisma.userSession?.findUnique;
+      const origTransaction = prisma.$transaction;
+
+      jest.spyOn(EnhancedJWTService, 'verifyRefreshToken').mockReturnValueOnce({
+        userId: 'user-1',
+        email: 'u@example.com',
+        sessionId: 'sess-missing',
+        type: 'refresh',
+      });
+      prisma.user.findUnique = jest.fn().mockResolvedValueOnce({
+        id: 'user-1',
+        email: 'u@example.com',
+        username: 'u',
+        name: 'User',
+        isVerified: true,
+        isActive: true,
+        displayPreference: 'name',
+      });
+      prisma.$transaction = jest.fn();
+      if (prisma.userSession) {
+        prisma.userSession.findUnique = jest.fn().mockResolvedValueOnce(null);
+      }
+
+      try {
+        const service = new AuthService();
+        await expect(service.refreshToken('tok')).rejects.toThrow(
+          'Invalid refresh token'
+        );
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+      } finally {
+        prisma.user.findUnique = origUserFind;
+        prisma.$transaction = origTransaction;
+        if (prisma.userSession && origSessionFind) {
+          prisma.userSession.findUnique = origSessionFind;
+        }
+      }
+    });
+
+    it('atomically revokes old session before creating new session inside $transaction', async () => {
+      const prisma = getPrisma() as any;
+      const origUserFind = prisma.user.findUnique;
+      const origSessionFind = prisma.userSession?.findUnique;
+      const origTransaction = prisma.$transaction;
+
+      const callOrder: string[] = [];
+      const txUpdateMany = jest.fn(async () => {
+        callOrder.push('updateMany');
+        return { count: 1 };
+      });
+      const txCreate = jest.fn(async () => {
+        callOrder.push('create');
+        return { id: 'sess-new', isActive: true };
+      });
+
+      jest.spyOn(EnhancedJWTService, 'verifyRefreshToken').mockReturnValueOnce({
+        userId: 'user-1',
+        email: 'u@example.com',
+        sessionId: 'sess-old',
+        type: 'refresh',
+      });
+      jest.spyOn(EnhancedJWTService, 'createTokens').mockReturnValueOnce({
+        accessToken: 'new-access',
+        refreshToken: 'new-refresh',
+        sessionId: 'sess-new',
+        expiresIn: 900,
+      });
+      prisma.user.findUnique = jest.fn().mockResolvedValueOnce({
+        id: 'user-1',
+        email: 'u@example.com',
+        username: 'u',
+        name: 'User',
+        isVerified: true,
+        isActive: true,
+        displayPreference: 'name',
+      });
+      if (prisma.userSession) {
+        prisma.userSession.findUnique = jest
+          .fn()
+          .mockResolvedValueOnce({ isActive: true });
+      }
+      prisma.$transaction = jest.fn(async (fn: (tx: any) => Promise<any>) =>
+        fn({ userSession: { updateMany: txUpdateMany, create: txCreate } })
+      );
+
+      try {
+        const service = new AuthService();
+        const result = await service.refreshToken('tok');
+
+        expect(result.sessionId).toBe('sess-new');
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(callOrder).toEqual(['updateMany', 'create']);
+        expect(txUpdateMany).toHaveBeenCalledWith({
+          where: {
+            userId: 'user-1',
+            sessionId: 'sess-old',
+            isActive: true,
+          },
+          data: {
+            isActive: false,
+            logoutAt: expect.any(Date),
+          },
+        });
+        expect(txCreate).toHaveBeenCalledWith({
+          data: {
+            id: 'sess-new',
+            userId: 'user-1',
+            sessionId: 'sess-new',
+            isActive: true,
+          },
+        });
+      } finally {
+        prisma.user.findUnique = origUserFind;
+        prisma.$transaction = origTransaction;
+        if (prisma.userSession && origSessionFind) {
+          prisma.userSession.findUnique = origSessionFind;
+        }
+      }
+    });
+
+    it('rejects refreshToken when atomic rotation revoke returns count: 0', async () => {
+      const prisma = getPrisma() as any;
+      const origUserFind = prisma.user.findUnique;
+      const origSessionFind = prisma.userSession?.findUnique;
+      const origTransaction = prisma.$transaction;
+
+      const txUpdateMany = jest.fn().mockResolvedValueOnce({ count: 0 });
+      const txCreate = jest.fn();
+
+      jest.spyOn(EnhancedJWTService, 'verifyRefreshToken').mockReturnValueOnce({
+        userId: 'user-1',
+        email: 'u@example.com',
+        sessionId: 'sess-old',
+        type: 'refresh',
+      });
+      jest.spyOn(EnhancedJWTService, 'createTokens').mockReturnValueOnce({
+        accessToken: 'new-access',
+        refreshToken: 'new-refresh',
+        sessionId: 'sess-new',
+        expiresIn: 900,
+      });
+      prisma.user.findUnique = jest.fn().mockResolvedValueOnce({
+        id: 'user-1',
+        email: 'u@example.com',
+        username: 'u',
+        name: 'User',
+        isVerified: true,
+        isActive: true,
+        displayPreference: 'name',
+      });
+      if (prisma.userSession) {
+        prisma.userSession.findUnique = jest
+          .fn()
+          .mockResolvedValueOnce({ isActive: true });
+      }
+      prisma.$transaction = jest.fn(async (fn: (tx: any) => Promise<any>) =>
+        fn({ userSession: { updateMany: txUpdateMany, create: txCreate } })
+      );
+
+      try {
+        const service = new AuthService();
+        await expect(service.refreshToken('tok')).rejects.toThrow(
+          'Invalid refresh token'
+        );
+        expect(txCreate).not.toHaveBeenCalled();
+      } finally {
+        prisma.user.findUnique = origUserFind;
+        prisma.$transaction = origTransaction;
+        if (prisma.userSession && origSessionFind) {
+          prisma.userSession.findUnique = origSessionFind;
+        }
+      }
+    });
   });
 });

@@ -56,8 +56,13 @@ jest.mock('../../billing', () => ({
 
 import express from 'express';
 import request from 'supertest';
-import polarWebhookRoutes from '../polar-webhook.routes';
+import Stripe from 'stripe';
+import polarWebhookRoutes, {
+  extractPolarOrderPeriod,
+  parseOptionalDate,
+} from '../polar-webhook.routes';
 import {
+  handleCheckoutComplete,
   handlePolarSubscriptionActive,
   handlePolarSubscriptionRenewed,
   handlePolarSubscriptionUpdated,
@@ -81,6 +86,10 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockPrisma.subscription.findFirst.mockReset();
+    mockPrisma.subscription.create.mockReset();
+    mockPrisma.subscription.update.mockReset();
+    mockPrisma.creditTransaction.create.mockReset();
     process.env.POLAR_WEBHOOK_SECRET = 'whsec_test_polar_secret';
     mockPrisma.processedWebhookEvent.create.mockResolvedValue({ id: 'ev-1' });
     mockPrisma.processedWebhookEvent.delete.mockResolvedValue({});
@@ -229,7 +238,340 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       data: {
         status: 'cancelling',
         cancelAtPeriodEnd: true,
+        periodEnd: futureEnd,
       },
+    });
+    expect(mockPrisma.creditTransaction.create).not.toHaveBeenCalled();
+  });
+
+  describe('parseOptionalDate & extractPolarOrderPeriod', () => {
+    it('parses Date objects and ISO strings and rejects missing/invalid values', () => {
+      const sourceDate = new Date('2026-03-01T12:00:00.000Z');
+      const parsedFromDate = parseOptionalDate(sourceDate);
+      expect(parsedFromDate).toEqual(sourceDate);
+      expect(parsedFromDate).not.toBe(sourceDate);
+
+      expect(parseOptionalDate('2026-04-01T00:00:00.000Z')).toEqual(
+        new Date('2026-04-01T00:00:00.000Z')
+      );
+      expect(parseOptionalDate(undefined)).toBeUndefined();
+      expect(parseOptionalDate(null)).toBeUndefined();
+      expect(parseOptionalDate('')).toBeUndefined();
+      expect(parseOptionalDate('not-a-date')).toBeUndefined();
+    });
+
+    it('prefers nested order.subscription dates (Date or ISO string) over top-level fields', () => {
+      const nestedStartDate = new Date('2026-05-01T00:00:00.000Z');
+      const nestedEndDate = new Date('2026-06-01T00:00:00.000Z');
+
+      expect(
+        extractPolarOrderPeriod({
+          id: 'order_dates',
+          currentPeriodStart: new Date('2026-01-01T00:00:00.000Z'),
+          currentPeriodEnd: new Date('2026-02-01T00:00:00.000Z'),
+          subscription: {
+            currentPeriodStart: nestedStartDate,
+            currentPeriodEnd: nestedEndDate,
+          },
+        })
+      ).toEqual({
+        periodStart: nestedStartDate,
+        periodEnd: nestedEndDate,
+      });
+
+      expect(
+        extractPolarOrderPeriod({
+          id: 'order_iso',
+          current_period_start: '2026-01-01T00:00:00.000Z',
+          current_period_end: '2026-02-01T00:00:00.000Z',
+          subscription: {
+            current_period_start: '2026-07-01T00:00:00.000Z',
+            current_period_end: '2026-08-01T00:00:00.000Z',
+          },
+        })
+      ).toEqual({
+        periodStart: new Date('2026-07-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-08-01T00:00:00.000Z'),
+      });
+    });
+
+    it('falls back to top-level order dates when nested order.subscription is absent', () => {
+      expect(
+        extractPolarOrderPeriod({
+          id: 'order_top',
+          current_period_start: '2026-09-01T00:00:00.000Z',
+          currentPeriodEnd: '2026-10-01T00:00:00.000Z',
+        })
+      ).toEqual({
+        periodStart: new Date('2026-09-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-10-01T00:00:00.000Z'),
+      });
+    });
+  });
+
+  it('syncs period dates on subscription.updated advancing currentPeriodEnd without resetting credits', async () => {
+    const oldEnd = new Date('2026-02-01T00:00:00.000Z');
+    const advancedStart = new Date('2026-02-01T00:00:00.000Z');
+    const advancedEnd = new Date('2026-03-01T00:00:00.000Z');
+
+    mockPrisma.subscription.findFirst.mockResolvedValueOnce({
+      id: 'sub-1',
+      userId: 'user-1',
+      planType: 'starter',
+      status: 'active',
+      cancelAtPeriodEnd: false,
+      creditsBalance: 15,
+      addonCreditsBalance: 200,
+      periodEnd: oldEnd,
+    });
+    mockPrisma.subscription.update.mockResolvedValueOnce({});
+
+    mockValidateEvent.mockReturnValueOnce({
+      type: 'subscription.updated',
+      data: {
+        id: 'polar_sub_1',
+        status: 'active',
+        cancel_at_period_end: false,
+        current_period_start: advancedStart,
+        current_period_end: advancedEnd,
+      },
+    });
+
+    const res = await request(createApp())
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_sub_updated_advance')
+      .set('webhook-timestamp', '123')
+      .set('webhook-signature', 'sig')
+      .send({ ok: true });
+
+    expect(res.status).toBe(200);
+    expect(mockPrisma.subscription.update).toHaveBeenCalledWith({
+      where: { id: 'sub-1' },
+      data: {
+        status: 'active',
+        cancelAtPeriodEnd: false,
+        periodStart: advancedStart,
+        periodEnd: advancedEnd,
+      },
+    });
+    const updateData = mockPrisma.subscription.update.mock.calls[0][0].data;
+    expect(updateData).not.toHaveProperty('creditsBalance');
+    expect(updateData).not.toHaveProperty('creditsUsed');
+    expect(mockPrisma.creditTransaction.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'Date objects',
+      start: new Date('2026-03-01T00:00:00.000Z'),
+      end: new Date('2026-04-01T00:00:00.000Z'),
+      expectedStart: new Date('2026-03-01T00:00:00.000Z'),
+      expectedEnd: new Date('2026-04-01T00:00:00.000Z'),
+    },
+    {
+      label: 'ISO strings',
+      start: '2026-03-01T00:00:00.000Z',
+      end: '2026-04-01T00:00:00.000Z',
+      expectedStart: new Date('2026-03-01T00:00:00.000Z'),
+      expectedEnd: new Date('2026-04-01T00:00:00.000Z'),
+    },
+  ])(
+    'resets credits exactly once when subscription.updated arrives before order.paid subscription_cycle ($label)',
+    async ({ label, start, end, expectedStart, expectedEnd }) => {
+      const dbSub = {
+        id: 'sub-seq-1',
+        userId: 'user-1',
+        planType: 'starter',
+        billingCycle: 'monthly',
+        status: 'active',
+        cancelAtPeriodEnd: false,
+        creditsBalance: 10,
+        addonCreditsBalance: 300,
+        periodStart: new Date('2026-02-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-03-01T00:00:00.000Z'),
+      };
+
+      mockPrisma.subscription.findFirst.mockImplementation(async () => ({
+        ...dbSub,
+      }));
+      mockPrisma.subscription.update.mockImplementation(async (args: any) => {
+        Object.assign(dbSub, args.data);
+        return { ...dbSub };
+      });
+      mockPrisma.creditTransaction.create.mockResolvedValueOnce({ id: 'tx-1' });
+
+      const app = createApp();
+
+      // Step 1: subscription.updated advances periodEnd BEFORE payment settles
+      mockValidateEvent.mockReturnValueOnce({
+        type: 'subscription.updated',
+        data: {
+          id: 'polar_sub_seq',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+          currentPeriodStart: start,
+          currentPeriodEnd: end,
+        },
+      });
+      const res1 = await request(app)
+        .post('/api/polar/webhook')
+        .set('webhook-id', `wh_seq_upd_${label.replace(/\s+/g, '_')}`)
+        .set('webhook-timestamp', '123')
+        .set('webhook-signature', 'sig')
+        .send({ ok: true });
+
+      expect(res1.status).toBe(200);
+      expect(dbSub.periodEnd).toEqual(expectedEnd);
+      expect(dbSub.creditsBalance).toBe(10);
+      expect(mockPrisma.creditTransaction.create).not.toHaveBeenCalled();
+
+      // Step 2: order.paid arrives with nested order.subscription dates
+      mockValidateEvent.mockReturnValueOnce({
+        type: 'order.paid',
+        data: {
+          id: `order_seq_${label.replace(/\s+/g, '_')}`,
+          billing_reason: 'subscription_cycle',
+          subscription_id: 'polar_sub_seq',
+          subscription: {
+            currentPeriodStart: start,
+            currentPeriodEnd: end,
+          },
+        },
+      });
+      const res2 = await request(app)
+        .post('/api/polar/webhook')
+        .set('webhook-id', `wh_seq_ord_${label.replace(/\s+/g, '_')}`)
+        .set('webhook-timestamp', '124')
+        .set('webhook-signature', 'sig')
+        .send({ ok: true });
+
+      expect(res2.status).toBe(200);
+      expect(mockPrisma.creditTransaction.create).toHaveBeenCalledTimes(1);
+      expect(dbSub.creditsBalance).toBe(750);
+      expect(dbSub.addonCreditsBalance).toBe(300);
+      expect(dbSub.periodStart).toEqual(expectedStart);
+      expect(dbSub.periodEnd).toEqual(expectedEnd);
+    }
+  );
+
+  it('returns false and skips $transaction when handlePolarSubscriptionRenewed is called without orderId', async () => {
+    expect(await handlePolarSubscriptionRenewed('polar_sub_1')).toBe(false);
+    expect(
+      await handlePolarSubscriptionRenewed('polar_sub_1', { orderId: '   ' })
+    ).toBe(false);
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    expect(mockPrisma.creditTransaction.create).not.toHaveBeenCalled();
+    expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
+  });
+
+  it('idempotently ignores duplicate order.paid renewal with same polarOrderId (P2002)', async () => {
+    mockPrisma.subscription.findFirst.mockResolvedValueOnce({
+      id: 'sub-1',
+      userId: 'user-1',
+      planType: 'starter',
+      billingCycle: 'monthly',
+      creditsBalance: 750,
+      addonCreditsBalance: 300,
+      periodEnd: new Date('2026-04-01T00:00:00.000Z'),
+    });
+    mockPrisma.creditTransaction.create.mockRejectedValueOnce({
+      code: 'P2002',
+    });
+
+    const renewed = await handlePolarSubscriptionRenewed('polar_sub_1', {
+      orderId: 'order_dup_cycle_1',
+      periodStart: new Date('2026-03-01T00:00:00.000Z'),
+      periodEnd: new Date('2026-04-01T00:00:00.000Z'),
+    });
+
+    expect(renewed).toBe(false);
+    expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
+  });
+
+  it('does NOT overwrite an active paid stripe subscription on handlePolarSubscriptionActive', async () => {
+    mockPrisma.user.update.mockResolvedValueOnce({});
+    // First lookup by polarSubscriptionId returns null; fallback filtered lookup returns null
+    mockPrisma.subscription.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+    mockPrisma.subscription.create.mockResolvedValueOnce({});
+
+    await handlePolarSubscriptionActive({
+      subscriptionId: 'polar_sub_new',
+      customerId: 'cus_polar_new',
+      userId: 'user-1',
+      planId: 'pro',
+      billingCycle: 'monthly',
+    });
+
+    expect(mockPrisma.subscription.findFirst).toHaveBeenNthCalledWith(1, {
+      where: { polarSubscriptionId: 'polar_sub_new' },
+    });
+    expect(mockPrisma.subscription.findFirst).toHaveBeenNthCalledWith(2, {
+      where: {
+        userId: 'user-1',
+        OR: [
+          { billingProvider: { in: ['polar', 'none', 'demo'] } },
+          { planType: 'free' },
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
+    expect(mockPrisma.subscription.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: 'user-1',
+        planType: 'pro',
+        billingProvider: 'polar',
+        polarSubscriptionId: 'polar_sub_new',
+        status: 'active',
+        creditsBalance: 3000,
+      }),
+    });
+  });
+
+  it('does NOT overwrite an active paid polar subscription on Stripe handleCheckoutComplete', async () => {
+    mockPrisma.subscription.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+    mockPrisma.subscription.create.mockResolvedValueOnce({});
+    mockPrisma.user.update.mockResolvedValueOnce({});
+
+    const stripeSession = {
+      id: 'cs_test_1',
+      subscription: 'sub_stripe_new',
+      metadata: {
+        userId: 'user-1',
+        planId: 'starter',
+        billingCycle: 'monthly',
+      },
+    } as unknown as Stripe.Checkout.Session;
+
+    await handleCheckoutComplete(stripeSession);
+
+    expect(mockPrisma.subscription.findFirst).toHaveBeenNthCalledWith(1, {
+      where: { stripeSubscriptionId: 'sub_stripe_new' },
+    });
+    expect(mockPrisma.subscription.findFirst).toHaveBeenNthCalledWith(2, {
+      where: {
+        userId: 'user-1',
+        OR: [
+          { billingProvider: { in: ['stripe', 'none', 'demo'] } },
+          { planType: 'free' },
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
+    expect(mockPrisma.subscription.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: 'user-1',
+        planType: 'starter',
+        billingProvider: 'stripe',
+        stripeSubscriptionId: 'sub_stripe_new',
+        status: 'active',
+        creditsBalance: 750,
+      }),
     });
   });
 

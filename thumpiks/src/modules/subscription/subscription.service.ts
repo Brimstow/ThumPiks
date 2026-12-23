@@ -19,8 +19,6 @@ import { getService } from '../../utils/service-factory';
 
 const prisma = getPrisma();
 
-const PERIOD_ADVANCE_TOLERANCE_MS = 60_000;
-
 export interface CreateCheckoutSessionParams {
   userId: string;
   planId: string;
@@ -232,6 +230,39 @@ function computePeriodBounds(
   return { periodStart: start, periodEnd: end };
 }
 
+/**
+ * Find an existing subscription record safe to update in place for the given
+ * billing provider. Looks up by exact provider subscription ID first, then
+ * falls back ONLY to free/none/demo or same-provider rows so a checkout on
+ * one real provider never clobbers an active paid subscription on another.
+ */
+async function findUpdatableSubscription(
+  userId: string,
+  provider: 'stripe' | 'polar' | 'demo',
+  providerSubId?: string
+) {
+  if (providerSubId) {
+    const byProviderId = await prisma.subscription.findFirst({
+      where:
+        provider === 'polar'
+          ? { polarSubscriptionId: providerSubId }
+          : { stripeSubscriptionId: providerSubId },
+    });
+    if (byProviderId) {
+      return byProviderId;
+    }
+  }
+
+  const allowedProviders = Array.from(new Set([provider, 'none', 'demo']));
+  return prisma.subscription.findFirst({
+    where: {
+      userId,
+      OR: [{ billingProvider: { in: allowedProviders } }, { planType: 'free' }],
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+}
+
 // =========================================================================
 // Webhook Handlers (called by subscription.controller.ts)
 // =========================================================================
@@ -267,10 +298,11 @@ export async function handleCheckoutComplete(
       : undefined;
 
   try {
-    const existingSub = await prisma.subscription.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    const existingSub = await findUpdatableSubscription(
+      userId,
+      'stripe',
+      stripeSubId
+    );
 
     if (existingSub) {
       await prisma.subscription.update({
@@ -478,16 +510,11 @@ export async function handlePolarSubscriptionActive(
       });
     }
 
-    const existingSub =
-      (normalizedSubId
-        ? await prisma.subscription.findFirst({
-            where: { polarSubscriptionId: normalizedSubId },
-          })
-        : null) ??
-      (await prisma.subscription.findFirst({
-        where: { userId },
-        orderBy: { createdAt: 'desc' },
-      }));
+    const existingSub = await findUpdatableSubscription(
+      userId,
+      'polar',
+      normalizedSubId
+    );
 
     if (existingSub) {
       await prisma.subscription.update({
@@ -559,9 +586,10 @@ export async function handlePolarSubscriptionActive(
 }
 
 /**
- * Handle Polar subscription updates (cancel toggles, metadata edits, period advances).
- * NEVER resets monthly credits on non-renewal updates; delegates to
- * `handlePolarSubscriptionRenewed` ONLY when `currentPeriodEnd` genuinely advances.
+ * Handle Polar subscription updates (cancel toggles, metadata edits, period syncs).
+ * NEVER resets monthly credits: Polar emits `subscription.cycled` /
+ * `subscription.updated` before payment settles, so paid credit renewals are
+ * driven exclusively by `order.paid` (`billing_reason === 'subscription_cycle'`).
  */
 export async function handlePolarSubscriptionUpdated(
   data: PolarSubscriptionUpdatedData
@@ -587,21 +615,6 @@ export async function handlePolarSubscriptionUpdated(
       return;
     }
 
-    // Genuine billing-period advance triggers renewal (which never wipes addonCreditsBalance)
-    const periodAdvanced =
-      status === 'active' &&
-      currentPeriodEnd instanceof Date &&
-      currentPeriodEnd.getTime() >
-        subscription.periodEnd.getTime() + PERIOD_ADVANCE_TOLERANCE_MS;
-
-    if (periodAdvanced) {
-      await handlePolarSubscriptionRenewed(subscriptionId, {
-        periodStart: currentPeriodStart,
-        periodEnd: currentPeriodEnd,
-      });
-      return;
-    }
-
     let nextStatus = subscription.status;
     if (status === 'canceled' || status === 'cancelled') {
       nextStatus = 'cancelled';
@@ -621,6 +634,12 @@ export async function handlePolarSubscriptionUpdated(
           ? { cancelAtPeriodEnd }
           : {}),
         ...(productId ? { polarProductId: productId } : {}),
+        ...(currentPeriodStart instanceof Date
+          ? { periodStart: currentPeriodStart }
+          : {}),
+        ...(currentPeriodEnd instanceof Date
+          ? { periodEnd: currentPeriodEnd }
+          : {}),
       },
     });
 
@@ -690,15 +709,25 @@ export async function handlePolarSubscriptionCancelled(
 }
 
 /**
- * Handle Polar subscription renewal (billing period advance or `order.paid` with
- * `billing_reason === 'subscription_cycle'`).
- * Strictly idempotent via `polarOrderId` unique constraint and period check.
+ * Handle Polar subscription renewal from `order.paid` with
+ * `billing_reason === 'subscription_cycle'`.
+ * Strictly idempotent via unique `CreditTransaction.polarOrderId` (never gated
+ * on `periodEnd`, because `subscription.updated` can arrive before `order.paid`
+ * and advance the stored period dates before payment settles).
  * Resets ONLY monthly `creditsBalance` — preserves `addonCreditsBalance`.
  */
 export async function handlePolarSubscriptionRenewed(
   polarSubscriptionId: string,
   options?: PolarRenewalOptions
 ): Promise<boolean> {
+  const orderId = options?.orderId?.trim();
+  if (!orderId) {
+    logger.warn('Polar renewal skipped — missing orderId idempotency key', {
+      polarSubscriptionId,
+    });
+    return false;
+  }
+
   try {
     const renewedSub = await prisma.$transaction(async tx => {
       const subscription = await tx.subscription.findFirst({
@@ -720,19 +749,6 @@ export async function handlePolarSubscriptionRenewed(
         return null;
       }
 
-      // Skip if the provided periodEnd does not advance past the stored periodEnd
-      if (
-        options?.periodEnd &&
-        options.periodEnd.getTime() <=
-          subscription.periodEnd.getTime() + PERIOD_ADVANCE_TOLERANCE_MS
-      ) {
-        logger.info('Polar renewal skipped — period already applied', {
-          subscriptionId: subscription.id,
-          polarSubscriptionId,
-        });
-        return null;
-      }
-
       const billingCycle =
         subscription.billingCycle === 'annual' ? 'annual' : 'monthly';
       const { periodStart, periodEnd } = computePeriodBounds(
@@ -741,31 +757,29 @@ export async function handlePolarSubscriptionRenewed(
         options?.periodEnd
       );
 
-      // Record unique renewal transaction FIRST when orderId is provided
-      if (options?.orderId) {
-        const balanceBefore =
-          Math.max(0, subscription.creditsBalance) +
-          Math.max(0, subscription.addonCreditsBalance);
-        const balanceAfter =
-          plan.credits + Math.max(0, subscription.addonCreditsBalance);
+      // Record unique renewal transaction FIRST — exact-once idempotency gate
+      const balanceBefore =
+        Math.max(0, subscription.creditsBalance) +
+        Math.max(0, subscription.addonCreditsBalance);
+      const balanceAfter =
+        plan.credits + Math.max(0, subscription.addonCreditsBalance);
 
-        await tx.creditTransaction.create({
-          data: {
-            userId: subscription.userId,
-            type: 'renewal',
-            amount: plan.credits,
-            balanceBefore,
-            balanceAfter,
-            description: `Subscription renewal (${plan.name})`,
-            polarOrderId: options.orderId,
-            metadata: {
-              pool: 'plan',
-              planId: plan.id,
-              polarSubscriptionId,
-            },
+      await tx.creditTransaction.create({
+        data: {
+          userId: subscription.userId,
+          type: 'renewal',
+          amount: plan.credits,
+          balanceBefore,
+          balanceAfter,
+          description: `Subscription renewal (${plan.name})`,
+          polarOrderId: orderId,
+          metadata: {
+            pool: 'plan',
+            planId: plan.id,
+            polarSubscriptionId,
           },
-        });
-      }
+        },
+      });
 
       await tx.subscription.update({
         where: { id: subscription.id },
@@ -848,10 +862,7 @@ export async function completeDemoCheckout(
   const demoSubscriptionId = `demo_sub_${crypto.randomUUID()}`;
 
   try {
-    const existingSub = await prisma.subscription.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    const existingSub = await findUpdatableSubscription(userId, 'demo');
 
     if (existingSub) {
       await prisma.subscription.update({

@@ -12,6 +12,12 @@ import {
   ConflictError,
   UnauthorizedError,
 } from '../../utils/errors';
+import {
+  createUserSession,
+  isUserSessionActive,
+  revokeUserSession,
+  rotateUserSession,
+} from './user-session.service';
 
 const prisma = getPrisma();
 
@@ -136,20 +142,9 @@ export class AuthService {
       // Generate token pair (user can explore but not save)
       const tokens = EnhancedJWTService.createTokens(user.id, user.email);
 
-      await Promise.resolve(
-        prisma.userSession?.create?.({
-          data: {
-            id: tokens.sessionId,
-            userId: user.id,
-            sessionId: tokens.sessionId,
-            isActive: true,
-          },
-        })
-      ).catch(err => {
-        logger.warn('Failed to persist user session on register', {
-          userId: user.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      await createUserSession(prisma, {
+        userId: user.id,
+        sessionId: tokens.sessionId,
       });
 
       return {
@@ -228,6 +223,14 @@ export class AuthService {
           testUser.id,
           testUser.email
         );
+
+        await createUserSession(prisma, {
+          userId: testUser.id,
+          sessionId: tokens.sessionId,
+          ipAddress,
+          userAgent,
+        });
+
         return {
           user: {
             id: testUser.id,
@@ -304,22 +307,11 @@ export class AuthService {
       // Generate token pair
       const tokens = EnhancedJWTService.createTokens(user.id, user.email);
 
-      await Promise.resolve(
-        prisma.userSession?.create?.({
-          data: {
-            id: tokens.sessionId,
-            userId: user.id,
-            sessionId: tokens.sessionId,
-            ipAddress: ipAddress || null,
-            userAgent: userAgent || null,
-            isActive: true,
-          },
-        })
-      ).catch(err => {
-        logger.warn('Failed to persist user session on login', {
-          userId: user.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      await createUserSession(prisma, {
+        userId: user.id,
+        sessionId: tokens.sessionId,
+        ipAddress,
+        userAgent,
       });
 
       return {
@@ -349,10 +341,7 @@ export class AuthService {
    */
   async logout(userId: string, sessionId: string) {
     try {
-      await prisma.userSession?.updateMany({
-        where: { userId, sessionId, isActive: true },
-        data: { isActive: false, logoutAt: new Date() },
-      });
+      await revokeUserSession(prisma, userId, sessionId);
 
       logger.info('User logged out successfully', {
         userId,
@@ -642,43 +631,23 @@ export class AuthService {
         throw new Error('Account is deactivated');
       }
 
-      // Reject revoked sessions
-      if (decoded.sessionId && prisma.userSession?.findUnique) {
-        const existingSession = await prisma.userSession.findUnique({
-          where: { sessionId: decoded.sessionId },
-          select: { isActive: true },
-        });
-        if (existingSession?.isActive === false) {
-          throw new Error('Session has been revoked');
-        }
+      // Require an active persisted session (fail-closed)
+      const sessionActive = await isUserSessionActive(
+        prisma,
+        decoded.sessionId
+      );
+      if (!decoded.sessionId || !sessionActive) {
+        throw new Error('Session has been revoked');
       }
 
-      // Generate new token pair (rotates sessionId)
+      // Generate new token pair and atomically rotate session
       const newTokens = EnhancedJWTService.createTokens(user.id, user.email);
 
-      if (decoded.sessionId && prisma.userSession?.updateMany) {
-        await Promise.resolve(
-          prisma.userSession.updateMany({
-            where: {
-              userId: user.id,
-              sessionId: decoded.sessionId,
-              isActive: true,
-            },
-            data: { isActive: false, logoutAt: new Date() },
-          })
-        ).catch(() => {});
-      }
-
-      await Promise.resolve(
-        prisma.userSession?.create?.({
-          data: {
-            id: newTokens.sessionId,
-            userId: user.id,
-            sessionId: newTokens.sessionId,
-            isActive: true,
-          },
-        })
-      ).catch(() => {});
+      await rotateUserSession(prisma, {
+        userId: user.id,
+        oldSessionId: decoded.sessionId,
+        newSessionId: newTokens.sessionId,
+      });
 
       logger.info('Token refreshed successfully', {
         userId: user.id,

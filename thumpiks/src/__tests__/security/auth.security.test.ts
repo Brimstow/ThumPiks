@@ -1,7 +1,7 @@
 import { EnhancedJWTService } from '../../services/jwt.enhanced.service';
 
 // Mock Prisma BEFORE importing services that use it
-const mockPrisma = {
+const mockPrisma: any = {
   user: {
     findUnique: jest.fn(),
     findFirst: jest.fn(),
@@ -12,6 +12,14 @@ const mockPrisma = {
     findFirst: jest.fn(),
     create: jest.fn(),
   },
+  userSession: {
+    create: jest.fn(),
+    findUnique: jest.fn(),
+    updateMany: jest.fn(),
+  },
+  $transaction: jest.fn(async (fn: (tx: any) => Promise<any>) =>
+    fn(mockPrisma)
+  ),
 };
 
 // Mock the prisma client
@@ -62,6 +70,12 @@ describe('Security - Authentication', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (PrismaClient as jest.Mock).mockImplementation(() => mockPrisma);
+    mockPrisma.userSession.create.mockResolvedValue({ isActive: true });
+    mockPrisma.userSession.findUnique.mockResolvedValue({ isActive: true });
+    mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.$transaction.mockImplementation(
+      async (fn: (tx: any) => Promise<any>) => fn(mockPrisma)
+    );
 
     // Default mock: username validation passes
     (UsernameUtils.validateUsername as jest.Mock).mockResolvedValue({

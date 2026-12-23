@@ -11,6 +11,7 @@ import {
 import { getPrisma } from '../utils/prisma-factory';
 import { getCurrentSubscription } from '../modules/subscription/subscription.service';
 import { getPlanById } from '../modules/subscription/subscription.config';
+import { isUserSessionActive } from '../modules/auth/user-session.service';
 import { getTrustedClientIp } from './security.middleware';
 
 const prisma = getPrisma();
@@ -93,23 +94,18 @@ export const authenticateToken = async (
       });
     }
 
-    // Reject revoked sessions (logout / password reset)
-    if (decoded.sessionId && prisma.userSession?.findUnique) {
-      const session = await prisma.userSession.findUnique({
-        where: { sessionId: decoded.sessionId },
-        select: { isActive: true },
+    // Reject missing, untracked, or revoked sessions (fail-closed)
+    const sessionActive = await isUserSessionActive(prisma, decoded.sessionId);
+    if (!sessionActive) {
+      logger.warn('Rejected inactive or untracked session token', {
+        userId: user.id,
+        sessionId: decoded.sessionId,
+        ip: getTrustedClientIp(req),
       });
-      if (session?.isActive === false) {
-        logger.warn('Rejected revoked session token', {
-          userId: user.id,
-          sessionId: decoded.sessionId,
-          ip: getTrustedClientIp(req),
-        });
-        return res.status(401).json({
-          error: 'Session has been revoked',
-          code: 'SESSION_REVOKED',
-        });
-      }
+      return res.status(401).json({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
     }
 
     // Check if user is verified (optional security measure)
@@ -205,15 +201,13 @@ export const optionalAuth = async (
     });
 
     if (user && user.isActive !== false) {
-      if (decoded.sessionId && prisma.userSession?.findUnique) {
-        const session = await prisma.userSession.findUnique({
-          where: { sessionId: decoded.sessionId },
-          select: { isActive: true },
-        });
-        if (session?.isActive === false) {
-          next();
-          return;
-        }
+      const sessionActive = await isUserSessionActive(
+        prisma,
+        decoded.sessionId
+      );
+      if (!sessionActive) {
+        next();
+        return;
       }
 
       (req as AuthRequest).user = {
@@ -294,17 +288,12 @@ export const authenticateRefreshToken = async (
       });
     }
 
-    if (decoded.sessionId && prisma.userSession?.findUnique) {
-      const session = await prisma.userSession.findUnique({
-        where: { sessionId: decoded.sessionId },
-        select: { isActive: true },
+    const sessionActive = await isUserSessionActive(prisma, decoded.sessionId);
+    if (!sessionActive) {
+      return res.status(401).json({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
       });
-      if (session?.isActive === false) {
-        return res.status(401).json({
-          error: 'Session has been revoked',
-          code: 'SESSION_REVOKED',
-        });
-      }
     }
 
     req.user = {

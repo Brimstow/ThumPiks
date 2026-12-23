@@ -28,6 +28,15 @@ import {
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 
+type PolarDateValue = Date | string | null | undefined;
+
+interface PolarOrderSubscription {
+  current_period_start?: PolarDateValue;
+  currentPeriodStart?: PolarDateValue;
+  current_period_end?: PolarDateValue;
+  currentPeriodEnd?: PolarDateValue;
+}
+
 interface PolarWebhookEvent {
   type: string;
   data: {
@@ -38,14 +47,15 @@ interface PolarWebhookEvent {
     customerId?: string;
     subscription_id?: string;
     subscriptionId?: string;
+    subscription?: PolarOrderSubscription | null;
     product_id?: string;
     productId?: string;
     billing_reason?: string;
     billingReason?: string;
-    current_period_start?: string;
-    currentPeriodStart?: string;
-    current_period_end?: string;
-    currentPeriodEnd?: string;
+    current_period_start?: PolarDateValue;
+    currentPeriodStart?: PolarDateValue;
+    current_period_end?: PolarDateValue;
+    currentPeriodEnd?: PolarDateValue;
     cancel_at_period_end?: boolean;
     cancelAtPeriodEnd?: boolean;
   };
@@ -57,10 +67,38 @@ interface RawBodyRequest extends Request {
 
 const router = Router();
 
-function parseOptionalDate(value: string | undefined): Date | undefined {
+/**
+ * Parse a Polar timestamp that may be either a Date (from SDK validateEvent)
+ * or an ISO string into a valid Date, or undefined when missing/invalid.
+ */
+export function parseOptionalDate(value: PolarDateValue): Date | undefined {
   if (!value) return undefined;
-  const parsed = new Date(value);
+  const parsed =
+    value instanceof Date ? new Date(value.getTime()) : new Date(value);
   return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+/**
+ * Extract billing period bounds from a Polar order payload, preferring the
+ * nested `order.subscription` object emitted by @polar-sh/sdk v0.x/v1.x.
+ */
+export function extractPolarOrderPeriod(order: PolarWebhookEvent['data']): {
+  periodStart?: Date | undefined;
+  periodEnd?: Date | undefined;
+} {
+  const periodStart = parseOptionalDate(
+    order.subscription?.currentPeriodStart ??
+      order.subscription?.current_period_start ??
+      order.currentPeriodStart ??
+      order.current_period_start
+  );
+  const periodEnd = parseOptionalDate(
+    order.subscription?.currentPeriodEnd ??
+      order.subscription?.current_period_end ??
+      order.currentPeriodEnd ??
+      order.current_period_end
+  );
+  return { periodStart, periodEnd };
 }
 
 /**
@@ -322,14 +360,11 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
             packId: metadata.packId,
           });
         } else if (billingReason === 'subscription_cycle' && subscriptionId) {
+          const { periodStart, periodEnd } = extractPolarOrderPeriod(order);
           await handlePolarSubscriptionRenewed(subscriptionId, {
             orderId: order.id,
-            periodStart: parseOptionalDate(
-              order.current_period_start || order.currentPeriodStart
-            ),
-            periodEnd: parseOptionalDate(
-              order.current_period_end || order.currentPeriodEnd
-            ),
+            periodStart,
+            periodEnd,
           });
 
           logger.info('Polar subscription cycle order handled', {
