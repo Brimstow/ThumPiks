@@ -193,14 +193,12 @@ export async function watermarkImageUrls(
           originalPublicIds[index] = '';
         }
       } catch (error) {
-        logger.warn(
-          '[Watermark] Failed to watermark image, returning original',
-          { url, error: String(error) }
+        logger.error(
+          '[Watermark] Failed to apply mandatory free-tier watermark',
+          error instanceof Error ? error : new Error(String(error)),
+          { userId, url }
         );
-        // Degrade gracefully — don't break the user flow
-        displayUrls[index] = url;
-        originalUrls[index] = url;
-        originalPublicIds[index] = '';
+        throw new Error('Failed to apply watermark to generated image');
       }
     })
   );

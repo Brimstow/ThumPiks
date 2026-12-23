@@ -1,12 +1,21 @@
-import { shouldApplyWatermark, applyFreemiumWatermark } from '../watermark.service';
+import axios from 'axios';
+import {
+  shouldApplyWatermark,
+  applyFreemiumWatermark,
+  watermarkImageUrls,
+} from '../watermark.service';
 import { WATERMARK_CONFIG } from '../../../config/watermark.config';
 
 // Set NODE_ENV to test
 process.env.NODE_ENV = 'test';
 
+jest.mock('axios');
+
 // Mock sharp — capture composite calls to verify watermark SVG
 const mockComposite = jest.fn().mockReturnThis();
-const mockToBuffer = jest.fn().mockResolvedValue(Buffer.from('watermarked-image-data'));
+const mockToBuffer = jest
+  .fn()
+  .mockResolvedValue(Buffer.from('watermarked-image-data'));
 const mockMetadata = jest.fn().mockResolvedValue({ width: 1280, height: 720 });
 
 jest.mock('sharp', () => {
@@ -30,21 +39,44 @@ jest.mock('../../subscription/subscription.config', () => ({
   }),
 }));
 
-// Mock subscription service (not needed for unit tests here, but required by module)
+// Mock subscription service
+const mockGetCurrentSubscription = jest.fn();
 jest.mock('../../subscription/subscription.service', () => ({
-  getCurrentSubscription: jest.fn(),
+  getCurrentSubscription: (...args: unknown[]) =>
+    mockGetCurrentSubscription(...args),
 }));
 
-// Mock storage service (required by watermarkImageUrls, not tested here)
+// Mock storage service
+const mockStorageIsAvailable = jest.fn();
+const mockUploadCleanOriginal = jest.fn();
+const mockUploadThumbnail = jest.fn();
 jest.mock('../../storage', () => ({
   getStorageService: jest.fn(() => ({
-    isAvailable: jest.fn().mockResolvedValue(false),
+    isAvailable: mockStorageIsAvailable,
+    uploadCleanOriginal: mockUploadCleanOriginal,
+    uploadThumbnail: mockUploadThumbnail,
   })),
 }));
+
+const mockAxiosGet = axios.get as jest.Mock;
 
 describe('Watermark Service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockMetadata.mockResolvedValue({ width: 1280, height: 720 });
+    mockToBuffer.mockResolvedValue(Buffer.from('watermarked-image-data'));
+    mockStorageIsAvailable.mockResolvedValue(false);
+    mockUploadCleanOriginal.mockResolvedValue({
+      secureUrl: 'https://cdn.example.com/originals/clean.png',
+      publicId: 'orig-1',
+    });
+    mockUploadThumbnail.mockResolvedValue({
+      secureUrl: 'https://cdn.example.com/thumbnails/wm.png',
+      publicId: 'wm-1',
+    });
+    mockAxiosGet.mockResolvedValue({
+      data: Buffer.from('clean-image-bytes'),
+    });
   });
 
   describe('shouldApplyWatermark', () => {
@@ -111,9 +143,7 @@ describe('Watermark Service', () => {
       await applyFreemiumWatermark(input);
 
       const svgString = mockComposite.mock.calls[0][0][0].input.toString();
-      expect(svgString).toContain(
-        `rotate(${WATERMARK_CONFIG.angleDegrees})`
-      );
+      expect(svgString).toContain(`rotate(${WATERMARK_CONFIG.angleDegrees})`);
     });
 
     it('uses the configured opacity in the SVG text', async () => {
@@ -144,6 +174,68 @@ describe('Watermark Service', () => {
       // Should not contain unescaped < or > or & (unless part of XML structure)
       // The watermark text itself should be safely escaped
       expect(svgString).toContain(`>${WATERMARK_CONFIG.text}</text>`);
+    });
+  });
+
+  describe('watermarkImageUrls', () => {
+    const sampleUrls = ['https://provider.example.com/generated.png'];
+
+    it('passes paid user URLs through unchanged without calling axios.get', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'pro' });
+
+      const result = await watermarkImageUrls('user-pro', sampleUrls);
+
+      expect(result).toEqual({
+        displayUrls: sampleUrls,
+        originalUrls: sampleUrls,
+        originalPublicIds: [],
+        watermarked: false,
+      });
+      expect(mockAxiosGet).not.toHaveBeenCalled();
+    });
+
+    it('fails closed for free-tier user when axios.get throws', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      mockAxiosGet.mockRejectedValueOnce(new Error('network timeout'));
+
+      await expect(watermarkImageUrls('user-free', sampleUrls)).rejects.toThrow(
+        'Failed to apply watermark to generated image'
+      );
+      expect(mockUploadThumbnail).not.toHaveBeenCalled();
+    });
+
+    it('fails closed for free-tier user when sharp watermarking throws', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      mockToBuffer.mockRejectedValueOnce(new Error('sharp decode error'));
+
+      await expect(watermarkImageUrls('user-free', sampleUrls)).rejects.toThrow(
+        'Failed to apply watermark to generated image'
+      );
+      expect(mockUploadThumbnail).not.toHaveBeenCalled();
+    });
+
+    it('fails closed for free-tier user when storage upload throws (isAvailable: true)', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      mockStorageIsAvailable.mockResolvedValueOnce(true);
+      mockUploadCleanOriginal.mockRejectedValueOnce(
+        new Error('cloudinary unavailable')
+      );
+
+      await expect(watermarkImageUrls('user-free', sampleUrls)).rejects.toThrow(
+        'Failed to apply watermark to generated image'
+      );
+    });
+
+    it('fails closed for free-tier user when watermarked thumbnail upload throws (isAvailable: true)', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      mockStorageIsAvailable.mockResolvedValueOnce(true);
+      mockUploadThumbnail.mockRejectedValueOnce(
+        new Error('thumbnail upload failed')
+      );
+
+      await expect(watermarkImageUrls('user-free', sampleUrls)).rejects.toThrow(
+        'Failed to apply watermark to generated image'
+      );
     });
   });
 });

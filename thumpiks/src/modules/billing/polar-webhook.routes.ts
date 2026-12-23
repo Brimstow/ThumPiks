@@ -21,11 +21,8 @@ import {
   handlePolarSubscriptionRenewed,
   handlePolarSubscriptionUpdated,
 } from '../subscription/subscription.service';
-import {
-  addPurchasedCredits,
-  isPrismaUniqueConstraintError,
-} from '../credit/credit.service';
-import { getPrisma } from '../../utils/prisma-factory';
+import { addPurchasedCredits } from '../credit/credit.service';
+import { executeIdempotentWebhook } from './webhook-idempotency.service';
 import { logger } from '../../utils/logger';
 
 type PolarDateValue = Date | string | null | undefined;
@@ -154,245 +151,235 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
     return res.status(400).json({ error: 'Invalid webhook payload' });
   }
 
-  // Durable idempotency claim (atomic unique constraint on [provider, webhookId])
-  const prisma = getPrisma();
   try {
-    await prisma.processedWebhookEvent.create({
-      data: {
-        provider: 'polar',
-        webhookId,
-        eventType: event.type,
+    const { duplicate } = await executeIdempotentWebhook({
+      provider: 'polar',
+      webhookId,
+      eventType: event.type,
+      handler: async () => {
+        switch (event.type) {
+          // ── Checkout Events ─────────────────────────────────────────
+          case 'checkout.created':
+          case 'checkout.updated': {
+            const checkout = event.data;
+
+            // Only act on successful subscription checkouts
+            if (checkout.status !== 'succeeded') {
+              logger.info('Polar checkout event (non-succeeded)', {
+                status: checkout.status,
+                checkoutId: checkout.id,
+              });
+              break;
+            }
+
+            const metadata = checkout.metadata || {};
+            if (metadata.type === 'credit_pack_purchase') {
+              logger.info(
+                'Skipping subscription activation for credit pack checkout',
+                {
+                  checkoutId: checkout.id,
+                }
+              );
+              break;
+            }
+
+            const userId = metadata.userId || '';
+            const planId = metadata.planId || '';
+            const billingCycle =
+              (metadata.billingCycle as 'monthly' | 'annual') || 'monthly';
+            const customerId =
+              checkout.customer_id || checkout.customerId || '';
+            // subscription_id may be null on checkout.updated; subscription.active fills it later
+            const subscriptionId =
+              checkout.subscription_id || checkout.subscriptionId || '';
+            const productId = checkout.product_id || checkout.productId;
+
+            if (!userId || !planId) {
+              logger.error(
+                'Polar checkout.succeeded missing metadata',
+                undefined,
+                {
+                  checkoutId: checkout.id,
+                  userId,
+                  planId,
+                }
+              );
+              break;
+            }
+
+            await handlePolarSubscriptionActive({
+              subscriptionId,
+              customerId,
+              userId,
+              planId,
+              billingCycle,
+              polarProductId: productId,
+            });
+
+            logger.info(
+              'Polar checkout.succeeded handled — subscription activated',
+              {
+                checkoutId: checkout.id,
+                userId,
+                planId,
+                billingCycle,
+                customerId,
+                subscriptionId: subscriptionId || '(pending)',
+              }
+            );
+            break;
+          }
+
+          // ── Subscription Events ──────────────────────────────────────
+          case 'subscription.active': {
+            const sub = event.data;
+            const metadata = sub.metadata || {};
+            const periodStart = parseOptionalDate(
+              sub.current_period_start || sub.currentPeriodStart
+            );
+            const periodEnd = parseOptionalDate(
+              sub.current_period_end || sub.currentPeriodEnd
+            );
+            const productId = sub.product_id || sub.productId;
+
+            // If metadata exists, do full activation (fallback if checkout event missed)
+            if (metadata.userId && metadata.planId) {
+              await handlePolarSubscriptionActive({
+                subscriptionId: sub.id,
+                customerId: sub.customerId || sub.customer_id || '',
+                userId: metadata.userId,
+                planId: metadata.planId,
+                billingCycle:
+                  (metadata.billingCycle as 'monthly' | 'annual') || 'monthly',
+                periodStart,
+                periodEnd,
+                polarProductId: productId,
+              });
+            } else {
+              // No metadata — sync status/period without blindly resetting credits
+              await handlePolarSubscriptionUpdated({
+                subscriptionId: sub.id,
+                status: sub.status || 'active',
+                cancelAtPeriodEnd:
+                  sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
+                currentPeriodStart: periodStart,
+                currentPeriodEnd: periodEnd,
+                productId,
+              });
+            }
+
+            logger.info('Polar subscription.active handled', {
+              subscriptionId: sub.id,
+              userId: metadata.userId || '(no metadata)',
+            });
+            break;
+          }
+
+          case 'subscription.canceled': {
+            const sub = event.data;
+            await handlePolarSubscriptionCancelled(sub.id);
+
+            logger.info('Polar subscription.canceled handled', {
+              subscriptionId: sub.id,
+            });
+            break;
+          }
+
+          case 'subscription.revoked': {
+            const sub = event.data;
+            await handlePolarSubscriptionCancelled(sub.id);
+
+            logger.info('Polar subscription.revoked handled', {
+              subscriptionId: sub.id,
+            });
+            break;
+          }
+
+          case 'subscription.updated': {
+            const sub = event.data;
+            await handlePolarSubscriptionUpdated({
+              subscriptionId: sub.id,
+              status: sub.status,
+              cancelAtPeriodEnd:
+                sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
+              currentPeriodStart: parseOptionalDate(
+                sub.current_period_start || sub.currentPeriodStart
+              ),
+              currentPeriodEnd: parseOptionalDate(
+                sub.current_period_end || sub.currentPeriodEnd
+              ),
+              productId: sub.product_id || sub.productId,
+            });
+
+            logger.info('Polar subscription.updated handled', {
+              subscriptionId: sub.id,
+              status: sub.status,
+            });
+            break;
+          }
+
+          // ── Order Events (Credit Packs & Subscription Renewals) ─────
+          case 'order.paid': {
+            const order = event.data;
+            const metadata = order.metadata || {};
+            const billingReason = order.billing_reason || order.billingReason;
+            const subscriptionId =
+              order.subscription_id || order.subscriptionId;
+
+            if (
+              metadata.type === 'credit_pack_purchase' &&
+              metadata.userId &&
+              metadata.packId
+            ) {
+              await addPurchasedCredits(
+                metadata.userId,
+                metadata.packId,
+                order.id,
+                'polar'
+              );
+
+              logger.info('Polar credit pack purchase completed', {
+                orderId: order.id,
+                userId: metadata.userId,
+                packId: metadata.packId,
+              });
+            } else if (
+              billingReason === 'subscription_cycle' &&
+              subscriptionId
+            ) {
+              const { periodStart, periodEnd } = extractPolarOrderPeriod(order);
+              await handlePolarSubscriptionRenewed(subscriptionId, {
+                orderId: order.id,
+                periodStart,
+                periodEnd,
+              });
+
+              logger.info('Polar subscription cycle order handled', {
+                orderId: order.id,
+                subscriptionId,
+              });
+            }
+            break;
+          }
+
+          default:
+            logger.info('Unhandled Polar webhook event type', {
+              type: event.type,
+            });
+        }
       },
     });
-  } catch (claimErr) {
-    if (isPrismaUniqueConstraintError(claimErr)) {
+
+    if (duplicate) {
       logger.info('Duplicate Polar webhook ignored (idempotent)', {
         webhookId,
         eventType: event.type,
       });
       return res.status(200).json({ received: true, duplicate: true });
     }
-    logger.error('Failed to claim Polar webhook event', claimErr as Error, {
-      webhookId,
-      eventType: event.type,
-    });
-    return res.status(500).json({ error: 'Webhook processing failed' });
-  }
-
-  try {
-    switch (event.type) {
-      // ── Checkout Events ─────────────────────────────────────────
-      case 'checkout.created':
-      case 'checkout.updated': {
-        const checkout = event.data;
-
-        // Only act on successful subscription checkouts
-        if (checkout.status !== 'succeeded') {
-          logger.info('Polar checkout event (non-succeeded)', {
-            status: checkout.status,
-            checkoutId: checkout.id,
-          });
-          break;
-        }
-
-        const metadata = checkout.metadata || {};
-        if (metadata.type === 'credit_pack_purchase') {
-          logger.info(
-            'Skipping subscription activation for credit pack checkout',
-            {
-              checkoutId: checkout.id,
-            }
-          );
-          break;
-        }
-
-        const userId = metadata.userId || '';
-        const planId = metadata.planId || '';
-        const billingCycle =
-          (metadata.billingCycle as 'monthly' | 'annual') || 'monthly';
-        const customerId = checkout.customer_id || checkout.customerId || '';
-        // subscription_id may be null on checkout.updated; subscription.active fills it later
-        const subscriptionId =
-          checkout.subscription_id || checkout.subscriptionId || '';
-        const productId = checkout.product_id || checkout.productId;
-
-        if (!userId || !planId) {
-          logger.error('Polar checkout.succeeded missing metadata', undefined, {
-            checkoutId: checkout.id,
-            userId,
-            planId,
-          });
-          break;
-        }
-
-        await handlePolarSubscriptionActive({
-          subscriptionId,
-          customerId,
-          userId,
-          planId,
-          billingCycle,
-          polarProductId: productId,
-        });
-
-        logger.info(
-          'Polar checkout.succeeded handled — subscription activated',
-          {
-            checkoutId: checkout.id,
-            userId,
-            planId,
-            billingCycle,
-            customerId,
-            subscriptionId: subscriptionId || '(pending)',
-          }
-        );
-        break;
-      }
-
-      // ── Subscription Events ──────────────────────────────────────
-      case 'subscription.active': {
-        const sub = event.data;
-        const metadata = sub.metadata || {};
-        const periodStart = parseOptionalDate(
-          sub.current_period_start || sub.currentPeriodStart
-        );
-        const periodEnd = parseOptionalDate(
-          sub.current_period_end || sub.currentPeriodEnd
-        );
-        const productId = sub.product_id || sub.productId;
-
-        // If metadata exists, do full activation (fallback if checkout event missed)
-        if (metadata.userId && metadata.planId) {
-          await handlePolarSubscriptionActive({
-            subscriptionId: sub.id,
-            customerId: sub.customerId || sub.customer_id || '',
-            userId: metadata.userId,
-            planId: metadata.planId,
-            billingCycle:
-              (metadata.billingCycle as 'monthly' | 'annual') || 'monthly',
-            periodStart,
-            periodEnd,
-            polarProductId: productId,
-          });
-        } else {
-          // No metadata — sync status/period without blindly resetting credits
-          await handlePolarSubscriptionUpdated({
-            subscriptionId: sub.id,
-            status: sub.status || 'active',
-            cancelAtPeriodEnd:
-              sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
-            currentPeriodStart: periodStart,
-            currentPeriodEnd: periodEnd,
-            productId,
-          });
-        }
-
-        logger.info('Polar subscription.active handled', {
-          subscriptionId: sub.id,
-          userId: metadata.userId || '(no metadata)',
-        });
-        break;
-      }
-
-      case 'subscription.canceled': {
-        const sub = event.data;
-        await handlePolarSubscriptionCancelled(sub.id);
-
-        logger.info('Polar subscription.canceled handled', {
-          subscriptionId: sub.id,
-        });
-        break;
-      }
-
-      case 'subscription.revoked': {
-        const sub = event.data;
-        await handlePolarSubscriptionCancelled(sub.id);
-
-        logger.info('Polar subscription.revoked handled', {
-          subscriptionId: sub.id,
-        });
-        break;
-      }
-
-      case 'subscription.updated': {
-        const sub = event.data;
-        await handlePolarSubscriptionUpdated({
-          subscriptionId: sub.id,
-          status: sub.status,
-          cancelAtPeriodEnd: sub.cancel_at_period_end ?? sub.cancelAtPeriodEnd,
-          currentPeriodStart: parseOptionalDate(
-            sub.current_period_start || sub.currentPeriodStart
-          ),
-          currentPeriodEnd: parseOptionalDate(
-            sub.current_period_end || sub.currentPeriodEnd
-          ),
-          productId: sub.product_id || sub.productId,
-        });
-
-        logger.info('Polar subscription.updated handled', {
-          subscriptionId: sub.id,
-          status: sub.status,
-        });
-        break;
-      }
-
-      // ── Order Events (Credit Packs & Subscription Renewals) ─────
-      case 'order.paid': {
-        const order = event.data;
-        const metadata = order.metadata || {};
-        const billingReason = order.billing_reason || order.billingReason;
-        const subscriptionId = order.subscription_id || order.subscriptionId;
-
-        if (
-          metadata.type === 'credit_pack_purchase' &&
-          metadata.userId &&
-          metadata.packId
-        ) {
-          await addPurchasedCredits(
-            metadata.userId,
-            metadata.packId,
-            order.id,
-            'polar'
-          );
-
-          logger.info('Polar credit pack purchase completed', {
-            orderId: order.id,
-            userId: metadata.userId,
-            packId: metadata.packId,
-          });
-        } else if (billingReason === 'subscription_cycle' && subscriptionId) {
-          const { periodStart, periodEnd } = extractPolarOrderPeriod(order);
-          await handlePolarSubscriptionRenewed(subscriptionId, {
-            orderId: order.id,
-            periodStart,
-            periodEnd,
-          });
-
-          logger.info('Polar subscription cycle order handled', {
-            orderId: order.id,
-            subscriptionId,
-          });
-        }
-        break;
-      }
-
-      default:
-        logger.info('Unhandled Polar webhook event type', { type: event.type });
-    }
 
     return res.status(200).json({ received: true });
   } catch (error) {
-    // Release claim so Polar can retry transient failures
-    await prisma.processedWebhookEvent
-      .delete({
-        where: {
-          provider_webhookId: {
-            provider: 'polar',
-            webhookId,
-          },
-        },
-      })
-      .catch(() => {});
-
     logger.error('Polar webhook processing failed', error as Error, {
       webhookId,
       eventType: event.type,

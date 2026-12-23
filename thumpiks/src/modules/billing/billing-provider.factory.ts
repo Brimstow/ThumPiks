@@ -108,9 +108,11 @@ export function getBillingProviderByName(
         );
       }
       return DemoBillingProvider.getInstance();
+    default:
+      throw new Error(`Unsupported billing provider: "${String(name)}"`);
   }
 
-  // Fallback to demo only when demo billing is explicitly permitted
+  // Fallback to demo only for known real providers when demo billing is explicitly permitted
   logger.warn(`Provider "${name}" keys not configured, falling back to demo`);
   return DemoBillingProvider.getInstance();
 }

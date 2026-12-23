@@ -644,5 +644,28 @@ describe('BillingService', () => {
       expect(() => getBillingProvider()).toThrow(/disabled/i);
       expect(() => getBillingProviderByName('demo')).toThrow(/disabled/i);
     });
+
+    it('throws Unsupported billing provider for "none" and unknown providers when demo billing is allowed', () => {
+      process.env.NODE_ENV = 'test';
+      delete process.env.RAILWAY_ENVIRONMENT_NAME;
+
+      expect(() => getBillingProviderByName('none' as any)).toThrow(
+        /Unsupported billing provider/
+      );
+      expect(() => getBillingProviderByName('unknown' as any)).toThrow(
+        /Unsupported billing provider/
+      );
+    });
+
+    it('throws Unsupported billing provider for "none" and unknown providers in production', () => {
+      process.env.NODE_ENV = 'production';
+
+      expect(() => getBillingProviderByName('none' as any)).toThrow(
+        /Unsupported billing provider/
+      );
+      expect(() => getBillingProviderByName('unknown' as any)).toThrow(
+        /Unsupported billing provider/
+      );
+    });
   });
 });

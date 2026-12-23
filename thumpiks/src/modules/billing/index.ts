@@ -20,6 +20,12 @@ export {
   getBillingProvider,
   getBillingProviderByName,
 } from './billing-provider.factory';
+export {
+  executeIdempotentWebhook,
+  type ExecuteIdempotentWebhookParams,
+  type WebhookIdempotencyPrisma,
+  type WebhookProvider,
+} from './webhook-idempotency.service';
 export { StripeBillingProvider } from './providers/stripe.provider';
 export { PolarBillingProvider } from './providers/polar.provider';
 export { DemoBillingProvider } from './providers/demo.provider';

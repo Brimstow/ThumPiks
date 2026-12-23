@@ -39,7 +39,7 @@ function createMockPrisma(): MockSessionPrisma {
   return {
     prisma: {
       userSession,
-      $transaction: transaction,
+      $transaction: transaction as SessionPrismaClient['$transaction'],
     },
     userSession,
     txUserSession,

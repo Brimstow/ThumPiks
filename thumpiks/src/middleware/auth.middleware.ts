@@ -16,6 +16,28 @@ import { getTrustedClientIp } from './security.middleware';
 
 const prisma = getPrisma();
 
+const DEFAULT_USER_PERMISSIONS: Permission[] = [
+  'thumbnails:read',
+  'thumbnails:write',
+  'projects:read',
+  'projects:write',
+];
+
+function buildSecureUser(
+  user: { id: string; email: string; name: string | null },
+  sessionId: string
+): SecureUser {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name || undefined,
+    role: 'user' as UserRole,
+    permissions: [...DEFAULT_USER_PERMISSIONS],
+    sessionId,
+    lastActivity: new Date(),
+  } as SecureUser;
+}
+
 // Enhanced authentication middleware with better security
 export const authenticateToken = async (
   req: Request,
@@ -95,8 +117,10 @@ export const authenticateToken = async (
     }
 
     // Reject missing, untracked, or revoked sessions (fail-closed)
-    const sessionActive = await isUserSessionActive(prisma, decoded.sessionId);
-    if (!sessionActive) {
+    if (
+      !decoded.sessionId ||
+      !(await isUserSessionActive(prisma, decoded.sessionId))
+    ) {
       logger.warn('Rejected inactive or untracked session token', {
         userId: user.id,
         sessionId: decoded.sessionId,
@@ -117,20 +141,7 @@ export const authenticateToken = async (
     }
 
     // Attach user to request with session info
-    (req as AuthRequest).user = {
-      id: user.id,
-      email: user.email,
-      name: user.name || undefined,
-      role: 'user' as UserRole, // Default role
-      permissions: [
-        'thumbnails:read',
-        'thumbnails:write',
-        'projects:read',
-        'projects:write',
-      ] as Permission[],
-      sessionId: decoded.sessionId || 'legacy-session',
-      lastActivity: new Date(),
-    } as SecureUser;
+    (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
 
     // Log successful authentication for security monitoring
     logger.info('User authenticated successfully', {
@@ -201,29 +212,15 @@ export const optionalAuth = async (
     });
 
     if (user && user.isActive !== false) {
-      const sessionActive = await isUserSessionActive(
-        prisma,
-        decoded.sessionId
-      );
-      if (!sessionActive) {
+      if (
+        !decoded.sessionId ||
+        !(await isUserSessionActive(prisma, decoded.sessionId))
+      ) {
         next();
         return;
       }
 
-      (req as AuthRequest).user = {
-        id: user.id,
-        email: user.email,
-        name: user.name || undefined,
-        role: 'user' as UserRole,
-        permissions: [
-          'thumbnails:read',
-          'thumbnails:write',
-          'projects:read',
-          'projects:write',
-        ] as Permission[],
-        sessionId: decoded.sessionId || 'legacy-session',
-        lastActivity: new Date(),
-      } as SecureUser;
+      (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
     }
   } catch {
     // Silently continue without auth
@@ -288,28 +285,17 @@ export const authenticateRefreshToken = async (
       });
     }
 
-    const sessionActive = await isUserSessionActive(prisma, decoded.sessionId);
-    if (!sessionActive) {
+    if (
+      !decoded.sessionId ||
+      !(await isUserSessionActive(prisma, decoded.sessionId))
+    ) {
       return res.status(401).json({
         error: 'Session has been revoked',
         code: 'SESSION_REVOKED',
       });
     }
 
-    req.user = {
-      id: user.id,
-      email: user.email,
-      name: user.name || undefined,
-      role: 'user' as UserRole,
-      permissions: [
-        'thumbnails:read',
-        'thumbnails:write',
-        'projects:read',
-        'projects:write',
-      ] as Permission[],
-      sessionId: decoded.sessionId || 'legacy-session',
-      lastActivity: new Date(),
-    } as SecureUser;
+    req.user = buildSecureUser(user, decoded.sessionId);
 
     next();
   } catch (error: unknown) {

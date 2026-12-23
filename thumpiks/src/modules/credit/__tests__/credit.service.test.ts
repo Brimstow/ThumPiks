@@ -51,6 +51,8 @@ import {
   refundCredits,
 } from '../credit.service';
 import { logger } from '../../../utils/logger';
+import { getService } from '../../../utils/service-factory';
+import { getUserNotificationService } from '../../user-notification/user-notification.service';
 
 // ── Accessors ────────────────────────────────────────────────────────
 
@@ -471,6 +473,82 @@ describe('CreditService', () => {
         deductCredits('user-123', 10, 'AI generation')
       ).rejects.toThrow('DB error');
       expect(logger.error).toHaveBeenCalled();
+    });
+
+    it('returns receipt cleanly when remaining === 0 and notificationRouter throws synchronously post-commit', async () => {
+      mp().$queryRaw.mockResolvedValue([
+        {
+          ...mockSubscription,
+          creditsBalance: 10,
+          addonCreditsBalance: 0,
+        },
+      ]);
+      mp().creditTransaction.create.mockResolvedValue({ id: 'tx-deplete-1' });
+      (getService as jest.Mock).mockImplementationOnce(() => {
+        throw new Error('notificationRouter unavailable');
+      });
+
+      const receipt = await deductCreditsWithReceipt(
+        'user-123',
+        10,
+        'AI generation - deplete'
+      );
+
+      expect(receipt).toEqual({
+        transactionId: 'tx-deplete-1',
+        subscriptionId: 'sub-1',
+        amount: 10,
+        planDeducted: 10,
+        addonDeducted: 0,
+        balanceBefore: 10,
+        balanceAfter: 0,
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Post-deduction credit notification failed (non-fatal)',
+        expect.objectContaining({
+          userId: 'user-123',
+          transactionId: 'tx-deplete-1',
+        })
+      );
+    });
+
+    it('returns receipt cleanly when remaining <= 5 and hasDuplicate rejects post-commit', async () => {
+      mp().$queryRaw.mockResolvedValue([
+        {
+          ...mockSubscription,
+          creditsBalance: 10,
+          addonCreditsBalance: 0,
+        },
+      ]);
+      mp().creditTransaction.create.mockResolvedValue({ id: 'tx-low-1' });
+      (getUserNotificationService as jest.Mock).mockImplementationOnce(() => ({
+        hasDuplicate: jest
+          .fn()
+          .mockRejectedValue(new Error('notification DB down')),
+      }));
+
+      const receipt = await deductCreditsWithReceipt(
+        'user-123',
+        7,
+        'AI generation - low'
+      );
+
+      expect(receipt).toEqual({
+        transactionId: 'tx-low-1',
+        subscriptionId: 'sub-1',
+        amount: 7,
+        planDeducted: 7,
+        addonDeducted: 0,
+        balanceBefore: 10,
+        balanceAfter: 3,
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Post-deduction credit notification failed (non-fatal)',
+        expect.objectContaining({
+          userId: 'user-123',
+          transactionId: 'tx-low-1',
+        })
+      );
     });
   });
 

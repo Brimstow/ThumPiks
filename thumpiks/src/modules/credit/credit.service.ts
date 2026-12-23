@@ -383,42 +383,51 @@ export async function deductCreditsWithReceipt(
       transactionId: receipt.transactionId,
     });
 
-    // Check for low/depleted credits and notify (fire-and-forget, post-commit)
-    const remaining = receipt.balanceAfter;
-    if (remaining === 0) {
-      const router = getService('notificationRouter');
-      router
-        .routeToUser(userId, {
-          type: 'credits_depleted',
-          title: 'Credits Depleted',
-          message:
-            'You have no credits remaining. Purchase more to continue generating thumbnails.',
-          priority: 'high',
-          actionUrl: '/dashboard/credits',
-        })
-        .catch(() => {});
-    } else if (remaining <= 5) {
-      const { getUserNotificationService } = await import(
-        '../user-notification/user-notification.service'
-      );
-      const hasDupe = await getUserNotificationService().hasDuplicate(
-        userId,
-        'credits_low',
-        24 * 60 * 60 * 1000
-      );
-      if (!hasDupe) {
+    // Check for low/depleted credits and notify (non-fatal, post-commit)
+    try {
+      const remaining = receipt.balanceAfter;
+      if (remaining === 0) {
         const router = getService('notificationRouter');
         router
           .routeToUser(userId, {
-            type: 'credits_low',
-            title: 'Credits Running Low',
-            message: `You have only ${remaining} credit${remaining === 1 ? '' : 's'} remaining.`,
-            priority: 'normal',
+            type: 'credits_depleted',
+            title: 'Credits Depleted',
+            message:
+              'You have no credits remaining. Purchase more to continue generating thumbnails.',
+            priority: 'high',
             actionUrl: '/dashboard/credits',
-            metadata: { remaining },
           })
           .catch(() => {});
+      } else if (remaining <= 5) {
+        const { getUserNotificationService } = await import(
+          '../user-notification/user-notification.service'
+        );
+        const hasDupe = await getUserNotificationService().hasDuplicate(
+          userId,
+          'credits_low',
+          24 * 60 * 60 * 1000
+        );
+        if (!hasDupe) {
+          const router = getService('notificationRouter');
+          router
+            .routeToUser(userId, {
+              type: 'credits_low',
+              title: 'Credits Running Low',
+              message: `You have only ${remaining} credit${remaining === 1 ? '' : 's'} remaining.`,
+              priority: 'normal',
+              actionUrl: '/dashboard/credits',
+              metadata: { remaining },
+            })
+            .catch(() => {});
+        }
       }
+    } catch (notifyErr) {
+      logger.warn('Post-deduction credit notification failed (non-fatal)', {
+        userId,
+        transactionId: receipt.transactionId,
+        error:
+          notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+      });
     }
 
     return receipt;

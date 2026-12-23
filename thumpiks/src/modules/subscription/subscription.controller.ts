@@ -16,11 +16,8 @@ import {
   PRICING_FAQS,
 } from './subscription.config';
 import { getCurrentPricing } from './pricing.service';
-import {
-  addPurchasedCredits,
-  isPrismaUniqueConstraintError,
-} from '../credit/credit.service';
-import { getPrisma } from '../../utils/prisma-factory';
+import { addPurchasedCredits } from '../credit/credit.service';
+import { executeIdempotentWebhook } from '../billing';
 import { logger } from '../../utils/logger';
 import {
   getWatermarkFreeStatus,
@@ -306,101 +303,81 @@ export const webhook = async (req: Request, res: Response) => {
     });
   }
 
-  const prisma = getPrisma();
   try {
-    await prisma.processedWebhookEvent.create({
-      data: {
-        provider: 'stripe',
-        webhookId: event.id,
-        eventType: event.type,
+    const { duplicate } = await executeIdempotentWebhook({
+      provider: 'stripe',
+      webhookId: event.id,
+      eventType: event.type,
+      handler: async () => {
+        // Handle the event
+        switch (event.type) {
+          case 'checkout.session.completed': {
+            const session = event.data.object as {
+              id: string;
+              metadata?: Record<string, string>;
+            };
+
+            // Check if this is a credit pack purchase or subscription
+            if (session.metadata?.type === 'credit_pack_purchase') {
+              // Handle credit pack purchase
+              await addPurchasedCredits(
+                session.metadata.userId || '',
+                session.metadata.packId || '',
+                session.id,
+                'stripe'
+              );
+              logger.info('Credit pack purchase completed', {
+                userId: session.metadata.userId || '',
+                packId: session.metadata.packId || '',
+                credits: session.metadata.credits || '',
+              });
+            } else {
+              // Handle subscription checkout
+              await handleCheckoutComplete(
+                session as unknown as Parameters<
+                  typeof handleCheckoutComplete
+                >[0]
+              );
+            }
+            break;
+          }
+
+          case 'customer.subscription.updated': {
+            const subscription = event.data.object;
+            await handleSubscriptionRenewed(
+              subscription as unknown as Parameters<
+                typeof handleSubscriptionRenewed
+              >[0]
+            );
+            break;
+          }
+
+          case 'customer.subscription.deleted': {
+            const subscription = event.data.object;
+            await handleSubscriptionCancelled(
+              subscription as unknown as Parameters<
+                typeof handleSubscriptionCancelled
+              >[0]
+            );
+            break;
+          }
+
+          default:
+            logger.info('Unhandled webhook event type', { type: event.type });
+        }
       },
     });
-  } catch (claimErr) {
-    if (isPrismaUniqueConstraintError(claimErr)) {
+
+    if (duplicate) {
       logger.info('Duplicate Stripe webhook ignored (idempotent)', {
         webhookId: event.id,
         eventType: event.type,
       });
       return res.status(200).json({ received: true, duplicate: true });
     }
-    logger.error(
-      'Failed to claim Stripe webhook event',
-      claimErr instanceof Error ? claimErr : new Error(String(claimErr)),
-      { webhookId: event.id, eventType: event.type }
-    );
-    return res.status(500).json({ error: 'Webhook processing failed' });
-  }
-
-  try {
-    // Handle the event
-    switch (event.type) {
-      case 'checkout.session.completed': {
-        const session = event.data.object as {
-          id: string;
-          metadata?: Record<string, string>;
-        };
-
-        // Check if this is a credit pack purchase or subscription
-        if (session.metadata?.type === 'credit_pack_purchase') {
-          // Handle credit pack purchase
-          await addPurchasedCredits(
-            session.metadata.userId || '',
-            session.metadata.packId || '',
-            session.id,
-            'stripe'
-          );
-          logger.info('Credit pack purchase completed', {
-            userId: session.metadata.userId || '',
-            packId: session.metadata.packId || '',
-            credits: session.metadata.credits || '',
-          });
-        } else {
-          // Handle subscription checkout
-          await handleCheckoutComplete(
-            session as unknown as Parameters<typeof handleCheckoutComplete>[0]
-          );
-        }
-        break;
-      }
-
-      case 'customer.subscription.updated': {
-        const subscription = event.data.object;
-        await handleSubscriptionRenewed(
-          subscription as unknown as Parameters<
-            typeof handleSubscriptionRenewed
-          >[0]
-        );
-        break;
-      }
-
-      case 'customer.subscription.deleted': {
-        const subscription = event.data.object;
-        await handleSubscriptionCancelled(
-          subscription as unknown as Parameters<
-            typeof handleSubscriptionCancelled
-          >[0]
-        );
-        break;
-      }
-
-      default:
-        logger.info('Unhandled webhook event type', { type: event.type });
-    }
 
     return res.status(200).json({ received: true });
   } catch (error: unknown) {
-    // Release claim so Stripe can retry transient failures
-    await prisma.processedWebhookEvent
-      .delete({
-        where: {
-          provider_webhookId: {
-            provider: 'stripe',
-            webhookId: event.id,
-          },
-        },
-      })
-      .catch(() => {});
-
     logger.error(
       'Webhook processing failed',
       error instanceof Error ? error : new Error(String(error)),

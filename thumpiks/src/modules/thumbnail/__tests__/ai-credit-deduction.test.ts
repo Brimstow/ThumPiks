@@ -144,14 +144,16 @@ function makeRes() {
 }
 
 function expectDeductedBeforeProvider(
-  deductMock: jest.Mock,
-  providerMock: jest.Mock
+  deductMock: { mock: { invocationCallOrder: number[] } },
+  providerMock: { mock: { invocationCallOrder: number[] } }
 ) {
   expect(deductMock).toHaveBeenCalledTimes(1);
   expect(providerMock).toHaveBeenCalledTimes(1);
   const deductOrder = deductMock.mock.invocationCallOrder[0];
   const providerOrder = providerMock.mock.invocationCallOrder[0];
-  expect(deductOrder).toBeLessThan(providerOrder);
+  expect(deductOrder).toBeDefined();
+  expect(providerOrder).toBeDefined();
+  expect(deductOrder as number).toBeLessThan(providerOrder as number);
 }
 
 // ── Test Suite ───────────────────────────────────────────────────────
@@ -980,7 +982,7 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
   describe('aiSegment', () => {
     it('deducts 3 credits before calling Replicate segment (auto)', async () => {
       mockReplicate.segment.mockResolvedValue({
-        masks: ['mask-1'],
+        masks: [{ url: 'mask-1', score: 0.99 }],
         combinedMask: 'combined',
         predictionId: 'pred-1',
       });
@@ -1034,9 +1036,16 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
   describe('aiDecompose', () => {
     it('deducts 10 credits before calling Replicate decompose', async () => {
       mockReplicate.decompose.mockResolvedValue({
-        layers: [{ id: 'layer-1', url: SAMPLE_OUT_URL }],
+        layers: [
+          {
+            name: 'layer-1',
+            imageBase64: SAMPLE_OUT_URL,
+            bounds: { x: 0, y: 0, width: 100, height: 100 },
+            score: 0.99,
+          },
+        ],
         predictionId: 'pred-2',
-        pipeline: 'sam-2',
+        pipeline: 'hybrid',
       });
       const res = makeRes();
 
