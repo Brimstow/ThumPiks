@@ -70,7 +70,7 @@ function oauthCallbackHandler(provider: string) {
         email: result.user.email,
       });
 
-      res.redirect(`${getClientUrl()}/dashboard`);
+      res.redirect(`${getClientUrl()}/dashboard?oauth=1`);
     } catch (error) {
       logger.error('OAuth callback error', error as Error);
       res.redirect(`${getClientUrl()}/login?error=oauth_callback_error`);
