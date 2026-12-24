@@ -122,6 +122,7 @@ import {
 } from '../../credit/credit.service';
 import { watermarkImageUrls } from '../watermark.service';
 import { getAIPriorityQueue } from '../ai-priority-queue.service';
+import { SafeUrlError } from '../../../utils/safe-fetch.util';
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -471,6 +472,33 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         expect(res.status).toHaveBeenCalledWith(500);
       }
     );
+
+    it('returns HTTP 400 and refunds credits when ensureBase64 throws SafeUrlError', async () => {
+      mockEnsureBase64.mockRejectedValueOnce(
+        new SafeUrlError('URL resolves to a restricted IP address')
+      );
+      const res = makeRes();
+
+      await aiInpaint(
+        makeReq({
+          image: 'https://rebind.example.com/pic.png',
+          prompt: 'Add hat',
+          tier: 'standard',
+        }),
+        res
+      );
+
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI inpaint failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
+      );
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'URL resolves to a restricted IP address',
+      });
+    });
   });
 
   // ── 3. aiFaceSwap ────────────────────────────────────────────────
@@ -513,9 +541,8 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       );
     });
 
-    it('deducts 4 credits and falls back to OpenRouter for flash tier when Replicate face swap is not configured', async () => {
+    it('returns 503 without deducting credits for flash tier when Replicate face swap is not configured', async () => {
       mockFaceSwapService.isConfigured.mockReturnValue(false);
-      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
       const res = makeRes();
 
       await aiFaceSwap(
@@ -527,17 +554,159 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
         res
       );
 
-      expect(mockDeductCredits).toHaveBeenCalledWith(
-        USER_ID,
-        4,
-        'AI face-swap - flash tier'
-      );
-      expectDeductedBeforeProvider(
-        mockDeductCredits,
-        mockOpenRouter.faceSwapImage
-      );
+      expect(res.status).toHaveBeenCalledWith(503);
+      expect(res.json).toHaveBeenCalledWith({
+        error: expect.stringContaining('REPLICATE_API_KEY'),
+      });
+      expect(mockDeductCredits).not.toHaveBeenCalled();
+      expect(mockOpenRouter.faceSwapImage).not.toHaveBeenCalled();
       expect(mockFaceSwapService.swapFace).not.toHaveBeenCalled();
+    });
+
+    it('forwards targetFaceIndex prompt instruction to OpenRouter on standard and pro tiers', async () => {
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          targetFaceIndex: 1,
+          tier: 'standard',
+        }),
+        res
+      );
+
       expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        SAMPLE_IMAGE,
+        expect.stringContaining('Target face #2'),
+        expect.any(String)
+      );
+    });
+
+    it('passes empty face selection prompt when targetFaceIndex is omitted on standard tier', async () => {
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          tier: 'standard',
+        }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        SAMPLE_IMAGE,
+        '',
+        expect.any(String)
+      );
+    });
+
+    it('passes empty face selection prompt when targetFaceIndex is non-numeric on standard tier', async () => {
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          targetFaceIndex: 'abc',
+          tier: 'standard',
+        }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        SAMPLE_IMAGE,
+        '',
+        expect.any(String)
+      );
+    });
+
+    it.each([
+      { label: 'whitespace string', value: '   ' },
+      { label: 'boolean false', value: false },
+      { label: 'hex string', value: '0x1' },
+      { label: 'negative number', value: -1 },
+      { label: 'float', value: 1.5 },
+    ])(
+      'passes empty face selection prompt when targetFaceIndex is $label on standard tier',
+      async ({ value }) => {
+        mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+        const res = makeRes();
+
+        await aiFaceSwap(
+          makeReq({
+            sourceImage: SAMPLE_IMAGE,
+            targetImage: SAMPLE_IMAGE,
+            targetFaceIndex: value,
+            tier: 'standard',
+          }),
+          res
+        );
+
+        expect(res.status).toHaveBeenCalledWith(200);
+        expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+          SAMPLE_IMAGE,
+          SAMPLE_IMAGE,
+          '',
+          expect.any(String)
+        );
+      }
+    );
+
+    it('forwards Target face #1 prompt when targetFaceIndex is string "0" on standard tier', async () => {
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          targetFaceIndex: '0',
+          tier: 'standard',
+        }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        SAMPLE_IMAGE,
+        expect.stringContaining('Target face #1'),
+        expect.any(String)
+      );
+    });
+
+    it('forwards Target face #1 prompt when targetFaceIndex is explicitly 0 on standard tier', async () => {
+      mockOpenRouter.faceSwapImage.mockResolvedValue([SAMPLE_OUT_URL]);
+      const res = makeRes();
+
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          targetFaceIndex: 0,
+          tier: 'standard',
+        }),
+        res
+      );
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(mockOpenRouter.faceSwapImage).toHaveBeenCalledWith(
+        SAMPLE_IMAGE,
+        SAMPLE_IMAGE,
+        expect.stringContaining('Target face #1'),
+        expect.any(String)
+      );
     });
 
     it.each([
@@ -574,7 +743,6 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
 
     it.each([
       { tier: 'flash', replicateConfigured: true, expectedCost: 4 },
-      { tier: 'flash', replicateConfigured: false, expectedCost: 4 },
       { tier: 'standard', replicateConfigured: false, expectedCost: 10 },
       { tier: 'pro', replicateConfigured: false, expectedCost: 20 },
     ])(
@@ -630,7 +798,6 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
     });
 
     it.each([
-      { tier: 'flash', expectedCost: 4 },
       { tier: 'standard', expectedCost: 10 },
       { tier: 'pro', expectedCost: 20 },
     ])(

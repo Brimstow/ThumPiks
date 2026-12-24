@@ -13,7 +13,10 @@ import { emitThumbnailCreated, emitAnalyticsEvent } from '../../events';
 import { logger } from '../../utils/logger';
 import { CacheService } from '../../services/cache.service';
 import { isDevelopmentEnv } from '../../utils/env';
-import { safeFetchExternalUrl } from '../../utils/safe-fetch.util';
+import {
+  SafeUrlError,
+  safeFetchExternalUrl,
+} from '../../utils/safe-fetch.util';
 
 // Re-export types used by sub-controllers
 export type { Request, Response };
@@ -136,6 +139,9 @@ export async function ensureBase64(image: string): Promise<string> {
       });
       return `data:${contentType};base64,${buffer.toString('base64')}`;
     } catch (err) {
+      if (err instanceof SafeUrlError) {
+        throw err;
+      }
       logger.error(
         '[ensureBase64] Failed to convert URL to base64',
         err instanceof Error ? err : new Error(String(err))

@@ -494,7 +494,10 @@ Do not include any text outside the JSON object.`;
             model,
             messages: msgs,
             temperature: 0.7,
-            max_tokens: 1024,
+            max_tokens: 4096,
+            ...(model.startsWith('openai/gpt-5')
+              ? { reasoning: { effort: 'minimal' } }
+              : {}),
             response_format: resFormat,
           }),
         });
@@ -540,9 +543,32 @@ Do not include any text outside the JSON object.`;
       }
 
       const data = (await response.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{
+          finish_reason?: string;
+          message?: { content?: string };
+        }>;
+        usage?: {
+          completion_tokens?: number;
+          completion_tokens_details?: {
+            reasoning_tokens?: number;
+          };
+        };
       };
-      const content = data.choices?.[0]?.message?.content || '';
+      const firstChoice = data.choices?.[0];
+      const content = firstChoice?.message?.content || '';
+
+      if (firstChoice?.finish_reason === 'length' && !content.trim()) {
+        logger.warn(
+          'OpenRouter reasoning model exhausted token budget before emitting content',
+          {
+            model: actualModel,
+            finishReason: firstChoice.finish_reason,
+            completionTokens: data.usage?.completion_tokens,
+            reasoningTokens:
+              data.usage?.completion_tokens_details?.reasoning_tokens,
+          }
+        );
+      }
 
       // Parse the JSON response — structured output should return { suggestions: [...] }
       let suggestions: Array<{ text: string; style: string; score: number }>;
@@ -655,6 +681,9 @@ Do not include any text outside the JSON object.`;
       throw apiError;
     }
   } catch (error) {
+    if (error instanceof SafeUrlError) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     logger.error(
       'Error in AI text generation',
       error instanceof Error ? error : new Error(String(error))

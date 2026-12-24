@@ -98,6 +98,7 @@ import {
   deductCreditsWithReceipt,
   refundCredits,
 } from '../../credit/credit.service';
+import { logger } from '../../../utils/logger';
 
 // ============================================
 // HELPERS
@@ -750,6 +751,84 @@ describe('aiGenerateText - vision-aware mode', () => {
       const aiBody = JSON.parse(mockFetch.mock.calls[1][1].body);
       const imageContent = aiBody.messages[1].content[0];
       expect(imageContent.image_url.url).toMatch(/^data:image\/jpeg;base64,/);
+    });
+  });
+
+  // =========================================================================
+  // GPT-5 REASONING BUDGET & TRUNCATION WARNING
+  // =========================================================================
+  describe('GPT-5 reasoning parameters & truncation warning', () => {
+    it('sends max_tokens: 4096 and reasoning: { effort: "minimal" } for openai/gpt-5 models', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
+      const req = makeAuthRequest({ prompt: 'Test GPT-5 params' });
+      const res = makeRes();
+
+      await aiGenerateText(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(requestBody.model).toBe('openai/gpt-5-nano');
+      expect(requestBody.max_tokens).toBe(4096);
+      expect(requestBody.reasoning).toEqual({ effort: 'minimal' });
+    });
+
+    it('sends max_tokens: 4096 without reasoning param for non-GPT-5 models', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
+      );
+      const req = makeAuthRequest({
+        prompt: 'Test non-GPT-5',
+        imageUrl: 'https://example.com/thumb.jpg',
+        tier: 'flash',
+      });
+      const res = makeRes();
+
+      await aiGenerateText(req, res);
+
+      const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(requestBody.model).toBe('qwen/qwen3.7-flash');
+      expect(requestBody.max_tokens).toBe(4096);
+      expect(requestBody).not.toHaveProperty('reasoning');
+    });
+
+    it('logs a warning when finish_reason is length with empty content', async () => {
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      mockFetch.mockResolvedValueOnce(
+        makeMockResponse({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '' },
+            },
+          ],
+          usage: {
+            completion_tokens: 4096,
+            completion_tokens_details: { reasoning_tokens: 4096 },
+          },
+        })
+      );
+      const req = makeAuthRequest({ prompt: 'Test truncated response' });
+      const res = makeRes();
+
+      try {
+        await aiGenerateText(req, res);
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          'OpenRouter reasoning model exhausted token budget before emitting content',
+          expect.objectContaining({
+            model: 'openai/gpt-5-nano',
+            finishReason: 'length',
+            completionTokens: 4096,
+            reasoningTokens: 4096,
+          })
+        );
+        expect(res.status).toHaveBeenCalledWith(500);
+        expect(refundCredits).toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 });

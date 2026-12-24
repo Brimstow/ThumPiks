@@ -13,7 +13,11 @@
 
 import { Router, Request, Response, NextFunction } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { authenticateAdmin } from '../admin/admin-auth.middleware';
+import {
+  authenticateAdmin,
+  requirePermission,
+} from '../admin/admin-auth.middleware';
+import { ADMIN_PERMISSIONS } from '../admin/admin-auth.service';
 import {
   submitContactForm,
   listContactSubmissions,
@@ -100,9 +104,14 @@ router.post('/', optionalAuth, (req: Request, res: Response) => {
  * - resolved: number
  * - dismissed: number
  */
-router.get('/stats', authenticateAdmin, (req: Request, res: Response) => {
-  getContactStats(req, res);
-});
+router.get(
+  '/stats',
+  authenticateAdmin,
+  requirePermission(ADMIN_PERMISSIONS.SUPPORT_VIEW),
+  (req: Request, res: Response) => {
+    getContactStats(req, res);
+  }
+);
 
 /**
  * GET /api/contact
@@ -125,9 +134,14 @@ router.get('/stats', authenticateAdmin, (req: Request, res: Response) => {
  * - pageSize: number
  * - totalPages: number
  */
-router.get('/', authenticateAdmin, (req: Request, res: Response) => {
-  listContactSubmissions(req, res);
-});
+router.get(
+  '/',
+  authenticateAdmin,
+  requirePermission(ADMIN_PERMISSIONS.SUPPORT_VIEW),
+  (req: Request, res: Response) => {
+    listContactSubmissions(req, res);
+  }
+);
 
 /**
  * GET /api/contact/:id
@@ -137,9 +151,14 @@ router.get('/', authenticateAdmin, (req: Request, res: Response) => {
  * Response:
  * - ContactSubmissionRecord
  */
-router.get('/:id', authenticateAdmin, (req: Request, res: Response) => {
-  getContactSubmission(req, res);
-});
+router.get(
+  '/:id',
+  authenticateAdmin,
+  requirePermission(ADMIN_PERMISSIONS.SUPPORT_VIEW),
+  (req: Request, res: Response) => {
+    getContactSubmission(req, res);
+  }
+);
 
 /**
  * PATCH /api/contact/:id/status
@@ -156,6 +175,7 @@ router.get('/:id', authenticateAdmin, (req: Request, res: Response) => {
 router.patch(
   '/:id/status',
   authenticateAdmin,
+  requirePermission(ADMIN_PERMISSIONS.SUPPORT_MANAGE),
   (req: Request, res: Response) => {
     updateContactStatus(req, res);
   }

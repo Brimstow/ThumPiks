@@ -1,10 +1,15 @@
 import dns from 'dns';
+import http from 'http';
+import https from 'https';
 import net from 'net';
+import { pipeline, Transform, Writable } from 'stream';
+import zlib from 'zlib';
 import { isProductionLike } from './env';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_MAX_REDIRECTS = 3;
+const MAX_CONTENT_ENCODINGS = 2;
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -13,6 +18,12 @@ const BLOCKED_HOSTNAMES = new Set([
 ]);
 
 const BLOCKED_HOSTNAME_SUFFIXES = ['.localhost', '.local', '.internal'];
+
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+]);
 
 export class SafeUrlError extends Error {
   readonly statusCode = 400;
@@ -77,43 +88,59 @@ function normalizeIpv6Address(rawIp: string): string {
   );
 }
 
-function extractMappedIpv4(ip: string): string | null {
-  // Dotted-quad form: ::ffff:127.0.0.1
-  const dottedMatch = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
-  if (dottedMatch?.[1]) {
-    return dottedMatch[1];
+/**
+ * Expand an IPv6 address (including trailing dotted-quad IPv4) into 8 16-bit groups.
+ * Returns null if malformed.
+ */
+function expandIpv6Groups(rawIp: string): number[] | null {
+  let ip = rawIp;
+  const lastColon = ip.lastIndexOf(':');
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = ip.slice(lastColon + 1);
+    if (net.isIP(ipv4Part) !== 4) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const high = (((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16);
+    const low = (((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${high}:${low}`;
   }
 
-  // Hex form: ::ffff:7f00:1 or 0:0:0:0:0:ffff:7f00:0001
-  const hexMatch = ip.match(
-    /^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i
-  );
-  if (hexMatch?.[1] && hexMatch?.[2]) {
-    const high = parseInt(hexMatch[1], 16);
-    const low = parseInt(hexMatch[2], 16);
-    return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
-  }
-
-  return null;
-}
-
-function expandIpv6FirstGroup(ip: string): number | null {
   const halves = ip.split('::');
   if (halves.length > 2) return null;
 
-  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
-  if (left.length === 0) {
-    return 0;
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+      out.push(parseInt(token, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroups(halves[0] ?? '');
+  if (!left) return null;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
   }
-  const first = left[0];
-  if (!first) return null;
-  const parsed = parseInt(first, 16);
-  return Number.isNaN(parsed) ? null : parsed;
+
+  const right = parseGroups(halves[1] ?? '');
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function groupsToIpv4(high: number, low: number): string {
+  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
 }
 
 /**
  * Returns true if the given IPv4 or IPv6 address belongs to a loopback,
- * private, link-local, metadata, multicast, or otherwise non-public range.
+ * private, link-local, metadata, multicast, transition/embedded IPv4, or
+ * otherwise non-public range.
  */
 export function isPrivateOrReservedIp(rawIp: string): boolean {
   const ip = normalizeIpv6Address(rawIp);
@@ -127,32 +154,64 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     return true;
   }
 
-  const mappedIpv4 = extractMappedIpv4(ip);
-  if (mappedIpv4) {
-    return isPrivateOrReservedIpv4(mappedIpv4);
+  const g = expandIpv6Groups(ip);
+  if (g?.length !== 8) return true;
+
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // Unspecified (::) & loopback (::1) & deprecated IPv4-compatible (::/96)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return true;
   }
 
-  if (ip === '::' || ip === '::1') return true;
-  if (ip === '0:0:0:0:0:0:0:0' || ip === '0:0:0:0:0:0:0:1') return true;
+  // IPv4-mapped IPv6 (::ffff:0:0/96) — check embedded IPv4
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0xffff
+  ) {
+    return isPrivateOrReservedIpv4(groupsToIpv4(g6, g7));
+  }
 
-  const firstGroup = expandIpv6FirstGroup(ip);
-  if (firstGroup === null) return true;
+  // Discard prefix (100::/64)
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 <= 0x0001) return true;
+  // Teredo (2001:0000::/32)
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  // Documentation (2001:db8::/32)
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
+  // 6to4 (2002::/16) — can embed private IPv4
+  if (g0 === 0x2002) return true;
 
-  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
-  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
-  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+  if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
 
   return false;
 }
 
 /**
- * Strictly validate an external URL against SSRF vectors before fetching or
- * passing to external tools (yt-dlp / ffmpeg / vision LLMs / brand scraper).
+ * Validate an external URL against SSRF vectors and return both the parsed URL
+ * and all validated DNS-resolved IP addresses so callers can pin the socket
+ * connection to a validated address (preventing DNS-rebinding TOCTOU).
  */
-export async function assertSafeExternalUrl(
+export async function assertAndResolveSafeExternalUrl(
   rawUrl: string,
   options: AssertSafeUrlOptions = {}
-): Promise<URL> {
+): Promise<{ url: URL; addresses: dns.LookupAddress[] }> {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new SafeUrlError('Invalid URL');
   }
@@ -202,11 +261,15 @@ export async function assertSafeExternalUrl(
     throw new SafeUrlError('URL host is not in allowlist');
   }
 
-  if (net.isIP(hostname) !== 0) {
+  const ipVersion = net.isIP(hostname);
+  if (ipVersion !== 0) {
     if (isPrivateOrReservedIp(hostname)) {
       throw new SafeUrlError('URL resolves to a restricted IP address');
     }
-    return parsed;
+    return {
+      url: parsed,
+      addresses: [{ address: hostname, family: ipVersion }],
+    };
   }
 
   let records: dns.LookupAddress[];
@@ -226,66 +289,386 @@ export async function assertSafeExternalUrl(
     }
   }
 
-  return parsed;
-}
-
-async function readResponseWithLimit(
-  response: globalThis.Response,
-  maxBytes: number
-): Promise<Buffer> {
-  const contentLengthHeader = response.headers.get('content-length');
-  if (contentLengthHeader) {
-    const contentLength = parseInt(contentLengthHeader, 10);
-    if (!Number.isNaN(contentLength) && contentLength > maxBytes) {
-      throw new SafeUrlError(
-        `Response exceeds maximum allowed size (${maxBytes} bytes)`
-      );
-    }
-  }
-
-  if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > maxBytes) {
-      throw new SafeUrlError(
-        `Response exceeds maximum allowed size (${maxBytes} bytes)`
-      );
-    }
-    return buffer;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-
-  try {
-    let reading = true;
-    while (reading) {
-      const { done, value } = await reader.read();
-      if (done) {
-        reading = false;
-        break;
-      }
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel();
-          throw new SafeUrlError(
-            `Response exceeds maximum allowed size (${maxBytes} bytes)`
-          );
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return Buffer.concat(chunks, totalBytes);
+  return { url: parsed, addresses: records };
 }
 
 /**
- * Fetch an external URL safely with SSRF validation on every redirect hop,
- * strict AbortController timeout, and streaming byte-size enforcement.
+ * Strictly validate an external URL against SSRF vectors before fetching or
+ * passing to external tools (yt-dlp / ffmpeg / vision LLMs / brand scraper).
+ */
+export async function assertSafeExternalUrl(
+  rawUrl: string,
+  options: AssertSafeUrlOptions = {}
+): Promise<URL> {
+  const { url } = await assertAndResolveSafeExternalUrl(rawUrl, options);
+  return url;
+}
+
+function stripSensitiveHeaders(
+  headers: Record<string, string>
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+interface PinnedHopResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  buffer: Buffer;
+}
+
+const RETRYABLE_CONNECT_ERROR_CODES = new Set([
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+]);
+
+interface ConnectPhaseError extends Error {
+  code?: string;
+  beforeResponse?: boolean;
+}
+
+function isRetryableConnectError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof SafeUrlError) return false;
+  const connectErr = err as ConnectPhaseError;
+  if (connectErr.beforeResponse !== true) return false;
+  if (
+    typeof connectErr.code === 'string' &&
+    RETRYABLE_CONNECT_ERROR_CODES.has(connectErr.code)
+  ) {
+    return true;
+  }
+  return (
+    typeof connectErr.message === 'string' &&
+    connectErr.message.startsWith('Request timed out')
+  );
+}
+
+function createByteLimitTransform(maxBytes: number): Transform {
+  let totalBytes = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        callback(
+          new SafeUrlError(
+            `Response exceeds maximum allowed size (${maxBytes} bytes)`
+          )
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+}
+
+/**
+ * RFC 1950 zlib-wrapped deflate vs legacy RFC 1951 raw deflate auto-detector.
+ * Peeks the first 2 bytes before choosing `createInflate` or `createInflateRaw`.
+ */
+function createSmartInflateStream(): Transform {
+  let inner: zlib.Inflate | zlib.InflateRaw | null = null;
+  let pending = Buffer.alloc(0);
+
+  const attachInner = (
+    stream: zlib.Inflate | zlib.InflateRaw,
+    target: Transform
+  ) => {
+    inner = stream;
+    stream.on('data', (d: Buffer) => target.push(d));
+    stream.on('error', err => target.destroy(err));
+  };
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (inner) {
+        inner.write(chunk, callback);
+        return;
+      }
+      pending = Buffer.concat([pending, chunk]);
+      if (pending.length < 2) {
+        callback();
+        return;
+      }
+      const b0 = pending[0]!;
+      const b1 = pending[1]!;
+      const isZlib = (b0 & 0x0f) === 0x08 && ((b0 << 8) | b1) % 31 === 0;
+      const decoder = isZlib ? zlib.createInflate() : zlib.createInflateRaw();
+      attachInner(decoder, this);
+      const initial = pending;
+      pending = Buffer.alloc(0);
+      decoder.write(initial, callback);
+    },
+    flush(callback) {
+      if (!inner) {
+        if (pending.length === 0) {
+          callback();
+          return;
+        }
+        const decoder = zlib.createInflateRaw();
+        attachInner(decoder, this);
+        const initial = pending;
+        pending = Buffer.alloc(0);
+        decoder.write(initial);
+      }
+      const active = inner!;
+      active.once('end', () => callback());
+      active.once('error', err => callback(err));
+      active.end();
+    },
+    destroy(err, callback) {
+      if (inner) {
+        inner.destroy();
+      }
+      callback(err);
+    },
+  });
+}
+
+function buildDecompressors(
+  status: number,
+  contentEncodingHeader: string | string[] | undefined
+): NodeJS.ReadWriteStream[] {
+  // RFC 9110 §6.4: 1xx, 204, 304 never carry a message body
+  if (status === 204 || status === 304 || (status >= 100 && status < 200)) {
+    return [];
+  }
+
+  const raw = Array.isArray(contentEncodingHeader)
+    ? contentEncodingHeader.join(',')
+    : contentEncodingHeader || '';
+
+  const encodings = raw
+    .split(',')
+    .map(token => token.trim().toLowerCase())
+    .filter(token => token.length > 0 && token !== 'identity')
+    .map(token => {
+      if (token === 'x-gzip') return 'gzip';
+      if (token === 'x-deflate') return 'deflate';
+      return token;
+    });
+
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    throw new SafeUrlError(
+      `Too many Content-Encoding layers (${encodings.length})`
+    );
+  }
+
+  // RFC 9110 §8.4.1: codings are listed in the order applied; decode in reverse
+  const decoders: NodeJS.ReadWriteStream[] = [];
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const encoding = encodings[i]!;
+    if (encoding === 'gzip') {
+      decoders.push(zlib.createGunzip());
+    } else if (encoding === 'deflate') {
+      decoders.push(createSmartInflateStream());
+    } else if (encoding === 'br') {
+      decoders.push(zlib.createBrotliDecompress());
+    } else {
+      throw new SafeUrlError(`Unsupported Content-Encoding: ${encoding}`);
+    }
+  }
+  return decoders;
+}
+
+function withDefaultAcceptEncoding(
+  headers: Record<string, string>
+): Record<string, string> {
+  const hasAcceptEncoding = Object.keys(headers).some(
+    key => key.toLowerCase() === 'accept-encoding'
+  );
+  if (hasAcceptEncoding) {
+    return headers;
+  }
+  return {
+    ...headers,
+    'Accept-Encoding': 'gzip, br',
+  };
+}
+
+/**
+ * Execute a single HTTP(S) GET request pinned to a pre-validated IP address
+ * using Node's native `lookup` hook. Keeps the original hostname for the HTTP
+ * `Host` header and TLS SNI (`servername`, complying with Node DEP0123), and
+ * never follows redirects automatically.
+ */
+function requestWithPinnedLookup(
+  url: URL,
+  pinned: dns.LookupAddress,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  maxBytes: number
+): Promise<PinnedHopResponse> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const rawHostname = url.hostname.replace(/^\[|\]$/g, '');
+    const isIpLiteral = net.isIP(rawHostname) !== 0;
+
+    let settled = false;
+    let responseReceived = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (!(err instanceof SafeUrlError)) {
+        (err as ConnectPhaseError).beforeResponse = !responseReceived;
+      }
+      reject(err);
+    };
+
+    const pinnedLookup = (
+      _hostname: string,
+      opts:
+        | dns.LookupOptions
+        | ((
+            err: NodeJS.ErrnoException | null,
+            address: string,
+            family: number
+          ) => void),
+      callback?: (
+        err: NodeJS.ErrnoException | null,
+        address: string | dns.LookupAddress[],
+        family?: number
+      ) => void
+    ) => {
+      if (typeof opts === 'function') {
+        opts(null, pinned.address, pinned.family);
+        return;
+      }
+      if (!callback) return;
+      if (opts?.all) {
+        callback(null, [{ address: pinned.address, family: pinned.family }]);
+      } else {
+        callback(null, pinned.address, pinned.family);
+      }
+    };
+
+    const reqOptions = {
+      protocol: url.protocol,
+      hostname: rawHostname,
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers: withDefaultAcceptEncoding(headers),
+      lookup: pinnedLookup as https.RequestOptions['lookup'],
+      autoSelectFamily: false,
+      ...(isHttps && !isIpLiteral ? { servername: rawHostname } : {}),
+    } as https.RequestOptions;
+
+    const req = transport.request(reqOptions, res => {
+      responseReceived = true;
+      const status = res.statusCode ?? 0;
+
+      // For redirects or no-body statuses, return immediately without buffering/decoding
+      if (
+        (status >= 300 && status < 400) ||
+        status === 204 ||
+        status === 304 ||
+        (status >= 100 && status < 200)
+      ) {
+        res.resume();
+        if (!settled) {
+          settled = true;
+          resolve({ status, headers: res.headers, buffer: Buffer.alloc(0) });
+        }
+        return;
+      }
+
+      const contentLengthHeader = res.headers['content-length'];
+      if (contentLengthHeader) {
+        const contentLength = parseInt(
+          Array.isArray(contentLengthHeader)
+            ? contentLengthHeader[0] || ''
+            : contentLengthHeader,
+          10
+        );
+        if (!Number.isNaN(contentLength) && contentLength > maxBytes) {
+          res.destroy();
+          req.destroy();
+          finishError(
+            new SafeUrlError(
+              `Response exceeds maximum allowed size (${maxBytes} bytes)`
+            )
+          );
+          return;
+        }
+      }
+
+      let decoders: NodeJS.ReadWriteStream[] = [];
+      try {
+        decoders = buildDecompressors(status, res.headers['content-encoding']);
+      } catch (err) {
+        res.destroy();
+        req.destroy();
+        finishError(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const collector = new Writable({
+        write(chunk: Buffer, _encoding, callback) {
+          totalBytes += chunk.byteLength;
+          chunks.push(Buffer.from(chunk));
+          callback();
+        },
+      });
+
+      const stages: Array<
+        NodeJS.ReadableStream | NodeJS.ReadWriteStream | NodeJS.WritableStream
+      > = [res, createByteLimitTransform(maxBytes)];
+      if (decoders.length > 0) {
+        stages.push(...decoders, createByteLimitTransform(maxBytes));
+      }
+      stages.push(collector);
+
+      (pipeline as (...args: unknown[]) => void)(
+        ...stages,
+        (err: Error | null | undefined) => {
+          if (err) {
+            req.destroy();
+            finishError(err);
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            resolve({
+              status,
+              headers: res.headers,
+              buffer: Buffer.concat(chunks, totalBytes),
+            });
+          }
+        }
+      );
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', err => {
+      clearTimeout(timer);
+      finishError(err);
+    });
+
+    req.end();
+  });
+}
+
+/**
+ * Fetch an external URL safely with DNS-rebinding-resistant pinned IP lookup
+ * and SSRF validation on every redirect hop, strict timeout, cross-origin
+ * sensitive-header stripping, and streaming byte-size enforcement.
  */
 export async function safeFetchExternalUrl(
   rawUrl: string,
@@ -302,55 +685,84 @@ export async function safeFetchExternalUrl(
     urlOptions.allowedHosts = options.allowedHosts;
   }
 
-  let currentUrl = (await assertSafeExternalUrl(rawUrl, urlOptions)).toString();
+  let current = await assertAndResolveSafeExternalUrl(rawUrl, urlOptions);
+  let activeHeaders: Record<string, string> = options.headers
+    ? { ...options.headers }
+    : {};
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response: PinnedHopResponse | undefined;
+    let lastConnectError: unknown;
+    const hopDeadline = Date.now() + timeoutMs;
 
-    try {
-      const fetchInit: globalThis.RequestInit = {
-        redirect: 'manual',
-        signal: controller.signal,
-      };
-      if (options.headers) {
-        fetchInit.headers = options.headers;
+    for (let i = 0; i < current.addresses.length; i++) {
+      const remainingMs = hopDeadline - Date.now();
+      if (remainingMs <= 0) {
+        lastConnectError = new Error(`Request timed out after ${timeoutMs}ms`);
+        break;
       }
-
-      const response = await fetch(currentUrl, fetchInit);
-
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) {
-          throw new SafeUrlError('Redirect response missing Location header');
+      const pinned = current.addresses[i]!;
+      try {
+        response = await requestWithPinnedLookup(
+          current.url,
+          pinned,
+          activeHeaders,
+          remainingMs,
+          maxBytes
+        );
+        break;
+      } catch (err) {
+        lastConnectError = err;
+        const hasNextAddress = i < current.addresses.length - 1;
+        if (!hasNextAddress || !isRetryableConnectError(err)) {
+          throw err;
         }
-        if (hop === maxRedirects) {
-          throw new SafeUrlError('Too many redirects');
-        }
-        const resolved = new URL(location, currentUrl).toString();
-        currentUrl = (
-          await assertSafeExternalUrl(resolved, urlOptions)
-        ).toString();
-        continue;
       }
-
-      if (!response.ok) {
-        throw new Error(`Failed to fetch URL (${response.status})`);
-      }
-
-      const buffer = await readResponseWithLimit(response, maxBytes);
-      const contentType =
-        response.headers.get('content-type') || 'application/octet-stream';
-
-      return {
-        buffer,
-        contentType,
-        finalUrl: currentUrl,
-        status: response.status,
-      };
-    } finally {
-      clearTimeout(timer);
     }
+
+    if (!response) {
+      throw lastConnectError instanceof Error
+        ? lastConnectError
+        : new SafeUrlError('Unable to reach URL host');
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const rawLocation = response.headers.location;
+      const location = Array.isArray(rawLocation)
+        ? rawLocation[0]
+        : rawLocation;
+      if (!location) {
+        throw new SafeUrlError('Redirect response missing Location header');
+      }
+      if (hop === maxRedirects) {
+        throw new SafeUrlError('Too many redirects');
+      }
+      const nextUrl = new URL(location, current.url.toString());
+      if (nextUrl.origin !== current.url.origin) {
+        activeHeaders = stripSensitiveHeaders(activeHeaders);
+      }
+      current = await assertAndResolveSafeExternalUrl(
+        nextUrl.toString(),
+        urlOptions
+      );
+      continue;
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`Failed to fetch URL (${response.status})`);
+    }
+
+    const rawContentType = response.headers['content-type'];
+    const contentType =
+      (Array.isArray(rawContentType) ? rawContentType[0] : rawContentType) ||
+      'application/octet-stream';
+
+    return {
+      buffer: response.buffer,
+      contentType,
+      finalUrl: current.url.toString(),
+      status: response.status,
+    };
   }
 
   throw new SafeUrlError('Too many redirects');

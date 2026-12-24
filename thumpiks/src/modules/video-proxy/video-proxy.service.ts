@@ -213,7 +213,7 @@ class VideoProxyService {
     logger.info(`Registered video platform: ${config.name}`);
   }
 
-  detectPlatform(url: string): { platform: string; videoId: string } | null {
+  private normalizeVideoUrl(url: string): string | null {
     if (typeof url !== 'string' || !url.trim()) {
       return null;
     }
@@ -223,9 +223,23 @@ class VideoProxyService {
       return null;
     }
 
+    // Preserve explicit schemes (https:, http:, javascript:, file:, etc.) so
+    // non-http(s) protocols are strictly rejected; prepend https:// only when
+    // no scheme is present (e.g., "youtube.com/watch?v=...").
+    return /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+  }
+
+  detectPlatform(url: string): { platform: string; videoId: string } | null {
+    const normalized = this.normalizeVideoUrl(url);
+    if (!normalized) {
+      return null;
+    }
+
     let parsed: URL;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(normalized);
     } catch {
       return null;
     }
@@ -257,13 +271,17 @@ class VideoProxyService {
    */
   async validateVideoUrl(
     url: string
-  ): Promise<{ platform: string; videoId: string }> {
-    const detected = this.detectPlatform(url);
+  ): Promise<{ platform: string; videoId: string; normalizedUrl: string }> {
+    const normalizedUrl = this.normalizeVideoUrl(url);
+    if (!normalizedUrl) {
+      throw new SafeUrlError('Unsupported video URL or platform');
+    }
+    const detected = this.detectPlatform(normalizedUrl);
     if (!detected) {
       throw new SafeUrlError('Unsupported video URL or platform');
     }
-    await assertSafeExternalUrl(url, { allowHttp: true });
-    return detected;
+    await assertSafeExternalUrl(normalizedUrl, { allowHttp: true });
+    return { ...detected, normalizedUrl };
   }
 
   /**
@@ -271,14 +289,15 @@ class VideoProxyService {
    * Works for all 1000+ supported platforms
    */
   async getVideoInfo(url: string): Promise<VideoInfo> {
-    const detected = this.detectPlatform(url);
+    const normalizedUrl = this.normalizeVideoUrl(url) ?? url;
+    const detected = this.detectPlatform(normalizedUrl);
 
     try {
       // Use yt-dlp for all platforms
-      const ytInfo = await ytDlpUtil.getVideoInfo(url);
+      const ytInfo = await ytDlpUtil.getVideoInfo(normalizedUrl);
       return this.convertYtDlpInfo(ytInfo, detected);
     } catch (error) {
-      logger.error(`yt-dlp failed for ${url}`, error as Error);
+      logger.error(`yt-dlp failed for ${normalizedUrl}`, error as Error);
 
       // Fallback: Return basic info for YouTube using storyboard API
       if (detected?.platform === 'youtube') {
@@ -297,19 +316,26 @@ class VideoProxyService {
     url: string,
     quality?: string
   ): Promise<{ stream: Readable; info: VideoInfo }> {
-    const detected = this.detectPlatform(url);
+    const normalizedUrl = this.normalizeVideoUrl(url) ?? url;
+    const detected = this.detectPlatform(normalizedUrl);
 
     try {
       // Get info and stream in parallel
       const [ytInfo, stream] = await Promise.all([
-        ytDlpUtil.getVideoInfo(url),
-        ytDlpUtil.getVideoStream(url, quality === 'worst' ? 'worst' : 'best'),
+        ytDlpUtil.getVideoInfo(normalizedUrl),
+        ytDlpUtil.getVideoStream(
+          normalizedUrl,
+          quality === 'worst' ? 'worst' : 'best'
+        ),
       ]);
 
       const info = this.convertYtDlpInfo(ytInfo, detected);
       return { stream, info };
     } catch (error) {
-      logger.error(`Failed to get video stream for ${url}`, error as Error);
+      logger.error(
+        `Failed to get video stream for ${normalizedUrl}`,
+        error as Error
+      );
       throw error;
     }
   }
@@ -391,10 +417,11 @@ class VideoProxyService {
       uploader?: string;
     };
   }> {
-    const detected = this.detectPlatform(url);
+    const normalizedUrl = this.normalizeVideoUrl(url) ?? url;
+    const detected = this.detectPlatform(normalizedUrl);
 
     // Step 1: Get video info + stream URL via yt-dlp
-    const ytInfo = await ytDlpUtil.getVideoInfo(url);
+    const ytInfo = await ytDlpUtil.getVideoInfo(normalizedUrl);
     const info = this.convertYtDlpInfo(ytInfo, detected);
 
     const videoInfo: {
@@ -414,7 +441,7 @@ class VideoProxyService {
     // Step 2: Try real frame extraction via ffmpeg
     if (info.duration && info.duration > 0) {
       try {
-        const streamUrl = await ytDlpUtil.getStreamUrl(url, 'best');
+        const streamUrl = await ytDlpUtil.getStreamUrl(normalizedUrl, 'best');
         await assertSafeExternalUrl(streamUrl, { allowHttp: true });
 
         logger.info(`Extracting real frames from ${info.platform} video`, {

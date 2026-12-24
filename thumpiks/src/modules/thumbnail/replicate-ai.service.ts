@@ -516,9 +516,18 @@ export class ReplicateAIService {
     const model = this.getModelForTool('upscale');
     const imageUrl = this.ensureDataUrl(imageBase64);
 
-    const input: Record<string, unknown> = model.includes(
-      'recraft-crisp-upscale'
-    )
+    const isRecraftCrispUpscale =
+      model === 'recraft-ai/recraft-crisp-upscale' ||
+      model.startsWith('recraft-ai/recraft-crisp-upscale:');
+
+    if (isRecraftCrispUpscale && scale !== 2) {
+      logger.warn('Recraft crisp upscale ignores requested scale factor', {
+        model,
+        requestedScale: scale,
+      });
+    }
+
+    const input: Record<string, unknown> = isRecraftCrispUpscale
       ? { image: imageUrl }
       : {
           image: imageUrl,
