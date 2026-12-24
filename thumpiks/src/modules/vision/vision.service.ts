@@ -147,10 +147,10 @@ export class VisionService {
       throw new Error('OpenRouter API key not configured');
     }
 
-    // Validate image URL against SSRF BEFORE deducting credits so rejected
-    // URLs throw SafeUrlError (HTTP 400) without ever charging the user.
-    // Localhost-to-base64 conversion is strictly restricted to local development.
+    // Validate image URL against SSRF BEFORE deducting credits (no network fetch yet)
+    // so rejected URLs throw SafeUrlError (HTTP 400) without ever charging the user.
     let resolvedImageUrl = imageUrl;
+    let shouldFetchDevLocalhost = false;
     if (!imageUrl.startsWith('data:')) {
       let parsedUrl: URL;
       try {
@@ -164,19 +164,7 @@ export class VisionService {
         isDevelopmentEnv() &&
         (host === 'localhost' || host === '127.0.0.1')
       ) {
-        try {
-          const imgResponse = await fetch(imageUrl);
-          if (imgResponse.ok) {
-            const buffer = await imgResponse.buffer();
-            const contentType =
-              imgResponse.headers.get('content-type') || 'image/jpeg';
-            resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
-          }
-        } catch (err: unknown) {
-          logger.warn('Failed to convert localhost image to base64', {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+        shouldFetchDevLocalhost = true;
       } else {
         const safeUrl = await assertSafeExternalUrl(imageUrl);
         resolvedImageUrl = safeUrl.toString();
@@ -191,6 +179,40 @@ export class VisionService {
     );
     if (!creditDeducted) {
       throw new Error('Insufficient credits for vision analysis');
+    }
+
+    // Localhost-to-base64 conversion is strictly restricted to local development
+    // and runs only AFTER credit deduction with AbortSignal timeout + node-fetch size cap.
+    if (shouldFetchDevLocalhost) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const maxLocalBytes = 10 * 1024 * 1024;
+        const imgResponse = await fetch(imageUrl, {
+          signal: controller.signal as unknown as NonNullable<
+            Parameters<typeof fetch>[1]
+          >['signal'],
+          size: maxLocalBytes,
+        });
+        if (imgResponse.ok) {
+          const buffer = await imgResponse.buffer();
+          if (buffer.length <= maxLocalBytes) {
+            const contentType =
+              imgResponse.headers.get('content-type') || 'image/jpeg';
+            resolvedImageUrl = `data:${contentType};base64,${buffer.toString('base64')}`;
+          } else {
+            logger.warn(
+              'Localhost image exceeded 10 MB cap, skipping inline conversion'
+            );
+          }
+        }
+      } catch (err: unknown) {
+        logger.warn('Failed to convert localhost image to base64', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     // Call OpenRouter vision model

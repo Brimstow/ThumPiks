@@ -2,11 +2,14 @@ import dns from 'dns';
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import { pipeline, Transform, Writable } from 'stream';
+import zlib from 'zlib';
 import { isProductionLike } from './env';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_MAX_REDIRECTS = 3;
+const MAX_CONTENT_ENCODINGS = 2;
 
 const BLOCKED_HOSTNAMES = new Set([
   'localhost',
@@ -319,6 +322,179 @@ interface PinnedHopResponse {
   buffer: Buffer;
 }
 
+const RETRYABLE_CONNECT_ERROR_CODES = new Set([
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+]);
+
+interface ConnectPhaseError extends Error {
+  code?: string;
+  beforeResponse?: boolean;
+}
+
+function isRetryableConnectError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof SafeUrlError) return false;
+  const connectErr = err as ConnectPhaseError;
+  if (connectErr.beforeResponse !== true) return false;
+  if (
+    typeof connectErr.code === 'string' &&
+    RETRYABLE_CONNECT_ERROR_CODES.has(connectErr.code)
+  ) {
+    return true;
+  }
+  return (
+    typeof connectErr.message === 'string' &&
+    connectErr.message.startsWith('Request timed out')
+  );
+}
+
+function createByteLimitTransform(maxBytes: number): Transform {
+  let totalBytes = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        callback(
+          new SafeUrlError(
+            `Response exceeds maximum allowed size (${maxBytes} bytes)`
+          )
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+}
+
+/**
+ * RFC 1950 zlib-wrapped deflate vs legacy RFC 1951 raw deflate auto-detector.
+ * Peeks the first 2 bytes before choosing `createInflate` or `createInflateRaw`.
+ */
+function createSmartInflateStream(): Transform {
+  let inner: zlib.Inflate | zlib.InflateRaw | null = null;
+  let pending = Buffer.alloc(0);
+
+  const attachInner = (
+    stream: zlib.Inflate | zlib.InflateRaw,
+    target: Transform
+  ) => {
+    inner = stream;
+    stream.on('data', (d: Buffer) => target.push(d));
+    stream.on('error', err => target.destroy(err));
+  };
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (inner) {
+        inner.write(chunk, callback);
+        return;
+      }
+      pending = Buffer.concat([pending, chunk]);
+      if (pending.length < 2) {
+        callback();
+        return;
+      }
+      const b0 = pending[0]!;
+      const b1 = pending[1]!;
+      const isZlib = (b0 & 0x0f) === 0x08 && ((b0 << 8) | b1) % 31 === 0;
+      const decoder = isZlib ? zlib.createInflate() : zlib.createInflateRaw();
+      attachInner(decoder, this);
+      const initial = pending;
+      pending = Buffer.alloc(0);
+      decoder.write(initial, callback);
+    },
+    flush(callback) {
+      if (!inner) {
+        if (pending.length === 0) {
+          callback();
+          return;
+        }
+        const decoder = zlib.createInflateRaw();
+        attachInner(decoder, this);
+        const initial = pending;
+        pending = Buffer.alloc(0);
+        decoder.write(initial);
+      }
+      const active = inner!;
+      active.once('end', () => callback());
+      active.once('error', err => callback(err));
+      active.end();
+    },
+    destroy(err, callback) {
+      if (inner) {
+        inner.destroy();
+      }
+      callback(err);
+    },
+  });
+}
+
+function buildDecompressors(
+  status: number,
+  contentEncodingHeader: string | string[] | undefined
+): NodeJS.ReadWriteStream[] {
+  // RFC 9110 §6.4: 1xx, 204, 304 never carry a message body
+  if (status === 204 || status === 304 || (status >= 100 && status < 200)) {
+    return [];
+  }
+
+  const raw = Array.isArray(contentEncodingHeader)
+    ? contentEncodingHeader.join(',')
+    : contentEncodingHeader || '';
+
+  const encodings = raw
+    .split(',')
+    .map(token => token.trim().toLowerCase())
+    .filter(token => token.length > 0 && token !== 'identity')
+    .map(token => {
+      if (token === 'x-gzip') return 'gzip';
+      if (token === 'x-deflate') return 'deflate';
+      return token;
+    });
+
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    throw new SafeUrlError(
+      `Too many Content-Encoding layers (${encodings.length})`
+    );
+  }
+
+  // RFC 9110 §8.4.1: codings are listed in the order applied; decode in reverse
+  const decoders: NodeJS.ReadWriteStream[] = [];
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const encoding = encodings[i]!;
+    if (encoding === 'gzip') {
+      decoders.push(zlib.createGunzip());
+    } else if (encoding === 'deflate') {
+      decoders.push(createSmartInflateStream());
+    } else if (encoding === 'br') {
+      decoders.push(zlib.createBrotliDecompress());
+    } else {
+      throw new SafeUrlError(`Unsupported Content-Encoding: ${encoding}`);
+    }
+  }
+  return decoders;
+}
+
+function withDefaultAcceptEncoding(
+  headers: Record<string, string>
+): Record<string, string> {
+  const hasAcceptEncoding = Object.keys(headers).some(
+    key => key.toLowerCase() === 'accept-encoding'
+  );
+  if (hasAcceptEncoding) {
+    return headers;
+  }
+  return {
+    ...headers,
+    'Accept-Encoding': 'gzip, br',
+  };
+}
+
 /**
  * Execute a single HTTP(S) GET request pinned to a pre-validated IP address
  * using Node's native `lookup` hook. Keeps the original hostname for the HTTP
@@ -339,9 +515,13 @@ function requestWithPinnedLookup(
     const isIpLiteral = net.isIP(rawHostname) !== 0;
 
     let settled = false;
+    let responseReceived = false;
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
+      if (!(err instanceof SafeUrlError)) {
+        (err as ConnectPhaseError).beforeResponse = !responseReceived;
+      }
       reject(err);
     };
 
@@ -372,22 +552,29 @@ function requestWithPinnedLookup(
       }
     };
 
-    const reqOptions: https.RequestOptions = {
+    const reqOptions = {
       protocol: url.protocol,
       hostname: rawHostname,
       port: url.port ? Number(url.port) : isHttps ? 443 : 80,
       path: `${url.pathname}${url.search}`,
       method: 'GET',
-      headers,
+      headers: withDefaultAcceptEncoding(headers),
       lookup: pinnedLookup as https.RequestOptions['lookup'],
+      autoSelectFamily: false,
       ...(isHttps && !isIpLiteral ? { servername: rawHostname } : {}),
-    };
+    } as https.RequestOptions;
 
     const req = transport.request(reqOptions, res => {
+      responseReceived = true;
       const status = res.statusCode ?? 0;
 
-      // For redirects, return headers immediately without buffering body
-      if (status >= 300 && status < 400) {
+      // For redirects or no-body statuses, return immediately without buffering/decoding
+      if (
+        (status >= 300 && status < 400) ||
+        status === 204 ||
+        status === 304 ||
+        (status >= 100 && status < 200)
+      ) {
         res.resume();
         if (!settled) {
           settled = true;
@@ -416,36 +603,52 @@ function requestWithPinnedLookup(
         }
       }
 
+      let decoders: NodeJS.ReadWriteStream[] = [];
+      try {
+        decoders = buildDecompressors(status, res.headers['content-encoding']);
+      } catch (err) {
+        res.destroy();
+        req.destroy();
+        finishError(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
       const chunks: Buffer[] = [];
       let totalBytes = 0;
-
-      res.on('data', (chunk: Buffer) => {
-        totalBytes += chunk.byteLength;
-        if (totalBytes > maxBytes) {
-          res.destroy();
-          req.destroy();
-          finishError(
-            new SafeUrlError(
-              `Response exceeds maximum allowed size (${maxBytes} bytes)`
-            )
-          );
-          return;
-        }
-        chunks.push(Buffer.from(chunk));
+      const collector = new Writable({
+        write(chunk: Buffer, _encoding, callback) {
+          totalBytes += chunk.byteLength;
+          chunks.push(Buffer.from(chunk));
+          callback();
+        },
       });
 
-      res.on('end', () => {
-        if (!settled) {
-          settled = true;
-          resolve({
-            status,
-            headers: res.headers,
-            buffer: Buffer.concat(chunks, totalBytes),
-          });
-        }
-      });
+      const stages: Array<
+        NodeJS.ReadableStream | NodeJS.ReadWriteStream | NodeJS.WritableStream
+      > = [res, createByteLimitTransform(maxBytes)];
+      if (decoders.length > 0) {
+        stages.push(...decoders, createByteLimitTransform(maxBytes));
+      }
+      stages.push(collector);
 
-      res.on('error', err => finishError(err));
+      (pipeline as (...args: unknown[]) => void)(
+        ...stages,
+        (err: Error | null | undefined) => {
+          if (err) {
+            req.destroy();
+            finishError(err);
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            resolve({
+              status,
+              headers: res.headers,
+              buffer: Buffer.concat(chunks, totalBytes),
+            });
+          }
+        }
+      );
     });
 
     const timer = setTimeout(() => {
@@ -488,14 +691,40 @@ export async function safeFetchExternalUrl(
     : {};
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const pinned = current.addresses[0]!;
-    const response = await requestWithPinnedLookup(
-      current.url,
-      pinned,
-      activeHeaders,
-      timeoutMs,
-      maxBytes
-    );
+    let response: PinnedHopResponse | undefined;
+    let lastConnectError: unknown;
+    const hopDeadline = Date.now() + timeoutMs;
+
+    for (let i = 0; i < current.addresses.length; i++) {
+      const remainingMs = hopDeadline - Date.now();
+      if (remainingMs <= 0) {
+        lastConnectError = new Error(`Request timed out after ${timeoutMs}ms`);
+        break;
+      }
+      const pinned = current.addresses[i]!;
+      try {
+        response = await requestWithPinnedLookup(
+          current.url,
+          pinned,
+          activeHeaders,
+          remainingMs,
+          maxBytes
+        );
+        break;
+      } catch (err) {
+        lastConnectError = err;
+        const hasNextAddress = i < current.addresses.length - 1;
+        if (!hasNextAddress || !isRetryableConnectError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (!response) {
+      throw lastConnectError instanceof Error
+        ? lastConnectError
+        : new SafeUrlError('Unable to reach URL host');
+    }
 
     if (response.status >= 300 && response.status < 400) {
       const rawLocation = response.headers.location;

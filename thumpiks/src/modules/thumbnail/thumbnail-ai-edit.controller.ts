@@ -159,6 +159,24 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
   }
 };
 
+function parseExplicitFaceIndex(raw: unknown): number | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
 /**
  * Face swap — replace face in target image with face from source image.
  * Flash tier: Replicate InsightFace pixel swap (when REPLICATE_API_KEY is set).
@@ -170,7 +188,8 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { sourceImage, targetImage, targetFaceIndex = 0, tier } = req.body;
+    const { sourceImage, targetImage, targetFaceIndex, tier } = req.body;
+    const explicitFaceIndex = parseExplicitFaceIndex(targetFaceIndex);
 
     if (!sourceImage || !targetImage) {
       return res.status(400).json({
@@ -221,7 +240,7 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
         const targetUrl = await ensureUrl(targetImage);
 
         const result = await faceSwapService.swapFace(sourceUrl, targetUrl, {
-          targetFaceIndex: Number(targetFaceIndex) || 0,
+          targetFaceIndex: explicitFaceIndex ?? 0,
           tier: 'standard',
         });
         imageUrls = [result.url];
@@ -232,13 +251,9 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
         const resolvedModel =
           resolveModelFromTier(effectiveTier, 'face-swap') ||
           openRouterService.getModelForTool('faceSwap');
-        const parsedFaceIndex = Math.max(0, Number(targetFaceIndex) || 0);
         const faceSelectionPrompt =
-          parsedFaceIndex > 0 ||
-          (targetFaceIndex !== undefined &&
-            targetFaceIndex !== null &&
-            targetFaceIndex !== '')
-            ? `Target face #${parsedFaceIndex + 1} (ordered left to right) in the second image and preserve all other people unchanged.`
+          explicitFaceIndex !== null
+            ? `Target face #${explicitFaceIndex + 1} (ordered left to right) in the second image and preserve all other people unchanged.`
             : '';
 
         imageUrls = await openRouterService.faceSwapImage(

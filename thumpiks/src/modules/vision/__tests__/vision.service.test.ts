@@ -180,6 +180,31 @@ describe('VisionService', () => {
       );
     });
 
+    it('does not fetch localhost image URL in development when credits are insufficient', async () => {
+      const originalNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'development';
+      try {
+        mockDeductCredits.mockResolvedValue(false);
+        mockFetch.mockResolvedValue({
+          ok: true,
+          buffer: jest.fn().mockResolvedValue(Buffer.from('local-png')),
+          headers: { get: jest.fn().mockReturnValue('image/png') },
+        } as any);
+
+        await expect(
+          service.analyzeImage('http://localhost:8550/local.png', userId)
+        ).rejects.toThrow('Insufficient credits for vision analysis');
+
+        expect(mockFetch).not.toHaveBeenCalled();
+      } finally {
+        if (originalNodeEnv === undefined) {
+          delete process.env.NODE_ENV;
+        } else {
+          process.env.NODE_ENV = originalNodeEnv;
+        }
+      }
+    });
+
     it('should throw error when OpenRouter returns non-ok response', async () => {
       mockDeductCredits.mockResolvedValue(true);
 

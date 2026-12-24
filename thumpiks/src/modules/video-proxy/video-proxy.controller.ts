@@ -86,8 +86,9 @@ export class VideoProxyController {
         return;
       }
 
+      let normalizedUrl: string;
       try {
-        await videoProxyService.validateVideoUrl(url);
+        ({ normalizedUrl } = await videoProxyService.validateVideoUrl(url));
       } catch (err) {
         res.status(400).json({
           success: false,
@@ -100,7 +101,7 @@ export class VideoProxyController {
         return;
       }
 
-      const info = await videoProxyService.getVideoInfo(url);
+      const info = await videoProxyService.getVideoInfo(normalizedUrl);
 
       res.json({
         success: true,
@@ -134,7 +135,11 @@ export class VideoProxyController {
         return;
       }
 
-      let detected: { platform: string; videoId: string };
+      let detected: {
+        platform: string;
+        videoId: string;
+        normalizedUrl: string;
+      };
       try {
         detected = await videoProxyService.validateVideoUrl(url);
       } catch (err) {
@@ -149,8 +154,9 @@ export class VideoProxyController {
         return;
       }
 
+      const normalizedUrl = detected.normalizedUrl;
       const qualityArg = quality === 'worst' ? 'worst' : 'best';
-      const cacheKey = `${url}::${qualityArg}`;
+      const cacheKey = `${normalizedUrl}::${qualityArg}`;
 
       // Reuse cached CDN URL so every Range request hits the same upstream resource
       let streamUrl: string;
@@ -169,8 +175,8 @@ export class VideoProxyController {
           quality: qualityArg,
         });
         [streamUrl, ytInfo] = await Promise.all([
-          ytDlpUtil.getStreamUrl(url, qualityArg as 'best' | 'worst'),
-          ytDlpUtil.getVideoInfo(url),
+          ytDlpUtil.getStreamUrl(normalizedUrl, qualityArg as 'best' | 'worst'),
+          ytDlpUtil.getVideoInfo(normalizedUrl),
         ]);
         cdnCache.set(cacheKey, {
           streamUrl,
@@ -211,7 +217,7 @@ export class VideoProxyController {
           });
           cdnCache.delete(cacheKey);
           const freshUrl = await ytDlpUtil.getStreamUrl(
-            url,
+            normalizedUrl,
             qualityArg as 'best' | 'worst'
           );
           await assertSafeExternalUrl(freshUrl, { allowHttp: true });
@@ -311,7 +317,11 @@ export class VideoProxyController {
         return;
       }
 
-      let detected: { platform: string; videoId: string };
+      let detected: {
+        platform: string;
+        videoId: string;
+        normalizedUrl: string;
+      };
       try {
         detected = await videoProxyService.validateVideoUrl(videoUrl);
       } catch {
@@ -329,7 +339,9 @@ export class VideoProxyController {
         return;
       }
 
-      const { stream, info } = await videoProxyService.getVideoStream(videoUrl);
+      const { stream, info } = await videoProxyService.getVideoStream(
+        detected.normalizedUrl
+      );
 
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
@@ -363,7 +375,11 @@ export class VideoProxyController {
         return;
       }
 
-      let detected: { platform: string; videoId: string };
+      let detected: {
+        platform: string;
+        videoId: string;
+        normalizedUrl: string;
+      };
       try {
         detected = await videoProxyService.validateVideoUrl(url);
       } catch {
@@ -381,7 +397,9 @@ export class VideoProxyController {
         return;
       }
 
-      const { stream, info } = await videoProxyService.getVideoStream(url);
+      const { stream, info } = await videoProxyService.getVideoStream(
+        detected.normalizedUrl
+      );
 
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
@@ -415,7 +433,11 @@ export class VideoProxyController {
         return;
       }
 
-      let detected: { platform: string; videoId: string };
+      let detected: {
+        platform: string;
+        videoId: string;
+        normalizedUrl: string;
+      };
       try {
         detected = await videoProxyService.validateVideoUrl(url);
       } catch {
@@ -433,7 +455,9 @@ export class VideoProxyController {
         return;
       }
 
-      const { stream, info } = await videoProxyService.getVideoStream(url);
+      const { stream, info } = await videoProxyService.getVideoStream(
+        detected.normalizedUrl
+      );
 
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader(
@@ -534,8 +558,9 @@ export class VideoProxyController {
         return;
       }
 
+      let normalizedUrl: string;
       try {
-        await videoProxyService.validateVideoUrl(url);
+        ({ normalizedUrl } = await videoProxyService.validateVideoUrl(url));
       } catch (err) {
         res.status(400).json({
           success: false,
@@ -548,7 +573,7 @@ export class VideoProxyController {
         return;
       }
 
-      const result = await videoProxyService.getVideoFrames(url);
+      const result = await videoProxyService.getVideoFrames(normalizedUrl);
 
       res.json({
         success: true,
@@ -604,8 +629,9 @@ export class VideoProxyController {
       return;
     }
 
+    let normalizedUrl: string;
     try {
-      await videoProxyService.validateVideoUrl(url);
+      ({ normalizedUrl } = await videoProxyService.validateVideoUrl(url));
     } catch (err) {
       res.status(400).json({
         success: false,
@@ -644,7 +670,7 @@ export class VideoProxyController {
         message: 'Connecting to video...',
       });
 
-      const info = await videoProxyService.getVideoInfo(url);
+      const info = await videoProxyService.getVideoInfo(normalizedUrl);
 
       if (aborted) return;
 
@@ -783,7 +809,7 @@ export class VideoProxyController {
         phase: 'preparing',
         message: 'Preparing stream for extraction...',
       });
-      const streamUrl = await ytDlpUtil.getStreamUrl(url, 'best');
+      const streamUrl = await ytDlpUtil.getStreamUrl(normalizedUrl, 'best');
 
       if (aborted) return;
 
@@ -890,8 +916,9 @@ export class VideoProxyController {
       return;
     }
 
+    let normalizedUrl: string;
     try {
-      await videoProxyService.validateVideoUrl(url);
+      ({ normalizedUrl } = await videoProxyService.validateVideoUrl(url));
     } catch (err) {
       res.status(400).json({
         success: false,
@@ -905,7 +932,7 @@ export class VideoProxyController {
     }
 
     try {
-      const info = await videoProxyService.getVideoInfo(url);
+      const info = await videoProxyService.getVideoInfo(normalizedUrl);
       const meta = await getCyclesMeta(userId, info.videoId);
       const rateCheck = await checkFrameRateLimit(userId, info.videoId, true);
 
