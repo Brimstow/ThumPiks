@@ -149,6 +149,9 @@ describe('Auth Route Rate Limit Isolation & Session Hint Cookies', () => {
     mockAuthServiceRefreshToken.mockRejectedValue(
       new UnauthorizedError('Invalid refresh token')
     );
+    mockAuthServiceVerifyEmail.mockRejectedValue(
+      new Error('Invalid verification token')
+    );
     mockAuthServiceLogout.mockResolvedValue({ success: true });
     mockRequestPasswordReset.mockResolvedValue({
       success: true,
@@ -216,6 +219,32 @@ describe('Auth Route Rate Limit Isolation & Session Hint Cookies', () => {
 
       expect(resetRes.status).toBe(200);
       expect(logoutRes.status).toBe(200);
+    });
+
+    it('limits GET /api/auth/verify-email/:token on the 16th request without burning the /login budget', async () => {
+      const app = createTestApp();
+
+      for (let i = 0; i < 15; i++) {
+        const res = await request(app).get(
+          `/api/auth/verify-email/bad-token-${i}`
+        );
+        expect(res.status).toBe(400);
+      }
+
+      const blockedRes = await request(app).get(
+        '/api/auth/verify-email/bad-token-15'
+      );
+      expect(blockedRes.status).toBe(429);
+
+      const login1 = await request(app)
+        .post('/api/auth/login')
+        .send({ identifier: 'user@example.com', password: validPassword });
+      const login2 = await request(app)
+        .post('/api/auth/login')
+        .send({ identifier: 'user@example.com', password: validPassword });
+
+      expect(login1.status).toBe(401);
+      expect(login2.status).toBe(401);
     });
 
     it('exempts POST /api/auth/webhooks/resend from the 2-attempt login limiter', async () => {

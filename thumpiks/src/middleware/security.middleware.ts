@@ -28,12 +28,29 @@ export const WEBHOOK_EXEMPT_PREFIXES: readonly string[] = [
   '/api/subscription/webhook',
 ];
 
+export const AUTH_DEDICATED_LIMITER_EXEMPT_PREFIXES: readonly string[] = [
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/logout',
+  '/api/auth/verify-email',
+  '/api/auth/resend-verification',
+  '/api/auth/request-password-reset',
+  '/api/auth/reset-password',
+  '/api/auth/refresh-token',
+  '/api/auth/suggest-usernames',
+  '/api/auth/check-username',
+  '/api/auth/google',
+  '/api/auth/github',
+];
+
 export const GENERAL_RATE_LIMIT_EXEMPT_PREFIXES: readonly string[] = [
   ...WEBHOOK_EXEMPT_PREFIXES,
   '/api/stripe/webhook',
-  '/api/auth',
+  ...AUTH_DEDICATED_LIMITER_EXEMPT_PREFIXES,
   '/api/health',
 ];
+
+const MAX_LAYERED_RATE_LIMIT_PER_MIN = 100_000;
 
 export interface LayeredApiRateLimitConfig {
   windowSeconds: number;
@@ -59,11 +76,29 @@ function isPathMatchingPrefix(fullPath: string, prefix: string): boolean {
 
 function parsePositiveIntOverride(
   raw: string | undefined,
-  fallback: number
+  fallback: number,
+  envVarName: string
 ): number {
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return fallback;
+
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (
+    Number.isSafeInteger(parsed) &&
+    parsed >= 1 &&
+    parsed <= MAX_LAYERED_RATE_LIMIT_PER_MIN
+  ) {
+    return parsed;
+  }
+
+  logger.warn('Invalid layered rate limit override; falling back to default', {
+    category: 'rate-limit',
+    envVar: envVarName,
+    rule: `integer in [1, ${MAX_LAYERED_RATE_LIMIT_PER_MIN}]`,
+    fallback,
+  });
+  return fallback;
 }
 
 export function resolveLayeredApiRateLimitConfig(
@@ -73,24 +108,28 @@ export function resolveLayeredApiRateLimitConfig(
     windowSeconds: DEFAULT_LAYERED_API_RATE_LIMITS.windowSeconds,
     readPerMin: parsePositiveIntOverride(
       env.API_RATE_LIMIT_READ_PER_MIN,
-      DEFAULT_LAYERED_API_RATE_LIMITS.readPerMin
+      DEFAULT_LAYERED_API_RATE_LIMITS.readPerMin,
+      'API_RATE_LIMIT_READ_PER_MIN'
     ),
     writePerMin: parsePositiveIntOverride(
       env.API_RATE_LIMIT_WRITE_PER_MIN,
-      DEFAULT_LAYERED_API_RATE_LIMITS.writePerMin
+      DEFAULT_LAYERED_API_RATE_LIMITS.writePerMin,
+      'API_RATE_LIMIT_WRITE_PER_MIN'
     ),
     anonPerMin: parsePositiveIntOverride(
       env.API_RATE_LIMIT_ANON_PER_MIN,
-      DEFAULT_LAYERED_API_RATE_LIMITS.anonPerMin
+      DEFAULT_LAYERED_API_RATE_LIMITS.anonPerMin,
+      'API_RATE_LIMIT_ANON_PER_MIN'
     ),
     ipCeilingPerMin: parsePositiveIntOverride(
       env.API_RATE_LIMIT_IP_CEILING_PER_MIN,
-      DEFAULT_LAYERED_API_RATE_LIMITS.ipCeilingPerMin
+      DEFAULT_LAYERED_API_RATE_LIMITS.ipCeilingPerMin,
+      'API_RATE_LIMIT_IP_CEILING_PER_MIN'
     ),
   };
 }
 
-function extractVerifiedUserId(req: Request): string | null {
+function hasValidAccessTokenSignature(req: Request): boolean {
   let token = (req as Request & { cookies?: Record<string, string> }).cookies
     ?.token;
   if (!token) {
@@ -99,13 +138,13 @@ function extractVerifiedUserId(req: Request): string | null {
       token = authHeader.slice(7).trim();
     }
   }
-  if (!token) return null;
+  if (!token) return false;
 
   try {
     const decoded = EnhancedJWTService.verifyAccessToken(token);
-    return decoded?.userId || null;
+    return Boolean(decoded?.userId);
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -207,9 +246,9 @@ interface LimiterConfig {
   failOpen?: boolean; // true = allow on error (default), false = block on error (auth/credit)
 }
 
-export function createLimiter(
+function createLimiterChecker(
   config: LimiterConfig
-): (req: Request, res: Response, next: NextFunction) => void {
+): (req: Request, res: Response) => Promise<boolean> {
   const memoryFallback = new RateLimiterMemory({
     points: config.points,
     duration: config.duration,
@@ -230,83 +269,91 @@ export function createLimiter(
       })
     : memoryFallback;
 
-  return (req: Request, res: Response, next: NextFunction) => {
+  return async (req: Request, res: Response): Promise<boolean> => {
     const key = config.keyGenerator(req);
-    limiter
-      .consume(key)
-      .then(rlRes => {
-        res.set('X-RateLimit-Limit', String(config.points));
-        res.set('X-RateLimit-Remaining', String(rlRes.remainingPoints));
-        res.set('RateLimit-Limit', String(config.points));
-        res.set('RateLimit-Remaining', String(rlRes.remainingPoints));
-        res.set(
-          'RateLimit-Reset',
-          String(Math.ceil(rlRes.msBeforeNext / 1000))
-        );
+    try {
+      const rlRes = await limiter.consume(key);
+      res.set('X-RateLimit-Limit', String(config.points));
+      res.set('X-RateLimit-Remaining', String(rlRes.remainingPoints));
+      res.set('RateLimit-Limit', String(config.points));
+      res.set('RateLimit-Remaining', String(rlRes.remainingPoints));
+      res.set('RateLimit-Reset', String(Math.ceil(rlRes.msBeforeNext / 1000)));
 
-        if (config.skipSuccessfulRequests) {
-          res.on('finish', () => {
-            if (res.statusCode < 400) {
-              limiter.reward(key, 1).catch(() => {});
-            }
-          });
-        }
-
-        next();
-      })
-      .catch(rlRes => {
-        if (rlRes instanceof Error) {
-          if (config.failOpen !== false) {
-            // Fail open — allow request through (default for general limiters)
-            logger.warn(
-              'Rate limiter unexpected error, allowing request through',
-              {
-                category: 'rate-limit',
-                limiter: config.logLabel,
-                error: rlRes.message,
-              }
-            );
-            next();
-          } else {
-            // Fail closed — block request (auth/credit limiters)
-            logger.error(
-              'Rate limiter unexpected error, blocking request (fail-closed)',
-              rlRes,
-              {
-                category: 'rate-limit',
-                limiter: config.logLabel,
-              }
-            );
-            res.status(503).json({
-              error:
-                'Service temporarily unavailable. Please try again shortly.',
-            });
+      if (config.skipSuccessfulRequests) {
+        res.on('finish', () => {
+          if (res.statusCode < 400) {
+            limiter.reward(key, 1).catch(() => {});
           }
-          return;
+        });
+      }
+
+      return true;
+    } catch (rlRes: unknown) {
+      if (rlRes instanceof Error) {
+        if (config.failOpen !== false) {
+          // Fail open — allow request through (default for general limiters)
+          logger.warn(
+            'Rate limiter unexpected error, allowing request through',
+            {
+              category: 'rate-limit',
+              limiter: config.logLabel,
+              error: rlRes.message,
+            }
+          );
+          return true;
         }
-
-        const retryAfter = Math.ceil(rlRes.msBeforeNext / 1000);
-        res.set('Retry-After', String(retryAfter));
-        res.set('X-RateLimit-Limit', String(config.points));
-        res.set('X-RateLimit-Remaining', '0');
-
-        logger.warn(`${config.logLabel} rate limit exceeded`, {
-          category: 'rate-limit',
-          ip: ipKey(req),
-          userAgent: req.get('User-Agent'),
-          url: sanitizeUrlForLog(req.url),
-          method: req.method,
-          limiter: config.keyPrefix,
-          ...((req as AuthRequest).user?.id && {
-            userId: (req as AuthRequest).user!.id,
-          }),
+        // Fail closed — block request (auth/credit limiters)
+        logger.error(
+          'Rate limiter unexpected error, blocking request (fail-closed)',
+          rlRes,
+          {
+            category: 'rate-limit',
+            limiter: config.logLabel,
+          }
+        );
+        res.status(503).json({
+          error: 'Service temporarily unavailable. Please try again shortly.',
         });
+        return false;
+      }
 
-        res.status(429).json({
-          error: config.message,
-          retryAfter: `${retryAfter} seconds`,
-        });
+      const rateLimitRejection = rlRes as { msBeforeNext: number };
+      const retryAfter = Math.ceil(rateLimitRejection.msBeforeNext / 1000);
+      res.set('Retry-After', String(retryAfter));
+      res.set('X-RateLimit-Limit', String(config.points));
+      res.set('X-RateLimit-Remaining', '0');
+
+      logger.warn(`${config.logLabel} rate limit exceeded`, {
+        category: 'rate-limit',
+        ip: ipKey(req),
+        userAgent: req.get('User-Agent'),
+        url: sanitizeUrlForLog(req.url),
+        method: req.method,
+        limiter: config.keyPrefix,
+        ...((req as AuthRequest).user?.id && {
+          userId: (req as AuthRequest).user!.id,
+        }),
       });
+
+      res.status(429).json({
+        error: config.message,
+        retryAfter: `${retryAfter} seconds`,
+      });
+      return false;
+    }
+  };
+}
+
+export function createLimiter(
+  config: LimiterConfig
+): (req: Request, res: Response, next: NextFunction) => void {
+  const check = createLimiterChecker(config);
+  return (req: Request, res: Response, next: NextFunction) => {
+    void check(req, res).then(allowed => {
+      if (allowed) {
+        next();
+      }
+    });
   };
 }
 
@@ -408,16 +455,26 @@ export function createGeneralRateLimit(
   });
 }
 
-type RateLimitedRequest = Request & { __rlUserId?: string };
+export interface LayeredRateLimitHooks {
+  enforceVerifiedUser: (userId: string) => Promise<boolean>;
+  enforceAnonymousIp: () => Promise<boolean>;
+}
+
+export type LayeredRateLimitedRequest = Request & {
+  __layeredRateLimit?: LayeredRateLimitHooks;
+  __rlUserId?: string;
+};
 
 /**
- * Construct a layered general API rate limiter tailored for interactive SPAs:
- * - Exempts OPTIONS preflights, health checks, signed webhooks, and `/api/auth/*`
- *   (which uses its own isolated `rl:auth:*` limiters).
- * - Applies a coarse per-IP L7 safety ceiling (`rl:api:ip-ceiling:`).
- * - Keys authenticated traffic by verified `u:${userId}` (`rl:api:read:` for GET/HEAD,
- *   `rl:api:write:` for mutations) to protect shared NAT / office IPs.
- * - Falls back to `rl:api:anon:` per IP for unauthenticated or forged-token traffic.
+ * Construct a two-stage layered general API rate limiter tailored for interactive SPAs:
+ * - Stage 1 (pre-auth): Exempts OPTIONS preflights, health checks, signed webhooks,
+ *   and the explicit allowlist of `/api/auth/*` routes that own dedicated `rl:auth:*`
+ *   limiters. Applies a coarse per-IP ceiling (`rl:api:ip-ceiling:`) and immediately
+ *   enforces `rl:api:anon:` when no signature-valid access token is present.
+ * - Stage 2 (post-auth): When a signature-valid access token is present, defers
+ *   per-user keying (`u:${userId}` in `rl:api:read:` / `rl:api:write:`) until
+ *   `authenticateToken` / `optionalAuth` confirms the user and session are active.
+ *   Revoked or inactive sessions are billed to `rl:api:anon:` by IP instead.
  */
 export function createLayeredApiRateLimit(
   config: LayeredApiRateLimitConfig = DEFAULT_LAYERED_API_RATE_LIMITS
@@ -427,11 +484,11 @@ export function createLayeredApiRateLimit(
     DEFAULT_LAYERED_API_RATE_LIMITS.windowSeconds * MS_PER_SECOND
   );
   const userOrIpKey = (req: Request): string => {
-    const uid = (req as RateLimitedRequest).__rlUserId;
+    const uid = (req as LayeredRateLimitedRequest).__rlUserId;
     return uid ? `u:${uid}` : ipKey(req);
   };
 
-  const ipCeiling = createLimiter({
+  const ipCeilingCheck = createLimiterChecker({
     points: toPositivePoints(
       config.ipCeilingPerMin,
       DEFAULT_LAYERED_API_RATE_LIMITS.ipCeilingPerMin
@@ -444,7 +501,7 @@ export function createLayeredApiRateLimit(
     failOpen: true,
   });
 
-  const authRead = createLimiter({
+  const authReadCheck = createLimiterChecker({
     points: toPositivePoints(
       config.readPerMin,
       DEFAULT_LAYERED_API_RATE_LIMITS.readPerMin
@@ -457,7 +514,7 @@ export function createLayeredApiRateLimit(
     failOpen: true,
   });
 
-  const authWrite = createLimiter({
+  const authWriteCheck = createLimiterChecker({
     points: toPositivePoints(
       config.writePerMin,
       DEFAULT_LAYERED_API_RATE_LIMITS.writePerMin
@@ -470,7 +527,7 @@ export function createLayeredApiRateLimit(
     failOpen: true,
   });
 
-  const anon = createLimiter({
+  const anonCheck = createLimiterChecker({
     points: toPositivePoints(
       config.anonPerMin,
       DEFAULT_LAYERED_API_RATE_LIMITS.anonPerMin
@@ -499,17 +556,42 @@ export function createLayeredApiRateLimit(
       return;
     }
 
-    ipCeiling(req, res, () => {
-      const verifiedUserId = extractVerifiedUserId(req);
-      if (verifiedUserId) {
-        (req as RateLimitedRequest).__rlUserId = verifiedUserId;
-        const limiter =
-          req.method === 'GET' || req.method === 'HEAD' ? authRead : authWrite;
-        limiter(req, res, next);
+    void ipCeilingCheck(req, res).then(ipAllowed => {
+      if (!ipAllowed) {
         return;
       }
 
-      anon(req, res, next);
+      if (!hasValidAccessTokenSignature(req)) {
+        void anonCheck(req, res).then(anonAllowed => {
+          if (anonAllowed) {
+            next();
+          }
+        });
+        return;
+      }
+
+      const layeredReq = req as LayeredRateLimitedRequest;
+      let stage2Done = false;
+      layeredReq.__layeredRateLimit = {
+        enforceVerifiedUser: async (userId: string): Promise<boolean> => {
+          if (stage2Done) {
+            return true;
+          }
+          stage2Done = true;
+          layeredReq.__rlUserId = userId;
+          const isRead = req.method === 'GET' || req.method === 'HEAD';
+          return isRead ? authReadCheck(req, res) : authWriteCheck(req, res);
+        },
+        enforceAnonymousIp: async (): Promise<boolean> => {
+          if (stage2Done) {
+            return true;
+          }
+          stage2Done = true;
+          return anonCheck(req, res);
+        },
+      };
+
+      next();
     });
   };
 }
@@ -543,6 +625,7 @@ export function createAuthRateLimit(
 export interface AuthRouteRateLimiters {
   login: (req: Request, res: Response, next: NextFunction) => void;
   register: (req: Request, res: Response, next: NextFunction) => void;
+  verifyEmail: (req: Request, res: Response, next: NextFunction) => void;
   recovery: (req: Request, res: Response, next: NextFunction) => void;
   refresh: (req: Request, res: Response, next: NextFunction) => void;
   logout: (req: Request, res: Response, next: NextFunction) => void;
@@ -575,6 +658,16 @@ export function createAuthRouteRateLimiters(
     register: createAuthRateLimit(config, {
       keyPrefix: 'rl:auth:register:',
       logLabel: 'Auth register',
+    }),
+    verifyEmail: createLimiter({
+      points: Math.max(15, basePoints * 3),
+      duration: baseDurationSeconds,
+      keyPrefix: 'rl:auth:verify-email:',
+      message: 'Too many email verification attempts, please try again later.',
+      keyGenerator: ipKey,
+      skipSuccessfulRequests: false,
+      logLabel: 'Auth email verification',
+      failOpen: false,
     }),
     recovery: createAuthRateLimit(config, {
       keyPrefix: 'rl:auth:recovery:',

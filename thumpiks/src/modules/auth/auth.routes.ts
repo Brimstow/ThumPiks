@@ -36,6 +36,7 @@ const noopMiddleware: RequestHandler = (_req, _res, next) => next();
 const noopAuthLimiters: AuthRouteRateLimiters = {
   login: noopMiddleware,
   register: noopMiddleware,
+  verifyEmail: noopMiddleware,
   recovery: noopMiddleware,
   refresh: noopMiddleware,
   logout: noopMiddleware,
@@ -162,7 +163,7 @@ export function createAuthRoutes(
    * GET /api/auth/verify-email/:token
    * Verify email with token
    */
-  router.get('/verify-email/:token', verifyEmail);
+  router.get('/verify-email/:token', limiters.verifyEmail, verifyEmail);
 
   /**
    * POST /api/auth/resend-verification

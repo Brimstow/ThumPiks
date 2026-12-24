@@ -12,7 +12,10 @@ import { getPrisma } from '../utils/prisma-factory';
 import { getCurrentSubscription } from '../modules/subscription/subscription.service';
 import { getPlanById } from '../modules/subscription/subscription.config';
 import { isUserSessionActive } from '../modules/auth/user-session.service';
-import { getTrustedClientIp } from './security.middleware';
+import {
+  getTrustedClientIp,
+  type LayeredRateLimitedRequest,
+} from './security.middleware';
 
 const prisma = getPrisma();
 
@@ -119,6 +122,10 @@ export const authenticateToken = async (
         userId: decoded.userId,
         ip: getTrustedClientIp(req),
       });
+      const rl = (req as LayeredRateLimitedRequest).__layeredRateLimit;
+      if (rl && !(await rl.enforceAnonymousIp())) {
+        return;
+      }
       return res.status(401).json({
         error: 'User not found',
         code: 'USER_NOT_FOUND',
@@ -130,6 +137,10 @@ export const authenticateToken = async (
         userId: user.id,
         ip: getTrustedClientIp(req),
       });
+      const rl = (req as LayeredRateLimitedRequest).__layeredRateLimit;
+      if (rl && !(await rl.enforceAnonymousIp())) {
+        return;
+      }
       return res.status(401).json({
         error: 'Account is deactivated',
         code: 'ACCOUNT_DEACTIVATED',
@@ -146,6 +157,10 @@ export const authenticateToken = async (
         sessionId: decoded.sessionId,
         ip: getTrustedClientIp(req),
       });
+      const rl = (req as LayeredRateLimitedRequest).__layeredRateLimit;
+      if (rl && !(await rl.enforceAnonymousIp())) {
+        return;
+      }
       return res.status(401).json({
         error: 'Session has been revoked',
         code: 'SESSION_REVOKED',
@@ -162,6 +177,13 @@ export const authenticateToken = async (
 
     // Attach user to request with session info
     (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
+
+    // Stage 2 layered API rate limiting: bill verified active users only
+    // after session validation so revoked tokens cannot exhaust their quota.
+    const rl = (req as LayeredRateLimitedRequest).__layeredRateLimit;
+    if (rl && !(await rl.enforceVerifiedUser(user.id))) {
+      return;
+    }
 
     // Log successful authentication for security monitoring
     logger.info('User authenticated successfully', {
@@ -231,16 +253,25 @@ export const optionalAuth = async (
       },
     });
 
+    const rl = (req as LayeredRateLimitedRequest).__layeredRateLimit;
     if (user && user.isActive !== false) {
       if (
         !decoded.sessionId ||
         !(await isUserSessionActive(prisma, decoded.sessionId))
       ) {
+        if (rl && !(await rl.enforceAnonymousIp())) {
+          return;
+        }
         next();
         return;
       }
 
       (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
+      if (rl && !(await rl.enforceVerifiedUser(user.id))) {
+        return;
+      }
+    } else if (rl && !(await rl.enforceAnonymousIp())) {
+      return;
     }
   } catch {
     // Silently continue without auth

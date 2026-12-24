@@ -220,9 +220,13 @@ logger.info('CORS enabled', { origins: corsOptions.origin });
 app.use(cookieParser());
 logger.info('Cookie parser enabled');
 
-// Layered SPA-friendly rate limiting runs AFTER cors() + cookieParser() so
-// OPTIONS preflights and 429s carry CORS headers and JWT cookies can be verified
-// statelessly for per-user keying. Auth routes and signed webhooks are exempt here.
+// Two-stage layered SPA-friendly rate limiting runs AFTER cors() + cookieParser() so
+// OPTIONS preflights and 429s carry CORS headers. Stage 1 enforces the per-IP ceiling
+// (and anonymous IP quota when no signature-valid token is present); Stage 2 bills
+// verified active users (`u:${userId}`) inside authenticateToken / optionalAuth so
+// revoked tokens cannot exhaust an active user's quota. Only signed webhooks, health
+// checks, and the explicit allowlist of `/api/auth/*` routes with dedicated limiters
+// are exempt here.
 if (featureFlags.enableRateLimiting) {
   if (isProductionLike() && !process.env.API_PROXY_SECRET) {
     logger.error(
