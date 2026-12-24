@@ -11,6 +11,7 @@ import {
   resolveSecurityFeatureFlags,
 } from '../config/security.config';
 import { AuthRequest } from '../types/auth';
+import { EnhancedJWTService } from '../services/jwt.enhanced.service';
 
 const HSTS_MAX_AGE_SECONDS = 31_536_000; // 1 year
 const RATE_LIMIT_REDIS_TIMEOUT_MS = 3000;
@@ -26,6 +27,87 @@ export const WEBHOOK_EXEMPT_PREFIXES: readonly string[] = [
   '/api/billing/webhook',
   '/api/subscription/webhook',
 ];
+
+export const GENERAL_RATE_LIMIT_EXEMPT_PREFIXES: readonly string[] = [
+  ...WEBHOOK_EXEMPT_PREFIXES,
+  '/api/stripe/webhook',
+  '/api/auth',
+  '/api/health',
+];
+
+export interface LayeredApiRateLimitConfig {
+  windowSeconds: number;
+  readPerMin: number;
+  writePerMin: number;
+  anonPerMin: number;
+  ipCeilingPerMin: number;
+}
+
+export const DEFAULT_LAYERED_API_RATE_LIMITS: Readonly<LayeredApiRateLimitConfig> =
+  Object.freeze({
+    windowSeconds: 60,
+    readPerMin: 300,
+    writePerMin: 60,
+    anonPerMin: 120,
+    ipCeilingPerMin: 1000,
+  });
+
+function isPathMatchingPrefix(fullPath: string, prefix: string): boolean {
+  const pathOnly = fullPath.split('?')[0] ?? '';
+  return pathOnly === prefix || pathOnly.startsWith(`${prefix}/`);
+}
+
+function parsePositiveIntOverride(
+  raw: string | undefined,
+  fallback: number
+): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : fallback;
+}
+
+export function resolveLayeredApiRateLimitConfig(
+  env: NodeJS.ProcessEnv = process.env
+): LayeredApiRateLimitConfig {
+  return {
+    windowSeconds: DEFAULT_LAYERED_API_RATE_LIMITS.windowSeconds,
+    readPerMin: parsePositiveIntOverride(
+      env.API_RATE_LIMIT_READ_PER_MIN,
+      DEFAULT_LAYERED_API_RATE_LIMITS.readPerMin
+    ),
+    writePerMin: parsePositiveIntOverride(
+      env.API_RATE_LIMIT_WRITE_PER_MIN,
+      DEFAULT_LAYERED_API_RATE_LIMITS.writePerMin
+    ),
+    anonPerMin: parsePositiveIntOverride(
+      env.API_RATE_LIMIT_ANON_PER_MIN,
+      DEFAULT_LAYERED_API_RATE_LIMITS.anonPerMin
+    ),
+    ipCeilingPerMin: parsePositiveIntOverride(
+      env.API_RATE_LIMIT_IP_CEILING_PER_MIN,
+      DEFAULT_LAYERED_API_RATE_LIMITS.ipCeilingPerMin
+    ),
+  };
+}
+
+function extractVerifiedUserId(req: Request): string | null {
+  let token = (req as Request & { cookies?: Record<string, string> }).cookies
+    ?.token;
+  if (!token) {
+    const authHeader = req.headers['authorization'];
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    }
+  }
+  if (!token) return null;
+
+  try {
+    const decoded = EnhancedJWTService.verifyAccessToken(token);
+    return decoded?.userId || null;
+  } catch {
+    return null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Static Helmet Middleware (JSON REST API behind Netlify Edge CSP)
@@ -324,6 +406,112 @@ export function createGeneralRateLimit(
     keyGenerator: ipKey,
     logLabel: 'General',
   });
+}
+
+type RateLimitedRequest = Request & { __rlUserId?: string };
+
+/**
+ * Construct a layered general API rate limiter tailored for interactive SPAs:
+ * - Exempts OPTIONS preflights, health checks, signed webhooks, and `/api/auth/*`
+ *   (which uses its own isolated `rl:auth:*` limiters).
+ * - Applies a coarse per-IP L7 safety ceiling (`rl:api:ip-ceiling:`).
+ * - Keys authenticated traffic by verified `u:${userId}` (`rl:api:read:` for GET/HEAD,
+ *   `rl:api:write:` for mutations) to protect shared NAT / office IPs.
+ * - Falls back to `rl:api:anon:` per IP for unauthenticated or forged-token traffic.
+ */
+export function createLayeredApiRateLimit(
+  config: LayeredApiRateLimitConfig = DEFAULT_LAYERED_API_RATE_LIMITS
+): (req: Request, res: Response, next: NextFunction) => void {
+  const duration = toPositiveDurationSeconds(
+    config.windowSeconds * MS_PER_SECOND,
+    DEFAULT_LAYERED_API_RATE_LIMITS.windowSeconds * MS_PER_SECOND
+  );
+  const userOrIpKey = (req: Request): string => {
+    const uid = (req as RateLimitedRequest).__rlUserId;
+    return uid ? `u:${uid}` : ipKey(req);
+  };
+
+  const ipCeiling = createLimiter({
+    points: toPositivePoints(
+      config.ipCeilingPerMin,
+      DEFAULT_LAYERED_API_RATE_LIMITS.ipCeilingPerMin
+    ),
+    duration,
+    keyPrefix: 'rl:api:ip-ceiling:',
+    message: 'Too many requests from this IP, please try again later.',
+    keyGenerator: ipKey,
+    logLabel: 'API IP ceiling',
+    failOpen: true,
+  });
+
+  const authRead = createLimiter({
+    points: toPositivePoints(
+      config.readPerMin,
+      DEFAULT_LAYERED_API_RATE_LIMITS.readPerMin
+    ),
+    duration,
+    keyPrefix: 'rl:api:read:',
+    message: 'Too many requests, please slow down and try again shortly.',
+    keyGenerator: userOrIpKey,
+    logLabel: 'API read',
+    failOpen: true,
+  });
+
+  const authWrite = createLimiter({
+    points: toPositivePoints(
+      config.writePerMin,
+      DEFAULT_LAYERED_API_RATE_LIMITS.writePerMin
+    ),
+    duration,
+    keyPrefix: 'rl:api:write:',
+    message: 'Too many write requests, please slow down and try again shortly.',
+    keyGenerator: userOrIpKey,
+    logLabel: 'API write',
+    failOpen: true,
+  });
+
+  const anon = createLimiter({
+    points: toPositivePoints(
+      config.anonPerMin,
+      DEFAULT_LAYERED_API_RATE_LIMITS.anonPerMin
+    ),
+    duration,
+    keyPrefix: 'rl:api:anon:',
+    message: 'Too many requests from this IP, please try again later.',
+    keyGenerator: ipKey,
+    logLabel: 'API anonymous',
+    failOpen: true,
+  });
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+
+    const fullPath = req.originalUrl || req.url || '';
+    if (
+      GENERAL_RATE_LIMIT_EXEMPT_PREFIXES.some(prefix =>
+        isPathMatchingPrefix(fullPath, prefix)
+      )
+    ) {
+      next();
+      return;
+    }
+
+    ipCeiling(req, res, () => {
+      const verifiedUserId = extractVerifiedUserId(req);
+      if (verifiedUserId) {
+        (req as RateLimitedRequest).__rlUserId = verifiedUserId;
+        const limiter =
+          req.method === 'GET' || req.method === 'HEAD' ? authRead : authWrite;
+        limiter(req, res, next);
+        return;
+      }
+
+      anon(req, res, next);
+    });
+  };
 }
 
 /**

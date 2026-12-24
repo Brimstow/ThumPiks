@@ -17,7 +17,8 @@ dotenv.config();
 // Import security middleware
 import {
   securityHeaders,
-  createGeneralRateLimit,
+  createLayeredApiRateLimit,
+  resolveLayeredApiRateLimitConfig,
   sanitizeInput,
   httpsRedirect,
   securityLogger,
@@ -183,25 +184,6 @@ if (featureFlags.enableCompression) {
   logger.info('Compression enabled');
 }
 
-// Rate limiting with security-focused configuration
-if (featureFlags.enableRateLimiting) {
-  if (isProductionLike() && !process.env.API_PROXY_SECRET) {
-    logger.error(
-      'Rate limiting enabled in production/staging without API_PROXY_SECRET — proxied Netlify traffic will share egress IP buckets until API_PROXY_SECRET is set in both Netlify and Railway'
-    );
-  }
-
-  // General API rate limiting (per-route auth rate limiters are mounted inside createAuthRoutes)
-  app.use('/api/', createGeneralRateLimit(rateLimitConfig));
-
-  logger.info('Enhanced rate limiting enabled', {
-    generalMaxRequests: rateLimitConfig.maxRequests,
-    generalWindowMs: rateLimitConfig.windowMs,
-    authMaxAttempts: rateLimitConfig.authMaxAttempts,
-    authWindowMs: rateLimitConfig.authWindowMs,
-  });
-}
-
 // Enhanced CORS configuration
 // Development: Always include localhost for local testing
 // Production: Only use CORS_ORIGIN env var (no localhost exposure)
@@ -237,6 +219,26 @@ logger.info('CORS enabled', { origins: corsOptions.origin });
 // Cookie parser for HttpOnly authentication cookies
 app.use(cookieParser());
 logger.info('Cookie parser enabled');
+
+// Layered SPA-friendly rate limiting runs AFTER cors() + cookieParser() so
+// OPTIONS preflights and 429s carry CORS headers and JWT cookies can be verified
+// statelessly for per-user keying. Auth routes and signed webhooks are exempt here.
+if (featureFlags.enableRateLimiting) {
+  if (isProductionLike() && !process.env.API_PROXY_SECRET) {
+    logger.error(
+      'Rate limiting enabled in production/staging without API_PROXY_SECRET — proxied Netlify traffic will share egress IP buckets until API_PROXY_SECRET is set in both Netlify and Railway'
+    );
+  }
+
+  const layeredApiLimitConfig = resolveLayeredApiRateLimitConfig();
+  app.use('/api/', createLayeredApiRateLimit(layeredApiLimitConfig));
+
+  logger.info('Enhanced layered rate limiting enabled', {
+    ...layeredApiLimitConfig,
+    authMaxAttempts: rateLimitConfig.authMaxAttempts,
+    authWindowMs: rateLimitConfig.authWindowMs,
+  });
+}
 
 // Initialize Passport for OAuth authentication
 app.use(passport.initialize());
