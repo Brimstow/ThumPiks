@@ -6,6 +6,7 @@ import { EnhancedJWTService } from '../../../services/jwt.enhanced.service';
 import { logger } from '../../../utils/logger';
 import { PasswordUtils } from '../../../utils/password.utils';
 import { UsernameUtils } from '../../../utils/username.utils';
+import { UnauthorizedError } from '../../../utils/errors';
 
 // Mock dependencies
 jest.mock('@prisma/client', () => {
@@ -868,7 +869,7 @@ describe('AuthService', () => {
       expect(mockPrisma.userSession.create).not.toHaveBeenCalled();
     });
 
-    it('should reject refresh when atomic rotation updateMany rejects', async () => {
+    it('should propagate DB error when atomic rotation updateMany rejects', async () => {
       (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValue({
         userId: 'user-123',
         sessionId: 'old-session',
@@ -887,17 +888,16 @@ describe('AuthService', () => {
         refreshToken: 'new-refresh',
         sessionId: 'new-session-456',
       });
-      mockPrisma.userSession.updateMany.mockRejectedValueOnce(
-        new Error('rotation revoke failed')
-      );
+      const dbError = new Error('rotation revoke failed');
+      mockPrisma.userSession.updateMany.mockRejectedValueOnce(dbError);
 
-      await expect(authService.refreshToken('valid-token')).rejects.toThrow(
-        'Invalid refresh token'
+      await expect(authService.refreshToken('valid-token')).rejects.toBe(
+        dbError
       );
       expect(mockPrisma.userSession.create).not.toHaveBeenCalled();
     });
 
-    it('should reject refresh when atomic rotation create rejects', async () => {
+    it('should propagate DB error when atomic rotation create rejects', async () => {
       (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValue({
         userId: 'user-123',
         sessionId: 'old-session',
@@ -917,12 +917,11 @@ describe('AuthService', () => {
         sessionId: 'new-session-456',
       });
       mockPrisma.userSession.updateMany.mockResolvedValueOnce({ count: 1 });
-      mockPrisma.userSession.create.mockRejectedValueOnce(
-        new Error('rotation create failed')
-      );
+      const dbError = new Error('rotation create failed');
+      mockPrisma.userSession.create.mockRejectedValueOnce(dbError);
 
-      await expect(authService.refreshToken('valid-token')).rejects.toThrow(
-        'Invalid refresh token'
+      await expect(authService.refreshToken('valid-token')).rejects.toBe(
+        dbError
       );
     });
 
@@ -966,6 +965,86 @@ describe('AuthService', () => {
       expect(logger.error).toHaveBeenCalledWith(
         'Token refresh failed',
         expect.objectContaining({ message: 'Account is deactivated' })
+      );
+    });
+
+    it('should throw UnauthorizedError("Invalid refresh token") on invalid token', async () => {
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValueOnce(
+        null
+      );
+
+      const error = await authService
+        .refreshToken('bad-token')
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(UnauthorizedError);
+      expect((error as Error).message).toBe('Invalid refresh token');
+    });
+
+    it('should throw UnauthorizedError("Invalid refresh token") for inactive user', async () => {
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValueOnce({
+        userId: 'user-123',
+        sessionId: 'session-123',
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'user-123',
+        isActive: false,
+      });
+
+      const error = await authService
+        .refreshToken('valid-token')
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(UnauthorizedError);
+      expect((error as Error).message).toBe('Invalid refresh token');
+    });
+
+    it('should throw UnauthorizedError("Invalid refresh token") when rotateUserSession sees count === 0', async () => {
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValueOnce({
+        userId: 'user-123',
+        sessionId: 'raced-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'user-123',
+        email: 'test@example.com',
+        username: 'testuser',
+        name: 'Test User',
+        isVerified: true,
+        isActive: true,
+        displayPreference: 'name',
+      });
+      (EnhancedJWTService.createTokens as jest.Mock).mockReturnValueOnce({
+        accessToken: 'new-access',
+        refreshToken: 'new-refresh',
+        sessionId: 'new-session-456',
+      });
+      mockPrisma.userSession.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      const error = await authService
+        .refreshToken('valid-token')
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(UnauthorizedError);
+      expect((error as Error).message).toBe('Invalid refresh token');
+      expect(mockPrisma.userSession.create).not.toHaveBeenCalled();
+    });
+
+    it('should propagate transient Prisma/DB error from prisma.user.findUnique untouched', async () => {
+      (EnhancedJWTService.verifyRefreshToken as jest.Mock).mockReturnValueOnce({
+        userId: 'user-123',
+        sessionId: 'session-123',
+      });
+      const dbError = new Error("P1001: Can't reach database server");
+      mockPrisma.user.findUnique.mockRejectedValueOnce(dbError);
+
+      const error = await authService
+        .refreshToken('valid-token')
+        .catch((err: unknown) => err);
+
+      expect(error).toBe(dbError);
+      expect(error).not.toBeInstanceOf(UnauthorizedError);
+      expect((error as Error).message).toBe(
+        "P1001: Can't reach database server"
       );
     });
   });

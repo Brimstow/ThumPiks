@@ -38,6 +38,26 @@ function buildSecureUser(
   } as SecureUser;
 }
 
+function sendAuth401(
+  req: Request,
+  res: Response,
+  body: { error: string; code: string }
+): Response {
+  if (typeof res.set === 'function') {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Vary', 'Cookie');
+  }
+  const refreshTokenCookie = (
+    req as Request & { cookies?: Record<string, string> }
+  ).cookies?.refreshToken;
+  const canRefresh =
+    typeof refreshTokenCookie === 'string' &&
+    refreshTokenCookie.trim().length > 0;
+  return res
+    .status(401)
+    .json(canRefresh ? { ...body, canRefresh: true } : body);
+}
+
 // Enhanced authentication middleware with better security
 export const authenticateToken = async (
   req: Request,
@@ -61,7 +81,7 @@ export const authenticateToken = async (
         userAgent: req.get('User-Agent'),
         url: req.url,
       });
-      return res.status(401).json({
+      return sendAuth401(req, res, {
         error: 'Access token required',
         code: 'TOKEN_MISSING',
       });
@@ -76,7 +96,7 @@ export const authenticateToken = async (
         userAgent: req.get('User-Agent'),
         url: req.url,
       });
-      return res.status(401).json({
+      return sendAuth401(req, res, {
         error: 'Invalid or expired token',
         code: 'TOKEN_INVALID',
       });

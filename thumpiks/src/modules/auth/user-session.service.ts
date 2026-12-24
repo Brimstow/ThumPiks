@@ -9,6 +9,8 @@
  *   inside a single atomic transaction (checking `count === 1`).
  */
 
+import { UnauthorizedError } from '../../utils/errors';
+
 export interface SessionRecordData {
   id: string;
   userId: string;
@@ -111,7 +113,7 @@ export async function rotateUserSession(
   const oldSessionId = params.oldSessionId?.trim();
   const newSessionId = params.newSessionId?.trim();
   if (!oldSessionId || !newSessionId) {
-    throw new Error('Invalid session rotation parameters');
+    throw new UnauthorizedError('Invalid session rotation parameters');
   }
 
   await prisma.$transaction(async tx => {
@@ -128,7 +130,9 @@ export async function rotateUserSession(
     });
 
     if (revoked.count !== 1) {
-      throw new Error('Session has been revoked or already rotated');
+      throw new UnauthorizedError(
+        'Session has been revoked or already rotated'
+      );
     }
 
     await tx.userSession.create({

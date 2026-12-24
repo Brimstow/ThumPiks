@@ -405,10 +405,18 @@ export const refreshToken = async (req: AuthRequest, res: Response) => {
       error instanceof Error ? error : new Error(String(error))
     );
 
-    clearAuthCookies(res);
+    if (error instanceof UnauthorizedError) {
+      clearAuthCookies(res);
+      return res.status(401).json({
+        error: 'Invalid refresh token',
+      });
+    }
 
-    return res.status(401).json({
-      error: 'Invalid refresh token',
+    // Preserve valid browser cookies on transient DB/infrastructure failures
+    res.set('Retry-After', '5');
+    return res.status(503).json({
+      error:
+        'Authentication service temporarily unavailable. Please try again.',
     });
   }
 };

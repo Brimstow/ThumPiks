@@ -919,4 +919,105 @@ describe('Security Middleware', () => {
       }
     });
   });
+
+  describe('createLimiter Redis inMemoryBlockOnConsumed policy', () => {
+    const captureRedisLimiterOptions = (config: {
+      points: number;
+      duration: number;
+      keyPrefix: string;
+      message: string;
+      keyGenerator: (req: Request) => string;
+      skipSuccessfulRequests?: boolean;
+      logLabel: string;
+    }): Record<string, unknown> => {
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalJestWorkerId = process.env.JEST_WORKER_ID;
+      const capturedOptions: Record<string, unknown>[] = [];
+
+      delete process.env.NODE_ENV;
+      delete process.env.JEST_WORKER_ID;
+
+      try {
+        jest.isolateModules(() => {
+          jest.doMock('ioredis', () => ({
+            __esModule: true,
+            default: jest.fn().mockImplementation(() => ({
+              on: jest.fn(),
+              status: 'ready',
+              disconnect: jest.fn(),
+              quit: jest.fn().mockResolvedValue('OK'),
+            })),
+          }));
+          jest.doMock('rate-limiter-flexible', () => ({
+            RateLimiterMemory: jest.fn().mockImplementation(() => ({
+              consume: jest.fn(),
+              reward: jest.fn(),
+            })),
+            RateLimiterRedis: jest
+              .fn()
+              .mockImplementation((opts: Record<string, unknown>) => {
+                capturedOptions.push(opts);
+                return {
+                  consume: jest.fn(),
+                  reward: jest.fn(),
+                };
+              }),
+          }));
+
+          const isolated =
+            require('../security.middleware') as typeof import('../security.middleware');
+          capturedOptions.length = 0;
+          isolated.createLimiter(config);
+        });
+      } finally {
+        jest.dontMock('ioredis');
+        jest.dontMock('rate-limiter-flexible');
+        if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = originalNodeEnv;
+        if (originalJestWorkerId === undefined)
+          delete process.env.JEST_WORKER_ID;
+        else process.env.JEST_WORKER_ID = originalJestWorkerId;
+      }
+
+      if (capturedOptions.length !== 1 || !capturedOptions[0]) {
+        throw new Error(
+          `Expected exactly 1 RateLimiterRedis instantiation, got ${capturedOptions.length}`
+        );
+      }
+      return capturedOptions[0];
+    };
+
+    const baseConfig = {
+      points: 5,
+      duration: 60,
+      keyPrefix: 'rl:test-policy',
+      message: 'Too many requests',
+      keyGenerator: (req: Request) => req.ip || 'unknown',
+      logLabel: 'test-policy',
+    };
+
+    it('omits inMemoryBlockOnConsumed when skipSuccessfulRequests is true', () => {
+      const opts = captureRedisLimiterOptions({
+        ...baseConfig,
+        skipSuccessfulRequests: true,
+      });
+
+      expect(opts).not.toHaveProperty('inMemoryBlockOnConsumed');
+    });
+
+    it('sets inMemoryBlockOnConsumed to points + 1 when skipSuccessfulRequests is omitted', () => {
+      const opts = captureRedisLimiterOptions(baseConfig);
+
+      expect(opts.inMemoryBlockOnConsumed).toBe(baseConfig.points + 1);
+    });
+
+    it('sets inMemoryBlockOnConsumed to points + 1 when skipSuccessfulRequests is false', () => {
+      const opts = captureRedisLimiterOptions({
+        ...baseConfig,
+        skipSuccessfulRequests: false,
+      });
+
+      expect(opts.inMemoryBlockOnConsumed).toBe(baseConfig.points + 1);
+    });
+  });
 });

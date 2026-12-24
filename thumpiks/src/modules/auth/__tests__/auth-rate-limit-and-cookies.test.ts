@@ -147,7 +147,7 @@ describe('Auth Route Rate Limit Isolation & Session Hint Cookies', () => {
       new UnauthorizedError('Invalid credentials')
     );
     mockAuthServiceRefreshToken.mockRejectedValue(
-      new Error('Invalid refresh token')
+      new UnauthorizedError('Invalid refresh token')
     );
     mockAuthServiceLogout.mockResolvedValue({ success: true });
     mockRequestPasswordReset.mockResolvedValue({
@@ -336,6 +336,58 @@ describe('Auth Route Rate Limit Isolation & Session Hint Cookies', () => {
       expect(clearedHint).not.toMatch(/HttpOnly/i);
       expect(setCookies.some(c => c.startsWith('token=;'))).toBe(true);
       expect(setCookies.some(c => c.startsWith('refreshToken=;'))).toBe(true);
+    });
+
+    it('clears token, refreshToken, and has_session via Set-Cookie when authService throws UnauthorizedError', async () => {
+      const app = createTestApp();
+      mockAuthServiceRefreshToken.mockRejectedValueOnce(
+        new UnauthorizedError('Invalid refresh token')
+      );
+
+      const res = await request(app)
+        .post('/api/auth/refresh-token')
+        .set('Cookie', [
+          'token=old-access',
+          'refreshToken=revoked-refresh',
+          'has_session=1',
+        ])
+        .send({});
+
+      expect(res.status).toBe(401);
+      const setCookies = getSetCookies(res.headers);
+      expect(setCookies.some(c => c.startsWith('token=;'))).toBe(true);
+      expect(setCookies.some(c => c.startsWith('refreshToken=;'))).toBe(true);
+      const clearedHint = setCookies.find(c =>
+        c.startsWith(`${SESSION_HINT_COOKIE_NAME}=;`)
+      );
+      expect(clearedHint).toBeDefined();
+      expect(clearedHint).toContain('Path=/');
+      expect(clearedHint).not.toMatch(/HttpOnly/i);
+    });
+
+    it('responds 503 with Retry-After: 5 and preserves auth cookies on transient DB error', async () => {
+      const app = createTestApp();
+      mockAuthServiceRefreshToken.mockRejectedValueOnce(
+        new Error("P1001: Can't reach database server")
+      );
+
+      const res = await request(app)
+        .post('/api/auth/refresh-token')
+        .set('Cookie', [
+          'token=valid-access',
+          'refreshToken=valid-refresh',
+          'has_session=1',
+        ])
+        .send({});
+
+      expect(res.status).toBe(503);
+      expect(res.headers['retry-after']).toBe('5');
+      const setCookies = getSetCookies(res.headers);
+      expect(setCookies.some(c => c.startsWith('token=;'))).toBe(false);
+      expect(setCookies.some(c => c.startsWith('refreshToken=;'))).toBe(false);
+      expect(
+        setCookies.some(c => c.startsWith(`${SESSION_HINT_COOKIE_NAME}=;`))
+      ).toBe(false);
     });
   });
 });

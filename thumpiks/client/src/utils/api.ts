@@ -91,6 +91,17 @@ export function clearSessionHint(): void {
   document.cookie = 'has_session=; Max-Age=0; path=/';
 }
 
+async function responseIndicatesRefreshable(
+  response: Response
+): Promise<boolean> {
+  try {
+    const data = await response.clone().json();
+    return Boolean(data && typeof data === 'object' && data.canRefresh === true);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Refresh the access token using the refresh token stored in HttpOnly cookies
  * Returns true if refresh was successful, false otherwise
@@ -112,7 +123,11 @@ async function refreshAccessToken(): Promise<boolean> {
       return true;
     }
 
-    clearSessionHint();
+    // Only clear the UI session hint on definitive session rejection;
+    // preserve it across transient 429/5xx responses so valid sessions recover.
+    if (response.status === 400 || response.status === 401) {
+      clearSessionHint();
+    }
     return false;
   } catch (error) {
     console.error('Token refresh failed:', error);
@@ -166,9 +181,16 @@ export async function authFetch(
 
   // Handle 401 Unauthorized - Token might be expired
   if (response.status === 401) {
-    // Never trigger refresh for auth endpoints (wrong password, login, register, etc.)
-    // or when the non-HttpOnly UI hint indicates no active session cookie exists.
-    if (shouldSkipAuthRefresh(endpoint) || !hasSessionHint()) {
+    // Never trigger refresh for auth endpoints (wrong password, login, register, etc.).
+    if (shouldSkipAuthRefresh(endpoint)) {
+      return response;
+    }
+
+    // Refresh when the UI hint indicates an active session OR when the backend
+    // explicitly marks the 401 as refreshable (e.g. pre-deploy users without `has_session=1`).
+    const canAttemptRefresh =
+      hasSessionHint() || (await responseIndicatesRefreshable(response));
+    if (!canAttemptRefresh) {
       return response;
     }
 

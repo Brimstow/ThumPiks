@@ -606,7 +606,7 @@ export class AuthService {
       const decoded = EnhancedJWTService.verifyRefreshToken(refreshToken);
 
       if (!decoded) {
-        throw new Error('Invalid refresh token');
+        throw new UnauthorizedError('Invalid refresh token');
       }
 
       // Verify user still exists and is active
@@ -624,11 +624,11 @@ export class AuthService {
       });
 
       if (!user) {
-        throw new Error('User not found');
+        throw new UnauthorizedError('User not found');
       }
 
       if (!user.isActive) {
-        throw new Error('Account is deactivated');
+        throw new UnauthorizedError('Account is deactivated');
       }
 
       // Require an active persisted session (fail-closed)
@@ -637,7 +637,7 @@ export class AuthService {
         decoded.sessionId
       );
       if (!decoded.sessionId || !sessionActive) {
-        throw new Error('Session has been revoked');
+        throw new UnauthorizedError('Session has been revoked');
       }
 
       // Generate new token pair and atomically rotate session
@@ -669,7 +669,10 @@ export class AuthService {
         'Token refresh failed',
         error instanceof Error ? error : new Error(String(error))
       );
-      throw new Error('Invalid refresh token');
+      if (error instanceof UnauthorizedError) {
+        throw new UnauthorizedError('Invalid refresh token');
+      }
+      throw error;
     }
   }
 

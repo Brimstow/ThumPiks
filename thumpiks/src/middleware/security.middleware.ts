@@ -141,7 +141,9 @@ export function createLimiter(
         points: config.points,
         duration: config.duration,
         keyPrefix: config.keyPrefix,
-        inMemoryBlockOnConsumed: config.points,
+        ...(config.skipSuccessfulRequests
+          ? {}
+          : { inMemoryBlockOnConsumed: config.points + 1 }),
         insuranceLimiter: memoryFallback,
       })
     : memoryFallback;
