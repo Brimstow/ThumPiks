@@ -18,7 +18,6 @@ dotenv.config();
 import {
   securityHeaders,
   createGeneralRateLimit,
-  createAuthRateLimit,
   sanitizeInput,
   httpsRedirect,
   securityLogger,
@@ -49,7 +48,7 @@ import { getAIPriorityQueue } from './modules/thumbnail/ai-priority-queue.servic
 import { healthCheckPrisma } from './utils/prisma-factory';
 
 // Import routes
-import authRoutes from './modules/auth/auth.routes';
+import { createAuthRoutes } from './modules/auth/auth.routes';
 import profileRoutes from './modules/auth/profile.routes';
 import thumbnailRoutes from './modules/thumbnail/thumbnail.routes';
 import thumbnailPublicRoutes from './modules/thumbnail/thumbnail.public.routes';
@@ -192,11 +191,8 @@ if (featureFlags.enableRateLimiting) {
     );
   }
 
-  // General API rate limiting
+  // General API rate limiting (per-route auth rate limiters are mounted inside createAuthRoutes)
   app.use('/api/', createGeneralRateLimit(rateLimitConfig));
-
-  // Strict rate limiting for auth endpoints
-  app.use('/api/auth/', createAuthRateLimit(rateLimitConfig));
 
   logger.info('Enhanced rate limiting enabled', {
     generalMaxRequests: rateLimitConfig.maxRequests,
@@ -287,7 +283,12 @@ app.use(
 );
 
 // Routes
-app.use('/api/auth', authRoutes);
+app.use(
+  '/api/auth',
+  createAuthRoutes(
+    featureFlags.enableRateLimiting ? rateLimitConfig : undefined
+  )
+);
 app.use('/api/user', profileRoutes);
 app.use('/api/user', userSettingsRoutes);
 app.use('/api/thumbnails', thumbnailPublicRoutes);

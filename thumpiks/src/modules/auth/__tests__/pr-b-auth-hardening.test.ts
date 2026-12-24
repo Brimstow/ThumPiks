@@ -55,7 +55,7 @@ describe('PR B Auth, Rate-Limit & Webhook Hardening', () => {
         'utf-8'
       );
       expect(authRoutesSrc).toMatch(
-        /router\.post\(\s*'\/logout',\s*authenticate,\s*logout/
+        /router\.post\(\s*'\/logout',\s*limiters\.logout,\s*authenticate,\s*logout/
       );
     });
 
