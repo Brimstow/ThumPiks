@@ -157,26 +157,18 @@ test.describe('Authentication — Forgot Password', () => {
 test.describe('Authentication — Protected Routes', () => {
   test('unauthenticated access to /dashboard redirects to login', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard`);
-    await page.waitForURL(/\/(login|dashboard)/, { timeout: 10000 });
-
-    // Should redirect to login or show login prompt
-    const isOnLogin = page.url().includes('/login');
-    const isOnDashboard = page.url().includes('/dashboard');
-
-    if (isOnLogin) {
-      await expect(page.locator('h2:has-text("Sign in to your account")')).toBeVisible();
-    }
-    // If user lands on dashboard (possible if cookies persist), that's also valid
-    expect(isOnLogin || isOnDashboard).toBeTruthy();
+    await expect(page).toHaveURL(/\/login(?:\?.*)?$/, { timeout: 10000 });
+    await expect(
+      page.getByRole('heading', { name: 'Sign in to your account' })
+    ).toBeVisible({ timeout: 10000 });
   });
 
   test('unauthenticated access to /dashboard/editor redirects to login', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/editor`);
-    await page.waitForURL(/\/(login|dashboard)/, { timeout: 10000 });
-
-    const isOnLogin = page.url().includes('/login');
-    const isOnDashboard = page.url().includes('/dashboard');
-    expect(isOnLogin || isOnDashboard).toBeTruthy();
+    await expect(page).toHaveURL(/\/login(?:\?.*)?$/, { timeout: 10000 });
+    await expect(
+      page.getByRole('heading', { name: 'Sign in to your account' })
+    ).toBeVisible({ timeout: 10000 });
   });
 });
 

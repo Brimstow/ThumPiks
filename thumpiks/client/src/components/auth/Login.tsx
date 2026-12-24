@@ -1,8 +1,12 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, Mail, User } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { OAUTH_URLS } from '../../config/environment';
+import {
+  extractRedirectFromState,
+  getSafeRedirectPath,
+} from '../../utils/safeRedirect';
 
 const Login: React.FC = () => {
   const [identifier, setIdentifier] = useState('');
@@ -12,6 +16,7 @@ const Login: React.FC = () => {
   const [error, setError] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
   const auth = useAuth();
 
   // Detect if input is email or username
@@ -27,9 +32,12 @@ const Login: React.FC = () => {
       const result = await auth.login(identifier, password);
 
       if (result.success) {
-        // AuthContext handles token storage and user state
-        // Navigate to dashboard
-        navigate('/dashboard');
+        // Return deep-linked users to their validated original path (or /dashboard)
+        const redirectTarget = getSafeRedirectPath(
+          extractRedirectFromState(location.state),
+          '/dashboard'
+        );
+        navigate(redirectTarget, { replace: true });
       } else {
         setError(result.error || 'Login failed');
       }

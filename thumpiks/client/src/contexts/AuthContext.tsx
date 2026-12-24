@@ -151,7 +151,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
       localStorage.removeItem('thumpiks_session'); // written by useSessionPersistence
     } catch { /* Safari Private Browsing */ }
     setUser(null);
-    navigate('/', { replace: true });
+    navigate('/', { replace: true, state: null });
   };
 
   const value = {

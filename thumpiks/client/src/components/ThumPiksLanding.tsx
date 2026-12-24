@@ -641,60 +641,63 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
 
       <div className="relative z-10 min-h-screen bg-transparent text-white overflow-x-hidden md:overflow-x-visible">
         {/* Desktop navigation */}
-        <div className="hidden md:block fixed top-6 left-1/2 -translate-x-1/2 z-40">
-          <div className="bg-gray-900/80 backdrop-blur-xl rounded-full px-6 py-3 border border-gray-800 flex items-center gap-6">
+        <div className="hidden lg:flex fixed top-6 inset-x-0 z-40 justify-center px-4 pointer-events-none">
+          <nav
+            aria-label="Primary"
+            className="pointer-events-auto max-w-full bg-gray-900/80 backdrop-blur-xl rounded-full px-6 py-3 border border-gray-800 flex items-center gap-6"
+          >
             <button
               onClick={scrollToTop}
-              className="flex items-center gap-2 font-bold text-lg hover:opacity-80 transition-opacity"
+              className="flex items-center gap-2 font-bold text-lg hover:opacity-80 transition-opacity whitespace-nowrap shrink-0"
             >
-              <div className="w-6 h-6 bg-white rounded"></div>
+              <div className="w-6 h-6 bg-white rounded shrink-0"></div>
               <span>ThumPiks</span>
               <span className="text-[10px] font-bold tracking-wider uppercase bg-blue-600/20 text-blue-400 border border-blue-500/30 px-1.5 py-0.5 rounded">Beta</span>
             </button>
 
-            <div className="flex items-center gap-6 text-sm">
+            <div className="flex items-center gap-6 text-sm whitespace-nowrap shrink-0">
               <button 
                 onClick={() => navigate('/features')}
-                className="hover:text-gray-300 transition-colors"
+                className="hover:text-gray-300 transition-colors whitespace-nowrap shrink-0"
               >
                 Features
               </button>
               <button 
                 onClick={() => navigate('/compare')}
-                className="hover:text-gray-300 transition-colors"
+                className="hover:text-gray-300 transition-colors whitespace-nowrap shrink-0"
               >
                 Compare
               </button>
               <button 
                 onClick={() => navigate('/reviews')}
-                className="hover:text-gray-300 transition-colors"
+                className="hover:text-gray-300 transition-colors whitespace-nowrap shrink-0"
               >
                 Reviews
               </button>
               <button
                 onClick={scrollToPricing}
-                className="hover:text-gray-300 transition-colors"
+                className="hover:text-gray-300 transition-colors whitespace-nowrap shrink-0"
               >
                 Pricing
               </button>
               <button
                 onClick={() => setShowSignin(true)}
-                className="hover:text-gray-300 transition-colors"
+                className="hover:text-gray-300 transition-colors whitespace-nowrap shrink-0"
               >
                 Sign in
               </button>
               <button
                 onClick={handleAuthAction}
-                className="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-full transition-colors text-white"
+                className="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded-full transition-colors text-white whitespace-nowrap shrink-0"
               >
                 Get Started →
               </button>
             </div>
-          </div>
+          </nav>
         </div>
 
         {/* Mobile header with logo and menu button */}
-        <div className="md:hidden fixed top-0 left-0 right-0 z-50 bg-black/80 backdrop-blur-xl border-b border-gray-800 safe-area-top">
+        <div className="lg:hidden fixed top-0 left-0 right-0 z-50 bg-black/80 backdrop-blur-xl border-b border-gray-800 safe-area-top">
           <div className="flex items-center justify-between px-4 py-4">
             <div className="flex items-center gap-2 font-bold text-base">
               <div className="w-5 h-5 bg-white rounded"></div>
@@ -1728,7 +1731,7 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
 
         {/* Mobile menu overlay */}
         {mobileMenuOpen && (
-          <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-xl md:hidden">
+          <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-xl lg:hidden">
             <div className="flex flex-col h-full p-6">
               <div className="flex items-center justify-between mb-12">
                 <div className="flex items-center gap-2 font-bold text-lg">
