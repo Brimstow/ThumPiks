@@ -60,6 +60,48 @@ function needsProactiveRefresh(): boolean {
   return Date.now() > accessTokenExpiresAt - PROACTIVE_REFRESH_BUFFER_MS;
 }
 
+const NO_REFRESH_AUTH_PATHS = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/refresh-token',
+  '/auth/logout',
+  '/auth/reset-password',
+  '/auth/request-password-reset',
+];
+
+function shouldSkipAuthRefresh(endpoint: string): boolean {
+  return NO_REFRESH_AUTH_PATHS.some(path => endpoint.includes(path));
+}
+
+/**
+ * UI-only optimization hint cookie set by the backend alongside HttpOnly auth cookies.
+ * Never trusted for authentication or authorization — only prevents unauthenticated
+ * visitors from firing unnecessary `/api/auth/refresh-token` calls on 401.
+ */
+export function hasSessionHint(): boolean {
+  if (typeof document === 'undefined') return false;
+  return /(?:^|;\s*)has_session=1(?:;|$)/.test(document.cookie);
+}
+
+/**
+ * Clear the non-HttpOnly `has_session` UI hint cookie client-side.
+ */
+export function clearSessionHint(): void {
+  if (typeof document === 'undefined') return;
+  document.cookie = 'has_session=; Max-Age=0; path=/';
+}
+
+async function responseIndicatesRefreshable(
+  response: Response
+): Promise<boolean> {
+  try {
+    const data = await response.clone().json();
+    return Boolean(data && typeof data === 'object' && data.canRefresh === true);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Refresh the access token using the refresh token stored in HttpOnly cookies
  * Returns true if refresh was successful, false otherwise
@@ -80,7 +122,12 @@ async function refreshAccessToken(): Promise<boolean> {
       setTokenExpiration(900);
       return true;
     }
-    
+
+    // Only clear the UI session hint on definitive session rejection;
+    // preserve it across transient 429/5xx responses so valid sessions recover.
+    if (response.status === 400 || response.status === 401) {
+      clearSessionHint();
+    }
     return false;
   } catch (error) {
     console.error('Token refresh failed:', error);
@@ -114,8 +161,8 @@ export async function authFetch(
   }
 
   // Proactive token refresh: refresh before expiration during active usage
-  // Skip if already refreshing or if this IS the refresh endpoint
-  if (!refreshPromise && !endpoint.includes('/auth/refresh-token') && needsProactiveRefresh()) {
+  // Skip if already refreshing or if this is an auth endpoint
+  if (!refreshPromise && !shouldSkipAuthRefresh(endpoint) && needsProactiveRefresh()) {
     refreshPromise = refreshAccessToken();
     try {
       await refreshPromise;
@@ -134,8 +181,16 @@ export async function authFetch(
 
   // Handle 401 Unauthorized - Token might be expired
   if (response.status === 401) {
-    // Never recursively refresh the refresh endpoint itself
-    if (endpoint.includes('/auth/refresh-token')) {
+    // Never trigger refresh for auth endpoints (wrong password, login, register, etc.).
+    if (shouldSkipAuthRefresh(endpoint)) {
+      return response;
+    }
+
+    // Refresh when the UI hint indicates an active session OR when the backend
+    // explicitly marks the 401 as refreshable (e.g. pre-deploy users without `has_session=1`).
+    const canAttemptRefresh =
+      hasSessionHint() || (await responseIndicatesRefreshable(response));
+    if (!canAttemptRefresh) {
       return response;
     }
 

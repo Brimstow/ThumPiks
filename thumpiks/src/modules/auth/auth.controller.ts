@@ -3,8 +3,9 @@ import { AuthRequest } from '../../types/auth';
 import { AuthService } from './auth.service';
 import { passwordResetService } from './password-reset.service';
 import { logger } from '../../utils/logger';
-import { isProductionLike, isDevelopmentEnv } from '../../utils/env';
+import { isDevelopmentEnv } from '../../utils/env';
 import { getTrustedClientIp } from '../../middleware/security.middleware';
+import { setAuthCookies, clearAuthCookies } from './auth-cookies.util';
 import {
   ValidationError,
   ConflictError,
@@ -31,29 +32,11 @@ export const register = async (req: Request, res: Response) => {
 
     const result = await authService.register(username, email, name, password);
 
-    // Cookie settings: sameSite=lax is safe because Netlify proxies API
-    // requests to Railway (same-origin from browser's perspective).
-    // This also provides CSRF protection (blocks cross-site POST).
-    const isProduction = isProductionLike();
-    const cookieOptions = {
-      httpOnly: true,
-      secure: isProduction,
-      sameSite: isProduction ? ('lax' as const) : ('strict' as const),
-    };
-
-    // Set HttpOnly cookie for access token
-    res.cookie('token', result.accessToken, {
-      ...cookieOptions,
-      maxAge: 15 * 60 * 1000, // 15 minutes
+    // Set HttpOnly auth cookies + non-HttpOnly UI session hint cookie
+    setAuthCookies(res, {
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
     });
-
-    // Set HttpOnly cookie for refresh token
-    if (result.refreshToken) {
-      res.cookie('refreshToken', result.refreshToken, {
-        ...cookieOptions,
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      });
-    }
 
     // Return user info without tokens in response body
     // Tokens are stored securely in HttpOnly cookies (set above)
@@ -120,29 +103,11 @@ export const login = async (req: Request, res: Response) => {
       userAgent
     );
 
-    // Cookie settings: sameSite=lax is safe because Netlify proxies API
-    // requests to Railway (same-origin from browser's perspective).
-    // This also provides CSRF protection (blocks cross-site POST).
-    const isProduction = isProductionLike();
-    const cookieOptions = {
-      httpOnly: true,
-      secure: isProduction,
-      sameSite: isProduction ? ('lax' as const) : ('strict' as const),
-    };
-
-    // Set HttpOnly cookie for access token
-    res.cookie('token', result.accessToken, {
-      ...cookieOptions,
-      maxAge: 15 * 60 * 1000, // 15 minutes
+    // Set HttpOnly auth cookies + non-HttpOnly UI session hint cookie
+    setAuthCookies(res, {
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
     });
-
-    // Set HttpOnly cookie for refresh token
-    if (result.refreshToken) {
-      res.cookie('refreshToken', result.refreshToken, {
-        ...cookieOptions,
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      });
-    }
 
     // Return user info without tokens in response body
     // Tokens are stored securely in HttpOnly cookies (set above)
@@ -200,17 +165,8 @@ export const logout = async (req: AuthRequest, res: Response) => {
       await authService.logout(userId, sessionId);
     }
 
-    // Must match the same options used when setting cookies
-    const isProduction = isProductionLike();
-    const cookieOptions = {
-      httpOnly: true,
-      secure: isProduction,
-      sameSite: isProduction ? ('lax' as const) : ('strict' as const),
-    };
-
-    // Clear authentication cookies
-    res.clearCookie('token', cookieOptions);
-    res.clearCookie('refreshToken', cookieOptions);
+    // Clear HttpOnly auth cookies + UI session hint cookie
+    clearAuthCookies(res);
 
     return res.status(200).json({
       success: true,
@@ -422,6 +378,7 @@ export const refreshToken = async (req: AuthRequest, res: Response) => {
     }
 
     if (!refreshToken) {
+      clearAuthCookies(res);
       return res.status(400).json({
         error: 'Refresh token is required',
       });
@@ -429,23 +386,10 @@ export const refreshToken = async (req: AuthRequest, res: Response) => {
 
     const result = await authService.refreshToken(refreshToken);
 
-    // Cookie settings: sameSite=lax (Netlify proxy = same-origin)
-    const isProduction = isProductionLike();
-    const cookieOptions = {
-      httpOnly: true,
-      secure: isProduction,
-      sameSite: isProduction ? ('lax' as const) : ('strict' as const),
-    };
-
-    // Set new tokens in HttpOnly cookies
-    res.cookie('token', result.accessToken, {
-      ...cookieOptions,
-      maxAge: 15 * 60 * 1000, // 15 minutes
-    });
-
-    res.cookie('refreshToken', result.refreshToken, {
-      ...cookieOptions,
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    // Set rotated HttpOnly auth cookies + refresh UI session hint cookie
+    setAuthCookies(res, {
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
     });
 
     // Return user info without tokens in response body (HttpOnly cookies only)
@@ -461,8 +405,18 @@ export const refreshToken = async (req: AuthRequest, res: Response) => {
       error instanceof Error ? error : new Error(String(error))
     );
 
-    return res.status(401).json({
-      error: 'Invalid refresh token',
+    if (error instanceof UnauthorizedError) {
+      clearAuthCookies(res);
+      return res.status(401).json({
+        error: 'Invalid refresh token',
+      });
+    }
+
+    // Preserve valid browser cookies on transient DB/infrastructure failures
+    res.set('Retry-After', '5');
+    return res.status(503).json({
+      error:
+        'Authentication service temporarily unavailable. Please try again.',
     });
   }
 };

@@ -131,6 +131,7 @@
     "sanitize-html": "^2.17.4",
     "sharp": "^0.34.5",
     "speakeasy": "^2.0.0",
+    "standardwebhooks": "^1.0.0",
     "stripe": "^20.4.0",
     "uuid": "^13.0.0",
     "validator": "^13.15.15",

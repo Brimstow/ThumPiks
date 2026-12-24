@@ -141,6 +141,9 @@ export function createLimiter(
         points: config.points,
         duration: config.duration,
         keyPrefix: config.keyPrefix,
+        ...(config.skipSuccessfulRequests
+          ? {}
+          : { inMemoryBlockOnConsumed: config.points + 1 }),
         insuranceLimiter: memoryFallback,
       })
     : memoryFallback;
@@ -324,10 +327,12 @@ export function createGeneralRateLimit(
 }
 
 /**
- * Construct the authentication IP rate limiter from a resolved security configuration.
+ * Construct an authentication IP rate limiter from a resolved security configuration.
+ * Optional `options` allows isolating separate auth endpoints without altering defaults.
  */
 export function createAuthRateLimit(
-  config: Pick<RateLimitSettings, 'authMaxAttempts' | 'authWindowMs'>
+  config: Pick<RateLimitSettings, 'authMaxAttempts' | 'authWindowMs'>,
+  options?: { keyPrefix?: string; logLabel?: string }
 ): (req: Request, res: Response, next: NextFunction) => void {
   return createLimiter({
     points: toPositivePoints(
@@ -338,13 +343,93 @@ export function createAuthRateLimit(
       config.authWindowMs,
       PROD_RATE_LIMIT_DEFAULTS.authWindowMs
     ),
-    keyPrefix: 'rl:auth:',
+    keyPrefix: options?.keyPrefix ?? 'rl:auth:',
     message: 'Too many authentication attempts, please try again later.',
     keyGenerator: ipKey,
     skipSuccessfulRequests: true,
-    logLabel: 'Authentication',
+    logLabel: options?.logLabel ?? 'Authentication',
     failOpen: false,
   });
+}
+
+export interface AuthRouteRateLimiters {
+  login: (req: Request, res: Response, next: NextFunction) => void;
+  register: (req: Request, res: Response, next: NextFunction) => void;
+  recovery: (req: Request, res: Response, next: NextFunction) => void;
+  refresh: (req: Request, res: Response, next: NextFunction) => void;
+  logout: (req: Request, res: Response, next: NextFunction) => void;
+  oauth: (req: Request, res: Response, next: NextFunction) => void;
+  usernameCheck: (req: Request, res: Response, next: NextFunction) => void;
+}
+
+/**
+ * Create isolated per-route auth rate limiters so background session checks
+ * (`/refresh-token`), logout, OAuth, username checks, and webhooks can never
+ * burn the strict brute-force budget on `/login`.
+ */
+export function createAuthRouteRateLimiters(
+  config: Pick<RateLimitSettings, 'authMaxAttempts' | 'authWindowMs'>
+): AuthRouteRateLimiters {
+  const basePoints = toPositivePoints(
+    config.authMaxAttempts,
+    PROD_RATE_LIMIT_DEFAULTS.authMaxAttempts
+  );
+  const baseDurationSeconds = toPositiveDurationSeconds(
+    config.authWindowMs,
+    PROD_RATE_LIMIT_DEFAULTS.authWindowMs
+  );
+
+  return {
+    login: createAuthRateLimit(config, {
+      keyPrefix: 'rl:auth:login:',
+      logLabel: 'Auth login',
+    }),
+    register: createAuthRateLimit(config, {
+      keyPrefix: 'rl:auth:register:',
+      logLabel: 'Auth register',
+    }),
+    recovery: createAuthRateLimit(config, {
+      keyPrefix: 'rl:auth:recovery:',
+      logLabel: 'Auth recovery',
+    }),
+    refresh: createLimiter({
+      points: Math.max(60, basePoints * 12),
+      duration: baseDurationSeconds,
+      keyPrefix: 'rl:auth:refresh:',
+      message: 'Too many token refresh attempts, please try again later.',
+      keyGenerator: ipKey,
+      skipSuccessfulRequests: false,
+      logLabel: 'Auth refresh',
+      failOpen: false,
+    }),
+    logout: createLimiter({
+      points: Math.max(60, basePoints * 12),
+      duration: baseDurationSeconds,
+      keyPrefix: 'rl:auth:logout:',
+      message: 'Too many logout requests, please try again later.',
+      keyGenerator: ipKey,
+      logLabel: 'Auth logout',
+      failOpen: true,
+    }),
+    oauth: createLimiter({
+      points: Math.max(30, basePoints * 6),
+      duration: baseDurationSeconds,
+      keyPrefix: 'rl:auth:oauth:',
+      message: 'Too many OAuth attempts, please try again later.',
+      keyGenerator: ipKey,
+      logLabel: 'Auth OAuth',
+      failOpen: true,
+    }),
+    usernameCheck: createLimiter({
+      points: Math.max(30, basePoints * 6),
+      duration: 60,
+      keyPrefix: 'rl:auth:username:',
+      message: 'Too many username lookup requests, please try again later.',
+      keyGenerator: ipKey,
+      logLabel: 'Auth username check',
+      failOpen: true,
+    }),
+  };
 }
 
 // Standalone defaults keep strict production limits (including under NODE_ENV=test)

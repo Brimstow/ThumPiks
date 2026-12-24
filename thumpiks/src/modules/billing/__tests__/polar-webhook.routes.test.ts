@@ -1,12 +1,15 @@
 // ── Mocks (hoisted) ─────────────────────────────────────────────────
 
-const mockValidateEvent = jest.fn();
-class MockWebhookVerificationError extends Error {}
+const mockVerifyPolarWebhookEvent = jest.fn();
 
-jest.mock('@polar-sh/sdk/webhooks', () => ({
-  validateEvent: (...args: unknown[]) => mockValidateEvent(...args),
-  WebhookVerificationError: MockWebhookVerificationError,
-}));
+jest.mock('../polar-webhook-verifier.util', () => {
+  const actual = jest.requireActual('../polar-webhook-verifier.util');
+  return {
+    ...actual,
+    verifyPolarWebhookEvent: (...args: unknown[]) =>
+      mockVerifyPolarWebhookEvent(...args),
+  };
+});
 
 const mockPrisma: any = {
   processedWebhookEvent: {
@@ -57,6 +60,10 @@ jest.mock('../../billing', () => ({
 import express from 'express';
 import request from 'supertest';
 import Stripe from 'stripe';
+import {
+  PolarWebhookPayloadError,
+  PolarWebhookVerificationError,
+} from '../polar-webhook-verifier.util';
 import polarWebhookRoutes, {
   extractPolarOrderPeriod,
   parseOptionalDate,
@@ -110,20 +117,57 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       .send({ type: 'subscription.updated', data: { id: 'sub_1' } });
 
     expect(res.status).toBe(400);
-    expect(mockValidateEvent).not.toHaveBeenCalled();
+    expect(mockVerifyPolarWebhookEvent).not.toHaveBeenCalled();
+  });
+
+  it('returns 403 when verifyPolarWebhookEvent throws PolarWebhookVerificationError', async () => {
+    mockVerifyPolarWebhookEvent.mockImplementationOnce(() => {
+      throw new PolarWebhookVerificationError('Invalid signature');
+    });
+
+    const res = await request(createApp())
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_bad_sig_1')
+      .set('webhook-timestamp', '123')
+      .set('webhook-signature', 'v1,bad')
+      .send({ type: 'order.paid', data: { id: 'order_1' } });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: 'Invalid webhook signature' });
+    expect(mockPrisma.processedWebhookEvent.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 when verifyPolarWebhookEvent throws PolarWebhookPayloadError', async () => {
+    mockVerifyPolarWebhookEvent.mockImplementationOnce(() => {
+      throw new PolarWebhookPayloadError('Webhook payload missing data object');
+    });
+
+    const res = await request(createApp())
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_bad_payload_1')
+      .set('webhook-timestamp', '123')
+      .set('webhook-signature', 'v1,good')
+      .send({ invalid: true });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: 'Invalid webhook payload' });
+    expect(mockPrisma.processedWebhookEvent.findUnique).not.toHaveBeenCalled();
   });
 
   it('returns 200 duplicate:true and skips handler on duplicate webhook-id', async () => {
-    mockValidateEvent.mockReturnValue({
-      type: 'order.paid',
-      data: {
-        id: 'order_1',
-        metadata: {
-          type: 'credit_pack_purchase',
-          userId: 'user-1',
-          packId: 'starter_pack',
+    mockVerifyPolarWebhookEvent.mockReturnValue({
+      event: {
+        type: 'order.paid',
+        data: {
+          id: 'order_1',
+          metadata: {
+            type: 'credit_pack_purchase',
+            userId: 'user-1',
+            packId: 'starter_pack',
+          },
         },
       },
+      scheme: 'standard',
     });
     mockPrisma.processedWebhookEvent.findUnique.mockResolvedValueOnce({
       id: 'ev-1',
@@ -144,16 +188,19 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
   });
 
   it('does not record ProcessedWebhookEvent when handler fails so Polar can retry', async () => {
-    mockValidateEvent.mockReturnValue({
-      type: 'order.paid',
-      data: {
-        id: 'order_fail',
-        metadata: {
-          type: 'credit_pack_purchase',
-          userId: 'user-1',
-          packId: 'starter_pack',
+    mockVerifyPolarWebhookEvent.mockReturnValue({
+      event: {
+        type: 'order.paid',
+        data: {
+          id: 'order_fail',
+          metadata: {
+            type: 'credit_pack_purchase',
+            userId: 'user-1',
+            packId: 'starter_pack',
+          },
         },
       },
+      scheme: 'standard',
     });
     mockPrisma.$queryRaw.mockRejectedValueOnce(
       new Error('transient DB outage')
@@ -171,16 +218,19 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
   });
 
   it('credits addonCreditsBalance (not creditsBalance) on order.paid credit pack and records event after handler', async () => {
-    mockValidateEvent.mockReturnValue({
-      type: 'order.paid',
-      data: {
-        id: 'order_pack_1',
-        metadata: {
-          type: 'credit_pack_purchase',
-          userId: 'user-1',
-          packId: 'starter_pack',
+    mockVerifyPolarWebhookEvent.mockReturnValue({
+      event: {
+        type: 'order.paid',
+        data: {
+          id: 'order_pack_1',
+          metadata: {
+            type: 'credit_pack_purchase',
+            userId: 'user-1',
+            packId: 'starter_pack',
+          },
         },
       },
+      scheme: 'standard',
     });
     mockPrisma.$queryRaw.mockResolvedValueOnce([
       {
@@ -346,15 +396,18 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     });
     mockPrisma.subscription.update.mockResolvedValueOnce({});
 
-    mockValidateEvent.mockReturnValueOnce({
-      type: 'subscription.updated',
-      data: {
-        id: 'polar_sub_1',
-        status: 'active',
-        cancel_at_period_end: false,
-        current_period_start: advancedStart,
-        current_period_end: advancedEnd,
+    mockVerifyPolarWebhookEvent.mockReturnValueOnce({
+      event: {
+        type: 'subscription.updated',
+        data: {
+          id: 'polar_sub_1',
+          status: 'active',
+          cancel_at_period_end: false,
+          current_period_start: advancedStart,
+          current_period_end: advancedEnd,
+        },
       },
+      scheme: 'standard',
     });
 
     const res = await request(createApp())
@@ -423,15 +476,18 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       const app = createApp();
 
       // Step 1: subscription.updated advances periodEnd BEFORE payment settles
-      mockValidateEvent.mockReturnValueOnce({
-        type: 'subscription.updated',
-        data: {
-          id: 'polar_sub_seq',
-          status: 'active',
-          cancelAtPeriodEnd: false,
-          currentPeriodStart: start,
-          currentPeriodEnd: end,
+      mockVerifyPolarWebhookEvent.mockReturnValueOnce({
+        event: {
+          type: 'subscription.updated',
+          data: {
+            id: 'polar_sub_seq',
+            status: 'active',
+            cancelAtPeriodEnd: false,
+            currentPeriodStart: start,
+            currentPeriodEnd: end,
+          },
         },
+        scheme: 'standard',
       });
       const res1 = await request(app)
         .post('/api/polar/webhook')
@@ -446,17 +502,20 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       expect(mockPrisma.creditTransaction.create).not.toHaveBeenCalled();
 
       // Step 2: order.paid arrives with nested order.subscription dates
-      mockValidateEvent.mockReturnValueOnce({
-        type: 'order.paid',
-        data: {
-          id: `order_seq_${label.replace(/\s+/g, '_')}`,
-          billing_reason: 'subscription_cycle',
-          subscription_id: 'polar_sub_seq',
-          subscription: {
-            currentPeriodStart: start,
-            currentPeriodEnd: end,
+      mockVerifyPolarWebhookEvent.mockReturnValueOnce({
+        event: {
+          type: 'order.paid',
+          data: {
+            id: `order_seq_${label.replace(/\s+/g, '_')}`,
+            billing_reason: 'subscription_cycle',
+            subscription_id: 'polar_sub_seq',
+            subscription: {
+              currentPeriodStart: start,
+              currentPeriodEnd: end,
+            },
           },
         },
+        scheme: 'standard',
       });
       const res2 = await request(app)
         .post('/api/polar/webhook')
@@ -473,6 +532,78 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       expect(dbSub.periodEnd).toEqual(expectedEnd);
     }
   );
+
+  it('handles raw snake_case order.paid subscription_cycle with nested ISO dates end-to-end under scheme standard', async () => {
+    const startIso = '2026-08-01T00:00:00.000Z';
+    const endIso = '2026-09-01T00:00:00.000Z';
+
+    mockPrisma.subscription.findFirst.mockResolvedValueOnce({
+      id: 'sub-snake-1',
+      userId: 'user-1',
+      planType: 'starter',
+      billingCycle: 'monthly',
+      creditsBalance: 25,
+      addonCreditsBalance: 150,
+      periodEnd: new Date('2026-08-01T00:00:00.000Z'),
+    });
+    mockPrisma.creditTransaction.create.mockResolvedValueOnce({
+      id: 'tx-snake-1',
+    });
+    mockPrisma.subscription.update.mockResolvedValueOnce({});
+
+    mockVerifyPolarWebhookEvent.mockReturnValueOnce({
+      event: {
+        type: 'order.paid',
+        data: {
+          id: 'order_snake_cycle_1',
+          billing_reason: 'subscription_cycle',
+          subscription_id: 'polar_sub_snake_1',
+          subscription: {
+            current_period_start: startIso,
+            current_period_end: endIso,
+          },
+        },
+      },
+      scheme: 'standard',
+    });
+
+    const res = await request(createApp())
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_snake_cycle_1')
+      .set('webhook-timestamp', '125')
+      .set('webhook-signature', 'v1,sig')
+      .send({ ok: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ received: true });
+    expect(mockPrisma.creditTransaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          type: 'renewal',
+          polarOrderId: 'order_snake_cycle_1',
+          balanceAfter: 750 + 150,
+        }),
+      })
+    );
+    expect(mockPrisma.subscription.update).toHaveBeenCalledWith({
+      where: { id: 'sub-snake-1' },
+      data: expect.objectContaining({
+        creditsBalance: 750,
+        periodStart: new Date(startIso),
+        periodEnd: new Date(endIso),
+      }),
+    });
+    expect(mockPrisma.processedWebhookEvent.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          provider: 'polar',
+          webhookId: 'wh_snake_cycle_1',
+          eventType: 'order.paid',
+        },
+      ],
+      skipDuplicates: true,
+    });
+  });
 
   it('returns false and skips $transaction when handlePolarSubscriptionRenewed is called without orderId', async () => {
     expect(await handlePolarSubscriptionRenewed('polar_sub_1')).toBe(false);

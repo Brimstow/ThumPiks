@@ -6,7 +6,13 @@ import React, {
   ReactNode,
 } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { authGet, authPost, publicPost, setTokenExpiration } from '../utils/api';
+import {
+  authGet,
+  authPost,
+  publicPost,
+  setTokenExpiration,
+  clearSessionHint,
+} from '../utils/api';
 
 interface User {
   id: string;
@@ -136,8 +142,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
     } catch {
       // Ignore error, clear local state anyway
     }
-    // Clear token expiration tracking
+    // Clear token expiration tracking and UI session hint
     setTokenExpiration(0);
+    clearSessionHint();
     // Clear client-side auth/session artifacts
     try {
       localStorage.removeItem('sessionId');

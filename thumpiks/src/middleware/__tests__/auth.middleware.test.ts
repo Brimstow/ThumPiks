@@ -4,6 +4,7 @@ import { Request, Response, NextFunction } from 'express';
 interface MockResponse {
   status: jest.Mock;
   json: jest.Mock;
+  set: jest.Mock;
 }
 import { AuthRequest } from '../../types/auth';
 
@@ -83,6 +84,7 @@ describe('Auth Middleware', () => {
     mockRes = {
       status: jest.fn().mockReturnThis(),
       json: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
     };
     mockNext = jest.fn();
 
@@ -492,6 +494,142 @@ describe('Auth Middleware', () => {
         error: 'Session has been revoked',
         code: 'SESSION_REVOKED',
       });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should include canRefresh: true and no-store headers on TOKEN_MISSING when refreshToken cookie is present', async () => {
+      mockReq.cookies = { refreshToken: 'rt_valid' };
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.set).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store'
+      );
+      expect(mockRes.set).toHaveBeenCalledWith('Vary', 'Cookie');
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Access token required',
+        code: 'TOKEN_MISSING',
+        canRefresh: true,
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should include canRefresh: true and no-store headers on TOKEN_INVALID when refreshToken cookie is present', async () => {
+      mockReq.cookies = { token: 'expired-token', refreshToken: 'rt_valid' };
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue(null);
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.set).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store'
+      );
+      expect(mockRes.set).toHaveBeenCalledWith('Vary', 'Cookie');
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Invalid or expired token',
+        code: 'TOKEN_INVALID',
+        canRefresh: true,
+      });
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['missing cookies object', undefined],
+      ['absent refreshToken cookie', {}],
+      ['whitespace-only refreshToken cookie', { refreshToken: '   ' }],
+    ])(
+      'should omit canRefresh while setting no-store headers on TOKEN_MISSING with %s',
+      async (_label, cookies) => {
+        mockReq.cookies = cookies;
+
+        await authenticateToken(
+          mockReq as Request,
+          mockRes as unknown as Response,
+          mockNext
+        );
+
+        expect(mockRes.set).toHaveBeenCalledWith(
+          'Cache-Control',
+          'private, no-store'
+        );
+        expect(mockRes.set).toHaveBeenCalledWith('Vary', 'Cookie');
+        expect(mockRes.status).toHaveBeenCalledWith(401);
+        expect(mockRes.json).toHaveBeenCalledWith({
+          error: 'Access token required',
+          code: 'TOKEN_MISSING',
+        });
+        expect(mockRes.json.mock.calls[0][0]).not.toHaveProperty('canRefresh');
+        expect(mockNext).not.toHaveBeenCalled();
+      }
+    );
+
+    it('should not include canRefresh on SESSION_REVOKED even when refreshToken cookie is present', async () => {
+      mockReq.cookies = { token: 'valid-token', refreshToken: 'rt_valid' };
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'revoked-session',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test',
+        isVerified: true,
+        isActive: true,
+      });
+      mockSessionFindUnique.mockResolvedValue({ isActive: false });
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Session has been revoked',
+        code: 'SESSION_REVOKED',
+      });
+      expect(mockRes.json.mock.calls[0][0]).not.toHaveProperty('canRefresh');
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it('should not include canRefresh on ACCOUNT_DEACTIVATED even when refreshToken cookie is present', async () => {
+      mockReq.cookies = { token: 'valid-token', refreshToken: 'rt_valid' };
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValue({
+        userId: 'user-123',
+        sessionId: 'session-123',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-123',
+        email: 'banned@example.com',
+        name: 'Banned',
+        isVerified: true,
+        isActive: false,
+      });
+
+      await authenticateToken(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.status).toHaveBeenCalledWith(401);
+      expect(mockRes.json).toHaveBeenCalledWith({
+        error: 'Account is deactivated',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+      expect(mockRes.json.mock.calls[0][0]).not.toHaveProperty('canRefresh');
       expect(mockNext).not.toHaveBeenCalled();
     });
   });

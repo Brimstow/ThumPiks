@@ -2,19 +2,21 @@
  * Polar Webhook Routes
  *
  * Handles incoming Polar webhook events for subscription and order lifecycle.
- * Uses @polar-sh/sdk validateEvent() for signature verification and persists
+ * Uses dual-key Standard Webhooks + legacy Polar HMAC verification and persists
  * `webhook-id` in `ProcessedWebhookEvent` for cross-replica idempotency.
  *
  * POST /api/polar/webhook
  */
 
 import { Router, Request, Response } from 'express';
-// Use require() because moduleResolution: "node" can't resolve @polar-sh/sdk subpath exports
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const {
-  validateEvent,
-  WebhookVerificationError,
-} = require('@polar-sh/sdk/webhooks');
+import {
+  verifyPolarWebhookEvent,
+  PolarWebhookVerificationError,
+  PolarWebhookPayloadError,
+  type PolarDateValue,
+  type PolarOrderSubscription,
+  type PolarWebhookEvent,
+} from './polar-webhook-verifier.util';
 import {
   handlePolarSubscriptionActive,
   handlePolarSubscriptionCancelled,
@@ -25,38 +27,7 @@ import { addPurchasedCredits } from '../credit/credit.service';
 import { executeIdempotentWebhook } from './webhook-idempotency.service';
 import { logger } from '../../utils/logger';
 
-type PolarDateValue = Date | string | null | undefined;
-
-interface PolarOrderSubscription {
-  current_period_start?: PolarDateValue;
-  currentPeriodStart?: PolarDateValue;
-  current_period_end?: PolarDateValue;
-  currentPeriodEnd?: PolarDateValue;
-}
-
-interface PolarWebhookEvent {
-  type: string;
-  data: {
-    id: string;
-    status?: string;
-    metadata?: Record<string, string>;
-    customer_id?: string;
-    customerId?: string;
-    subscription_id?: string;
-    subscriptionId?: string;
-    subscription?: PolarOrderSubscription | null;
-    product_id?: string;
-    productId?: string;
-    billing_reason?: string;
-    billingReason?: string;
-    current_period_start?: PolarDateValue;
-    currentPeriodStart?: PolarDateValue;
-    current_period_end?: PolarDateValue;
-    currentPeriodEnd?: PolarDateValue;
-    cancel_at_period_end?: boolean;
-    cancelAtPeriodEnd?: boolean;
-  };
-}
+export type { PolarDateValue, PolarOrderSubscription, PolarWebhookEvent };
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;
@@ -135,17 +106,25 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
   }
 
   let event: PolarWebhookEvent;
+  let signingScheme: 'standard' | 'legacy';
 
   try {
-    event = validateEvent(
-      rawBody.toString('utf-8'),
-      headers,
-      webhookSecret
-    ) as PolarWebhookEvent;
+    const verified = verifyPolarWebhookEvent(rawBody, headers, webhookSecret);
+    event = verified.event;
+    signingScheme = verified.scheme;
+    logger.info('Polar webhook signature verified', {
+      webhookId,
+      eventType: event.type,
+      scheme: signingScheme,
+    });
   } catch (err: unknown) {
-    if (err instanceof WebhookVerificationError) {
-      logger.error('Polar webhook signature verification failed', err as Error);
-      return res.status(400).json({ error: 'Invalid webhook signature' });
+    if (err instanceof PolarWebhookVerificationError) {
+      logger.error('Polar webhook signature verification failed', err);
+      return res.status(403).json({ error: 'Invalid webhook signature' });
+    }
+    if (err instanceof PolarWebhookPayloadError) {
+      logger.error('Polar webhook payload validation failed', err);
+      return res.status(400).json({ error: 'Invalid webhook payload' });
     }
     logger.error('Polar webhook parsing failed', err as Error);
     return res.status(400).json({ error: 'Invalid webhook payload' });
