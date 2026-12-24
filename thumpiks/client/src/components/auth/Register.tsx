@@ -1,9 +1,14 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import UsernameInput from './UsernameInput';
 import PasswordStrengthMeter from './PasswordStrengthMeter';
+import {
+  clearPostAuthRedirect,
+  extractForwardableFromState,
+  resolvePostAuthDestination,
+} from '../../utils/safeRedirect';
 
 const Register: React.FC = () => {
   const [name, setName] = useState('');
@@ -16,6 +21,7 @@ const Register: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
+  const location = useLocation();
   const auth = useAuth();
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -54,9 +60,13 @@ const Register: React.FC = () => {
       const result = await auth.register(email, password, name, username);
 
       if (result.success) {
-        // AuthContext handles token storage and user state
-        // Navigate to dashboard
-        navigate('/dashboard');
+        clearPostAuthRedirect();
+        // Return deep-linked users to their validated original path + route state (or /dashboard)
+        const dest = resolvePostAuthDestination(location.state, '/dashboard');
+        navigate(dest.to, {
+          replace: true,
+          ...(dest.state !== undefined ? { state: dest.state } : {}),
+        });
       } else {
         setError(result.error || 'Registration failed');
       }
@@ -260,7 +270,12 @@ const Register: React.FC = () => {
             <p className="text-sm text-gray-600 dark:text-gray-400">
               Already have an account?{' '}
               <button
-                onClick={() => navigate('/login')}
+                onClick={() =>
+                  navigate('/login', {
+                    replace: true,
+                    state: extractForwardableFromState(location.state),
+                  })
+                }
                 className="font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
               >
                 Sign in

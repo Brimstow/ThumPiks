@@ -4,8 +4,10 @@ import { Eye, EyeOff, Mail, User } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { OAUTH_URLS } from '../../config/environment';
 import {
-  extractRedirectFromState,
-  getSafeRedirectPath,
+  clearPostAuthRedirect,
+  extractForwardableFromState,
+  resolvePostAuthDestination,
+  savePostAuthRedirect,
 } from '../../utils/safeRedirect';
 
 const Login: React.FC = () => {
@@ -32,12 +34,13 @@ const Login: React.FC = () => {
       const result = await auth.login(identifier, password);
 
       if (result.success) {
-        // Return deep-linked users to their validated original path (or /dashboard)
-        const redirectTarget = getSafeRedirectPath(
-          extractRedirectFromState(location.state),
-          '/dashboard'
-        );
-        navigate(redirectTarget, { replace: true });
+        clearPostAuthRedirect();
+        // Return deep-linked users to their validated original path + route state (or /dashboard)
+        const dest = resolvePostAuthDestination(location.state, '/dashboard');
+        navigate(dest.to, {
+          replace: true,
+          ...(dest.state !== undefined ? { state: dest.state } : {}),
+        });
       } else {
         setError(result.error || 'Login failed');
       }
@@ -70,6 +73,11 @@ const Login: React.FC = () => {
           {/* Google OAuth Button */}
           <button
             onClick={() => {
+              const dest = resolvePostAuthDestination(
+                location.state,
+                '/dashboard'
+              );
+              savePostAuthRedirect(dest);
               window.location.href = OAUTH_URLS.google;
             }}
             className="w-full border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 hover:bg-gray-50 dark:hover:bg-gray-600 rounded-lg py-3 px-4 flex items-center justify-center gap-3 transition-colors text-sm font-medium text-gray-700 dark:text-gray-200 mb-4"
@@ -224,7 +232,12 @@ const Login: React.FC = () => {
             <p className="text-sm text-gray-600 dark:text-gray-400">
               Don't have an account?{' '}
               <button
-                onClick={() => navigate('/register')}
+                onClick={() =>
+                  navigate('/register', {
+                    replace: true,
+                    state: extractForwardableFromState(location.state),
+                  })
+                }
                 className="font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors"
               >
                 Create account

@@ -13,6 +13,7 @@ import {
   setTokenExpiration,
   clearSessionHint,
 } from '../utils/api';
+import { clearPostAuthRedirect } from '../utils/safeRedirect';
 
 interface User {
   id: string;
@@ -142,9 +143,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
     } catch {
       // Ignore error, clear local state anyway
     }
-    // Clear token expiration tracking and UI session hint
+    // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
     setTokenExpiration(0);
     clearSessionHint();
+    clearPostAuthRedirect();
     // Clear client-side auth/session artifacts
     try {
       localStorage.removeItem('sessionId');
