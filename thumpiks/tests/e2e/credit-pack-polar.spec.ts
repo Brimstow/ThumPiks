@@ -315,11 +315,12 @@ test.describe('Credit Pack – Edge Cases & API Tests', () => {
       return;
     }
 
+    // Category B: updated to match src/modules/subscription/subscription.config.ts
     const expected: Record<string, { credits: number; price: number }> = {
-      starter_pack: { credits: 50,  price: 9  },
-      value_pack:   { credits: 100, price: 15 },
-      pro_pack:     { credits: 250, price: 35 },
-      ultra_pack:   { credits: 500, price: 60 },
+      starter_pack: { credits: 300,  price: 9  },
+      value_pack:   { credits: 600,  price: 15 },
+      pro_pack:     { credits: 1500, price: 35 },
+      ultra_pack:   { credits: 3000, price: 60 },
     };
 
     for (const pack of packs) {
