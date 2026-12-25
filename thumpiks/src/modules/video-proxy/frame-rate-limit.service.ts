@@ -115,12 +115,12 @@ export async function checkFrameRateLimit(
     urlRegenerateLimit = defaults.frameRegeneratesPerUrl;
   }
 
-  // 2. Get current counters (don't increment yet — just peek)
+  // 2. Get current counters (don't increment yet — just peek; bypasses ENABLE_CACHE)
   const dKey = dailyKey(userId);
-  const dailyUsed = (await cache.get<number>(dKey)) ?? 0;
+  const dailyUsed = await cache.getCounter(dKey);
 
   const rKey = urlRegenerateKey(userId, videoId);
-  const urlRegenerateUsed = (await cache.get<number>(rKey)) ?? 0;
+  const urlRegenerateUsed = await cache.getCounter(rKey);
 
   // 3. Check daily limit (unlimited = -1)
   if (dailyLimit !== -1 && dailyUsed >= dailyLimit) {

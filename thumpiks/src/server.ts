@@ -347,8 +347,8 @@ app.use('/api/admin/reviews', reviewAdminRoutes);
 // Health check endpoint - MUST be before error handler for Railway healthchecks
 app.get('/health', async (_req, res) => {
   try {
-    const [cacheStatus, dbStatus] = await Promise.all([
-      cache.healthCheck(),
+    const [cacheHealth, dbStatus] = await Promise.all([
+      cache.getHealthStatus(),
       healthCheckPrisma(),
     ]);
     const eventStats = eventRegistry.getStats();
@@ -368,13 +368,14 @@ app.get('/health', async (_req, res) => {
         ? 'Thumbnail Maker API is running'
         : 'Thumbnail Maker API is degraded - database unreachable',
       services: {
-        cache: cacheStatus ? 'healthy' : 'unhealthy',
+        cache: cacheHealth.status,
         database: dbStatus ? 'healthy' : 'unhealthy',
         events: eventStats.totalHandlers > 0 ? 'healthy' : 'unhealthy',
         replicateQueue: replicateQueue.isReady()
           ? 'healthy'
           : 'not initialized',
       },
+      cache: cacheHealth,
       events: {
         totalHandlers: eventStats.totalHandlers,
         eventTypes: eventStats.eventTypes,

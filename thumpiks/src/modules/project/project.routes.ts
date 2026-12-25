@@ -30,7 +30,7 @@ router.post(
   authenticateToken,
   userApiRateLimit,
   invalidateCacheMiddleware([
-    `api:*:/:*`, // Invalidate all API caches for this user
+    `api:v1:u:*:/api/projects*`,
     CacheKeys.userProjects('*'), // Invalidate projects cache
   ]),
   (req, res) => {
@@ -61,7 +61,7 @@ router.put(
   authenticateToken,
   userApiRateLimit,
   invalidateCacheMiddleware([
-    `api:*:/:*`, // Invalidate all API caches for this user
+    `api:v1:u:*:/api/projects*`,
     CacheKeys.userProjects('*'), // Invalidate projects cache
   ]),
   (req, res) => {
@@ -73,7 +73,7 @@ router.delete(
   authenticateToken,
   userApiRateLimit,
   invalidateCacheMiddleware([
-    `api:*:/:*`, // Invalidate all API caches for this user
+    `api:v1:u:*:/api/projects*`,
     CacheKeys.userProjects('*'), // Invalidate projects cache
   ]),
   (req, res) => {

@@ -19,10 +19,19 @@ jest.mock('../../middleware/performance.middleware', () => ({
   clearPerformanceMetrics: jest.fn().mockResolvedValue(true),
 }));
 
+const mockHealthCheck = jest.fn().mockResolvedValue(true);
+const mockGetHealthStatus = jest.fn().mockResolvedValue({
+  enabled: true,
+  backend: 'redis',
+  status: 'healthy',
+  redisStatus: 'ready',
+});
+
 jest.mock('../../services/cache.service', () => ({
   CacheService: {
     getInstance: jest.fn(() => ({
-      healthCheck: jest.fn().mockResolvedValue(true),
+      healthCheck: mockHealthCheck,
+      getHealthStatus: mockGetHealthStatus,
     })),
   },
 }));
@@ -65,6 +74,13 @@ function mockAdminWithPermissions(permissions: string[]) {
 describe('performance.routes admin permission gating', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockHealthCheck.mockResolvedValue(true);
+    mockGetHealthStatus.mockResolvedValue({
+      enabled: true,
+      backend: 'redis',
+      status: 'healthy',
+      redisStatus: 'ready',
+    });
   });
 
   it.each([
@@ -100,4 +116,59 @@ describe('performance.routes admin permission gating', () => {
       .set('Authorization', 'Bearer admin-token');
     expect(allowed.status).toBe(200);
   });
+
+  it.each([
+    {
+      label: 'disabled',
+      healthStatus: {
+        enabled: false,
+        backend: 'disabled',
+        status: 'disabled',
+        redisStatus: null,
+      },
+      expectedStatus: 'disabled',
+      expectedConnected: false,
+    },
+    {
+      label: 'degraded',
+      healthStatus: {
+        enabled: true,
+        backend: 'memory-fallback',
+        status: 'degraded',
+        redisStatus: 'reconnecting',
+      },
+      expectedStatus: 'degraded',
+      expectedConnected: false,
+    },
+    {
+      label: 'healthy',
+      healthStatus: {
+        enabled: true,
+        backend: 'redis',
+        status: 'healthy',
+        redisStatus: 'ready',
+      },
+      expectedStatus: 'healthy',
+      expectedConnected: true,
+    },
+  ])(
+    'reports $label cache status on GET /api/performance/cache and GET /api/performance/health',
+    async ({ healthStatus, expectedStatus, expectedConnected }) => {
+      mockAdminWithPermissions([ADMIN_PERMISSIONS.SYSTEM_HEALTH]);
+      mockGetHealthStatus.mockResolvedValue(healthStatus);
+
+      const cacheRes = await request(createApp())
+        .get('/api/performance/cache')
+        .set('Authorization', 'Bearer admin-token');
+      expect(cacheRes.status).toBe(200);
+      expect(cacheRes.body.data.status).toBe(expectedStatus);
+      expect(cacheRes.body.data.connected).toBe(expectedConnected);
+
+      const healthRes = await request(createApp())
+        .get('/api/performance/health')
+        .set('Authorization', 'Bearer admin-token');
+      expect(healthRes.status).toBe(200);
+      expect(healthRes.body.data.services.cache).toBe(expectedStatus);
+    }
+  );
 });

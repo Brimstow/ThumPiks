@@ -59,7 +59,8 @@ router.use(userApiRateLimit);
 router.post(
   '/',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     CacheKeys.userThumbnails('*'),
   ]),
   (req, res) => createThumbnail(req as AuthRequest, res)
@@ -70,21 +71,22 @@ router.post(
   creditGenerationRateLimit, // Strict per-user limit: 10/min (credit-deducting endpoint)
   userAiRateLimit, // Broader AI limit: 30/15min per user
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     CacheKeys.userThumbnails('*'),
   ]),
   (req, res) => generateThumbnail(req as AuthRequest, res)
 );
 
-router.get('/', cacheMiddleware({ ttl: 300 }), (req, res) =>
-  getThumbnails(req as AuthRequest, res)
-);
+// Service layer (`thumbnail.service.ts`) already caches list queries via getOrSet
+router.get('/', (req, res) => getThumbnails(req as AuthRequest, res));
 
 // Bulk move thumbnails between projects
 router.post(
   '/bulk-move',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -104,7 +106,8 @@ router.get('/:id', cacheMiddleware({ ttl: 600 }), (req, res) =>
 router.put(
   '/:id',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -115,7 +118,8 @@ router.put(
 router.delete(
   '/:id',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -130,7 +134,8 @@ router.get('/:id/download', (req, res) =>
 router.post(
   '/:id/restore',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -139,7 +144,8 @@ router.post(
 router.delete(
   '/:id/permanent',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -150,7 +156,8 @@ router.delete(
 router.post(
   '/:id/edit',
   invalidateCacheMiddleware([
-    `api:*:/thumbnails:*`,
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
     `thumbnail:*`,
     CacheKeys.userThumbnails('*'),
   ]),
@@ -175,19 +182,31 @@ router.delete(
 // Set thumbnail as featured
 router.post(
   '/:id/featured',
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => setAsFeatured(req as unknown as AuthRequest, res)
 );
 
 // AI Enhancement routes with caching for static data
 router.post(
   '/:id/style-transfer',
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => applyStyleTransfer(req as unknown as AuthRequest, res)
 );
 router.post(
   '/:id/image-enhancement',
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => applyImageEnhancement(req as unknown as AuthRequest, res)
 );
 router.get('/ai/styles', cacheMiddleware({ ttl: 3600 }), (req, res) =>
@@ -217,7 +236,11 @@ router.post(
   '/ai/generate',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiGenerate(req as AuthRequest, res)
 );
 
@@ -227,7 +250,11 @@ router.post(
   '/ai/inpaint',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiInpaint(req as AuthRequest, res)
 );
 
@@ -237,7 +264,11 @@ router.post(
   '/ai/face-swap',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiFaceSwap(req as AuthRequest, res)
 );
 
@@ -247,7 +278,11 @@ router.post(
   '/ai/upscale',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiUpscale(req as AuthRequest, res)
 );
 
@@ -257,7 +292,11 @@ router.post(
   '/ai/remove-background',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiRemoveBackground(req as AuthRequest, res)
 );
 
@@ -267,7 +306,11 @@ router.post(
   '/ai/enhance',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiEnhance(req as AuthRequest, res)
 );
 
@@ -286,7 +329,11 @@ router.post(
   '/ai/segment',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiSegment(req as AuthRequest, res)
 );
 
@@ -296,7 +343,11 @@ router.post(
   '/ai/decompose',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiDecompose(req as AuthRequest, res)
 );
 
@@ -306,7 +357,11 @@ router.post(
   '/ai/expand',
   creditGenerationRateLimit,
   userAiRateLimit,
-  invalidateCacheMiddleware([`api:*:/thumbnails:*`, `thumbnail:*`]),
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
   (req, res) => aiExpand(req as AuthRequest, res)
 );
 
