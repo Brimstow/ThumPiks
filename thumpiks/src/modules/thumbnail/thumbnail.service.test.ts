@@ -12,6 +12,7 @@ import {
 describe('ThumbnailService', () => {
   let thumbnailService: ThumbnailService;
   let mockPrisma: ReturnType<typeof createMockPrismaClient>;
+  let mockThumbnailCount: jest.Mock;
   let mockCache: ReturnType<typeof createMockCacheService>;
   let mockEventEmitter: ReturnType<typeof createMockEventEmitter>;
   let mockEventFunctions: ReturnType<typeof createMockEventFunctions>;
@@ -21,6 +22,10 @@ describe('ThumbnailService', () => {
 
     // Create fresh mocks for each test
     mockPrisma = createMockPrismaClient();
+    mockThumbnailCount = jest.fn();
+    (
+      mockPrisma.thumbnail as typeof mockPrisma.thumbnail & { count: jest.Mock }
+    ).count = mockThumbnailCount;
     mockCache = createMockCacheService();
     mockEventEmitter = createMockEventEmitter();
     mockEventFunctions = createMockEventFunctions();
@@ -133,11 +138,10 @@ describe('ThumbnailService', () => {
   });
 
   describe('getThumbnailsByUser', () => {
-    it('omits heavy imageUrl columns and clamps limit to <= 100', async () => {
+    it('omits heavy imageUrl columns, defaults limit to 500, clamps limit to <= 1000, and applies deterministic orderBy', async () => {
       mockPrisma.thumbnail.findMany.mockResolvedValueOnce([]);
 
       await thumbnailService.getThumbnailsByUser('user-1', {
-        limit: 500,
         offset: 10,
       });
 
@@ -145,8 +149,26 @@ describe('ThumbnailService', () => {
         expect.objectContaining({
           where: { userId: 'user-1', deletedAt: null },
           omit: { imageUrl: true, originalImageUrl: true },
-          take: 100,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 500,
           skip: 10,
+        })
+      );
+
+      mockPrisma.thumbnail.findMany.mockResolvedValueOnce([]);
+
+      await thumbnailService.getThumbnailsByUser('user-1', {
+        limit: 5000,
+        offset: 0,
+      });
+
+      expect(mockPrisma.thumbnail.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { userId: 'user-1', deletedAt: null },
+          omit: { imageUrl: true, originalImageUrl: true },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1000,
+          skip: 0,
         })
       );
     });
@@ -181,6 +203,109 @@ describe('ThumbnailService', () => {
       expect(result[1]?.originalImageUrl).toBe(
         'https://res.cloudinary.com/demo/image/upload/v1/orig.png'
       );
+    });
+
+    it('normalizes uppercase/mixed-case DATA: URIs for imageUrl and originalImageUrl', async () => {
+      mockPrisma.thumbnail.findMany.mockResolvedValueOnce([
+        {
+          id: 'thumb-upper',
+          displayImageUrl: 'DATA:image/png;base64,iVBORw0KGgo=',
+          originalImageUrl: 'Data:image/jpeg;base64,/9j/4AAQ',
+          editCount: 0,
+        },
+      ]);
+
+      const result = await thumbnailService.getThumbnailsByUser('user-1');
+
+      expect(result[0]?.imageUrl).toBe('/api/thumbnails/thumb-upper/image');
+      expect(result[0]?.originalImageUrl).toBeNull();
+    });
+  });
+
+  describe('countThumbnailsByUser', () => {
+    it('calls prisma.thumbnail.count with matching base where clause', async () => {
+      mockThumbnailCount.mockResolvedValueOnce(42);
+
+      const total = await thumbnailService.countThumbnailsByUser('user-1');
+
+      expect(total).toBe(42);
+      expect(mockThumbnailCount).toHaveBeenCalledWith({
+        where: { userId: 'user-1', deletedAt: null },
+      });
+    });
+
+    it('includes optional projectId and search filters in where clause', async () => {
+      mockThumbnailCount.mockResolvedValueOnce(7);
+
+      const total = await thumbnailService.countThumbnailsByUser('user-1', {
+        projectId: 'proj-9',
+        search: 'gaming',
+      });
+
+      expect(total).toBe(7);
+      expect(mockThumbnailCount).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-1',
+          deletedAt: null,
+          projectId: 'proj-9',
+          OR: [
+            { title: { contains: 'gaming', mode: 'insensitive' } },
+            { prompt: { contains: 'gaming', mode: 'insensitive' } },
+          ],
+        },
+      });
+    });
+  });
+
+  describe('updateThumbnail', () => {
+    it('increments editCount when imageUrl is provided', async () => {
+      mockPrisma.thumbnail.findUnique.mockResolvedValueOnce({
+        userId: 'user-1',
+        projectId: 'proj-1',
+      });
+      mockPrisma.thumbnail.update.mockResolvedValueOnce({
+        id: 'thumb-1',
+        imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/new.png',
+        editCount: 3,
+      });
+
+      await thumbnailService.updateThumbnail('thumb-1', {
+        title: 'Updated Title',
+        imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/new.png',
+      });
+
+      expect(mockPrisma.thumbnail.update).toHaveBeenCalledWith({
+        where: { id: 'thumb-1' },
+        data: {
+          title: 'Updated Title',
+          imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/new.png',
+          editCount: { increment: 1 },
+        },
+      });
+    });
+
+    it('does NOT include editCount when updating title only', async () => {
+      mockPrisma.thumbnail.findUnique.mockResolvedValueOnce({
+        userId: 'user-1',
+        projectId: 'proj-1',
+      });
+      mockPrisma.thumbnail.update.mockResolvedValueOnce({
+        id: 'thumb-1',
+        title: 'Renamed Only',
+      });
+
+      await thumbnailService.updateThumbnail('thumb-1', {
+        title: 'Renamed Only',
+      });
+
+      expect(mockPrisma.thumbnail.update).toHaveBeenCalledWith({
+        where: { id: 'thumb-1' },
+        data: {
+          title: 'Renamed Only',
+        },
+      });
+      const callData = mockPrisma.thumbnail.update.mock.calls[0][0].data;
+      expect(callData).not.toHaveProperty('editCount');
     });
   });
 });

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { authenticateToken } from '../../middleware/auth.middleware';
+import { userAiRateLimit } from '../../middleware/security.middleware';
 import {
   getBrandKit,
   extractBrandFromWebsite,
@@ -61,7 +62,7 @@ router.get('/', (req, res) => getBrandKit(req as unknown as AuthRequest, res));
 // ============================================
 
 // POST /api/brand-kit/extract-from-url — Extract brand assets from a website
-router.post('/extract-from-url', (req, res) =>
+router.post('/extract-from-url', userAiRateLimit, (req, res) =>
   extractBrandFromWebsite(req as unknown as AuthRequest, res)
 );
 
@@ -70,7 +71,7 @@ router.post('/extract-from-url', (req, res) =>
 // ============================================
 
 // POST /api/brand-kit/generate-brand — Generate brand suggestions with AI
-router.post('/generate-brand', (req, res) =>
+router.post('/generate-brand', userAiRateLimit, (req, res) =>
   generateBrandWithAI(req as unknown as AuthRequest, res)
 );
 

@@ -109,7 +109,7 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     mockPrisma.processedWebhookEvent.findUnique.mockResolvedValue(null);
     mockPrisma.processedWebhookEvent.createMany.mockResolvedValue({ count: 1 });
     mockPrisma.processedWebhookEvent.update.mockResolvedValue({});
-    mockPrisma.processedWebhookEvent.updateMany.mockResolvedValue({ count: 0 });
+    mockPrisma.processedWebhookEvent.updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.processedWebhookEvent.deleteMany.mockResolvedValue({ count: 1 });
     mockPrisma.$transaction.mockImplementation(
       async (fn: (tx: any) => Promise<any>) => fn(mockPrisma)
@@ -198,7 +198,7 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     expect(res.body).toEqual({ received: true, duplicate: true });
     expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
     expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
-    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.updateMany).not.toHaveBeenCalled();
   });
 
   it('returns 503 with Retry-After: 5 and skips handler when webhook is already processing (inProgress)', async () => {
@@ -241,7 +241,7 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     });
     expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
     expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
-    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.updateMany).not.toHaveBeenCalled();
   });
 
   it('does not record ProcessedWebhookEvent when handler fails so Polar can retry', async () => {
@@ -276,9 +276,10 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
         provider: 'polar',
         webhookId: 'wh_retry_1',
         status: 'processing',
+        lockToken: expect.any(String),
       },
     });
-    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.updateMany).not.toHaveBeenCalled();
   });
 
   it('credits addonCreditsBalance (not creditsBalance) on order.paid credit pack and records event after handler', async () => {
@@ -330,20 +331,22 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
           eventType: 'order.paid',
           status: 'processing',
           lockedAt: expect.any(Date),
+          lockToken: expect.any(String),
         },
       ],
       skipDuplicates: true,
     });
-    expect(mockPrisma.processedWebhookEvent.update).toHaveBeenCalledWith({
+    expect(mockPrisma.processedWebhookEvent.updateMany).toHaveBeenCalledWith({
       where: {
-        provider_webhookId: {
-          provider: 'polar',
-          webhookId: 'wh_pack_1',
-        },
+        provider: 'polar',
+        webhookId: 'wh_pack_1',
+        status: 'processing',
+        lockToken: expect.any(String),
       },
       data: {
         status: 'completed',
         processedAt: expect.any(Date),
+        lockToken: null,
       },
     });
     expect(
@@ -352,7 +355,7 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     expect(
       mockPrisma.subscription.update.mock.invocationCallOrder[0]
     ).toBeLessThan(
-      mockPrisma.processedWebhookEvent.update.mock.invocationCallOrder[0]
+      mockPrisma.processedWebhookEvent.updateMany.mock.invocationCallOrder[0]
     );
   });
 
@@ -675,20 +678,22 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
           eventType: 'order.paid',
           status: 'processing',
           lockedAt: expect.any(Date),
+          lockToken: expect.any(String),
         },
       ],
       skipDuplicates: true,
     });
-    expect(mockPrisma.processedWebhookEvent.update).toHaveBeenCalledWith({
+    expect(mockPrisma.processedWebhookEvent.updateMany).toHaveBeenCalledWith({
       where: {
-        provider_webhookId: {
-          provider: 'polar',
-          webhookId: 'wh_snake_cycle_1',
-        },
+        provider: 'polar',
+        webhookId: 'wh_snake_cycle_1',
+        status: 'processing',
+        lockToken: expect.any(String),
       },
       data: {
         status: 'completed',
         processedAt: expect.any(Date),
+        lockToken: null,
       },
     });
   });

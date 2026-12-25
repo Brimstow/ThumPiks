@@ -2,6 +2,8 @@
 
 const mockGetThumbnailImageMeta = jest.fn();
 const mockGetThumbnailRawImageUrl = jest.fn();
+const mockGetThumbnailsByUser = jest.fn();
+const mockCountThumbnailsByUser = jest.fn();
 
 jest.mock('../thumbnail.shared', () => ({
   getThumbnailService: () => ({
@@ -9,6 +11,10 @@ jest.mock('../thumbnail.shared', () => ({
       mockGetThumbnailImageMeta(...args),
     getThumbnailRawImageUrl: (...args: unknown[]) =>
       mockGetThumbnailRawImageUrl(...args),
+    getThumbnailsByUser: (...args: unknown[]) =>
+      mockGetThumbnailsByUser(...args),
+    countThumbnailsByUser: (...args: unknown[]) =>
+      mockCountThumbnailsByUser(...args),
   }),
 }));
 
@@ -40,10 +46,11 @@ import express from 'express';
 import request from 'supertest';
 import {
   isAllowedRedirectImageUrl,
+  isDataUri,
   normalizeThumbnailImageUrl,
   parseAndValidateInlineImage,
 } from '../thumbnail-image.util';
-import { getThumbnailImage } from '../thumbnail-crud.controller';
+import { getThumbnailImage, getThumbnails } from '../thumbnail-crud.controller';
 
 const VALID_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -78,6 +85,12 @@ function createApp(user: { id: string } | null = { id: 'user-1' }) {
       (req as express.Request & { user?: { id: string } }).user = user;
     }
     next();
+  });
+  app.get('/api/thumbnails', (req, res) => {
+    void getThumbnails(
+      req as unknown as Parameters<typeof getThumbnails>[0],
+      res
+    );
   });
   app.get('/api/thumbnails/:id/image', (req, res) => {
     void getThumbnailImage(
@@ -133,6 +146,17 @@ describe('thumbnail-image.util', () => {
       expect(normalizeThumbnailImageUrl('thumb-42', null, pngDataUrl, 0)).toBe(
         '/api/thumbnails/thumb-42/image'
       );
+    });
+
+    it('treats uppercase DATA: URIs as data URIs in isDataUri and normalizeThumbnailImageUrl', () => {
+      const upperDataUrl = `DATA:image/png;base64,${VALID_PNG.toString('base64')}`;
+      expect(isDataUri(upperDataUrl)).toBe(true);
+      expect(isDataUri('data:image/png;base64,AAAA')).toBe(true);
+      expect(isDataUri('https://res.cloudinary.com/demo/x.png')).toBe(false);
+      expect(isDataUri(null)).toBe(false);
+      expect(
+        normalizeThumbnailImageUrl('thumb-upper', upperDataUrl, null, 0)
+      ).toBe('/api/thumbnails/thumb-upper/image');
     });
 
     it('appends ?v=editCount when editCount > 0 without duplicating ?v=', () => {
@@ -303,7 +327,7 @@ describe('getThumbnailImage controller', () => {
     expect(mockGetThumbnailRawImageUrl).not.toHaveBeenCalled();
   });
 
-  it('returns 200 binary PNG with strict security and private cache headers', async () => {
+  it('returns 200 binary PNG with strict security and private, no-cache header when unversioned', async () => {
     mockGetThumbnailImageMeta.mockResolvedValueOnce(baseMeta);
     mockGetThumbnailRawImageUrl.mockResolvedValueOnce({
       imageUrl: toDataUrl('image/png', VALID_PNG),
@@ -317,7 +341,7 @@ describe('getThumbnailImage controller', () => {
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toBe('image/png');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
-    expect(res.headers['cache-control']).toBe('private, max-age=86400');
+    expect(res.headers['cache-control']).toBe('private, no-cache');
     expect(res.headers.vary).toBe('Cookie');
     expect(res.headers['content-security-policy']).toBe(
       "default-src 'none'; sandbox"
@@ -326,7 +350,7 @@ describe('getThumbnailImage controller', () => {
     expect((res.body as Buffer).equals(VALID_PNG)).toBe(true);
   });
 
-  it('marks Cache-Control immutable when ?v= query param is present', async () => {
+  it('marks Cache-Control immutable when ?v= matches meta.editCount', async () => {
     mockGetThumbnailImageMeta.mockResolvedValueOnce(baseMeta);
     mockGetThumbnailRawImageUrl.mockResolvedValueOnce({
       imageUrl: toDataUrl('image/png', VALID_PNG),
@@ -341,6 +365,23 @@ describe('getThumbnailImage controller', () => {
     expect(res.headers['cache-control']).toBe(
       'private, max-age=31536000, immutable'
     );
+    expect(res.headers.vary).toBe('Cookie');
+  });
+
+  it('returns Cache-Control private, no-cache (never immutable) when ?v= is stale or mismatched', async () => {
+    mockGetThumbnailImageMeta.mockResolvedValueOnce(baseMeta);
+    mockGetThumbnailRawImageUrl.mockResolvedValueOnce({
+      imageUrl: toDataUrl('image/png', VALID_PNG),
+    });
+
+    const res = await request(createApp())
+      .get('/api/thumbnails/thumb-1/image?v=0')
+      .buffer(true)
+      .parse(binaryParser);
+
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('private, no-cache');
+    expect(res.headers['cache-control']).not.toContain('immutable');
     expect(res.headers.vary).toBe('Cookie');
   });
 
@@ -395,5 +436,52 @@ describe('getThumbnailImage controller', () => {
     const res = await request(createApp()).get('/api/thumbnails/thumb-1/image');
 
     expect(res.status).toBe(415);
+  });
+});
+
+describe('getThumbnails controller pagination', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('returns additive pagination metadata alongside thumbnails', async () => {
+    const sampleThumbnails = [
+      { id: 't1', imageUrl: '/api/thumbnails/t1/image' },
+      { id: 't2', imageUrl: '/api/thumbnails/t2/image' },
+    ];
+    mockGetThumbnailsByUser.mockResolvedValueOnce(sampleThumbnails);
+    mockCountThumbnailsByUser.mockResolvedValueOnce(5);
+
+    const res = await request(createApp()).get(
+      '/api/thumbnails?limit=2&offset=1'
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      thumbnails: sampleThumbnails,
+      pagination: {
+        total: 5,
+        limit: 2,
+        offset: 1,
+        hasMore: true,
+      },
+    });
+  });
+
+  it('sets hasMore to false when the page reaches the end of results', async () => {
+    mockGetThumbnailsByUser.mockResolvedValueOnce([{ id: 't3' }]);
+    mockCountThumbnailsByUser.mockResolvedValueOnce(3);
+
+    const res = await request(createApp()).get(
+      '/api/thumbnails?limit=2&offset=2'
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body.pagination).toEqual({
+      total: 3,
+      limit: 2,
+      offset: 2,
+      hasMore: false,
+    });
   });
 });

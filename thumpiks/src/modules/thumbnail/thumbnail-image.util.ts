@@ -16,6 +16,13 @@ const INLINE_IMAGE_DATA_URL_RE =
 const ALLOWED_REDIRECT_HOSTS = new Set(['res.cloudinary.com']);
 
 /**
+ * RFC 3986 §3.1 case-insensitive check for inline `data:` URIs.
+ */
+export function isDataUri(value?: string | null): boolean {
+  return typeof value === 'string' && /^data:/i.test(value);
+}
+
+/**
  * Resolve the list-safe URL for a thumbnail row.
  * Prefers the inline `displayImageUrl` column, falls back to `rawImageUrl`
  * (for legacy rows or mocks), rewrites inline `data:` URLs to the authenticated
@@ -38,7 +45,10 @@ export function normalizeThumbnailImageUrl(
     return '';
   }
 
-  const resolved = candidate.startsWith('data:')
+  // Keep `/api/thumbnails/${id}/image` intentionally origin-relative: the frontend
+  // runs with `COEP: credentialless` and relies on the same-origin `/api/*` proxy
+  // (Netlify `_redirects` / Vite proxy) so HttpOnly auth cookies are attached.
+  const resolved = isDataUri(candidate)
     ? `/api/thumbnails/${id}/image`
     : candidate;
 

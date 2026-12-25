@@ -180,6 +180,7 @@ model ProcessedWebhookEvent {
   eventType   String
   status      String   @default("completed")
   lockedAt    DateTime @default(now())
+  lockToken   String?
   processedAt DateTime @default(now())
 
   @@unique([provider, webhookId])

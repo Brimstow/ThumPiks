@@ -760,6 +760,16 @@ export const userAiRateLimit = createLimiter({
   logLabel: 'Per-user AI',
 });
 
+/** Conversational & light AI endpoints: 60 req / 15 min per user */
+export const userAiChatRateLimit = createLimiter({
+  points: 60,
+  duration: 900,
+  keyPrefix: 'rl:user:ai-chat:',
+  message: 'Too many AI chat requests, please try again later.',
+  keyGenerator: userKey,
+  logLabel: 'Per-user AI chat',
+});
+
 /** File uploads: 50 req / 15 min per user */
 export const userUploadRateLimit = createLimiter({
   points: 50,

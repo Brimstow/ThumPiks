@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
+import { userAiRateLimit } from '../../middleware/security.middleware';
 import { AuthRequest } from '../../types/auth';
 import { describeImage, searchImages, getHistory } from './vision.controller';
 
@@ -9,7 +10,9 @@ const router = Router();
 router.use(authenticateToken);
 
 // POST /api/vision/describe - Analyze an image with AI vision
-router.post('/describe', (req, res) => describeImage(req as AuthRequest, res));
+router.post('/describe', userAiRateLimit, (req, res) =>
+  describeImage(req as AuthRequest, res)
+);
 
 // GET /api/vision/search?q=query&count=20 - Search web images via Bing
 router.get('/search', (req, res) => searchImages(req as AuthRequest, res));

@@ -9,7 +9,7 @@ ALTER TABLE "Thumbnail" ADD COLUMN IF NOT EXISTS "displayImageUrl" TEXT;
 CREATE OR REPLACE FUNCTION set_thumbnail_display_image_url()
 RETURNS TRIGGER AS $$
 BEGIN
-  IF NEW."imageUrl" IS NOT NULL AND LEFT(NEW."imageUrl", 5) = 'data:' THEN
+  IF NEW."imageUrl" IS NOT NULL AND LOWER(SUBSTR(NEW."imageUrl", 1, 5)) = 'data:' THEN
     NEW."displayImageUrl" := '/api/thumbnails/' || NEW."id" || '/image';
   ELSE
     NEW."displayImageUrl" := NEW."imageUrl";
@@ -26,7 +26,7 @@ EXECUTE FUNCTION set_thumbnail_display_image_url();
 
 UPDATE "Thumbnail"
 SET "displayImageUrl" = CASE
-  WHEN LEFT("imageUrl", 5) = 'data:' THEN '/api/thumbnails/' || "id" || '/image'
+  WHEN LOWER(SUBSTR("imageUrl", 1, 5)) = 'data:' THEN '/api/thumbnails/' || "id" || '/image'
   ELSE "imageUrl"
 END
 WHERE "displayImageUrl" IS NULL;
@@ -39,6 +39,8 @@ ALTER TABLE "ProcessedWebhookEvent"
   ADD COLUMN IF NOT EXISTS "status" TEXT NOT NULL DEFAULT 'completed';
 ALTER TABLE "ProcessedWebhookEvent"
   ADD COLUMN IF NOT EXISTS "lockedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE "ProcessedWebhookEvent"
+  ADD COLUMN IF NOT EXISTS "lockToken" TEXT;
 
 CREATE INDEX IF NOT EXISTS "ProcessedWebhookEvent_status_lockedAt_idx"
   ON "ProcessedWebhookEvent"("status", "lockedAt");
