@@ -25,8 +25,10 @@ export function isDataUri(value?: string | null): boolean {
 /**
  * Resolve the list-safe URL for a thumbnail row.
  * Prefers the inline `displayImageUrl` column, falls back to `rawImageUrl`
- * (for legacy rows or mocks), rewrites inline `data:` URLs to the authenticated
- * binary endpoint, and appends `?v=${editCount}` when edited.
+ * (for legacy rows or mocks), falls back to `/api/thumbnails/${id}/image`
+ * for unbackfilled rows (`displayImageUrl === null` with omitted `imageUrl`),
+ * rewrites inline `data:` URLs to the authenticated binary endpoint, and
+ * appends `?v=${editCount}` when edited.
  */
 export function normalizeThumbnailImageUrl(
   id: string,
@@ -34,12 +36,14 @@ export function normalizeThumbnailImageUrl(
   rawImageUrl?: string | null,
   editCount?: number
 ): string {
-  const candidate =
-    typeof displayImageUrl === 'string' && displayImageUrl.length > 0
-      ? displayImageUrl
-      : typeof rawImageUrl === 'string'
-        ? rawImageUrl
-        : '';
+  let candidate = '';
+  if (typeof displayImageUrl === 'string' && displayImageUrl.length > 0) {
+    candidate = displayImageUrl;
+  } else if (typeof rawImageUrl === 'string' && rawImageUrl.length > 0) {
+    candidate = rawImageUrl;
+  } else if (displayImageUrl === null && rawImageUrl === undefined && id) {
+    candidate = `/api/thumbnails/${id}/image`;
+  }
 
   if (!candidate) {
     return '';

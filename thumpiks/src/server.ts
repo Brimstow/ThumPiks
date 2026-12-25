@@ -47,7 +47,10 @@ import { getRequestId } from './utils/request-context';
 import { eventRegistry } from './events';
 import { getReplicateQueue } from './modules/thumbnail/replicate-queue.service';
 import { getAIPriorityQueue } from './modules/thumbnail/ai-priority-queue.service';
+import { backfillThumbnailDisplayImageUrls } from './modules/thumbnail/thumbnail-backfill.service';
 import { healthCheckPrisma } from './utils/prisma-factory';
+
+let backfillAbortController: AbortController | null = null;
 
 // Import routes
 import { createAuthRoutes } from './modules/auth/auth.routes';
@@ -583,6 +586,18 @@ async function initializeServer() {
 
       // Start digest scheduler
       startDigestScheduler();
+
+      // Run idempotent, advisory-locked thumbnail displayImageUrl backfill non-blocking
+      if (process.env.NODE_ENV !== 'test' && process.env.DATABASE_URL) {
+        backfillAbortController = new AbortController();
+        void backfillThumbnailDisplayImageUrls({
+          signal: backfillAbortController.signal,
+        }).catch(err => {
+          logger.warn('Background thumbnail displayImageUrl backfill failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
     });
 
     return server;
@@ -651,6 +666,7 @@ if (require.main === module) {
     clearTimeout(drainTimer);
 
     // 5. Tear down downstream dependencies after HTTP traffic has drained
+    backfillAbortController?.abort();
     stopDigestScheduler();
 
     const replicateQueue = getReplicateQueue();

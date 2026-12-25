@@ -138,6 +138,16 @@ describe('thumbnail-image.util', () => {
       expect(normalizeThumbnailImageUrl('thumb-1')).toBe('');
     });
 
+    it('falls back to /api/thumbnails/:id/image for unbackfilled rows (null displayImageUrl and omitted rawImageUrl)', () => {
+      expect(normalizeThumbnailImageUrl('t-legacy', null, undefined, 0)).toBe(
+        '/api/thumbnails/t-legacy/image'
+      );
+      expect(normalizeThumbnailImageUrl('t-legacy', null, undefined, 3)).toBe(
+        '/api/thumbnails/t-legacy/image?v=3'
+      );
+      expect(normalizeThumbnailImageUrl('t-empty', '', undefined, 0)).toBe('');
+    });
+
     it('rewrites data: URLs to /api/thumbnails/:id/image', () => {
       const pngDataUrl = toDataUrl('image/png', VALID_PNG);
       expect(normalizeThumbnailImageUrl('thumb-42', pngDataUrl, null, 0)).toBe(
