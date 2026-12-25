@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
+import zlib from 'zlib';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import passport from 'passport';
@@ -46,7 +47,10 @@ import { getRequestId } from './utils/request-context';
 import { eventRegistry } from './events';
 import { getReplicateQueue } from './modules/thumbnail/replicate-queue.service';
 import { getAIPriorityQueue } from './modules/thumbnail/ai-priority-queue.service';
+import { backfillThumbnailDisplayImageUrls } from './modules/thumbnail/thumbnail-backfill.service';
 import { healthCheckPrisma } from './utils/prisma-factory';
+
+let backfillAbortController: AbortController | null = null;
 
 // Import routes
 import { createAuthRoutes } from './modules/auth/auth.routes';
@@ -178,9 +182,39 @@ if (featureFlags.enablePerformanceMonitoring) {
   logger.info('Performance monitoring enabled');
 }
 
-// Performance middleware
+// Performance middleware (tuned compression avoiding oversized body stalls & SSE)
 if (featureFlags.enableCompression) {
-  app.use(compression());
+  const MAX_COMPRESS_BYTES = 2 * 1024 * 1024;
+  app.use(
+    compression({
+      threshold: 1024,
+      level: 4,
+      brotli: {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+          [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+          [zlib.constants.BROTLI_PARAM_LGWIN]: 19,
+        },
+      },
+      filter: (req, res) => {
+        if (req.headers['x-no-compression']) {
+          return false;
+        }
+        const contentType = String(res.getHeader('Content-Type') ?? '');
+        if (contentType.includes('text/event-stream')) {
+          return false;
+        }
+        const contentLength = Number(res.getHeader('Content-Length'));
+        if (
+          Number.isFinite(contentLength) &&
+          contentLength > MAX_COMPRESS_BYTES
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
   logger.info('Compression enabled');
 }
 
@@ -552,6 +586,18 @@ async function initializeServer() {
 
       // Start digest scheduler
       startDigestScheduler();
+
+      // Run idempotent, advisory-locked thumbnail displayImageUrl backfill non-blocking
+      if (process.env.NODE_ENV !== 'test' && process.env.DATABASE_URL) {
+        backfillAbortController = new AbortController();
+        void backfillThumbnailDisplayImageUrls({
+          signal: backfillAbortController.signal,
+        }).catch(err => {
+          logger.warn('Background thumbnail displayImageUrl backfill failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
     });
 
     return server;
@@ -620,6 +666,7 @@ if (require.main === module) {
     clearTimeout(drainTimer);
 
     // 5. Tear down downstream dependencies after HTTP traffic has drained
+    backfillAbortController?.abort();
     stopDigestScheduler();
 
     const replicateQueue = getReplicateQueue();

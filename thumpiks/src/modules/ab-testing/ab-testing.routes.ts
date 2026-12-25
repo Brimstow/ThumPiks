@@ -1,6 +1,8 @@
 import { Router } from 'express';
-import { authenticateToken, requireFeature } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
+import {
+  authenticateToken,
+  requireFeature,
+} from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
 import {
   createTest,
@@ -17,7 +19,6 @@ const router = Router();
 
 // All AB testing routes require authentication + abTesting feature (Starter+ plans)
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 router.use(requireFeature('abTesting'));
 
 // CRUD

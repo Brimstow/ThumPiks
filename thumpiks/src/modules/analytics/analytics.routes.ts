@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { AnalyticsController } from './analytics.controller';
-import { authenticateToken, requireFeature } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
+import {
+  authenticateToken,
+  requireFeature,
+} from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
 
 const router = Router();
@@ -9,7 +11,6 @@ const analyticsController = new AnalyticsController();
 
 // All routes in this file require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // User stats summary (for StatsWidget) — available to ALL plans (basic counts)
 router.get('/stats', (req, res) => {

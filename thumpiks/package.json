@@ -80,6 +80,7 @@
     "check": "npm run lint:all && npm run format:all",
     "db:optimize": "ts-node src/scripts/optimize-database.ts optimize",
     "db:check": "ts-node src/scripts/optimize-database.ts check",
+    "backfill:display-image-urls": "ts-node src/scripts/backfill-thumbnail-display-urls.ts",
     "perf:test": "ts-node src/scripts/performance-test.ts",
     "security:scan": "node scripts/security-scan.js",
     "security:audit": "npm audit --audit-level moderate",

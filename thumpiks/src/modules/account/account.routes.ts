@@ -11,7 +11,6 @@
 
 import express from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 import { AuthRequest } from '../../types/auth';
 import * as profileService from '../user/profile.service';
 import * as securityService from '../security/security.service';
@@ -25,7 +24,6 @@ const router = express.Router();
 
 // All routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // ============================================
 // PROFILE ROUTES
@@ -181,7 +179,9 @@ router.post('/security/2fa/enable', async (req, res) => {
     return res.json({ success: verified });
   } catch (error) {
     const err = error as Error;
-    return res.status(400).json({ error: err.message || 'Failed to enable 2FA' });
+    return res
+      .status(400)
+      .json({ error: err.message || 'Failed to enable 2FA' });
   }
 });
 
@@ -233,7 +233,9 @@ router.post('/security/2fa/regenerate-codes', async (req, res) => {
     res.json({ backupCodes: newCodes });
   } catch (error) {
     const err = error as Error;
-    res.status(400).json({ error: err.message || 'Failed to regenerate backup codes' });
+    res
+      .status(400)
+      .json({ error: err.message || 'Failed to regenerate backup codes' });
   }
 });
 

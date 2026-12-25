@@ -736,7 +736,11 @@ export const uploadRateLimit = createLimiter({
 // Applied AFTER authenticateToken in route files so req.user is available.
 // ---------------------------------------------------------------------------
 
-/** General API: 200 req / 15 min per user */
+/**
+ * @deprecated Superseded by global Stage 2 layered per-user limits
+ * (`300/min` read, `60/min` write). Retained for backwards compatibility only.
+ * General API: 200 req / 15 min per user
+ */
 export const userApiRateLimit = createLimiter({
   points: 200,
   duration: 900,
@@ -754,6 +758,16 @@ export const userAiRateLimit = createLimiter({
   message: 'Too many AI generation requests, please try again later.',
   keyGenerator: userKey,
   logLabel: 'Per-user AI',
+});
+
+/** Conversational & light AI endpoints: 60 req / 15 min per user */
+export const userAiChatRateLimit = createLimiter({
+  points: 60,
+  duration: 900,
+  keyPrefix: 'rl:user:ai-chat:',
+  message: 'Too many AI chat requests, please try again later.',
+  keyGenerator: userKey,
+  logLabel: 'Per-user AI chat',
 });
 
 /** File uploads: 50 req / 15 min per user */

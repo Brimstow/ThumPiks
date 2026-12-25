@@ -5,6 +5,15 @@ import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import { cleanupExpiredOriginals } from './watermark.service';
 import { getThumbnailService } from './thumbnail.shared';
+import {
+  isAllowedRedirectImageUrl,
+  isDataUri,
+  parseAndValidateInlineImage,
+} from './thumbnail-image.util';
+import {
+  DEFAULT_THUMBNAILS_LIMIT,
+  MAX_THUMBNAILS_LIMIT,
+} from './thumbnail.service';
 import type { Request } from 'express';
 
 export const createThumbnail = async (req: AuthRequest, res: Response) => {
@@ -83,6 +92,8 @@ export const getThumbnails = async (req: AuthRequest, res: Response) => {
       style,
       dateFrom,
       dateTo,
+      limit,
+      offset,
     } = req.query;
 
     // Build filter object conditionally to handle exactOptionalPropertyTypes
@@ -95,13 +106,44 @@ export const getThumbnails = async (req: AuthRequest, res: Response) => {
     if (style) filters.style = String(style);
     if (dateFrom) filters.dateFrom = new Date(String(dateFrom));
     if (dateTo) filters.dateTo = new Date(String(dateTo));
+    if (typeof limit === 'string' && /^\d+$/.test(limit.trim())) {
+      filters.limit = Number(limit.trim());
+    }
+    if (typeof offset === 'string' && /^\d+$/.test(offset.trim())) {
+      filters.offset = Number(offset.trim());
+    }
 
-    const thumbnails = await getThumbnailService().getThumbnailsByUser(
-      user.id,
-      filters
-    );
+    const appliedLimit =
+      typeof filters.limit === 'number' && Number.isFinite(filters.limit)
+        ? Math.min(Math.max(1, Math.floor(filters.limit)), MAX_THUMBNAILS_LIMIT)
+        : DEFAULT_THUMBNAILS_LIMIT;
+    const appliedOffset =
+      typeof filters.offset === 'number' && Number.isFinite(filters.offset)
+        ? Math.max(0, Math.floor(filters.offset))
+        : 0;
 
-    return res.status(200).json({ thumbnails });
+    const service = getThumbnailService();
+    const [thumbnails, countedTotal] = await Promise.all([
+      service.getThumbnailsByUser(user.id, filters),
+      typeof service.countThumbnailsByUser === 'function'
+        ? service.countThumbnailsByUser(user.id, filters)
+        : Promise.resolve(null),
+    ]);
+    const list = Array.isArray(thumbnails) ? thumbnails : [];
+    const total =
+      typeof countedTotal === 'number'
+        ? countedTotal
+        : appliedOffset + list.length;
+
+    return res.status(200).json({
+      thumbnails,
+      pagination: {
+        total,
+        limit: appliedLimit,
+        offset: appliedOffset,
+        hasMore: appliedOffset + list.length < total,
+      },
+    });
   } catch (error) {
     logger.error(
       'Error fetching thumbnails',
@@ -143,6 +185,88 @@ export const getThumbnailById = async (req: AuthRequest, res: Response) => {
   } catch (error) {
     logger.error(
       'Error fetching thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+/**
+ * GET /api/thumbnails/:id/image
+ * Serve legacy inline base64 thumbnail bytes privately with ownership checks,
+ * zero-TOAST weak ETag / 304 short-circuiting, strict raster MIME + magic-byte
+ * validation (rejecting SVG XSS), and allowlisted 302 redirects for Cloudinary.
+ */
+export const getThumbnailImage = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const id = req.params.id as string;
+    if (!id) {
+      return res.status(400).json({ error: 'Thumbnail ID is required' });
+    }
+
+    const service = getThumbnailService();
+    const meta = await service.getThumbnailImageMeta(id);
+    if (!meta || meta.deletedAt) {
+      return res.status(404).json({ error: 'Thumbnail not found' });
+    }
+
+    if (meta.userId !== user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    if (
+      meta.displayImageUrl &&
+      !meta.displayImageUrl.startsWith('/api/thumbnails/') &&
+      !isDataUri(meta.displayImageUrl)
+    ) {
+      if (isAllowedRedirectImageUrl(meta.displayImageUrl)) {
+        res.set('Cache-Control', 'private, max-age=300');
+        res.set('Vary', 'Cookie');
+        return res.redirect(302, meta.displayImageUrl);
+      }
+      return res.status(404).json({ error: 'Image not available' });
+    }
+
+    const etag = `W/"thumb-${meta.id}-${meta.editCount}-${meta.createdAt.getTime()}"`;
+    const versionMatches =
+      typeof req.query.v === 'string' && req.query.v === String(meta.editCount);
+    res.set({
+      ETag: etag,
+      'Cache-Control': versionMatches
+        ? 'private, max-age=31536000, immutable'
+        : 'private, no-cache',
+      Vary: 'Cookie',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+
+    if (req.fresh) {
+      return res.status(304).end();
+    }
+
+    const raw = await service.getThumbnailRawImageUrl(id);
+    if (!raw?.imageUrl) {
+      return res.status(404).json({ error: 'Image not found' });
+    }
+
+    if (isAllowedRedirectImageUrl(raw.imageUrl)) {
+      res.set('Cache-Control', 'private, max-age=300');
+      return res.redirect(302, raw.imageUrl);
+    }
+
+    const parsed = parseAndValidateInlineImage(raw.imageUrl);
+    if (!parsed) {
+      return res.status(415).json({ error: 'Unsupported image format' });
+    }
+
+    res.set('Content-Type', parsed.mimeType);
+    return res.status(200).send(parsed.buffer);
+  } catch (error) {
+    logger.error(
+      'Error serving thumbnail image',
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Internal server error' });

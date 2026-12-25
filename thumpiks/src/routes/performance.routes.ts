@@ -9,7 +9,6 @@ import {
   requirePermission,
 } from '../modules/admin/admin-auth.middleware';
 import { ADMIN_PERMISSIONS } from '../modules/admin/admin-auth.service';
-import { userApiRateLimit } from '../middleware/security.middleware';
 import { logger } from '../utils/logger';
 
 const router = Router();
@@ -17,7 +16,6 @@ const cache = CacheService.getInstance();
 
 // All performance routes require admin authentication
 router.use(authenticateAdmin);
-router.use(userApiRateLimit);
 
 /**
  * Get performance metrics

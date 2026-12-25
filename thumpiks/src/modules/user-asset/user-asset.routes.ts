@@ -7,16 +7,12 @@ import {
   getStorageUsage,
 } from './user-asset.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import {
-  userApiRateLimit,
-  userUploadRateLimit,
-} from '../../middleware/security.middleware';
+import { userUploadRateLimit } from '../../middleware/security.middleware';
 
 const router = Router();
 
 // All routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // GET /api/user-assets — list user's assets (optional ?type=face|background|logo|other)
 router.get('/', (req, res) => getAssets(req as AuthRequest, res));

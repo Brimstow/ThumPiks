@@ -304,7 +304,7 @@ export const webhook = async (req: Request, res: Response) => {
   }
 
   try {
-    const { duplicate } = await executeIdempotentWebhook({
+    const { duplicate, inProgress } = await executeIdempotentWebhook({
       provider: 'stripe',
       webhookId: event.id,
       eventType: event.type,
@@ -367,6 +367,19 @@ export const webhook = async (req: Request, res: Response) => {
         }
       },
     });
+
+    if (inProgress) {
+      res.set('Retry-After', '5');
+      logger.info('Concurrent Stripe webhook still processing (retryable)', {
+        webhookId: event.id,
+        eventType: event.type,
+      });
+      return res.status(503).json({
+        received: false,
+        retryable: true,
+        error: 'Webhook event is currently being processed',
+      });
+    }
 
     if (duplicate) {
       logger.info('Duplicate Stripe webhook ignored (idempotent)', {

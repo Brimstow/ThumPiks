@@ -1,7 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { videoProxyController } from './video-proxy.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 
 const router = Router();
 
@@ -46,7 +45,6 @@ router.options('/proxy/instagram', videoCors);
 
 // Require authentication and rate limiting on all video proxy endpoints
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // Platform detection and info
 router.get('/platforms', (req, res) =>

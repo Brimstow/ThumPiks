@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
+import {
+  userAiChatRateLimit,
+  userAiRateLimit,
+} from '../../middleware/security.middleware';
 import { AuthRequest } from '../../types/auth';
 import {
   searchByImage,
@@ -15,21 +18,20 @@ const router = Router();
 
 // All visual search routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // Search endpoints
-router.post('/by-image', (req, res) =>
+router.post('/by-image', userAiRateLimit, (req, res) =>
   searchByImage(req as unknown as AuthRequest, res)
 );
-router.post('/by-text', (req, res) =>
+router.post('/by-text', userAiChatRateLimit, (req, res) =>
   searchByText(req as unknown as AuthRequest, res)
 );
 
 // Indexing endpoints
-router.post('/index/:thumbnailId', (req, res) =>
+router.post('/index/:thumbnailId', userAiRateLimit, (req, res) =>
   indexThumbnail(req as unknown as AuthRequest, res)
 );
-router.post('/index-batch', (req, res) =>
+router.post('/index-batch', userAiRateLimit, (req, res) =>
   indexBatch(req as unknown as AuthRequest, res)
 );
 

@@ -3,8 +3,47 @@ import { CacheService } from '../../services/cache.service';
 import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
+import { normalizeThumbnailImageUrl } from '../thumbnail/thumbnail-image.util';
 
-interface TreeNode { [key: string]: unknown; children: unknown[] }
+const FEATURED_THUMBNAIL_SELECT = {
+  id: true,
+  title: true,
+  displayImageUrl: true,
+  editCount: true,
+} as const;
+
+const PREVIEW_THUMBNAIL_SELECT = {
+  id: true,
+  displayImageUrl: true,
+  editCount: true,
+  title: true,
+} as const;
+
+function mapSafeFeaturedThumbnail(
+  thumb: {
+    id: string;
+    title: string;
+    displayImageUrl?: string | null;
+    imageUrl?: string | null;
+    editCount?: number;
+  } | null
+) {
+  if (!thumb) {
+    return null;
+  }
+  const imageUrl = normalizeThumbnailImageUrl(
+    thumb.id,
+    thumb.displayImageUrl,
+    thumb.imageUrl,
+    thumb.editCount
+  );
+  return { ...thumb, imageUrl };
+}
+
+interface TreeNode {
+  [key: string]: unknown;
+  children: unknown[];
+}
 
 // Default instances for production use
 const defaultPrisma = getPrisma();
@@ -184,7 +223,9 @@ export class ProjectService {
           where,
           orderBy,
           include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: true,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+              select: FEATURED_THUMBNAIL_SELECT,
+            },
             _count: {
               select: { Thumbnail_Thumbnail_projectIdToProject: true },
             },
@@ -192,32 +233,41 @@ export class ProjectService {
             Thumbnail_Thumbnail_projectIdToProject: {
               take: 4,
               orderBy: { createdAt: 'desc' },
-              select: {
-                id: true,
-                imageUrl: true,
-                title: true,
-              },
+              select: PREVIEW_THUMBNAIL_SELECT,
             },
           },
         });
 
         // Map _count to a flat thumbnailCount field for frontend
-        return projects.map(p => ({
-          ...p,
-          thumbnailCount: p._count?.Thumbnail_Thumbnail_projectIdToProject ?? 0,
-          featuredThumbnail: p.Thumbnail_Project_featuredThumbnailIdToThumbnail
-            ? {
-                imageUrl:
-                  p.Thumbnail_Project_featuredThumbnailIdToThumbnail.imageUrl,
-              }
-            : null,
-          // Map preview thumbnails
-          previewThumbnails: p.Thumbnail_Thumbnail_projectIdToProject.map(t => ({
-            id: t.id,
-            imageUrl: t.imageUrl,
-            title: t.title,
-          })),
-        }));
+        return projects.map(p => {
+          const safeFeatured = mapSafeFeaturedThumbnail(
+            p.Thumbnail_Project_featuredThumbnailIdToThumbnail
+          );
+          const safePreviews = p.Thumbnail_Thumbnail_projectIdToProject.map(
+            t => ({
+              id: t.id,
+              imageUrl: normalizeThumbnailImageUrl(
+                t.id,
+                (t as { displayImageUrl?: string | null }).displayImageUrl,
+                (t as { imageUrl?: string | null }).imageUrl,
+                (t as { editCount?: number }).editCount
+              ),
+              title: t.title,
+            })
+          );
+          return {
+            ...p,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail: safeFeatured,
+            Thumbnail_Thumbnail_projectIdToProject: safePreviews,
+            thumbnailCount:
+              p._count?.Thumbnail_Thumbnail_projectIdToProject ?? 0,
+            featuredThumbnail: safeFeatured
+              ? { imageUrl: safeFeatured.imageUrl }
+              : null,
+            // Map preview thumbnails
+            previewThumbnails: safePreviews,
+          };
+        });
       },
       300 // Cache for 5 minutes
     );
@@ -554,7 +604,9 @@ export class ProjectService {
           where: { userId },
           orderBy: [{ depth: 'asc' }, { name: 'asc' }],
           include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: true,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+              select: FEATURED_THUMBNAIL_SELECT,
+            },
             _count: {
               select: {
                 other_Project: true,
@@ -582,6 +634,10 @@ export class ProjectService {
         allProjects.forEach(project => {
           projectMap.set(project.id, {
             ...project,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail:
+              mapSafeFeaturedThumbnail(
+                project.Thumbnail_Project_featuredThumbnailIdToThumbnail
+              ),
             children: [],
           });
         });
@@ -606,7 +662,8 @@ export class ProjectService {
             ? {
                 id: rootProjects[0].id,
                 name: rootProjects[0].name,
-                childrenCount: (rootProjects[0].children as unknown[])?.length || 0,
+                childrenCount:
+                  (rootProjects[0].children as unknown[])?.length || 0,
               }
             : null,
         });
@@ -626,14 +683,16 @@ export class ProjectService {
     return this.cache.getOrSet(
       cacheKey,
       async () => {
-        return this.prisma.project.findMany({
+        const children = await this.prisma.project.findMany({
           where: { parentProjectId },
           orderBy: [
             { folderType: 'asc' }, // Projects first, then folders
             { name: 'asc' },
           ],
           include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: true,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+              select: FEATURED_THUMBNAIL_SELECT,
+            },
             _count: {
               select: {
                 other_Project: true,
@@ -642,6 +701,14 @@ export class ProjectService {
             },
           },
         });
+
+        return children.map(child => ({
+          ...child,
+          Thumbnail_Project_featuredThumbnailIdToThumbnail:
+            mapSafeFeaturedThumbnail(
+              child.Thumbnail_Project_featuredThumbnailIdToThumbnail
+            ),
+        }));
       },
       300
     );

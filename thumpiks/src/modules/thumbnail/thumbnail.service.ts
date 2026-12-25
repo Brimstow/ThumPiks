@@ -11,6 +11,10 @@ import {
   safeParseJsonColumn,
 } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
+import { isDataUri, normalizeThumbnailImageUrl } from './thumbnail-image.util';
+
+export const DEFAULT_THUMBNAILS_LIMIT = 500;
+export const MAX_THUMBNAILS_LIMIT = 1000;
 
 // Default instances for production use
 const defaultPrisma = getPrisma();
@@ -102,6 +106,64 @@ export class ThumbnailService {
     return thumbnail;
   }
 
+  private buildUserThumbnailsWhere(
+    userId: string,
+    filters?: {
+      search?: string;
+      projectId?: string;
+      style?: string;
+      dateFrom?: Date;
+      dateTo?: Date;
+    }
+  ): Record<string, unknown> {
+    const where: Record<string, unknown> = { userId, deletedAt: null };
+
+    if (filters?.projectId) {
+      where.projectId = filters.projectId;
+    }
+
+    if (filters?.search) {
+      where.OR = [
+        { title: { contains: filters.search, mode: 'insensitive' } },
+        { prompt: { contains: filters.search, mode: 'insensitive' } },
+      ];
+    }
+
+    if (filters?.dateFrom || filters?.dateTo) {
+      const dateFilter: Record<string, unknown> = {};
+      if (filters.dateFrom) {
+        dateFilter.gte = filters.dateFrom;
+      }
+      if (filters.dateTo) {
+        dateFilter.lte = filters.dateTo;
+      }
+      where.createdAt = dateFilter;
+    }
+
+    if (filters?.style) {
+      where.parameters = {
+        path: ['style'],
+        equals: filters.style,
+      };
+    }
+
+    return where;
+  }
+
+  async countThumbnailsByUser(
+    userId: string,
+    filters?: {
+      search?: string;
+      projectId?: string;
+      style?: string;
+      dateFrom?: Date;
+      dateTo?: Date;
+    }
+  ): Promise<number> {
+    const where = this.buildUserThumbnailsWhere(userId, filters);
+    return this.prisma.thumbnail.count({ where });
+  }
+
   async getThumbnailsByUser(
     userId: string,
     filters?: {
@@ -112,11 +174,30 @@ export class ThumbnailService {
       style?: string;
       dateFrom?: Date;
       dateTo?: Date;
+      limit?: number;
+      offset?: number;
     }
   ) {
-    // Create cache key based on user ID and filters
+    const rawLimit = filters?.limit;
+    const safeLimit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(1, Math.floor(rawLimit)), MAX_THUMBNAILS_LIMIT)
+        : DEFAULT_THUMBNAILS_LIMIT;
+    const rawOffset = filters?.offset;
+    const safeOffset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
+
+    // Create cache key based on user ID and normalized filters
     const filterHash = createHash('md5')
-      .update(JSON.stringify(filters || {}))
+      .update(
+        JSON.stringify({
+          ...(filters || {}),
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      )
       .digest('hex');
     const cacheKey = `thumbnails:user:${userId}:${filterHash}`;
 
@@ -124,63 +205,91 @@ export class ThumbnailService {
     return this.cache.getOrSet(
       cacheKey,
       async () => {
-        // Build where clause for filtering (exclude soft-deleted)
-        const where: Record<string, unknown> = { userId, deletedAt: null };
+        const where = this.buildUserThumbnailsWhere(userId, filters);
 
-        // Apply project filter
-        if (filters?.projectId) {
-          where.projectId = filters.projectId;
-        }
-
-        // Apply search filter (title or prompt)
-        if (filters?.search) {
-          where.OR = [
-            { title: { contains: filters.search, mode: 'insensitive' } },
-            { prompt: { contains: filters.search, mode: 'insensitive' } },
-          ];
-        }
-
-        // Apply date range filter
-        if (filters?.dateFrom || filters?.dateTo) {
-          const dateFilter: Record<string, unknown> = {};
-          if (filters.dateFrom) {
-            dateFilter.gte = filters.dateFrom;
-          }
-          if (filters.dateTo) {
-            dateFilter.lte = filters.dateTo;
-          }
-          where.createdAt = dateFilter;
-        }
-
-        // Apply style filter (from parameters)
-        if (filters?.style) {
-          where.parameters = {
-            path: ['style'],
-            equals: filters.style,
-          };
-        }
-
-        // Build orderBy clause for sorting
-        let orderBy: Record<string, string> = { createdAt: 'desc' }; // default sort
+        // Build deterministic orderBy clause for sorting (tie-break by id desc)
+        let sortField = 'createdAt';
         if (filters?.sortBy) {
-          // Map allowed sort fields to prevent injection
           const allowedSortFields = ['createdAt', 'title', 'prompt'];
-          const sortField = allowedSortFields.includes(filters.sortBy)
+          sortField = allowedSortFields.includes(filters.sortBy)
             ? filters.sortBy
             : 'createdAt';
-          orderBy = { [sortField]: filters.sortOrder || 'desc' };
         }
+        const sortOrder = filters?.sortOrder || 'desc';
+        const orderBy: Array<Record<string, string>> = [
+          { [sortField]: sortOrder },
+          { id: 'desc' },
+        ];
 
-        return this.prisma.thumbnail.findMany({
+        const rows = await this.prisma.thumbnail.findMany({
           where,
+          omit: {
+            imageUrl: true,
+            originalImageUrl: true,
+          },
           include: {
             Project_Thumbnail_projectIdToProject: true,
           },
           orderBy,
+          take: safeLimit,
+          skip: safeOffset,
+        });
+
+        return rows.map(row => {
+          const legacyRow = row as typeof row & {
+            imageUrl?: string | null;
+            originalImageUrl?: string | null;
+            displayImageUrl?: string | null;
+          };
+          const imageUrl = normalizeThumbnailImageUrl(
+            row.id,
+            legacyRow.displayImageUrl,
+            legacyRow.imageUrl,
+            row.editCount
+          );
+          const originalImageUrl =
+            typeof legacyRow.originalImageUrl === 'string' &&
+            !isDataUri(legacyRow.originalImageUrl)
+              ? legacyRow.originalImageUrl
+              : null;
+
+          return {
+            ...row,
+            imageUrl,
+            originalImageUrl,
+          };
         });
       },
       300 // Cache for 5 minutes
     );
+  }
+
+  /**
+   * Lean metadata read for `GET /api/thumbnails/:id/image` — avoids reading
+   * the TOASTed base64 `imageUrl` column on ownership checks or `304` hits.
+   */
+  async getThumbnailImageMeta(id: string) {
+    return this.prisma.thumbnail.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        createdAt: true,
+        editCount: true,
+        deletedAt: true,
+        displayImageUrl: true,
+      },
+    });
+  }
+
+  /**
+   * Fetch raw `imageUrl` only on cache miss after ownership + ETag checks pass.
+   */
+  async getThumbnailRawImageUrl(id: string) {
+    return this.prisma.thumbnail.findUnique({
+      where: { id },
+      select: { imageUrl: true },
+    });
   }
 
   async getThumbnailById(id: string, includeDeleted = false) {
@@ -234,9 +343,14 @@ export class ThumbnailService {
       select: { userId: true, projectId: true },
     });
 
+    const updateData =
+      data.imageUrl !== undefined
+        ? { ...data, editCount: { increment: 1 } }
+        : data;
+
     const thumbnail = await this.prisma.thumbnail.update({
       where: { id },
-      data: data as never,
+      data: updateData as never,
     });
 
     // EVENT-DRIVEN: Emit thumbnail updated event

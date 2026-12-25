@@ -4,6 +4,7 @@ import {
   createThumbnail,
   getThumbnails,
   getThumbnailById,
+  getThumbnailImage,
   updateThumbnail,
   deleteThumbnail,
   bulkMoveThumbnails,
@@ -41,7 +42,6 @@ import {
   invalidateCacheMiddleware,
 } from '../../middleware/cache.middleware';
 import {
-  userApiRateLimit,
   userAiRateLimit,
   creditGenerationRateLimit,
 } from '../../middleware/security.middleware';
@@ -50,9 +50,9 @@ import { getReplicateQueue } from './replicate-queue.service';
 
 const router = Router();
 
-// All routes in this file require authentication
+// All routes in this file require authentication (baseline per-user limits
+// are enforced by the global Stage 2 layered API limiter).
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // Thumbnail CRUD operations
 // POST - invalidate thumbnails cache after creating new thumbnail
@@ -96,6 +96,10 @@ router.post(
 // Trash / Restore routes — MUST be registered before /:id to avoid parameter capture
 router.get('/trash', (req, res) =>
   getDeletedThumbnails(req as unknown as AuthRequest, res)
+);
+
+router.get('/:id/image', (req, res) =>
+  getThumbnailImage(req as unknown as AuthRequest, res)
 );
 
 router.get('/:id', cacheMiddleware({ ttl: 600 }), (req, res) =>

@@ -9,13 +9,11 @@ import {
   deleteUrlEntry,
 } from './user-url-history.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 
 const router = Router();
 
 // All routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // GET /api/url-history — list user's URL history
 router.get('/', (req, res) => getUrlHistory(req as AuthRequest, res));
