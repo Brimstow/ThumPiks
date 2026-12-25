@@ -18,8 +18,8 @@ export function canonicalizeQuery(query: Record<string, unknown>): string {
   for (const key of Object.keys(query).sort()) {
     const val = query[key];
     if (Array.isArray(val)) {
-      for (const item of [...val].map(String).sort()) {
-        params.append(key, item);
+      for (const item of val) {
+        params.append(key, String(item));
       }
     } else if (val !== undefined) {
       params.append(

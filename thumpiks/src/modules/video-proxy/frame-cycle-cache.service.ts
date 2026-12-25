@@ -11,10 +11,13 @@
  *    Key: frames:{userId}:{videoId}:cycles
  *
  * TTL: 24 hours (auto-cleanup, no DB bloat)
- * Uses the existing CacheService singleton (Redis + in-memory fallback).
+ * Uses a dedicated heap-bounded LRUCache (32 MB total / 5 MB max entry) so
+ * multi-MB base64 frame pools never touch shared Redis or evict API caches,
+ * and continue working even when ENABLE_CACHE is unset/false.
  */
 
-import { CacheService, CacheTTL } from '../../services/cache.service';
+import { LRUCache } from 'lru-cache';
+import { CacheTTL } from '../../services/cache.service';
 import { logger } from '../../utils/logger';
 
 // ============================================
@@ -44,9 +47,56 @@ export interface FrameCyclesData {
 // ============================================
 
 const CYCLE_CACHE_TTL = CacheTTL.DAILY; // 24 hours
+const CYCLE_CACHE_TTL_MS = CYCLE_CACHE_TTL * 1000;
 const MAX_CYCLES_PER_VIDEO = 10; // more cycles since they're cheap (just index arrays)
 const FRAMES_PER_CYCLE = 8; // frames shown to user per cycle
 export const POOL_EXTRACT_COUNT = 24; // total frames extracted on first visit
+
+const FRAME_CACHE_MAX_ENTRIES = 50;
+const FRAME_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MB total heap ceiling
+export const MAX_FRAME_CACHE_ENTRY_BYTES = 5 * 1024 * 1024; // 5 MB single-entry ceiling
+
+interface SizedFrameEntry {
+  value: FrameCyclesData | FramePool;
+  byteSize: number;
+}
+
+const frameCache = new LRUCache<string, SizedFrameEntry>({
+  max: FRAME_CACHE_MAX_ENTRIES,
+  maxSize: FRAME_CACHE_MAX_TOTAL_BYTES,
+  maxEntrySize: MAX_FRAME_CACHE_ENTRY_BYTES,
+  ttl: CYCLE_CACHE_TTL_MS,
+  sizeCalculation: entry => Math.max(1, entry.byteSize),
+});
+
+function readFrameEntry<T extends FrameCyclesData | FramePool>(
+  key: string
+): T | null {
+  const entry = frameCache.get(key);
+  return entry ? (entry.value as T) : null;
+}
+
+function writeFrameEntry(
+  key: string,
+  value: FrameCyclesData | FramePool
+): boolean {
+  const byteSize = Math.max(
+    1,
+    Buffer.byteLength(JSON.stringify(value), 'utf8')
+  );
+  if (byteSize > MAX_FRAME_CACHE_ENTRY_BYTES) {
+    logger.warn('Skipping frame cache write for oversized entry', {
+      key,
+      byteSize,
+      maxEntryBytes: MAX_FRAME_CACHE_ENTRY_BYTES,
+    });
+    frameCache.delete(key);
+    return false;
+  }
+
+  frameCache.set(key, { value, byteSize });
+  return true;
+}
 
 // ============================================
 // CACHE KEY HELPERS
@@ -64,8 +114,6 @@ function poolCacheKey(userId: string, videoId: string): string {
 // SERVICE
 // ============================================
 
-const cache = CacheService.getInstance();
-
 /**
  * Get all stored cycles for a user+video.
  * Returns null if no cycles exist.
@@ -75,8 +123,7 @@ export async function getFrameCycles(
   videoId: string
 ): Promise<FrameCyclesData | null> {
   const key = cyclesCacheKey(userId, videoId);
-  const data = await cache.get<FrameCyclesData>(key);
-  return data;
+  return readFrameEntry<FrameCyclesData>(key);
 }
 
 /**
@@ -104,16 +151,13 @@ export async function appendFrameCycle(
   frames: StoredFrame[]
 ): Promise<{ cycle: FrameCycle; totalCycles: number }> {
   const key = cyclesCacheKey(userId, videoId);
-  let data = await cache.get<FrameCyclesData>(key);
-
-  if (!data) {
-    data = { videoId, cycles: [] };
-  }
+  const existing = readFrameEntry<FrameCyclesData>(key);
+  const existingCycles = existing?.cycles ?? [];
 
   // Determine next cycle index
   const nextIndex =
-    data.cycles.length > 0
-      ? Math.max(...data.cycles.map(c => c.cycleIndex)) + 1
+    existingCycles.length > 0
+      ? Math.max(...existingCycles.map(c => c.cycleIndex)) + 1
       : 0;
 
   const newCycle: FrameCycle = {
@@ -122,19 +166,20 @@ export async function appendFrameCycle(
     extractedAt: new Date().toISOString(),
   };
 
-  data.cycles.push(newCycle);
+  let nextCycles = [...existingCycles, newCycle];
 
   // Evict oldest cycles (keep first + most recent) if over limit
-  if (data.cycles.length > MAX_CYCLES_PER_VIDEO) {
+  if (nextCycles.length > MAX_CYCLES_PER_VIDEO) {
     // Keep the first cycle (index 0) and the newest ones
-    const first = data.cycles[0]!;
-    const rest = data.cycles.slice(1);
+    const first = nextCycles[0]!;
+    const rest = nextCycles.slice(1);
     // Keep only the most recent (MAX - 1) from the rest
     const kept = rest.slice(rest.length - (MAX_CYCLES_PER_VIDEO - 1));
-    data.cycles = [first, ...kept];
+    nextCycles = [first, ...kept];
   }
 
-  await cache.set(key, data, CYCLE_CACHE_TTL);
+  const data: FrameCyclesData = { videoId, cycles: nextCycles };
+  writeFrameEntry(key, data);
 
   logger.info('Frame cycle stored', {
     userId,
@@ -179,10 +224,8 @@ export async function clearFrameData(
   userId: string,
   videoId: string
 ): Promise<void> {
-  await Promise.all([
-    cache.del(poolCacheKey(userId, videoId)),
-    cache.del(cyclesCacheKey(userId, videoId)),
-  ]);
+  frameCache.delete(poolCacheKey(userId, videoId));
+  frameCache.delete(cyclesCacheKey(userId, videoId));
   logger.info('Cleared frame pool + cycles', { userId, videoId });
 }
 
@@ -211,7 +254,7 @@ export async function storeFramePool(
     frames,
     extractedAt: new Date().toISOString(),
   };
-  await cache.set(key, pool, CYCLE_CACHE_TTL);
+  writeFrameEntry(key, pool);
   logger.info('Frame pool stored', {
     userId,
     videoId,
@@ -228,7 +271,7 @@ export async function getFramePool(
   videoId: string
 ): Promise<FramePool | null> {
   const key = poolCacheKey(userId, videoId);
-  return await cache.get<FramePool>(key);
+  return readFrameEntry<FramePool>(key);
 }
 
 /**

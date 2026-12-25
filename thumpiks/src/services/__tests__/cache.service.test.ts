@@ -744,15 +744,15 @@ describe('CacheService', () => {
       expect(count2).toBe(2);
       expect(count3).toBe(3);
 
-      // Verify get returns the current count
-      const stored = await cacheService.get<number>('inc:test');
+      // Verify getCounter returns the current count
+      const stored = await cacheService.getCounter('inc:test');
       expect(stored).toBe(3);
     });
 
     it('should reset counter after TTL expires', async () => {
       await cacheService.increment('inc:expire', 1);
       await cacheService.increment('inc:expire', 1);
-      expect(await cacheService.get<number>('inc:expire')).toBe(2);
+      expect(await cacheService.getCounter('inc:expire')).toBe(2);
 
       // Wait for TTL
       await new Promise(resolve => setTimeout(resolve, 1100));
@@ -1010,6 +1010,12 @@ describe('CacheService', () => {
               status: 'disabled',
               redisStatus: null,
             });
+            expect(await isolatedCache.healthCheck()).toBe(false);
+
+            // Operational counters must stay active even when ENABLE_CACHE is unset/'false'
+            expect(await isolatedCache.increment('rl:frame:u1', 60)).toBe(1);
+            expect(await isolatedCache.increment('rl:frame:u1', 60)).toBe(2);
+            expect(await isolatedCache.getCounter('rl:frame:u1')).toBe(2);
 
             const fetchFunction = jest
               .fn()
@@ -1174,6 +1180,67 @@ describe('CacheService', () => {
           status: 'degraded',
           redisStatus: 'ready',
         });
+      });
+    });
+
+    it('healthCheck() returns true when ENABLE_CACHE=true for both redis healthy and memory-fallback degraded', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        // Initially not ready -> memory-fallback degraded
+        expect((await isolatedCache.getHealthStatus()).status).toBe('degraded');
+        expect(await isolatedCache.healthCheck()).toBe(true);
+
+        // Ready + ping succeeds -> redis healthy
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        expect((await isolatedCache.getHealthStatus()).status).toBe('healthy');
+        expect(await isolatedCache.healthCheck()).toBe(true);
+
+        // Ready + ping rejects -> memory-fallback degraded
+        fakeRedis.ping.mockRejectedValueOnce(new Error('PONG timeout'));
+        expect(await isolatedCache.healthCheck()).toBe(true);
+      });
+    });
+
+    it('uses Redis for getCounter() and increment() when ready and falls back to counterCache on error', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        // Seed counterCache while Redis is still unavailable
+        expect(await isolatedCache.increment('rl:fallback', 60)).toBe(1);
+        expect(fakeRedis.incr).not.toHaveBeenCalled();
+
+        // Transition Redis to ready
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+
+        // getCounter parses numeric strings and returns 0 on null/invalid/negative
+        fakeRedis.get.mockResolvedValueOnce('42');
+        expect(await isolatedCache.getCounter('rl:count')).toBe(42);
+        expect(fakeRedis.get).toHaveBeenCalledWith('rl:count');
+
+        fakeRedis.get.mockResolvedValueOnce(null);
+        expect(await isolatedCache.getCounter('rl:missing')).toBe(0);
+
+        fakeRedis.get.mockResolvedValueOnce('not-a-number');
+        expect(await isolatedCache.getCounter('rl:invalid')).toBe(0);
+
+        fakeRedis.get.mockResolvedValueOnce('-5');
+        expect(await isolatedCache.getCounter('rl:negative')).toBe(0);
+
+        // increment calls redis.incr and sets expire only when count === 1
+        fakeRedis.incr.mockResolvedValueOnce(1);
+        expect(await isolatedCache.increment('rl:hits', 120)).toBe(1);
+        expect(fakeRedis.incr).toHaveBeenCalledWith('rl:hits');
+        expect(fakeRedis.expire).toHaveBeenCalledWith('rl:hits', 120);
+
+        fakeRedis.expire.mockClear();
+        fakeRedis.incr.mockResolvedValueOnce(2);
+        expect(await isolatedCache.increment('rl:hits', 120)).toBe(2);
+        expect(fakeRedis.incr).toHaveBeenCalledWith('rl:hits');
+        expect(fakeRedis.expire).not.toHaveBeenCalled();
+
+        // Fallback to counterCache when redis.get rejects
+        fakeRedis.get.mockRejectedValueOnce(new Error('read timeout'));
+        expect(await isolatedCache.getCounter('rl:fallback')).toBe(1);
+        expect(fakeRedis.get).toHaveBeenCalledWith('rl:fallback');
       });
     });
   });

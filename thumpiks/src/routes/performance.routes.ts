@@ -58,12 +58,15 @@ router.get(
   requirePermission(ADMIN_PERMISSIONS.SYSTEM_HEALTH),
   async (_req, res) => {
     try {
-      const cacheHealth = await cache.healthCheck();
+      const cacheHealth = await cache.getHealthStatus();
 
-      // Get some cache statistics (this would be implemented based on your Redis setup)
       const stats = {
-        status: cacheHealth ? 'healthy' : 'unhealthy',
-        connected: cacheHealth,
+        status: cacheHealth.status,
+        backend: cacheHealth.backend,
+        enabled: cacheHealth.enabled,
+        connected:
+          cacheHealth.backend === 'redis' && cacheHealth.status === 'healthy',
+        redisStatus: cacheHealth.redisStatus,
         // Note: In a real implementation, you'd get actual Redis stats like:
         // memory usage, hit ratio, connected clients, etc.
         info: 'Cache statistics would be fetched from Redis INFO command',
@@ -117,16 +120,17 @@ router.get(
   requirePermission(ADMIN_PERMISSIONS.SYSTEM_HEALTH),
   async (_req, res) => {
     try {
-      const cacheHealth = await cache.healthCheck();
+      const cacheHealth = await cache.getHealthStatus();
 
       const health = {
         status: 'ok',
         timestamp: new Date().toISOString(),
         services: {
-          cache: cacheHealth ? 'healthy' : 'unhealthy',
+          cache: cacheHealth.status,
           database: 'healthy', // Would implement Prisma health check
           server: 'healthy',
         },
+        cache: cacheHealth,
         performance: {
           compression: process.env.ENABLE_COMPRESSION === 'true',
           caching: process.env.ENABLE_CACHE === 'true',

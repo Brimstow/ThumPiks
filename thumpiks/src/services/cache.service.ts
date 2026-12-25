@@ -48,6 +48,7 @@ export class CacheService {
   private static instance: CacheService;
   private redis: Redis | null = null;
   private inMemoryCache!: LRUCache<string, CacheValue>;
+  private counterCache!: LRUCache<string, number>;
   private isRedisAvailable = false;
   private enabled: boolean;
   private capacityWarningLogged = false;
@@ -66,6 +67,11 @@ export class CacheService {
           logger.warn('Cache entry evicted due to capacity', { key });
         }
       },
+    });
+    // Operational counters stay active even when ENABLE_CACHE is false
+    this.counterCache = new LRUCache<string, number>({
+      max: DEFAULT_MAX_CACHE_ENTRIES,
+      noDisposeOnSet: true,
     });
 
     if (!this.enabled) {
@@ -410,7 +416,35 @@ export class CacheService {
   }
 
   /**
-   * Increment counter (for rate limiting)
+   * Read an operational counter (for rate limiting).
+   * Intentionally bypasses `ENABLE_CACHE` so toggling optional response caching
+   * off never disables plan or abuse-control limits.
+   */
+  async getCounter(key: string): Promise<number> {
+    if (this.canUseRedis()) {
+      try {
+        const raw = await this.redis!.get(key);
+        if (raw === null) {
+          return 0;
+        }
+        const parsed = Number.parseInt(raw, 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      } catch (error) {
+        logger.warn('Cache getCounter error', {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        this.isRedisAvailable = false;
+      }
+    }
+
+    const value = this.counterCache.get(key);
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  }
+
+  /**
+   * Increment an operational counter (for rate limiting).
+   * Intentionally bypasses `ENABLE_CACHE` so counters remain enforced.
    */
   async increment(
     key: string,
@@ -433,12 +467,12 @@ export class CacheService {
     }
 
     // In-memory fallback (single-threaded Node = inherently atomic)
-    const current = (this.inMemoryCache.get(key) as number) ?? 0;
+    const current = this.counterCache.get(key) ?? 0;
     const next = current + 1;
-    const remainingTtl = this.inMemoryCache.getRemainingTTL(key);
+    const remainingTtl = this.counterCache.getRemainingTTL(key);
     const ttlMs =
       remainingTtl > 0 ? remainingTtl : ttlSeconds * MILLISECONDS_PER_SECOND;
-    this.inMemoryCache.set(key, next as CacheValue, { ttl: ttlMs });
+    this.counterCache.set(key, next, { ttl: ttlMs });
     return next;
   }
 
@@ -479,19 +513,20 @@ export class CacheService {
   }
 
   /**
-   * Health check - returns true when cache is healthy, degraded (memory fallback),
-   * or intentionally disabled.
+   * Health check - returns true only when caching is enabled and active
+   * (`healthy` or `degraded` memory-fallback). Returns false when disabled.
    */
   async healthCheck(): Promise<boolean> {
     const status = await this.getHealthStatus();
-    return status.status !== 'disabled' || !status.enabled;
+    return status.enabled && status.status !== 'disabled';
   }
 
   /**
-   * Cleanup method for tests - clears in-memory entries and warning flags.
+   * Cleanup method for tests - clears in-memory entries, counters, and warning flags.
    */
   cleanup(): void {
     this.inMemoryCache.clear();
+    this.counterCache.clear();
     this.capacityWarningLogged = false;
   }
 

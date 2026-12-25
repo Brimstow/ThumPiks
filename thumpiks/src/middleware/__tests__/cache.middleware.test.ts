@@ -73,25 +73,45 @@ describe('cache.middleware', () => {
       expect(thumbnailsKey).toContain(':/api/thumbnails:');
     });
 
-    it('canonicalizes query parameter order and repeated array values', () => {
+    it('canonicalizes query parameter key order while preserving repeated array value order', () => {
       expect(canonicalizeQuery({ b: '2', a: '1' })).toBe(
         canonicalizeQuery({ a: '1', b: '2' })
+      );
+
+      const sameOrderReq1 = {
+        baseUrl: '/api/projects',
+        path: '/',
+        query: { b: '2', a: '1' },
+        headers: {},
+      } as unknown as Request;
+      const sameOrderReq2 = {
+        baseUrl: '/api/projects',
+        path: '/',
+        query: { a: '1', b: '2' },
+        headers: {},
+      } as unknown as Request;
+      expect(buildApiCacheKey(sameOrderReq1)).toBe(
+        buildApiCacheKey(sameOrderReq2)
+      );
+
+      expect(canonicalizeQuery({ page: ['1', '2'] })).not.toBe(
+        canonicalizeQuery({ page: ['2', '1'] })
       );
 
       const req1 = {
         baseUrl: '/api/projects',
         path: '/',
-        query: { b: '2', a: '1', tag: ['zeta', 'alpha'] },
+        query: { page: ['1', '2'] },
         headers: {},
       } as unknown as Request;
       const req2 = {
         baseUrl: '/api/projects',
         path: '/',
-        query: { tag: ['alpha', 'zeta'], a: '1', b: '2' },
+        query: { page: ['2', '1'] },
         headers: {},
       } as unknown as Request;
 
-      expect(buildApiCacheKey(req1)).toBe(buildApiCacheKey(req2));
+      expect(buildApiCacheKey(req1)).not.toBe(buildApiCacheKey(req2));
     });
 
     it('fails closed when Cookie token or Authorization header is present without verified req.user', () => {
