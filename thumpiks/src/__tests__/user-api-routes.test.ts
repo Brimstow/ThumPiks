@@ -16,6 +16,7 @@ jest.mock('jsonwebtoken', () => ({
 
 // Mock Cache Service
 const mockCacheService = {
+  isEnabled: jest.fn(() => true),
   getOrSet: jest.fn().mockImplementation(async (_key, fn) => await fn()),
   get: jest.fn().mockResolvedValue(null),
   set: jest.fn().mockResolvedValue(undefined),

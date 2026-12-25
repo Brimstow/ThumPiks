@@ -1,4 +1,9 @@
-import { CacheService, CacheKeys, CacheTTL } from '../cache.service';
+import {
+  CacheService,
+  CacheKeys,
+  CacheTTL,
+  MAX_CACHE_VALUE_BYTES,
+} from '../cache.service';
 import Redis from 'ioredis';
 
 // Mock ioredis
@@ -8,6 +13,7 @@ jest.mock('ioredis', () => {
     get: jest.fn(),
     setex: jest.fn(),
     del: jest.fn(),
+    unlink: jest.fn(),
     keys: jest.fn(),
     scan: jest.fn(),
     incr: jest.fn(),
@@ -15,6 +21,7 @@ jest.mock('ioredis', () => {
     exists: jest.fn(),
     ping: jest.fn(),
     quit: jest.fn(),
+    disconnect: jest.fn(),
   }));
 });
 
@@ -773,16 +780,29 @@ describe('CacheService', () => {
   });
 
   describe('Redis readiness lifecycle', () => {
-    it('marks Redis available only on "ready" (not "connect") and resets on disconnect events', async () => {
-      const { EventEmitter } = require('events') as typeof import('events');
-      const originalNodeEnv = process.env.NODE_ENV;
-      const originalWorkerId = process.env.JEST_WORKER_ID;
+    interface FakeRedisClient extends NodeJS.EventEmitter {
+      status: string;
+      get: jest.Mock;
+      setex: jest.Mock;
+      del: jest.Mock;
+      unlink: jest.Mock;
+      scan: jest.Mock;
+      exists: jest.Mock;
+      incr: jest.Mock;
+      expire: jest.Mock;
+      ping: jest.Mock;
+      quit: jest.Mock;
+      disconnect: jest.Mock;
+    }
 
-      const fakeRedis = Object.assign(new EventEmitter(), {
-        status: 'connecting',
+    const createFakeRedis = (status = 'connecting'): FakeRedisClient => {
+      const { EventEmitter } = require('events') as typeof import('events');
+      return Object.assign(new EventEmitter(), {
+        status,
         get: jest.fn().mockResolvedValue(JSON.stringify({ from: 'redis' })),
         setex: jest.fn().mockResolvedValue('OK'),
         del: jest.fn().mockResolvedValue(1),
+        unlink: jest.fn().mockResolvedValue(1),
         scan: jest.fn().mockResolvedValue(['0', []]),
         exists: jest.fn().mockResolvedValue(0),
         incr: jest.fn().mockResolvedValue(1),
@@ -791,16 +811,63 @@ describe('CacheService', () => {
         quit: jest.fn().mockResolvedValue('OK'),
         disconnect: jest.fn(),
       });
+    };
 
-      jest.useFakeTimers();
+    const withProductionEnv = async (
+      enableCache: string | undefined,
+      fn: (helpers: {
+        fakeRedis: FakeRedisClient;
+        isolatedRedisMock: jest.Mock;
+        isolatedLogger: { warn: jest.Mock; debug: jest.Mock; info: jest.Mock };
+        isolatedCache: CacheService;
+      }) => Promise<void>,
+      options: { fakeTimers?: boolean; initialStatus?: string } = {}
+    ): Promise<void> => {
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalWorkerId = process.env.JEST_WORKER_ID;
+      const originalEnableCache = process.env.ENABLE_CACHE;
+
+      const fakeRedis = createFakeRedis(options.initialStatus ?? 'connecting');
+      let isolatedRedisMock!: jest.Mock;
+      let isolatedLogger!: {
+        warn: jest.Mock;
+        debug: jest.Mock;
+        info: jest.Mock;
+      };
       let isolatedCache: CacheService | null = null;
+
+      if (options.fakeTimers) {
+        jest.useFakeTimers();
+      }
+
       try {
         process.env.NODE_ENV = 'production';
         delete process.env.JEST_WORKER_ID;
+        if (enableCache === undefined) {
+          delete process.env.ENABLE_CACHE;
+        } else {
+          process.env.ENABLE_CACHE = enableCache;
+        }
 
         jest.isolateModules(() => {
-          const IsolatedRedis = require('ioredis') as jest.Mock;
-          IsolatedRedis.mockImplementationOnce(() => fakeRedis);
+          isolatedRedisMock = require('ioredis') as jest.Mock;
+          isolatedRedisMock.mockReset();
+          if (enableCache === 'true') {
+            isolatedRedisMock.mockImplementationOnce(() => fakeRedis);
+          }
+          const loggerMod = require('../../utils/logger') as {
+            logger: { warn: jest.Mock; debug: jest.Mock; info: jest.Mock };
+          };
+          jest
+            .spyOn(loggerMod.logger, 'warn')
+            .mockImplementation(() => undefined);
+          jest
+            .spyOn(loggerMod.logger, 'debug')
+            .mockImplementation(() => undefined);
+          jest
+            .spyOn(loggerMod.logger, 'info')
+            .mockImplementation(() => undefined);
+          isolatedLogger = loggerMod.logger;
           const { CacheService: IsolatedCacheService } =
             require('../cache.service') as {
               CacheService: typeof CacheService;
@@ -808,65 +875,20 @@ describe('CacheService', () => {
           isolatedCache = IsolatedCacheService.getInstance();
         });
 
-        const cache = isolatedCache as unknown as Pick<
-          CacheService,
-          'get' | 'cleanup'
-        > & {
-          isRedisAvailable: boolean;
-        };
-
-        // Emitting 'connect' alone must NOT enable Redis usage
-        fakeRedis.emit('connect');
-        expect(cache.isRedisAvailable).toBe(false);
-        expect(await cache.get('k')).toBeNull();
-        expect(fakeRedis.get).not.toHaveBeenCalled();
-
-        // Emitting 'ready' with status === 'ready' enables Redis usage
-        fakeRedis.status = 'ready';
-        fakeRedis.emit('ready');
-        expect(cache.isRedisAvailable).toBe(true);
-        expect(await cache.get('k')).toEqual({ from: 'redis' });
-        expect(fakeRedis.get).toHaveBeenCalledWith('k');
-
-        // canUseRedis() also checks redis.status === 'ready'
-        fakeRedis.get.mockClear();
-        fakeRedis.status = 'reconnecting';
-        expect(await cache.get('k')).toBeNull();
-        expect(fakeRedis.get).not.toHaveBeenCalled();
-
-        // Emitting 'reconnecting' resets isRedisAvailable even if status looks ready
-        fakeRedis.status = 'ready';
-        fakeRedis.emit('ready');
-        expect(cache.isRedisAvailable).toBe(true);
-        fakeRedis.emit('reconnecting');
-        expect(cache.isRedisAvailable).toBe(false);
-        expect(await cache.get('k')).toBeNull();
-        expect(fakeRedis.get).not.toHaveBeenCalled();
-
-        // Emitting 'end' resets isRedisAvailable
-        fakeRedis.emit('ready');
-        expect(cache.isRedisAvailable).toBe(true);
-        fakeRedis.emit('end');
-        expect(cache.isRedisAvailable).toBe(false);
-        expect(await cache.get('k')).toBeNull();
-        expect(fakeRedis.get).not.toHaveBeenCalled();
-
-        // Emitting 'error' and 'close' reset isRedisAvailable
-        fakeRedis.emit('ready');
-        expect(cache.isRedisAvailable).toBe(true);
-        fakeRedis.emit('error', new Error('socket lost'));
-        expect(cache.isRedisAvailable).toBe(false);
-
-        fakeRedis.emit('ready');
-        expect(cache.isRedisAvailable).toBe(true);
-        fakeRedis.emit('close');
-        expect(cache.isRedisAvailable).toBe(false);
+        await fn({
+          fakeRedis,
+          isolatedRedisMock,
+          isolatedLogger,
+          isolatedCache: isolatedCache!,
+        });
       } finally {
         if (isolatedCache) {
           (isolatedCache as CacheService).cleanup();
         }
-        jest.clearAllTimers();
-        jest.useRealTimers();
+        if (options.fakeTimers) {
+          jest.clearAllTimers();
+          jest.useRealTimers();
+        }
         if (originalNodeEnv === undefined) {
           delete process.env.NODE_ENV;
         } else {
@@ -877,7 +899,282 @@ describe('CacheService', () => {
         } else {
           process.env.JEST_WORKER_ID = originalWorkerId;
         }
+        if (originalEnableCache === undefined) {
+          delete process.env.ENABLE_CACHE;
+        } else {
+          process.env.ENABLE_CACHE = originalEnableCache;
+        }
       }
+    };
+
+    it('marks Redis available only on "ready" (not "connect") and resets on disconnect events', async () => {
+      await withProductionEnv(
+        'true',
+        async ({ fakeRedis, isolatedRedisMock, isolatedCache }) => {
+          expect(isolatedRedisMock).toHaveBeenCalledTimes(1);
+          const redisOptions = isolatedRedisMock.mock.calls[0]?.[0] as {
+            lazyConnect: boolean;
+            enableOfflineQueue: boolean;
+            family: number;
+            retryStrategy: (times: number) => number;
+          };
+          expect(redisOptions.lazyConnect).toBe(false);
+          expect(redisOptions.enableOfflineQueue).toBe(false);
+          expect(redisOptions.family).toBe(0);
+          expect(typeof redisOptions.retryStrategy).toBe('function');
+
+          const delay1 = redisOptions.retryStrategy(1);
+          const delay100 = redisOptions.retryStrategy(100);
+          expect(delay1).toBeGreaterThan(0);
+          expect(delay1).toBeLessThanOrEqual(10_250);
+          expect(delay100).toBeGreaterThanOrEqual(10_000);
+          expect(delay100).toBeLessThanOrEqual(10_250);
+
+          const cache = isolatedCache as unknown as Pick<
+            CacheService,
+            'get' | 'cleanup'
+          > & {
+            isRedisAvailable: boolean;
+          };
+
+          // Emitting 'connect' alone must NOT enable Redis usage
+          fakeRedis.emit('connect');
+          expect(cache.isRedisAvailable).toBe(false);
+          expect(await cache.get('k')).toBeNull();
+          expect(fakeRedis.get).not.toHaveBeenCalled();
+
+          // Emitting 'ready' with status === 'ready' enables Redis usage
+          fakeRedis.status = 'ready';
+          fakeRedis.emit('ready');
+          expect(cache.isRedisAvailable).toBe(true);
+          expect(await cache.get('k')).toEqual({ from: 'redis' });
+          expect(fakeRedis.get).toHaveBeenCalledWith('k');
+
+          // canUseRedis() also checks redis.status === 'ready'
+          fakeRedis.get.mockClear();
+          fakeRedis.status = 'reconnecting';
+          expect(await cache.get('k')).toBeNull();
+          expect(fakeRedis.get).not.toHaveBeenCalled();
+
+          // Emitting 'reconnecting' resets isRedisAvailable even if status looks ready
+          fakeRedis.status = 'ready';
+          fakeRedis.emit('ready');
+          expect(cache.isRedisAvailable).toBe(true);
+          fakeRedis.emit('reconnecting');
+          expect(cache.isRedisAvailable).toBe(false);
+          expect(await cache.get('k')).toBeNull();
+          expect(fakeRedis.get).not.toHaveBeenCalled();
+
+          // Emitting 'end' resets isRedisAvailable
+          fakeRedis.emit('ready');
+          expect(cache.isRedisAvailable).toBe(true);
+          fakeRedis.emit('end');
+          expect(cache.isRedisAvailable).toBe(false);
+          expect(await cache.get('k')).toBeNull();
+          expect(fakeRedis.get).not.toHaveBeenCalled();
+
+          // Emitting 'error' and 'close' reset isRedisAvailable without creating ping timers
+          const setIntervalSpy = jest.spyOn(global, 'setInterval');
+          const timersBeforeError = jest.getTimerCount();
+          fakeRedis.emit('ready');
+          expect(cache.isRedisAvailable).toBe(true);
+          fakeRedis.emit('error', new Error('socket lost'));
+          expect(cache.isRedisAvailable).toBe(false);
+          expect(jest.getTimerCount()).toBe(timersBeforeError);
+          expect(setIntervalSpy).not.toHaveBeenCalled();
+
+          const timersBeforeClose = jest.getTimerCount();
+          fakeRedis.emit('ready');
+          expect(cache.isRedisAvailable).toBe(true);
+          fakeRedis.emit('close');
+          expect(cache.isRedisAvailable).toBe(false);
+          expect(jest.getTimerCount()).toBe(timersBeforeClose);
+          expect(setIntervalSpy).not.toHaveBeenCalled();
+          setIntervalSpy.mockRestore();
+        },
+        { fakeTimers: true }
+      );
+    });
+
+    it.each([undefined, 'false'])(
+      'stays disabled without instantiating Redis when ENABLE_CACHE=%s in production',
+      async enableCacheValue => {
+        await withProductionEnv(
+          enableCacheValue,
+          async ({ isolatedRedisMock, isolatedCache }) => {
+            expect(isolatedRedisMock).not.toHaveBeenCalled();
+            expect(isolatedCache.isEnabled()).toBe(false);
+            expect(await isolatedCache.getHealthStatus()).toEqual({
+              enabled: false,
+              backend: 'disabled',
+              status: 'disabled',
+              redisStatus: null,
+            });
+
+            const fetchFunction = jest
+              .fn()
+              .mockResolvedValueOnce({ count: 1 })
+              .mockResolvedValueOnce({ count: 2 });
+
+            expect(
+              await isolatedCache.getOrSet('disabled:key', fetchFunction, 60)
+            ).toEqual({ count: 1 });
+            expect(
+              await isolatedCache.getOrSet('disabled:key', fetchFunction, 60)
+            ).toEqual({ count: 2 });
+            expect(fetchFunction).toHaveBeenCalledTimes(2);
+          }
+        );
+      }
+    );
+
+    it('skips Redis and in-memory writes and warns when payload exceeds MAX_CACHE_VALUE_BYTES', async () => {
+      await withProductionEnv(
+        'true',
+        async ({ fakeRedis, isolatedLogger, isolatedCache }) => {
+          fakeRedis.status = 'ready';
+          fakeRedis.emit('ready');
+          fakeRedis.get.mockResolvedValue(null);
+
+          const oversizedPayload = {
+            data: 'x'.repeat(MAX_CACHE_VALUE_BYTES + 10),
+          };
+          const expectedByteLength = Buffer.byteLength(
+            JSON.stringify(oversizedPayload),
+            'utf8'
+          );
+
+          await isolatedCache.set('big:key', oversizedPayload, 60);
+
+          expect(fakeRedis.setex).not.toHaveBeenCalled();
+          expect(isolatedLogger.warn).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+              key: 'big:key',
+              byteLength: expectedByteLength,
+            })
+          );
+
+          // Confirm nothing was stored in in-memory fallback either
+          fakeRedis.status = 'end';
+          fakeRedis.emit('end');
+          expect(await isolatedCache.get('big:key')).toBeNull();
+          expect(await isolatedCache.exists('big:key')).toBe(false);
+        }
+      );
+    });
+
+    it('writes only to Redis when ready and falls back to in-memory when unavailable or setex rejects', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        // Redis unavailable initially -> fallback to in-memory
+        await isolatedCache.set('fallback:offline', { v: 1 }, 60);
+        expect(fakeRedis.setex).not.toHaveBeenCalled();
+        expect(await isolatedCache.get('fallback:offline')).toEqual({ v: 1 });
+
+        // Redis becomes ready -> single-copy write to Redis only
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        const payload = { v: 2 };
+        await isolatedCache.set('single:copy', payload, 120);
+        expect(fakeRedis.setex).toHaveBeenCalledWith(
+          'single:copy',
+          120,
+          JSON.stringify(payload)
+        );
+
+        // Simulate disconnect: entry must NOT exist in in-memory cache
+        fakeRedis.status = 'end';
+        fakeRedis.emit('end');
+        expect(await isolatedCache.get('single:copy')).toBeNull();
+
+        // Redis ready but setex rejects -> falls back to in-memory cache
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        fakeRedis.setex.mockRejectedValueOnce(new Error('write timeout'));
+        await isolatedCache.set('fallback:reject', { v: 3 }, 60);
+        expect(await isolatedCache.get('fallback:reject')).toEqual({ v: 3 });
+      });
+    });
+
+    it('uses non-blocking UNLINK instead of DEL for del() and delPattern()', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        fakeRedis.scan.mockResolvedValueOnce(['0', ['k:1', 'k:2', 'k:3']]);
+
+        await isolatedCache.del('single:key');
+        expect(fakeRedis.unlink).toHaveBeenCalledWith('single:key');
+        expect(fakeRedis.del).not.toHaveBeenCalled();
+
+        fakeRedis.unlink.mockClear();
+        await isolatedCache.delPattern('k:*');
+        expect(fakeRedis.scan).toHaveBeenCalledWith(
+          '0',
+          'MATCH',
+          'k:*',
+          'COUNT',
+          100
+        );
+        expect(fakeRedis.unlink).toHaveBeenCalledWith('k:1', 'k:2', 'k:3');
+        expect(fakeRedis.del).not.toHaveBeenCalled();
+      });
+    });
+
+    it('disconnect() calls quit() only when ready', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+
+        await isolatedCache.disconnect();
+        expect(fakeRedis.quit).toHaveBeenCalledTimes(1);
+        expect(fakeRedis.disconnect).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each(['reconnecting', 'connecting', 'wait'])(
+      'disconnect() calls disconnect() directly (never quit()) when status is "%s"',
+      async status => {
+        await withProductionEnv(
+          'true',
+          async ({ fakeRedis, isolatedCache }) => {
+            await isolatedCache.disconnect();
+            expect(fakeRedis.disconnect).toHaveBeenCalledTimes(1);
+            expect(fakeRedis.quit).not.toHaveBeenCalled();
+          },
+          { initialStatus: status }
+        );
+      }
+    );
+
+    it('reports honest health status for ready, unavailable, and failed ping states', async () => {
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        // Not ready yet -> degraded memory-fallback
+        expect(await isolatedCache.getHealthStatus()).toEqual({
+          enabled: true,
+          backend: 'memory-fallback',
+          status: 'degraded',
+          redisStatus: 'connecting',
+        });
+
+        // Ready + ping succeeds -> healthy redis
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        expect(await isolatedCache.getHealthStatus()).toEqual({
+          enabled: true,
+          backend: 'redis',
+          status: 'healthy',
+          redisStatus: 'ready',
+        });
+
+        // ping rejects -> degraded memory-fallback
+        fakeRedis.ping.mockRejectedValueOnce(new Error('PONG timeout'));
+        expect(await isolatedCache.getHealthStatus()).toEqual({
+          enabled: true,
+          backend: 'memory-fallback',
+          status: 'degraded',
+          redisStatus: 'ready',
+        });
+      });
     });
   });
 });
