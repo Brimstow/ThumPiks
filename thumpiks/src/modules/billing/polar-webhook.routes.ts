@@ -131,7 +131,7 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
   }
 
   try {
-    const { duplicate } = await executeIdempotentWebhook({
+    const { duplicate, inProgress } = await executeIdempotentWebhook({
       provider: 'polar',
       webhookId,
       eventType: event.type,
@@ -348,6 +348,19 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
         }
       },
     });
+
+    if (inProgress) {
+      res.set('Retry-After', '5');
+      logger.info('Concurrent Polar webhook still processing (retryable)', {
+        webhookId,
+        eventType: event.type,
+      });
+      return res.status(503).json({
+        received: false,
+        retryable: true,
+        error: 'Webhook event is currently being processed',
+      });
+    }
 
     if (duplicate) {
       logger.info('Duplicate Polar webhook ignored (idempotent)', {

@@ -1,6 +1,5 @@
 import { Request, Response, Router } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 import { AuthRequest } from '../../types/auth';
 import {
   streamGlobalChat,
@@ -15,7 +14,6 @@ const router = Router();
 
 // All global chat routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // POST /api/global-chat/stream - Stream a multi-turn chat as SSE
 router.post('/stream', (req: Request, res: Response) =>

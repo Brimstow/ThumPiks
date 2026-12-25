@@ -11,6 +11,10 @@ import {
   safeParseJsonColumn,
 } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
+import { normalizeThumbnailImageUrl } from './thumbnail-image.util';
+
+const DEFAULT_THUMBNAILS_LIMIT = 50;
+const MAX_THUMBNAILS_LIMIT = 100;
 
 // Default instances for production use
 const defaultPrisma = getPrisma();
@@ -112,11 +116,30 @@ export class ThumbnailService {
       style?: string;
       dateFrom?: Date;
       dateTo?: Date;
+      limit?: number;
+      offset?: number;
     }
   ) {
-    // Create cache key based on user ID and filters
+    const rawLimit = filters?.limit;
+    const safeLimit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(1, Math.floor(rawLimit)), MAX_THUMBNAILS_LIMIT)
+        : DEFAULT_THUMBNAILS_LIMIT;
+    const rawOffset = filters?.offset;
+    const safeOffset =
+      typeof rawOffset === 'number' && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
+
+    // Create cache key based on user ID and normalized filters
     const filterHash = createHash('md5')
-      .update(JSON.stringify(filters || {}))
+      .update(
+        JSON.stringify({
+          ...(filters || {}),
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      )
       .digest('hex');
     const cacheKey = `thumbnails:user:${userId}:${filterHash}`;
 
@@ -171,16 +194,75 @@ export class ThumbnailService {
           orderBy = { [sortField]: filters.sortOrder || 'desc' };
         }
 
-        return this.prisma.thumbnail.findMany({
+        const rows = await this.prisma.thumbnail.findMany({
           where,
+          omit: {
+            imageUrl: true,
+            originalImageUrl: true,
+          },
           include: {
             Project_Thumbnail_projectIdToProject: true,
           },
           orderBy,
+          take: safeLimit,
+          skip: safeOffset,
+        });
+
+        return rows.map(row => {
+          const legacyRow = row as typeof row & {
+            imageUrl?: string | null;
+            originalImageUrl?: string | null;
+            displayImageUrl?: string | null;
+          };
+          const imageUrl = normalizeThumbnailImageUrl(
+            row.id,
+            legacyRow.displayImageUrl,
+            legacyRow.imageUrl,
+            row.editCount
+          );
+          const originalImageUrl =
+            typeof legacyRow.originalImageUrl === 'string' &&
+            !legacyRow.originalImageUrl.startsWith('data:')
+              ? legacyRow.originalImageUrl
+              : null;
+
+          return {
+            ...row,
+            imageUrl,
+            originalImageUrl,
+          };
         });
       },
       300 // Cache for 5 minutes
     );
+  }
+
+  /**
+   * Lean metadata read for `GET /api/thumbnails/:id/image` — avoids reading
+   * the TOASTed base64 `imageUrl` column on ownership checks or `304` hits.
+   */
+  async getThumbnailImageMeta(id: string) {
+    return this.prisma.thumbnail.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        createdAt: true,
+        editCount: true,
+        deletedAt: true,
+        displayImageUrl: true,
+      },
+    });
+  }
+
+  /**
+   * Fetch raw `imageUrl` only on cache miss after ownership + ETag checks pass.
+   */
+  async getThumbnailRawImageUrl(id: string) {
+    return this.prisma.thumbnail.findUnique({
+      where: { id },
+      select: { imageUrl: true },
+    });
   }
 
   async getThumbnailById(id: string, includeDeleted = false) {

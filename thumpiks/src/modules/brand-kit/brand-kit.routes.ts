@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 import {
   getBrandKit,
   extractBrandFromWebsite,
@@ -49,7 +48,6 @@ const router = Router();
 
 // All routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // ============================================
 // GET FULL BRAND KIT

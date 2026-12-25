@@ -178,10 +178,13 @@ model ProcessedWebhookEvent {
   provider    String
   webhookId   String
   eventType   String
+  status      String   @default("completed")
+  lockedAt    DateTime @default(now())
   processedAt DateTime @default(now())
 
   @@unique([provider, webhookId])
   @@index([processedAt])
+  @@index([status, lockedAt])
 }
 
 model SystemHealth {
@@ -295,6 +298,7 @@ model Thumbnail {
   storageProvider                                String?         @default("cloudinary")
   originalPublicId                               String?
   deletedAt                                      DateTime?
+  displayImageUrl                                String?
   ABTestVariant                                  ABTestVariant[]
   Project_Project_featuredThumbnailIdToThumbnail Project?        @relation("Project_featuredThumbnailIdToThumbnail")
   SocialShare                                    SocialShare[]
@@ -304,6 +308,7 @@ model Thumbnail {
 
   @@index([storagePublicId])
   @@index([deletedAt])
+  @@index([userId, deletedAt, createdAt])
 }
 
 model User {

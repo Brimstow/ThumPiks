@@ -7,6 +7,7 @@ export {
   createThumbnail,
   getThumbnails,
   getThumbnailById,
+  getThumbnailImage,
   updateThumbnail,
   deleteThumbnail,
   bulkMoveThumbnails,

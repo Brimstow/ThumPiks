@@ -736,7 +736,11 @@ export const uploadRateLimit = createLimiter({
 // Applied AFTER authenticateToken in route files so req.user is available.
 // ---------------------------------------------------------------------------
 
-/** General API: 200 req / 15 min per user */
+/**
+ * @deprecated Superseded by global Stage 2 layered per-user limits
+ * (`300/min` read, `60/min` write). Retained for backwards compatibility only.
+ * General API: 200 req / 15 min per user
+ */
 export const userApiRateLimit = createLimiter({
   points: 200,
   duration: 900,

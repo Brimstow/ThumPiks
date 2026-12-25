@@ -131,4 +131,56 @@ describe('ThumbnailService', () => {
       expect(mockEventFunctions.emitAnalyticsEvent).not.toHaveBeenCalled();
     });
   });
+
+  describe('getThumbnailsByUser', () => {
+    it('omits heavy imageUrl columns and clamps limit to <= 100', async () => {
+      mockPrisma.thumbnail.findMany.mockResolvedValueOnce([]);
+
+      await thumbnailService.getThumbnailsByUser('user-1', {
+        limit: 500,
+        offset: 10,
+      });
+
+      expect(mockPrisma.thumbnail.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { userId: 'user-1', deletedAt: null },
+          omit: { imageUrl: true, originalImageUrl: true },
+          take: 100,
+          skip: 10,
+        })
+      );
+    });
+
+    it('rewrites inline data: URLs to /api/thumbnails/:id/image and preserves CDN URLs', async () => {
+      mockPrisma.thumbnail.findMany.mockResolvedValueOnce([
+        {
+          id: 'thumb-inline',
+          displayImageUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          originalImageUrl: 'data:image/png;base64,AAAA',
+          editCount: 2,
+        },
+        {
+          id: 'thumb-cdn',
+          displayImageUrl:
+            'https://res.cloudinary.com/demo/image/upload/v1/x.png',
+          originalImageUrl:
+            'https://res.cloudinary.com/demo/image/upload/v1/orig.png',
+          editCount: 1,
+        },
+      ]);
+
+      const result = await thumbnailService.getThumbnailsByUser('user-1');
+
+      expect(result[0]?.imageUrl).toBe(
+        '/api/thumbnails/thumb-inline/image?v=2'
+      );
+      expect(result[0]?.originalImageUrl).toBeNull();
+      expect(result[1]?.imageUrl).toBe(
+        'https://res.cloudinary.com/demo/image/upload/v1/x.png'
+      );
+      expect(result[1]?.originalImageUrl).toBe(
+        'https://res.cloudinary.com/demo/image/upload/v1/orig.png'
+      );
+    });
+  });
 });

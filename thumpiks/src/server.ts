@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
+import zlib from 'zlib';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import passport from 'passport';
@@ -178,9 +179,39 @@ if (featureFlags.enablePerformanceMonitoring) {
   logger.info('Performance monitoring enabled');
 }
 
-// Performance middleware
+// Performance middleware (tuned compression avoiding oversized body stalls & SSE)
 if (featureFlags.enableCompression) {
-  app.use(compression());
+  const MAX_COMPRESS_BYTES = 2 * 1024 * 1024;
+  app.use(
+    compression({
+      threshold: 1024,
+      level: 4,
+      brotli: {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+          [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+          [zlib.constants.BROTLI_PARAM_LGWIN]: 19,
+        },
+      },
+      filter: (req, res) => {
+        if (req.headers['x-no-compression']) {
+          return false;
+        }
+        const contentType = String(res.getHeader('Content-Type') ?? '');
+        if (contentType.includes('text/event-stream')) {
+          return false;
+        }
+        const contentLength = Number(res.getHeader('Content-Length'));
+        if (
+          Number.isFinite(contentLength) &&
+          contentLength > MAX_COMPRESS_BYTES
+        ) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
   logger.info('Compression enabled');
 }
 

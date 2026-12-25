@@ -15,6 +15,9 @@ const mockPrisma: any = {
   processedWebhookEvent: {
     findUnique: jest.fn(),
     createMany: jest.fn(),
+    update: jest.fn(),
+    updateMany: jest.fn(),
+    deleteMany: jest.fn(),
   },
   subscription: {
     findFirst: jest.fn(),
@@ -100,8 +103,14 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     process.env.POLAR_WEBHOOK_SECRET = 'whsec_test_polar_secret';
     mockPrisma.processedWebhookEvent.findUnique.mockReset();
     mockPrisma.processedWebhookEvent.createMany.mockReset();
+    mockPrisma.processedWebhookEvent.update.mockReset();
+    mockPrisma.processedWebhookEvent.updateMany.mockReset();
+    mockPrisma.processedWebhookEvent.deleteMany.mockReset();
     mockPrisma.processedWebhookEvent.findUnique.mockResolvedValue(null);
     mockPrisma.processedWebhookEvent.createMany.mockResolvedValue({ count: 1 });
+    mockPrisma.processedWebhookEvent.update.mockResolvedValue({});
+    mockPrisma.processedWebhookEvent.updateMany.mockResolvedValue({ count: 0 });
+    mockPrisma.processedWebhookEvent.deleteMany.mockResolvedValue({ count: 1 });
     mockPrisma.$transaction.mockImplementation(
       async (fn: (tx: any) => Promise<any>) => fn(mockPrisma)
     );
@@ -169,8 +178,13 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       },
       scheme: 'standard',
     });
+    mockPrisma.processedWebhookEvent.createMany.mockResolvedValueOnce({
+      count: 0,
+    });
     mockPrisma.processedWebhookEvent.findUnique.mockResolvedValueOnce({
       id: 'ev-1',
+      status: 'completed',
+      lockedAt: new Date(),
     });
 
     const res = await request(createApp())
@@ -184,7 +198,50 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     expect(res.body).toEqual({ received: true, duplicate: true });
     expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
     expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
-    expect(mockPrisma.processedWebhookEvent.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
+  });
+
+  it('returns 503 with Retry-After: 5 and skips handler when webhook is already processing (inProgress)', async () => {
+    mockVerifyPolarWebhookEvent.mockReturnValue({
+      event: {
+        type: 'order.paid',
+        data: {
+          id: 'order_inflight',
+          metadata: {
+            type: 'credit_pack_purchase',
+            userId: 'user-1',
+            packId: 'starter_pack',
+          },
+        },
+      },
+      scheme: 'standard',
+    });
+    mockPrisma.processedWebhookEvent.createMany.mockResolvedValueOnce({
+      count: 0,
+    });
+    mockPrisma.processedWebhookEvent.findUnique.mockResolvedValueOnce({
+      id: 'ev-inflight',
+      status: 'processing',
+      lockedAt: new Date(),
+    });
+
+    const res = await request(createApp())
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_inflight_1')
+      .set('webhook-timestamp', '123')
+      .set('webhook-signature', 'sig')
+      .send({ ok: true });
+
+    expect(res.status).toBe(503);
+    expect(res.headers['retry-after']).toBe('5');
+    expect(res.body).toEqual({
+      received: false,
+      retryable: true,
+      error: 'Webhook event is currently being processed',
+    });
+    expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
+    expect(mockPrisma.subscription.update).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
   });
 
   it('does not record ProcessedWebhookEvent when handler fails so Polar can retry', async () => {
@@ -214,7 +271,14 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       .send({ ok: true });
 
     expect(res.status).toBe(500);
-    expect(mockPrisma.processedWebhookEvent.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.processedWebhookEvent.deleteMany).toHaveBeenCalledWith({
+      where: {
+        provider: 'polar',
+        webhookId: 'wh_retry_1',
+        status: 'processing',
+      },
+    });
+    expect(mockPrisma.processedWebhookEvent.update).not.toHaveBeenCalled();
   });
 
   it('credits addonCreditsBalance (not creditsBalance) on order.paid credit pack and records event after handler', async () => {
@@ -252,15 +316,8 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
       .send({ ok: true });
 
     expect(res.status).toBe(200);
-    expect(mockPrisma.processedWebhookEvent.findUnique).toHaveBeenCalledWith({
-      where: {
-        provider_webhookId: {
-          provider: 'polar',
-          webhookId: 'wh_pack_1',
-        },
-      },
-      select: { id: true },
-    });
+    expect(res.body).toEqual({ received: true });
+    expect(mockPrisma.processedWebhookEvent.findUnique).not.toHaveBeenCalled();
     expect(mockPrisma.subscription.update).toHaveBeenCalledWith({
       where: { id: 'sub-1' },
       data: { addonCreditsBalance: { increment: 300 } },
@@ -271,14 +328,31 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
           provider: 'polar',
           webhookId: 'wh_pack_1',
           eventType: 'order.paid',
+          status: 'processing',
+          lockedAt: expect.any(Date),
         },
       ],
       skipDuplicates: true,
     });
+    expect(mockPrisma.processedWebhookEvent.update).toHaveBeenCalledWith({
+      where: {
+        provider_webhookId: {
+          provider: 'polar',
+          webhookId: 'wh_pack_1',
+        },
+      },
+      data: {
+        status: 'completed',
+        processedAt: expect.any(Date),
+      },
+    });
+    expect(
+      mockPrisma.processedWebhookEvent.createMany.mock.invocationCallOrder[0]
+    ).toBeLessThan(mockPrisma.subscription.update.mock.invocationCallOrder[0]);
     expect(
       mockPrisma.subscription.update.mock.invocationCallOrder[0]
     ).toBeLessThan(
-      mockPrisma.processedWebhookEvent.createMany.mock.invocationCallOrder[0]
+      mockPrisma.processedWebhookEvent.update.mock.invocationCallOrder[0]
     );
   });
 
@@ -599,9 +673,23 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
           provider: 'polar',
           webhookId: 'wh_snake_cycle_1',
           eventType: 'order.paid',
+          status: 'processing',
+          lockedAt: expect.any(Date),
         },
       ],
       skipDuplicates: true,
+    });
+    expect(mockPrisma.processedWebhookEvent.update).toHaveBeenCalledWith({
+      where: {
+        provider_webhookId: {
+          provider: 'polar',
+          webhookId: 'wh_snake_cycle_1',
+        },
+      },
+      data: {
+        status: 'completed',
+        processedAt: expect.any(Date),
+      },
     });
   });
 

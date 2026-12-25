@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 import { AuthRequest } from '../../types/auth';
 import {
   searchByImage,
@@ -15,7 +14,6 @@ const router = Router();
 
 // All visual search routes require authentication
 router.use(authenticateToken);
-router.use(userApiRateLimit);
 
 // Search endpoints
 router.post('/by-image', (req, res) =>

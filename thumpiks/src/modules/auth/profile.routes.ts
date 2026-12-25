@@ -1,21 +1,17 @@
 import { Router, Response, RequestHandler } from 'express';
 import { ProfileController } from './profile.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
-import { userApiRateLimit } from '../../middleware/security.middleware';
 import { validateRequest } from '../../middleware/validation.middleware';
 import { AuthRequest } from '../../types/auth';
 
 const router = Router();
 const profileController = new ProfileController();
 
-router.get('/profile', authenticateToken, userApiRateLimit, ((
-  req: AuthRequest,
-  res: Response
-) => profileController.getProfile(req, res)) as unknown as RequestHandler);
+router.get('/profile', authenticateToken, ((req: AuthRequest, res: Response) =>
+  profileController.getProfile(req, res)) as unknown as RequestHandler);
 router.put(
   '/profile',
   authenticateToken,
-  userApiRateLimit,
   validateRequest({
     body: [
       {
@@ -46,14 +42,11 @@ router.put(
 );
 
 // User settings routes
-router.get('/settings', authenticateToken, userApiRateLimit, ((
-  req: AuthRequest,
-  res: Response
-) => profileController.getUserSettings(req, res)) as unknown as RequestHandler);
+router.get('/settings', authenticateToken, ((req: AuthRequest, res: Response) =>
+  profileController.getUserSettings(req, res)) as unknown as RequestHandler);
 router.put(
   '/settings',
   authenticateToken,
-  userApiRateLimit,
   validateRequest({
     body: [
       {
