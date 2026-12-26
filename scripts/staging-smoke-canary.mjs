@@ -63,7 +63,7 @@ export function parseArgs(argv = []) {
   const opts = {
     apiUrl: process.env.CANARY_API_URL || DEFAULT_API_URL,
     webUrl: process.env.CANARY_WEB_URL || DEFAULT_WEB_URL,
-    expectedSha: process.env.EXPECTED_SHA || '',
+    expectedSha: '',
     canaryToken: process.env.CANARY_PROBE_TOKEN || '',
     settleTimeoutMs: DEFAULT_SETTLE_TIMEOUT_MS,
     settleIntervalMs: DEFAULT_SETTLE_INTERVAL_MS,

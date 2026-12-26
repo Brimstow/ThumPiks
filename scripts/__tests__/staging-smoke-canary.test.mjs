@@ -589,4 +589,33 @@ describe('runCanary', () => {
     assert.ok(md.includes('sha_match'));
     assert.equal(md.includes('leaked_token_xyz'), false);
   });
+
+  it('ignores ambient process.env.EXPECTED_SHA and requires explicit --expected-sha flag', async () => {
+    const { parseArgs } = await import('../staging-smoke-canary.mjs');
+    const prev = process.env.EXPECTED_SHA;
+    process.env.EXPECTED_SHA = 'deadbeef1234567890';
+    try {
+      assert.equal(parseArgs([]).expectedSha, '');
+      assert.equal(parseArgs(['--expected-sha', 'abc123456789']).expectedSha, 'abc123456789');
+    } finally {
+      if (prev === undefined) {
+        delete process.env.EXPECTED_SHA;
+      } else {
+        process.env.EXPECTED_SHA = prev;
+      }
+    }
+  });
+
+  it('workflow isolates secrets under staging-canary with deployment: false and uses RESOLVED_SHA', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const workflowPath = path.resolve(
+      import.meta.dirname,
+      '../../.github/workflows/staging-smoke-canary.yml'
+    );
+    const yaml = await fs.readFile(workflowPath, 'utf8');
+    assert.match(yaml, /environment:\s*\r?\n\s+name:\s*staging-canary\s*\r?\n\s+deployment:\s*false/);
+    assert.ok(yaml.includes('RESOLVED_SHA:'), 'Expected RESOLVED_SHA env var in workflow');
+    assert.equal(/\bEXPECTED_SHA\s*:/.test(yaml), false, 'Workflow must not set ambient EXPECTED_SHA');
+  });
 });

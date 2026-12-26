@@ -38,6 +38,9 @@ jobs:
        github.event.deployment.creator.login == 'railway-app[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    environment:
+      name: staging-canary
+      deployment: false
     permissions:
       contents: read
       deployments: read
@@ -101,17 +104,17 @@ jobs:
           CANARY_WEB_URL: https://staging--thumbnail-maker-studio.netlify.app
           CANARY_PROBE_TOKEN: ${{ secrets.CANARY_PROBE_TOKEN }}
           CANARY_SHA_ENFORCED: ${{ vars.CANARY_SHA_ENFORCED }}
-          EXPECTED_SHA: ${{ steps.resolve_sha.outputs.expected_sha }}
+          RESOLVED_SHA: ${{ steps.resolve_sha.outputs.expected_sha }}
           FORCE_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure && 'true' || 'false' }}
           REPORT_PATH: canary-report.json
           SUMMARY_PATH: canary-summary.md
         run: |
           set -euo pipefail
           ARGS=(--output "$REPORT_PATH" --max-duration-ms 240000 --markdown)
-          if [ "$CANARY_SHA_ENFORCED" = "true" ] && [ -n "$EXPECTED_SHA" ]; then
-            ARGS+=(--expected-sha "$EXPECTED_SHA" --settle-timeout-ms 90000 --settle-interval-ms 10000)
-          elif [ -n "$EXPECTED_SHA" ]; then
-            echo "::notice::CANARY_SHA_ENFORCED is not true yet; skipping buildSha lock for ${EXPECTED_SHA:0:12} until CANARY_PROBE_TOKEN is provisioned."
+          if [ "$CANARY_SHA_ENFORCED" = "true" ] && [ -n "$RESOLVED_SHA" ]; then
+            ARGS+=(--expected-sha "$RESOLVED_SHA" --settle-timeout-ms 90000 --settle-interval-ms 10000)
+          elif [ -n "$RESOLVED_SHA" ]; then
+            echo "::notice::CANARY_SHA_ENFORCED is not true yet; skipping buildSha lock for ${RESOLVED_SHA:0:12} until CANARY_PROBE_TOKEN is provisioned."
           fi
           if [ "$FORCE_FAILURE" = "true" ]; then
             ARGS+=(--force-failure)
