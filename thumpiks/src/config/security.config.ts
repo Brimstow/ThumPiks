@@ -290,6 +290,19 @@ export function detectMisspelledSecurityEnvVars(
 }
 
 /**
+ * Parse a comma-separated CORS_ORIGIN string into trimmed, non-empty origins.
+ */
+export function parseCorsOrigins(raw?: string): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
+}
+
+/**
  * Validates and returns security configuration
  * Ensures all critical security settings are properly configured
  *
@@ -332,7 +345,7 @@ export function getSecurityConfig(): SecurityConfig {
     },
     cors: {
       origins: process.env.CORS_ORIGIN
-        ? process.env.CORS_ORIGIN.split(',')
+        ? parseCorsOrigins(process.env.CORS_ORIGIN)
         : isDevelopment
           ? defaults.cors.origins
           : ['https://yourdomain.com'],

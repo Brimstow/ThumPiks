@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useCallback, useState, useEffect } from 'react';
+import React, { memo, useMemo, useCallback, useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -25,6 +25,9 @@ import ThumbnailResultModal from './ui/ThumbnailResultModal';
 import { savePendingThumbnail, markGenerationInflight, clearGenerationInflight } from '../utils/pendingThumbnail';
 import { authPost } from '../utils/api';
 type ThumPiksLandingProps = Record<string, never>;
+type PendingLandingAction =
+  | { type: 'navigate-dashboard' }
+  | { type: 'generate-video'; videoLink: string };
 // Row 1: Top carousel thumbnails with bold text overlays
 const thumbnailImagesRow1 = [
   '/images/thumbnails/thumbnail-gaming-1.png',
@@ -366,6 +369,8 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
   const [showResultModal, setShowResultModal] = React.useState(false);
   const [generationError, setGenerationError] = React.useState<string | null>(null);
   const [pendingGeneration, setPendingGeneration] = React.useState(false);
+  const [, setPendingAuthAction] = useState<PendingLandingAction | null>(null);
+  const pendingAuthActionRef = useRef<PendingLandingAction | null>(null);
 
   const [currentPlatformIndex, setCurrentPlatformIndex] = React.useState(0);
   const currentPlatform = PLATFORMS[currentPlatformIndex];
@@ -559,6 +564,34 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
     }
   }, [includeFace]);
 
+  const generateRef = useRef(generateThumbnailFromVideo);
+  generateRef.current = generateThumbnailFromVideo;
+
+  useEffect(() => {
+    if (auth.loading || !pendingAuthActionRef.current) return;
+    const action = pendingAuthActionRef.current;
+    pendingAuthActionRef.current = null;
+    setPendingAuthAction(null);
+    if (action.type === 'navigate-dashboard') {
+      if (auth.isAuthenticated) {
+        navigate('/dashboard');
+      } else {
+        setShowSignup(true);
+      }
+    } else if (auth.isAuthenticated) {
+      void generateRef.current(action.videoLink);
+    } else {
+      setPendingGeneration(true);
+      setShowSignup(true);
+    }
+  }, [auth.loading, auth.isAuthenticated, navigate]);
+
+  useEffect(() => {
+    return () => {
+      pendingAuthActionRef.current = null;
+    };
+  }, []);
+
   const handleGenerateClick = async () => {
     if (!videoLink.trim()) {
       setError('Please enter a video link');
@@ -572,8 +605,14 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
       localStorage.setItem('pendingVideoLink', videoLink);
     }
 
-    const token = localStorage.getItem('token');
-    if (token) {
+    if (auth.loading) {
+      const action: PendingLandingAction = { type: 'generate-video', videoLink };
+      pendingAuthActionRef.current = action;
+      setPendingAuthAction(action);
+      return;
+    }
+
+    if (auth.isAuthenticated) {
       // User is logged in - generate immediately
       await generateThumbnailFromVideo(videoLink);
     } else {
@@ -595,15 +634,20 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Unified auth action: authenticated users bypass modals, others see signup
+  // Unified auth action: defer while auth hydrates, authenticated users bypass modals, others see signup
   const handleAuthAction = useCallback(() => {
-    const token = localStorage.getItem('token');
-    if (token) {
+    if (auth.loading) {
+      const action: PendingLandingAction = { type: 'navigate-dashboard' };
+      pendingAuthActionRef.current = action;
+      setPendingAuthAction(action);
+      return;
+    }
+    if (auth.isAuthenticated) {
       navigate('/dashboard');
     } else {
       setShowSignup(true);
     }
-  }, [navigate, setShowSignup]);
+  }, [auth.loading, auth.isAuthenticated, navigate, setShowSignup]);
 
   const scrollToPricing = () => {
     const pricingSection = document.getElementById('pricing');

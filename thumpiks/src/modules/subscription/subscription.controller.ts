@@ -12,7 +12,7 @@ import {
 } from './subscription.service';
 import {
   getPublicPlans,
-  CREDIT_PACKS,
+  getPublicCreditPacks,
   PRICING_FAQS,
 } from './subscription.config';
 import { getCurrentPricing } from './pricing.service';
@@ -41,7 +41,7 @@ export const getPlans = async (_req: Request, res: Response) => {
 
     return res.status(200).json({
       plans,
-      creditPacks: CREDIT_PACKS,
+      creditPacks: getPublicCreditPacks(),
       faqs: PRICING_FAQS,
     });
   } catch (error: unknown) {

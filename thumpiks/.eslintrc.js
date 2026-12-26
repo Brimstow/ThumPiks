@@ -70,6 +70,15 @@ module.exports = {
         ],
       },
     ],
+    // Architecture guardrail: enforce Prisma singleton factory across production code
+    'no-restricted-syntax': [
+      'error',
+      {
+        selector: 'NewExpression[callee.name="PrismaClient"]',
+        message:
+          'Use getPrisma() from src/utils/prisma-factory instead of instantiating new PrismaClient() directly.',
+      },
+    ],
     // v8 new strict rules - disabled for now, enable incrementally
     '@typescript-eslint/no-require-imports': 'off',
     '@typescript-eslint/no-unsafe-function-type': 'off',
@@ -151,6 +160,18 @@ module.exports = {
       rules: {
         // Only the cross-cutting email transport adapter (and tests) may import resend directly
         'no-restricted-imports': 'off',
+      },
+    },
+    {
+      files: [
+        'src/utils/prisma-factory.ts',
+        'src/scripts/**/*',
+        '**/*.test.ts',
+        '**/*.spec.ts',
+        '**/__tests__/**/*',
+      ],
+      rules: {
+        'no-restricted-syntax': 'off',
       },
     },
   ],

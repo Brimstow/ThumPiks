@@ -8,8 +8,12 @@ import { getFailFastRedisOptions } from '../config/redis.config';
 import {
   PROD_RATE_LIMIT_DEFAULTS,
   RateLimitSettings,
+  parseCorsOrigins,
   resolveSecurityFeatureFlags,
 } from '../config/security.config';
+import { isDevelopmentEnv } from '../utils/env';
+
+export { parseCorsOrigins };
 import { AuthRequest } from '../types/auth';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
 
@@ -901,18 +905,165 @@ export const sanitizeInput = (
   next();
 };
 
+const INVALID_HOST_CHARS = /[\s/\\@?#,]/;
+
+function canonicalizeHost(
+  raw: string,
+  options: { allowOriginUrl?: boolean; allowNonDefaultPort?: boolean } = {}
+): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return null;
+  }
+
+  const hasScheme = trimmed.includes('://');
+  if (hasScheme && !options.allowOriginUrl) {
+    return null;
+  }
+  if (!hasScheme && INVALID_HOST_CHARS.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
+  } catch {
+    return null;
+  }
+
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (!hasScheme && (parsed.pathname !== '/' || parsed.search || parsed.hash)) {
+    return null;
+  }
+
+  // WHATWG URL preserves `[...]` brackets around IPv6 hostnames.
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) {
+    return null;
+  }
+
+  if (!parsed.port || parsed.port === '80' || parsed.port === '443') {
+    return hostname;
+  }
+
+  if (!options.allowNonDefaultPort) {
+    return null;
+  }
+
+  return `${hostname}:${parsed.port}`;
+}
+
+function getHostnameOnly(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || INVALID_HOST_CHARS.test(trimmed)) {
+    return '';
+  }
+  try {
+    return new URL(`http://${trimmed}`).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getAllowedRedirectHosts(): Set<string> {
+  const hosts = new Set<string>();
+  const addFromUrlOrHost = (value?: string) => {
+    if (!value) return;
+    const canonical = canonicalizeHost(value, {
+      allowOriginUrl: true,
+      allowNonDefaultPort: false,
+    });
+    if (canonical) {
+      hosts.add(canonical);
+    }
+  };
+
+  addFromUrlOrHost(process.env.API_PUBLIC_ORIGIN);
+  addFromUrlOrHost(process.env.CLIENT_URL);
+  addFromUrlOrHost(process.env.RAILWAY_PUBLIC_DOMAIN);
+
+  for (const host of (process.env.ALLOWED_HOSTS || '').split(',')) {
+    addFromUrlOrHost(host);
+  }
+  for (const origin of parseCorsOrigins(process.env.CORS_ORIGIN)) {
+    addFromUrlOrHost(origin);
+  }
+  if (isDevelopmentEnv()) {
+    hosts.add('localhost');
+    hosts.add('127.0.0.1');
+  }
+
+  return hosts;
+}
+
+const HEALTHCHECK_PATHS = new Set(['/health', '/healthz']);
+
 // HTTPS redirect middleware (for production)
 export const httpsRedirect = (
   req: Request,
   res: Response,
   next: NextFunction
 ) => {
-  if (resolveSecurityFeatureFlags().enableHttpsRedirect) {
-    if (req.header('x-forwarded-proto') !== 'https') {
-      return res.redirect(`https://${req.header('host')}${req.url}`);
-    }
+  if (!resolveSecurityFeatureFlags().enableHttpsRedirect) {
+    return next();
   }
-  next();
+
+  const rawUrl = typeof req.url === 'string' ? req.url : '';
+  const pathname = req.path || rawUrl.split('?')[0] || '';
+  const rawHost = req.header('host') || '';
+  const exemptHostname = getHostnameOnly(rawHost);
+
+  if (
+    HEALTHCHECK_PATHS.has(pathname) ||
+    exemptHostname === 'healthcheck.railway.app' ||
+    exemptHostname.endsWith('.railway.internal')
+  ) {
+    return next();
+  }
+
+  const forwardedProto = (req.header('x-forwarded-proto') || '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  if (req.secure || forwardedProto === 'https') {
+    return next();
+  }
+
+  const canonicalHost = canonicalizeHost(rawHost, {
+    allowOriginUrl: false,
+    allowNonDefaultPort: false,
+  });
+  const allowedHosts = getAllowedRedirectHosts();
+  if (!canonicalHost || !allowedHosts.has(canonicalHost)) {
+    return res.status(400).json({ error: 'Invalid Host header' });
+  }
+
+  const hasControlChars = /[\x00-\x1f\x7f]/.test(rawUrl); // eslint-disable-line no-control-regex
+  if (
+    !rawUrl.startsWith('/') ||
+    rawUrl.startsWith('//') ||
+    rawUrl.startsWith('/\\') ||
+    rawUrl.includes('\\') ||
+    hasControlChars
+  ) {
+    return res.status(400).json({ error: 'Invalid redirect path' });
+  }
+
+  const targetOrigin = `https://${canonicalHost}`;
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl, targetOrigin);
+  } catch {
+    return res.status(400).json({ error: 'Invalid redirect path' });
+  }
+
+  if (targetUrl.origin !== targetOrigin) {
+    return res.status(400).json({ error: 'Invalid redirect target' });
+  }
+
+  return res.redirect(targetUrl.toString());
 };
 
 const SENSITIVE_FIELD_KEYS = new Set([

@@ -16,10 +16,12 @@ jest.mock('react-router-dom', () => {
 // --- Mock AuthContext ---
 const mockLogin = jest.fn();
 const mockRegister = jest.fn();
+let mockIsAuthenticated = false;
 jest.mock('../../contexts/AuthContext', () => ({
   __esModule: true,
   useAuth: () => ({
-    user: null,
+    user: mockIsAuthenticated ? { id: 'user-1', email: 'test@example.com' } : null,
+    isAuthenticated: mockIsAuthenticated,
     login: mockLogin,
     register: mockRegister,
     loading: false,
@@ -523,15 +525,19 @@ describe('ThumPiksLanding - Functional Tests', () => {
       expect(screen.getByText('Create your account')).toBeInTheDocument();
     });
 
-    it('does not show the signup modal when the user has a token', async () => {
-      localStorage.setItem('token', 'test-jwt-token');
-      renderLanding();
-      enterVideoLink();
-      await act(async () => {
-        fireEvent.click(screen.getByText('Generate Thumbnail'));
-        await Promise.resolve();
-      });
-      expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+    it('does not show the signup modal when the user is authenticated', async () => {
+      mockIsAuthenticated = true;
+      try {
+        renderLanding();
+        enterVideoLink();
+        await act(async () => {
+          fireEvent.click(screen.getByText('Generate Thumbnail'));
+          await Promise.resolve();
+        });
+        expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+      } finally {
+        mockIsAuthenticated = false;
+      }
     });
 
     it('stores the pending video link before generating', () => {

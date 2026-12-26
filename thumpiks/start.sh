@@ -1,5 +1,5 @@
 #!/bin/sh
-# Migrations are handled by the Railway deploy command in railway.json.
+# Migrations are handled by the Railway deploy command in .railway/railway.ts.
 # This script starts the server, rebuilding if dist/ was clobbered by Railpack cache.
 
 if [ ! -f dist/server.js ]; then

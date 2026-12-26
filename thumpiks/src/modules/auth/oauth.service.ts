@@ -138,6 +138,7 @@ export class OAuthService {
             name: user.name ?? oauthProfile.name,
             avatarUrl: user.avatarUrl ?? oauthProfile.avatar ?? null,
             isVerified: true, // OAuth users are auto-verified
+            emailVerified: true,
           },
         });
 
@@ -189,6 +190,7 @@ export class OAuthService {
             avatarUrl: oauthProfile.avatar ?? null,
             passwordHash: '', // OAuth users don't have passwords
             isVerified: true,
+            emailVerified: true,
             updatedAt: new Date(),
           },
         });

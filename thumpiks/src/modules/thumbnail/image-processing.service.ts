@@ -1,10 +1,11 @@
 import sharp from 'sharp';
 import { promises as fs } from 'fs';
 import path from 'path';
-import axios from 'axios';
 import { getStorageService } from '../storage';
 import { applyFreemiumWatermark } from './watermark.service';
 import { logger } from '../../utils/logger';
+import { isDevelopmentEnv, isProductionLike } from '../../utils/env';
+import { safeFetchExternalUrl } from '../../utils/safe-fetch.util';
 
 interface TextOverlay {
   id?: string;
@@ -49,9 +50,9 @@ interface ImageEdits {
   drawingPaths?: DrawingPath[];
 }
 
-// Local fallback directory (used when Cloudinary unavailable)
+// Local fallback directory (used only in non-production when Cloudinary unavailable)
 const processedImagesDir = path.join(__dirname, '../../../processed-images');
-if (typeof fs !== 'undefined' && fs.mkdir) {
+if (!isProductionLike() && typeof fs !== 'undefined' && fs.mkdir) {
   fs.mkdir(processedImagesDir, { recursive: true }).catch(err => {
     logger.error(
       'Failed to create processed images directory',
@@ -368,7 +369,7 @@ export class ImageProcessingService {
         processedBuffer = await applyFreemiumWatermark(processedBuffer);
       }
 
-      // Try Cloudinary upload first, fall back to local storage
+      // Try Cloudinary upload first, fail closed in production-like environments
       try {
         const storage = getStorageService();
         const isAvailable = await storage.isAvailable();
@@ -384,12 +385,25 @@ export class ImageProcessingService {
           return uploadResult.secureUrl;
         }
       } catch (cloudinaryError) {
+        if (isProductionLike()) {
+          logger.error(
+            'Cloudinary upload failed in production; refusing local disk fallback',
+            cloudinaryError instanceof Error
+              ? cloudinaryError
+              : new Error(String(cloudinaryError))
+          );
+          throw new Error('Processed image storage unavailable');
+        }
         logger.warn('Cloudinary upload failed, falling back to local storage', {
           error: String(cloudinaryError),
         });
       }
 
-      // Fallback: Save locally (for development or if Cloudinary unavailable)
+      if (isProductionLike()) {
+        throw new Error('Processed image storage unavailable');
+      }
+
+      // Fallback: Save locally (development only)
       const outputFilename = `processed_${thumbnailId}_${Date.now()}.png`;
       const outputPath = path.join(processedImagesDir, outputFilename);
       await fs.writeFile(outputPath, processedBuffer);
@@ -401,6 +415,12 @@ export class ImageProcessingService {
         'Error processing image',
         error instanceof Error ? error : new Error(String(error))
       );
+      if (
+        error instanceof Error &&
+        error.message === 'Processed image storage unavailable'
+      ) {
+        throw error;
+      }
       throw new Error('Failed to process image');
     }
   }
@@ -463,23 +483,59 @@ export class ImageProcessingService {
       return Buffer.from(base64Data, 'base64');
     }
 
-    // Fetch all URLs including placehold.co - no more gray rectangles
-    const response = await axios.get<ArrayBuffer>(imageUrl, {
-      responseType: 'arraybuffer',
-      timeout: 15000,
+    // Allow localhost/127.0.0.1 only during local development
+    if (isDevelopmentEnv()) {
+      try {
+        const parsed = new URL(imageUrl);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (host === 'localhost' || host === '127.0.0.1')
+        ) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15_000);
+          timer.unref?.();
+          try {
+            const response = await fetch(imageUrl, {
+              signal: controller.signal,
+              headers: { 'User-Agent': 'ThumPiks/1.0' },
+            });
+            if (!response.ok) {
+              throw new Error(`Failed to fetch URL (${response.status})`);
+            }
+            return Buffer.from(await response.arrayBuffer());
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message.startsWith('Failed to fetch URL')
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    const { buffer } = await safeFetchExternalUrl(imageUrl, {
+      allowHttp: isDevelopmentEnv(),
+      timeoutMs: 15_000,
+      maxBytes: 25 * 1024 * 1024,
       headers: { 'User-Agent': 'ThumPiks/1.0' },
     });
-    return Buffer.from(response.data);
+    return buffer;
   }
 
   /**
    * Get the URL for a processed image
-   * @param imagePath The path to the processed image
+   * @param imagePath The path or URL to the processed image
    * @returns The URL to access the processed image
    */
   getProcessedImageUrl(imagePath: string): string {
-    // In a real implementation, you would serve these images through your API
-    // For now, we'll just return a placeholder
+    if (imagePath.startsWith('https://') || imagePath.startsWith('http://')) {
+      return imagePath;
+    }
     const filename = path.basename(imagePath);
     return `/processed-images/${filename}`;
   }

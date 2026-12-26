@@ -30,6 +30,7 @@ import {
 import { requestIdMiddleware } from './middleware/request-id.middleware';
 import {
   detectMisspelledSecurityEnvVars,
+  parseCorsOrigins,
   resolveRateLimitConfig,
   resolveSecurityFeatureFlags,
 } from './config/security.config';
@@ -48,7 +49,7 @@ import { eventRegistry } from './events';
 import { getReplicateQueue } from './modules/thumbnail/replicate-queue.service';
 import { getAIPriorityQueue } from './modules/thumbnail/ai-priority-queue.service';
 import { backfillThumbnailDisplayImageUrls } from './modules/thumbnail/thumbnail-backfill.service';
-import { healthCheckPrisma } from './utils/prisma-factory';
+import { disconnectPrisma, healthCheckPrisma } from './utils/prisma-factory';
 
 let backfillAbortController: AbortController | null = null;
 
@@ -121,7 +122,179 @@ const PORT = Number(process.env.PORT) || 8550;
 let shuttingDown = false;
 
 const HTTP_DRAIN_TIMEOUT_MS = 10_000;
+const SHUTDOWN_HARD_EXIT_TIMEOUT_MS = 25_000;
+const QUEUE_SHUTDOWN_TIMEOUT_MS = 8_000;
+const PRISMA_DISCONNECT_TIMEOUT_MS = 3_000;
+const LOGGER_FLUSH_TIMEOUT_MS = 2_000;
 const SHUTDOWN_RETRY_AFTER_SECONDS = '5';
+
+export interface GracefulShutdownServer {
+  close: (callback: (err?: Error) => void) => unknown;
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
+}
+
+export interface GracefulShutdownDeps {
+  server?: GracefulShutdownServer | null | undefined;
+  shutdownSse: () => void;
+  stopMonitoring: () => void;
+  stopDigest: () => void;
+  abortBackfill: () => void;
+  shutdownReplicateQueue: () => Promise<void>;
+  shutdownAiQueue: () => Promise<void>;
+  disconnectEmail: () => Promise<void>;
+  closeRateLimitRedis: () => Promise<void>;
+  cleanupCache: () => void;
+  disconnectCache: () => Promise<void>;
+  disconnectPrisma: () => Promise<void>;
+  flushLogger: (timeoutMs?: number) => Promise<void>;
+  exit: (code: number) => void;
+}
+
+async function runBoundedStep(
+  label: string,
+  fn: () => Promise<void>,
+  timeoutMs: number
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      fn(),
+      new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          logger.warn(`Shutdown step timed out: ${label}`, { timeoutMs });
+          resolve();
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (err) {
+    logger.warn(`Shutdown step failed: ${label}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Deterministic graceful shutdown orchestrator.
+ * Exported with dependency injection for unit testing without killing the Jest worker.
+ */
+export async function executeGracefulShutdown(
+  signal: string,
+  deps: GracefulShutdownDeps
+): Promise<void> {
+  const safetyTimer = setTimeout(() => {
+    logger.error('Graceful shutdown exceeded hard timeout; forcing exit(1)');
+    deps.exit(1);
+  }, SHUTDOWN_HARD_EXIT_TIMEOUT_MS);
+  safetyTimer.unref?.();
+
+  try {
+    logger.info(`Received ${signal}, shutting down gracefully`);
+
+    // 1. Drain HTTP server when it has bound a listening socket
+    if (deps.server) {
+      const server = deps.server;
+      const serverClosed = new Promise<void>(resolve => {
+        server.close(() => {
+          logger.info('HTTP server closed');
+          resolve();
+        });
+      });
+
+      // Actively end long-lived SSE streams so server.close() can complete
+      try {
+        deps.shutdownSse();
+      } catch (err) {
+        logger.warn('SSE shutdown error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // Close any keep-alive sockets that are now idle
+      server.closeIdleConnections?.();
+
+      // Wait for active HTTP requests with a bounded timeout fallback
+      const drainTimer = setTimeout(() => {
+        logger.warn(
+          'HTTP drain timeout reached; forcing remaining sockets closed'
+        );
+        server.closeAllConnections?.();
+      }, HTTP_DRAIN_TIMEOUT_MS);
+      drainTimer.unref?.();
+
+      await serverClosed;
+      clearTimeout(drainTimer);
+    } else {
+      try {
+        deps.shutdownSse();
+      } catch (err) {
+        logger.warn('SSE shutdown error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // 2. Stop background work before tearing down dependencies
+    try {
+      deps.abortBackfill();
+    } catch {
+      // ignore
+    }
+    try {
+      deps.stopDigest();
+    } catch {
+      // ignore
+    }
+    try {
+      deps.stopMonitoring();
+    } catch {
+      // ignore
+    }
+
+    // 3. Drain BullMQ queues in parallel BEFORE disconnecting Prisma
+    await Promise.allSettled([
+      runBoundedStep(
+        'replicateQueue.shutdown',
+        deps.shutdownReplicateQueue,
+        QUEUE_SHUTDOWN_TIMEOUT_MS
+      ),
+      runBoundedStep(
+        'aiQueue.shutdown',
+        deps.shutdownAiQueue,
+        QUEUE_SHUTDOWN_TIMEOUT_MS
+      ),
+    ]);
+
+    // 4. Clean up cache timers synchronously, then disconnect downstream deps in parallel
+    try {
+      deps.cleanupCache();
+    } catch {
+      // ignore
+    }
+    await Promise.allSettled([
+      runBoundedStep('email.disconnect', deps.disconnectEmail, 4_000),
+      runBoundedStep('rateLimitRedis.close', deps.closeRateLimitRedis, 4_000),
+      runBoundedStep('cache.disconnect', deps.disconnectCache, 4_000),
+      runBoundedStep(
+        'prisma.disconnect',
+        deps.disconnectPrisma,
+        PRISMA_DISCONNECT_TIMEOUT_MS
+      ),
+    ]);
+
+    // 5. Flush structured logs last
+    await deps.flushLogger(LOGGER_FLUSH_TIMEOUT_MS);
+  } finally {
+    clearTimeout(safetyTimer);
+  }
+
+  deps.exit(0);
+}
 
 // Unconditionally suppress Express fingerprint header
 app.disable('x-powered-by');
@@ -223,7 +396,7 @@ if (featureFlags.enableCompression) {
 // Production: Only use CORS_ORIGIN env var (no localhost exposure)
 const isDev = isDevelopmentEnv();
 const devOrigins = ['http://localhost:8556', 'http://127.0.0.1:8556'];
-const prodOrigins = process.env.CORS_ORIGIN?.split(',') || [];
+const prodOrigins = parseCorsOrigins(process.env.CORS_ORIGIN);
 
 const corsOptions = {
   origin: isDev ? [...devOrigins, ...prodOrigins] : prodOrigins,
@@ -316,11 +489,13 @@ if (featureFlags.enableSanitization) {
   logger.info('Input sanitization enabled');
 }
 
-// Serve static files for processed images
-app.use(
-  '/processed-images',
-  express.static(path.join(__dirname, '../processed-images'))
-);
+// Serve static files for processed images only in non-production environments
+if (!isProductionLike()) {
+  app.use(
+    '/processed-images',
+    express.static(path.join(__dirname, '../processed-images'))
+  );
+}
 
 // Routes
 app.use(
@@ -553,6 +728,12 @@ async function initializeServer() {
       }
     }
 
+    // Do not bind a port if SIGTERM/SIGINT arrived during async boot
+    if (shuttingDown) {
+      logger.info('Shutdown requested during startup; skipping app.listen()');
+      return null;
+    }
+
     // Start server - bind to 0.0.0.0 for Railway
     const server = app.listen(PORT, '0.0.0.0', (error?: Error) => {
       if (error) {
@@ -626,8 +807,7 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  // Initialize and start server
-  const serverPromise = initializeServer();
+  let activeServer: GracefulShutdownServer | null = null;
 
   // Graceful shutdown (shared, re-entrancy guarded)
   const gracefulShutdown = async (signal: string) => {
@@ -635,64 +815,57 @@ if (require.main === module) {
       return;
     }
     shuttingDown = true;
-    logger.info(`Received ${signal}, shutting down gracefully`);
 
-    const server = await serverPromise;
-
-    // 1. Stop accepting new TCP connections (do NOT await yet — open SSE streams block close())
-    const serverClosed = new Promise<void>(resolve => {
-      server.close(() => {
-        logger.info('HTTP server closed');
-        resolve();
-      });
+    await executeGracefulShutdown(signal, {
+      server: activeServer,
+      shutdownSse: () => getService('sse').shutdown(),
+      stopMonitoring: () => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const {
+            systemMonitoringService,
+          } = require('./modules/admin/system-monitoring.service');
+          systemMonitoringService.stop();
+        } catch {
+          // ignore if monitoring was never loaded
+        }
+      },
+      stopDigest: () => stopDigestScheduler(),
+      abortBackfill: () => backfillAbortController?.abort(),
+      shutdownReplicateQueue: async () => {
+        const replicateQueue = getReplicateQueue();
+        if (replicateQueue.isReady()) {
+          await replicateQueue.shutdown();
+        }
+      },
+      shutdownAiQueue: async () => {
+        const aiQueue = getAIPriorityQueue();
+        if (aiQueue.isReady()) {
+          await aiQueue.shutdown(QUEUE_SHUTDOWN_TIMEOUT_MS);
+        }
+      },
+      disconnectEmail: () => getService('email').disconnect(),
+      closeRateLimitRedis: () => closeRateLimitRedis(),
+      cleanupCache: () => cache.cleanup(),
+      disconnectCache: () => cache.disconnect(),
+      disconnectPrisma: () => disconnectPrisma(),
+      flushLogger: timeoutMs => flushLogger(timeoutMs),
+      exit: code => process.exit(code),
     });
-
-    // 2. Actively end long-lived SSE streams so server.close() can complete
-    getService('sse').shutdown();
-
-    // 3. Close any keep-alive sockets that are now idle
-    server.closeIdleConnections?.();
-
-    // 4. Wait for active HTTP requests with a bounded timeout fallback
-    const drainTimer = setTimeout(() => {
-      logger.warn(
-        'HTTP drain timeout reached; forcing remaining sockets closed'
-      );
-      server.closeAllConnections?.();
-    }, HTTP_DRAIN_TIMEOUT_MS);
-    drainTimer.unref();
-
-    await serverClosed;
-    clearTimeout(drainTimer);
-
-    // 5. Tear down downstream dependencies after HTTP traffic has drained
-    backfillAbortController?.abort();
-    stopDigestScheduler();
-
-    const replicateQueue = getReplicateQueue();
-    if (replicateQueue.isReady()) {
-      await replicateQueue.shutdown();
-    }
-
-    const aiQueue = getAIPriorityQueue();
-    if (aiQueue.isReady()) {
-      await aiQueue.shutdown();
-    }
-
-    await getService('email').disconnect();
-    await closeRateLimitRedis();
-
-    cache.cleanup();
-    await flushLogger();
-    await cache.disconnect();
   };
 
+  // Register signal handlers BEFORE initializeServer() so mid-boot SIGTERM is handled immediately
   process.on('SIGTERM', () => {
     void gracefulShutdown('SIGTERM');
   });
 
   process.on('SIGINT', () => {
     void gracefulShutdown('SIGINT');
+  });
+
+  // Initialize and start server
+  void initializeServer().then(server => {
+    activeServer = server;
   });
 
   // Handle unhandled promise rejections

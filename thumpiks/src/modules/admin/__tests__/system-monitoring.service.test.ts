@@ -17,8 +17,11 @@ process.env.REDIS_URL = 'redis://localhost:6379';
 
 // Mock ioredis
 const mockRedis = {
+  status: 'ready',
+  connect: jest.fn().mockResolvedValue(undefined),
   ping: jest.fn().mockResolvedValue('PONG'),
   disconnect: jest.fn(),
+  on: jest.fn(),
 };
 jest.mock('ioredis', () => {
   return jest.fn().mockImplementation(() => mockRedis);
@@ -86,7 +89,7 @@ jest.mock('os', () => ({
     { times: { user: 80, nice: 0, sys: 40, idle: 80, irq: 0 } },
   ]),
   totalmem: jest.fn(() => 16 * 1024 * 1024 * 1024), // 16 GB
-  freemem: jest.fn(() => 8 * 1024 * 1024 * 1024),   // 8 GB free
+  freemem: jest.fn(() => 8 * 1024 * 1024 * 1024), // 8 GB free
   loadavg: jest.fn(() => [1.5, 2.0, 1.8]),
   hostname: jest.fn(() => 'test-host'),
   platform: jest.fn(() => 'linux'),
@@ -104,6 +107,9 @@ describe('SystemMonitoringService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRedis.status = 'ready';
+    mockRedis.connect.mockResolvedValue(undefined);
+    mockRedis.ping.mockResolvedValue('PONG');
     jest.useFakeTimers();
     service = new SystemMonitoringService();
   });
@@ -128,8 +134,12 @@ describe('SystemMonitoringService', () => {
     });
 
     it('marks overall as down when database check fails', async () => {
-      mockPrisma.$queryRaw.mockRejectedValueOnce(new Error('DB connection lost'));
-      mockPrisma.user.count.mockRejectedValueOnce(new Error('DB connection lost'));
+      mockPrisma.$queryRaw.mockRejectedValueOnce(
+        new Error('DB connection lost')
+      );
+      mockPrisma.user.count.mockRejectedValueOnce(
+        new Error('DB connection lost')
+      );
 
       const health = await service.getSystemHealth();
 
@@ -141,7 +151,10 @@ describe('SystemMonitoringService', () => {
     it('marks overall as degraded when redis is slow', async () => {
       // Mock a slow Redis response by making ping take > 500ms
       mockRedis.ping.mockImplementationOnce(
-        () => new Promise(resolve => setTimeout(resolve, 600).unref?.() || resolve('PONG'))
+        () =>
+          new Promise(
+            resolve => setTimeout(resolve, 600).unref?.() || resolve('PONG')
+          )
       );
 
       // We need to advance timers for this test
@@ -181,7 +194,7 @@ describe('SystemMonitoringService', () => {
 
       // Verify memory (16GB total, 8GB free = 8GB used)
       expect(metrics.memory.total).toBe(16384); // 16 GB in MB
-      expect(metrics.memory.used).toBe(8192);   // 8 GB in MB
+      expect(metrics.memory.used).toBe(8192); // 8 GB in MB
       expect(metrics.memory.percentage).toBe(50);
     });
 
@@ -278,7 +291,9 @@ describe('SystemMonitoringService', () => {
     });
 
     it('logs critical errors with critical severity', async () => {
-      await service.logError('critical', 'Critical failure', undefined, { module: 'auth' });
+      await service.logError('critical', 'Critical failure', undefined, {
+        module: 'auth',
+      });
 
       expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -300,7 +315,10 @@ describe('SystemMonitoringService', () => {
           id: 'log-1',
           action: 'SYSTEM_ERROR',
           severity: 'error',
-          details: JSON.stringify({ stack: 'Error at line 1', context: { module: 'api' } }),
+          details: JSON.stringify({
+            stack: 'Error at line 1',
+            context: { module: 'api' },
+          }),
           timestamp: new Date(),
         },
       ]);
@@ -368,9 +386,8 @@ describe('SystemMonitoringService', () => {
       service.stop();
       service.stop();
 
-      // stop() doesn't null out this.redis, so disconnect is called each time
-      // The important thing is it doesn't throw
-      expect(mockRedis.disconnect).toHaveBeenCalledTimes(2);
+      // stop() nulls out this.redis after disconnecting, so disconnect is idempotent
+      expect(mockRedis.disconnect).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -393,6 +410,54 @@ describe('SystemMonitoringService', () => {
       jest.advanceTimersByTime(60000);
 
       expect(service).toBeTruthy();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════
+  // PR #26 Part 1 lazyConnect Redis first-ping contract
+  // ═════════════════════════════════════════════════════════════
+  describe('PR #26 Part 1 Redis first-ping contract', () => {
+    it('awaits redis.connect() before ping() when status === "wait" and coalesces concurrent calls', async () => {
+      const order: string[] = [];
+      let resolveConnect!: () => void;
+
+      mockRedis.status = 'wait';
+      mockRedis.connect.mockImplementation(() => {
+        order.push('connect:start');
+        return new Promise<void>(resolve => {
+          resolveConnect = () => {
+            mockRedis.status = 'ready';
+            order.push('connect:done');
+            resolve();
+          };
+        });
+      });
+      mockRedis.ping.mockImplementation(async () => {
+        order.push('ping');
+        return 'PONG';
+      });
+
+      const first = service.getSystemHealth();
+      const second = service.getSystemHealth();
+
+      // Wait a microtask tick so both enter checkRedis
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mockRedis.connect).toHaveBeenCalledTimes(1);
+      expect(mockRedis.ping).not.toHaveBeenCalled();
+
+      resolveConnect();
+      const [h1, h2] = await Promise.all([first, second]);
+
+      expect(h1.services.find(s => s.service === 'redis')?.status).toBe(
+        'healthy'
+      );
+      expect(h2.services.find(s => s.service === 'redis')?.status).toBe(
+        'healthy'
+      );
+      expect(order.indexOf('connect:done')).toBeLessThan(order.indexOf('ping'));
+      expect(mockRedis.connect).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -18,8 +18,14 @@ import { logger } from '../../utils/logger';
  * - CDN delivery
  */
 export class CloudinaryProvider implements StorageProvider {
+  private static readonly HEALTH_CHECK_TTL_MS = 5 * 60 * 1000;
+
   name = 'cloudinary' as const;
   private configured = false;
+  private healthCheckCache: {
+    result: { healthy: boolean; latency?: number; error?: string };
+    checkedAt: number;
+  } | null = null;
 
   constructor() {
     this.configure();
@@ -64,14 +70,7 @@ export class CloudinaryProvider implements StorageProvider {
   }
 
   async isAvailable(): Promise<boolean> {
-    if (!this.configured) return false;
-
-    try {
-      await cloudinary.api.ping();
-      return true;
-    } catch {
-      return false;
-    }
+    return this.configured;
   }
 
   async uploadFromUrl(
@@ -143,7 +142,10 @@ export class CloudinaryProvider implements StorageProvider {
         provider: 'cloudinary',
       };
     } catch (error) {
-      logger.error('Cloudinary delete error', error instanceof Error ? error : undefined);
+      logger.error(
+        'Cloudinary delete error',
+        error instanceof Error ? error : undefined
+      );
       return {
         success: false,
         publicId,
@@ -183,23 +185,38 @@ export class CloudinaryProvider implements StorageProvider {
       return { healthy: false, error: 'Not configured' };
     }
 
+    const now = Date.now();
+    if (
+      this.healthCheckCache &&
+      now - this.healthCheckCache.checkedAt <
+        CloudinaryProvider.HEALTH_CHECK_TTL_MS
+    ) {
+      return this.healthCheckCache.result;
+    }
+
     const start = Date.now();
+    let result: { healthy: boolean; latency?: number; error?: string };
     try {
       await cloudinary.api.ping();
-      return {
+      result = {
         healthy: true,
         latency: Date.now() - start,
       };
     } catch (error: unknown) {
-      return {
+      result = {
         healthy: false,
         latency: Date.now() - start,
         error: error instanceof Error ? error.message : 'Ping failed',
       };
     }
+
+    this.healthCheckCache = { result, checkedAt: now };
+    return result;
   }
 
-  private buildUploadOptions(options: StorageUploadOptions): Record<string, unknown> {
+  private buildUploadOptions(
+    options: StorageUploadOptions
+  ): Record<string, unknown> {
     const uploadOptions: Record<string, unknown> = {
       resource_type: options.resourceType || 'image',
       unique_filename: true,

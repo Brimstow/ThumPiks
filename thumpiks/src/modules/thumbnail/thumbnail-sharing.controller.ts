@@ -4,9 +4,18 @@ import { requireUser } from '../../middleware/auth.middleware';
 import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import * as crypto from 'crypto';
-import { shouldApplyWatermark, consumeWatermarkFreeExport, isCleanOriginalExpired } from './watermark.service';
+import {
+  shouldApplyWatermark,
+  consumeWatermarkFreeExport,
+  refundWatermarkFreeExport,
+  isCleanOriginalExpired,
+} from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
-import { getThumbnailService, getPrisma, getImageProcessingService } from './thumbnail.shared';
+import {
+  getThumbnailService,
+  getPrisma,
+  getImageProcessingService,
+} from './thumbnail.shared';
 
 // Apply edits to thumbnail endpoint
 export const applyEdits = async (req: AuthRequest, res: Response) => {
@@ -34,6 +43,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
 
     // Process the image with the edits
     let processedImageUrl = thumbnail.imageUrl;
+    let consumedWatermarkFree = false;
     try {
       // Only process if there are actual edits
       if (edits && Object.keys(edits).length > 0) {
@@ -46,6 +56,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
         if (needsWatermark && watermarkFree) {
           const wmResult = await consumeWatermarkFreeExport(user.id);
           if (wmResult.success) {
+            consumedWatermarkFree = true;
             needsWatermark = false;
           } else {
             return res.status(403).json({
@@ -56,9 +67,12 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
         }
 
         // Use clean original as source if available and user is getting watermark-free
-        const sourceImageUrl = (!needsWatermark && thumbnail.originalImageUrl && !isCleanOriginalExpired(thumbnail.createdAt))
-          ? thumbnail.originalImageUrl
-          : thumbnail.imageUrl;
+        const sourceImageUrl =
+          !needsWatermark &&
+          thumbnail.originalImageUrl &&
+          !isCleanOriginalExpired(thumbnail.createdAt)
+            ? thumbnail.originalImageUrl
+            : thumbnail.imageUrl;
 
         const processedImagePath =
           await getImageProcessingService().applyEditsToImage(
@@ -71,8 +85,28 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
           getImageProcessingService().getProcessedImageUrl(processedImagePath);
       }
     } catch (processingError) {
-      logger.error('Error processing image', processingError instanceof Error ? processingError : new Error(String(processingError)));
-      // Continue with storing edits even if image processing fails
+      logger.error(
+        'Error processing image',
+        processingError instanceof Error
+          ? processingError
+          : new Error(String(processingError))
+      );
+      if (consumedWatermarkFree) {
+        try {
+          await refundWatermarkFreeExport(user.id);
+        } catch (refundError) {
+          logger.error(
+            'Failed to refund watermark-free export quota',
+            refundError instanceof Error
+              ? refundError
+              : new Error(String(refundError)),
+            { userId: user.id, thumbnailId: id }
+          );
+        }
+      }
+      return res.status(503).json({
+        error: 'Failed to process thumbnail image. Please try again.',
+      });
     }
 
     // Store the edits in the parameters field
@@ -102,7 +136,10 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
         })),
       });
     }
-    logger.error('Error applying edits to thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error applying edits to thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -141,7 +178,10 @@ export const applyStyleTransfer = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json({ thumbnail: updatedThumbnail });
   } catch (error) {
-    logger.error('Error applying style transfer', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error applying style transfer',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -183,7 +223,10 @@ export const applyImageEnhancement = async (
 
     return res.status(200).json({ thumbnail: updatedThumbnail });
   } catch (error) {
-    logger.error('Error applying image enhancement', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error applying image enhancement',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -234,7 +277,10 @@ export const generateShareLink = async (req: AuthRequest, res: Response) => {
       expiresAt: updatedParameters.shareExpiresAt,
     });
   } catch (error) {
-    logger.error('Error generating share link', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error generating share link',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -280,7 +326,10 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
 
     return res.status(200).json({ thumbnail });
   } catch (error) {
-    logger.error('Error accessing shared thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error accessing shared thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -323,7 +372,10 @@ export const revokeShareLink = async (req: AuthRequest, res: Response) => {
       thumbnail: updatedThumbnail,
     });
   } catch (error) {
-    logger.error('Error revoking share link', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error revoking share link',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -366,7 +418,10 @@ export const setAsFeatured = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: errMsg });
     }
 
-    logger.error('Error setting thumbnail as featured', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error setting thumbnail as featured',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -408,7 +463,10 @@ export const recategorizeThumbnail = async (
     if (errMsg === 'Not authorized') {
       return res.status(403).json({ error: 'Forbidden' });
     }
-    logger.error('Error recategorizing thumbnail', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error recategorizing thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Failed to recategorize thumbnail' });
   }
 };
@@ -433,7 +491,10 @@ export const getAvailableStyles = async (_req: Request, res: Response) => {
 
     return res.status(200).json({ styles });
   } catch (error) {
-    logger.error('Error fetching available styles', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error fetching available styles',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -457,7 +518,10 @@ export const getAvailableEnhancements = async (
 
     return res.status(200).json({ enhancements });
   } catch (error) {
-    logger.error('Error fetching available enhancements', error instanceof Error ? error : new Error(String(error)));
+    logger.error(
+      'Error fetching available enhancements',
+      error instanceof Error ? error : new Error(String(error))
+    );
     return res.status(500).json({ error: 'Internal server error' });
   }
 };

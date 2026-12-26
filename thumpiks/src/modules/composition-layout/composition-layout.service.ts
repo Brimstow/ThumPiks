@@ -1,7 +1,8 @@
-import { PrismaClient, Prisma, CompositionLayout } from '@prisma/client';
+import { Prisma, CompositionLayout } from '@prisma/client';
+import { getPrisma } from '../../utils/prisma-factory';
 import { sanitizeSvg } from '../../utils/svg-sanitizer.util';
 
-const prisma = new PrismaClient();
+const prisma = getPrisma();
 
 export interface CompositionLayoutFilters {
   category?: string;

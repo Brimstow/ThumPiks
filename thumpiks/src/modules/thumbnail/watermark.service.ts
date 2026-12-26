@@ -293,12 +293,20 @@ export async function consumeWatermarkFreeExport(
     return { success: false, remaining: 0 };
   }
 
-  await prisma.subscription.update({
-    where: { id: subscription.id },
+  // Atomic conditional increment to prevent over-consumption under concurrency
+  const updated = await prisma.subscription.updateMany({
+    where: {
+      id: subscription.id,
+      watermarkFreeUsed: { lt: status.total },
+    },
     data: {
       watermarkFreeUsed: { increment: 1 },
     },
   });
+
+  if (updated.count === 0) {
+    return { success: false, remaining: 0 };
+  }
 
   logger.info('Watermark-free export consumed', {
     userId,
@@ -306,6 +314,38 @@ export async function consumeWatermarkFreeExport(
   });
 
   return { success: true, remaining: status.remaining - 1 };
+}
+
+/**
+ * Refund one previously consumed watermark-free export for the user.
+ *
+ * Uses an atomic conditional decrement so the counter never goes below 0.
+ * Returns true if a unit was refunded, false otherwise.
+ */
+export async function refundWatermarkFreeExport(
+  userId: string
+): Promise<boolean> {
+  const prisma = (await lazyGetPrisma())();
+  const subscription = await prisma.subscription.findFirst({
+    where: { userId },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  if (!subscription) {
+    return false;
+  }
+
+  const updated = await prisma.subscription.updateMany({
+    where: {
+      id: subscription.id,
+      watermarkFreeUsed: { gt: 0 },
+    },
+    data: {
+      watermarkFreeUsed: { decrement: 1 },
+    },
+  });
+
+  return updated.count > 0;
 }
 
 // =========================================================================

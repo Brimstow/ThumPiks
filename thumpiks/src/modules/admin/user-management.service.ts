@@ -149,11 +149,17 @@ export class UserManagementService {
       }
 
       if (filters.createdAfter) {
-        where.createdAt = { ...(where.createdAt as Record<string, unknown>), gte: filters.createdAfter };
+        where.createdAt = {
+          ...(where.createdAt as Record<string, unknown>),
+          gte: filters.createdAfter,
+        };
       }
 
       if (filters.createdBefore) {
-        where.createdAt = { ...(where.createdAt as Record<string, unknown>), lte: filters.createdBefore };
+        where.createdAt = {
+          ...(where.createdAt as Record<string, unknown>),
+          lte: filters.createdBefore,
+        };
       }
 
       if (filters.lastLoginAfter) {
@@ -207,7 +213,10 @@ export class UserManagementService {
         },
       };
     } catch (error) {
-      logger.error('Error getting users', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting users',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -242,7 +251,10 @@ export class UserManagementService {
 
       return user as unknown as UserDetailsResponse;
     } catch (error) {
-      logger.error('Error getting user by ID', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting user by ID',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -268,13 +280,15 @@ export class UserManagementService {
       const passwordHash = await bcrypt.hash(userData.password, 12);
 
       // Create user
+      const isVerified = userData.isVerified || false;
       const newUser = await prisma.user.create({
         data: {
           email: userData.email.toLowerCase(),
           name: userData.name || 'User',
           username: userData.email.split('@')[0]?.toLowerCase() || 'user',
           passwordHash,
-          isVerified: userData.isVerified || false,
+          isVerified,
+          emailVerified: isVerified,
           isActive: userData.isActive !== false, // Default to true
           createdAt: new Date(),
           updatedAt: new Date(),
@@ -297,7 +311,10 @@ export class UserManagementService {
 
       return newUser.id;
     } catch (error) {
-      logger.error('Error creating user', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error creating user',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -337,8 +354,10 @@ export class UserManagementService {
 
       if (updateData.name !== undefined) dataToUpdate.name = updateData.name;
       if (updateData.email) dataToUpdate.email = updateData.email.toLowerCase();
-      if (updateData.isVerified !== undefined)
+      if (updateData.isVerified !== undefined) {
         dataToUpdate.isVerified = updateData.isVerified;
+        dataToUpdate.emailVerified = updateData.isVerified;
+      }
       if (updateData.isActive !== undefined)
         dataToUpdate.isActive = updateData.isActive;
       if (updateData.avatarUrl !== undefined)
@@ -371,7 +390,10 @@ export class UserManagementService {
 
       return true;
     } catch (error) {
-      logger.error('Error updating user', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating user',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -451,7 +473,10 @@ export class UserManagementService {
 
       return true;
     } catch (error) {
-      logger.error('Error deleting user', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error deleting user',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -486,7 +511,10 @@ export class UserManagementService {
 
       return true;
     } catch (error) {
-      logger.error('Error resetting user password', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error resetting user password',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -525,7 +553,10 @@ export class UserManagementService {
 
       return success;
     } catch (error) {
-      logger.error('Error assigning admin role', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error assigning admin role',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -562,7 +593,10 @@ export class UserManagementService {
 
       return success;
     } catch (error) {
-      logger.error('Error removing admin role', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error removing admin role',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }
@@ -606,7 +640,10 @@ export class UserManagementService {
         newThisWeek,
       };
     } catch (error) {
-      logger.error('Error getting user stats', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting user stats',
+        error instanceof Error ? error : undefined
+      );
       throw error;
     }
   }

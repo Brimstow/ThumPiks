@@ -64,7 +64,9 @@ export interface DataExportResult {
  * Collect all user data from the database.
  * Excludes sensitive fields: passwordHash, tokens, internal IDs of other users.
  */
-export async function exportUserData(userId: string): Promise<DataExportResult> {
+export async function exportUserData(
+  userId: string
+): Promise<DataExportResult> {
   logger.info('Starting GDPR data export', { userId });
 
   const [
@@ -101,7 +103,6 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
         name: true,
         avatarUrl: true,
         isVerified: true,
-        emailVerified: true,
         displayPreference: true,
         settings: true,
         createdAt: true,
@@ -293,26 +294,63 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
     // Brand kit
     prisma.brandLogo.findMany({
       where: { userId },
-      select: { id: true, name: true, url: true, variant: true, isPrimary: true, fileType: true, createdAt: true },
+      select: {
+        id: true,
+        name: true,
+        url: true,
+        variant: true,
+        isPrimary: true,
+        fileType: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.brandColorPalette.findMany({
       where: { userId },
-      select: { id: true, name: true, isPrimary: true, createdAt: true, colors: { select: { id: true, hex: true, name: true, role: true } } },
+      select: {
+        id: true,
+        name: true,
+        isPrimary: true,
+        createdAt: true,
+        colors: { select: { id: true, hex: true, name: true, role: true } },
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.brandFont.findMany({
       where: { userId },
-      select: { id: true, name: true, fontFamily: true, weights: true, role: true, previewText: true, createdAt: true },
+      select: {
+        id: true,
+        name: true,
+        fontFamily: true,
+        weights: true,
+        role: true,
+        previewText: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.brandVoice.findFirst({
       where: { userId },
-      select: { id: true, tone: true, description: true, keywords: true, dos: true, donts: true, createdAt: true, updatedAt: true },
+      select: {
+        id: true,
+        tone: true,
+        description: true,
+        keywords: true,
+        dos: true,
+        donts: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     }),
     prisma.brandPhoto.findMany({
       where: { userId },
-      select: { id: true, name: true, url: true, category: true, createdAt: true },
+      select: {
+        id: true,
+        name: true,
+        url: true,
+        category: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.brandGraphic.findMany({
@@ -322,12 +360,28 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
     }),
     prisma.brandIcon.findMany({
       where: { userId },
-      select: { id: true, name: true, svg: true, category: true, createdAt: true },
+      select: {
+        id: true,
+        name: true,
+        svg: true,
+        category: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.brandStylePreset.findMany({
       where: { userId },
-      select: { id: true, name: true, previewUrl: true, textPlacement: true, overlayColor: true, overlayOpacity: true, fontPairing: true, colorScheme: true, createdAt: true },
+      select: {
+        id: true,
+        name: true,
+        previewUrl: true,
+        textPlacement: true,
+        overlayColor: true,
+        overlayOpacity: true,
+        fontPairing: true,
+        colorScheme: true,
+        createdAt: true,
+      },
       orderBy: { createdAt: 'desc' },
     }),
 
@@ -433,7 +487,7 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
       name: user.name,
       avatarUrl: user.avatarUrl,
       isVerified: user.isVerified,
-      emailVerified: user.emailVerified,
+      emailVerified: user.isVerified,
       displayPreference: user.displayPreference,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -450,7 +504,10 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
       weeklyDigest: user.weeklyDigest,
       emailUnsubscribedAt: user.emailUnsubscribedAt,
     },
-    subscription: subscriptions.length > 0 ? (subscriptions[0] as unknown as Record<string, unknown>) : null,
+    subscription:
+      subscriptions.length > 0
+        ? (subscriptions[0] as unknown as Record<string, unknown>)
+        : null,
     creditTransactions,
     projects,
     thumbnails,
@@ -470,8 +527,8 @@ export async function exportUserData(userId: string): Promise<DataExportResult> 
       stylePresets: brandStylePresets,
     },
     teams: [
-      ...teams.map((t) => ({ ...t, role: 'owner' })),
-      ...teamMemberships.map((tm) => ({
+      ...teams.map(t => ({ ...t, role: 'owner' })),
+      ...teamMemberships.map(tm => ({
         id: tm.Team.id,
         name: tm.Team.name,
         role: tm.role,
