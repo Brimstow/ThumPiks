@@ -44,6 +44,7 @@ import {
   responseTimeMiddleware,
 } from './middleware/performance.middleware';
 import { logger, flushLogger } from './utils/logger';
+import { getGatedBuildSha } from './utils/canary-token.util';
 import { getRequestId } from './utils/request-context';
 import { eventRegistry } from './events';
 import { getReplicateQueue } from './modules/thumbnail/replicate-queue.service';
@@ -554,7 +555,7 @@ app.use('/api/admin/notifications', adminSSERouter);
 app.use('/api/admin/reviews', reviewAdminRoutes);
 
 // Health check endpoint - MUST be before error handler for Railway healthchecks
-app.get('/health', async (_req, res) => {
+app.get('/health', async (req, res) => {
   try {
     const [cacheHealth, dbStatus] = await Promise.all([
       cache.getHealthStatus(),
@@ -570,6 +571,7 @@ app.get('/health', async (_req, res) => {
     }
 
     const statusCode = dbStatus ? 200 : 503;
+    const buildSha = getGatedBuildSha(req.headers['x-canary-token']);
 
     res.status(statusCode).json({
       status: dbStatus ? 'OK' : 'DEGRADED',
@@ -599,6 +601,7 @@ app.get('/health', async (_req, res) => {
           failed: queueStats.failed,
         },
       }),
+      ...(buildSha ? { buildSha } : {}),
       performance: {
         compression: featureFlags.enableCompression,
         caching: featureFlags.enableCache,
