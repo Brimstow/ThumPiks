@@ -1,8 +1,7 @@
 name: Staging Smoke Canary
 
 on:
-  push:
-    branches: [staging]
+  deployment_status:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -32,55 +31,107 @@ concurrency:
 jobs:
   canary:
     name: Staging smoke & security canary
+    if: >-
+      github.event_name != 'deployment_status' ||
+      (github.event.deployment_status.state == 'success' &&
+       github.event.deployment.environment == 'divine-wonder / staging' &&
+       github.event.deployment.creator.login == 'railway-app[bot]')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 8
     permissions:
       contents: read
+      deployments: read
       issues: write
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || 'staging' }}
-          fetch-depth: 0
+          ref: ${{ github.event_name == 'deployment_status' && github.event.deployment.sha || 'staging' }}
           persist-credentials: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
 
+      - name: Resolve expected Railway deployment SHA
+        id: resolve_sha
+        timeout-minutes: 1
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            if (context.eventName === 'deployment_status') {
+              const sha = context.payload.deployment?.sha || '';
+              core.info(`Using deployment_status SHA: ${sha}`);
+              core.setOutput('expected_sha', sha);
+              return;
+            }
+
+            const { data: deployments } = await github.rest.repos.listDeployments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              environment: 'divine-wonder / staging',
+              per_page: 10,
+            });
+
+            let resolvedSha = '';
+            for (const dep of deployments) {
+              if (dep?.creator?.login !== 'railway-app[bot]') {
+                continue;
+              }
+              const { data: statuses } = await github.rest.repos.listDeploymentStatuses({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                deployment_id: dep.id,
+                per_page: 5,
+              });
+              if (statuses[0]?.state === 'success') {
+                resolvedSha = dep.sha || '';
+                break;
+              }
+            }
+
+            core.info(`Resolved latest successful Railway staging SHA: ${resolvedSha || 'none'}`);
+            core.setOutput('expected_sha', resolvedSha);
+
       - name: Run staging smoke canary
         id: probe
-        continue-on-error: true
+        timeout-minutes: 5
         env:
           CANARY_API_URL: https://thumbnail-maker-studio-staging.up.railway.app
           CANARY_WEB_URL: https://staging--thumbnail-maker-studio.netlify.app
           CANARY_PROBE_TOKEN: ${{ secrets.CANARY_PROBE_TOKEN }}
           CANARY_SHA_ENFORCED: ${{ vars.CANARY_SHA_ENFORCED }}
+          EXPECTED_SHA: ${{ steps.resolve_sha.outputs.expected_sha }}
           FORCE_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure && 'true' || 'false' }}
           REPORT_PATH: canary-report.json
           SUMMARY_PATH: canary-summary.md
         run: |
           set -euo pipefail
-          BACKEND_EXPECTED_SHA=$(git log -n 1 --format=%H -- 'thumpiks/' ':(exclude)thumpiks/client/**' ':(exclude)thumpiks/**/*.md')
-          ARGS=(--output "$REPORT_PATH")
-          if [ "$CANARY_SHA_ENFORCED" = "true" ] && [ -n "$BACKEND_EXPECTED_SHA" ]; then
-            ARGS+=(--expected-sha "$BACKEND_EXPECTED_SHA" --settle-timeout-ms 480000 --settle-interval-ms 15000)
-          elif [ -n "$BACKEND_EXPECTED_SHA" ]; then
-            echo "::notice::CANARY_SHA_ENFORCED is not true yet; skipping buildSha lock for ${BACKEND_EXPECTED_SHA:0:12} until CANARY_PROBE_TOKEN is provisioned."
+          ARGS=(--output "$REPORT_PATH" --max-duration-ms 240000 --markdown)
+          if [ "$CANARY_SHA_ENFORCED" = "true" ] && [ -n "$EXPECTED_SHA" ]; then
+            ARGS+=(--expected-sha "$EXPECTED_SHA" --settle-timeout-ms 90000 --settle-interval-ms 10000)
+          elif [ -n "$EXPECTED_SHA" ]; then
+            echo "::notice::CANARY_SHA_ENFORCED is not true yet; skipping buildSha lock for ${EXPECTED_SHA:0:12} until CANARY_PROBE_TOKEN is provisioned."
           fi
           if [ "$FORCE_FAILURE" = "true" ]; then
             ARGS+=(--force-failure)
           fi
-          node scripts/staging-smoke-canary.mjs "${ARGS[@]}" --markdown > "$SUMMARY_PATH" || true
+          set +e
+          node scripts/staging-smoke-canary.mjs "${ARGS[@]}" > "$SUMMARY_PATH"
+          PROBE_EXIT=$?
+          set -e
           if [ -f "$SUMMARY_PATH" ]; then
             cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
           fi
+          exit "$PROBE_EXIT"
 
       - name: Reconcile canary incident issue
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           REPORT_PATH: canary-report.json
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
           FORCE_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure && 'true' || 'false' }}
           RESOLVE_TEST_INCIDENT: ${{ github.event_name == 'workflow_dispatch' && inputs.resolve_test_incident && 'true' || 'false' }}
@@ -94,13 +145,38 @@ jobs:
             const { reconcileCanaryIncident } = await import(modUrl);
 
             const reportPath = process.env.REPORT_PATH || 'canary-report.json';
+            const probeOutcome = process.env.PROBE_OUTCOME || 'unknown';
             const dryRun = process.env.DRY_RUN === 'true';
             const forceFailure = process.env.FORCE_FAILURE === 'true';
             const resolveTestIncident = process.env.RESOLVE_TEST_INCIDENT === 'true';
             const runUrl = process.env.RUN_URL || '';
 
-            const raw = await fs.readFile(reportPath, 'utf8');
-            const report = JSON.parse(raw);
+            let report = null;
+            try {
+              const raw = await fs.readFile(reportPath, 'utf8');
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed === 'object' && Array.isArray(parsed.checks) && Array.isArray(parsed.failedChecks)) {
+                report = parsed;
+              }
+            } catch {
+              report = null;
+            }
+
+            if (!report) {
+              const crashCheck = {
+                name: 'canary_runner_crash',
+                ok: false,
+                status: null,
+                error: `Probe step ended without a valid report (outcome=${probeOutcome})`,
+              };
+              report = {
+                ok: false,
+                shaVerification: 'runner_crash',
+                durationMs: 0,
+                checks: [crashCheck],
+                failedChecks: [crashCheck],
+              };
+            }
 
             // Always reconcile real staging probes against the real staging incident
             // so a forced-failure drill can never hide a simultaneous real outage.
@@ -158,6 +234,6 @@ jobs:
               core.info(`Synthetic test incident resolution: ${JSON.stringify(resolveResult)}`);
             }
 
-            if (!report.ok && !dryRun) {
-              core.setFailed(`Staging smoke canary failed (${report.failedChecks.length} check(s))`);
+            if ((!report.ok || probeOutcome !== 'success') && !dryRun) {
+              core.setFailed(`Staging smoke canary failed (outcome=${probeOutcome}, failedChecks=${report.failedChecks.length})`);
             }

@@ -10,7 +10,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { redactTelemetryText, formatDurationMs } from './lib/canary-incident.mjs';
+import {
+  redactTelemetryText,
+  sanitizeCodeToken,
+  sanitizeMarkdownCell,
+  formatDurationMs,
+} from './lib/canary-incident.mjs';
 
 export const DEFAULT_API_URL = 'https://thumbnail-maker-studio-staging.up.railway.app';
 export const DEFAULT_WEB_URL = 'https://staging--thumbnail-maker-studio.netlify.app';
@@ -18,6 +23,36 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_SETTLE_TIMEOUT_MS = 180_000;
 export const DEFAULT_SETTLE_INTERVAL_MS = 10_000;
 export const DEFAULT_RETRY_DELAY_MS = 5_000;
+export const DEFAULT_MAX_DURATION_MS = 240_000;
+
+const ALLOWED_HEALTH_STATUS = new Set(['ok', 'healthy', 'degraded', 'error']);
+const ALLOWED_SERVICE_STATUS = new Set([
+  'healthy',
+  'unhealthy',
+  'degraded',
+  'not initialized',
+  'disabled',
+  'connecting',
+  'ready',
+  'disconnected',
+]);
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function sanitizeAllowlistedEnum(value, allowSet) {
+  if (value === undefined || value === null || value === '') {
+    return 'missing';
+  }
+  const normalized = String(value).trim().toLowerCase();
+  return allowSet.has(normalized) ? normalized : 'invalid_value';
+}
+
+function sanitizeObservedSha(value) {
+  if (value === undefined || value === null || value === '') {
+    return 'missing';
+  }
+  const trimmed = String(value).trim();
+  return SHA_RE.test(trimmed) ? trimmed.slice(0, 12) : 'invalid_sha';
+}
 
 function parseNonNegativeInt(raw, fallback) {
   const num = Number(raw);
@@ -33,11 +68,13 @@ export function parseArgs(argv = []) {
     settleTimeoutMs: DEFAULT_SETTLE_TIMEOUT_MS,
     settleIntervalMs: DEFAULT_SETTLE_INTERVAL_MS,
     retryDelayMs: DEFAULT_RETRY_DELAY_MS,
+    maxDurationMs: DEFAULT_MAX_DURATION_MS,
     json: false,
     markdown: false,
     output: '',
     forceFailure: false,
     allowMissingToken: false,
+    expectDemoUnmounted: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,6 +98,9 @@ export function parseArgs(argv = []) {
       case '--retry-delay-ms':
         opts.retryDelayMs = parseNonNegativeInt(argv[++i], DEFAULT_RETRY_DELAY_MS);
         break;
+      case '--max-duration-ms':
+        opts.maxDurationMs = parseNonNegativeInt(argv[++i], DEFAULT_MAX_DURATION_MS);
+        break;
       case '--output':
         opts.output = argv[++i] ?? '';
         break;
@@ -75,6 +115,9 @@ export function parseArgs(argv = []) {
         break;
       case '--allow-missing-token':
         opts.allowMissingToken = true;
+        break;
+      case '--expect-demo-unmounted':
+        opts.expectDemoUnmounted = true;
         break;
       default:
         break;
@@ -148,23 +191,40 @@ function getHeader(res, name) {
 async function fetchWithRetry(
   url,
   opts,
-  { fetchImpl, sleepImpl, retryDelayMs, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }
+  {
+    fetchImpl,
+    sleepImpl,
+    retryDelayMs,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    overallDeadlineMs = Infinity,
+    nowImpl = () => Date.now(),
+  }
 ) {
   let lastRes = null;
   let lastErr = null;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const remainingMs = overallDeadlineMs - nowImpl();
+    const effectiveTimeoutMs = Number.isFinite(overallDeadlineMs)
+      ? Math.min(timeoutMs, Math.max(1_000, remainingMs))
+      : timeoutMs;
+
     try {
       const res = await fetchImpl(url, {
         ...opts,
+        // Never auto-follow redirects so X-Canary-Token cannot leak cross-origin.
+        redirect: 'manual',
         headers: {
           'Cache-Control': 'no-cache',
           ...(opts?.headers ?? {}),
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
       });
       lastRes = res;
       if (res.status >= 500 && attempt === 0) {
+        if (Number.isFinite(overallDeadlineMs) && nowImpl() + retryDelayMs >= overallDeadlineMs) {
+          return { res, error: null };
+        }
         await consumeBodyText(res);
         await sleepImpl(retryDelayMs);
         continue;
@@ -173,6 +233,9 @@ async function fetchWithRetry(
     } catch (err) {
       lastErr = err;
       if (attempt === 0) {
+        if (Number.isFinite(overallDeadlineMs) && nowImpl() + retryDelayMs >= overallDeadlineMs) {
+          break;
+        }
         await sleepImpl(retryDelayMs);
         continue;
       }
@@ -320,16 +383,31 @@ export async function runCanary(options = {}) {
   const settleIntervalMs =
     Number(options.settleIntervalMs ?? DEFAULT_SETTLE_INTERVAL_MS);
   const retryDelayMs = Number(options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const maxDurationMs = parseNonNegativeInt(
+    options.maxDurationMs,
+    DEFAULT_MAX_DURATION_MS
+  );
   const forceFailure = Boolean(options.forceFailure);
   const allowMissingToken = Boolean(options.allowMissingToken);
+  const expectDemoUnmounted = Boolean(options.expectDemoUnmounted);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const nowImpl = options.nowImpl ?? (() => Date.now());
   const sleepImpl =
     options.sleepImpl ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
 
   const startMs = nowImpl();
+  const overallDeadlineMs =
+    maxDurationMs > 0 ? startMs + maxDurationMs : Infinity;
   const checks = [];
-  const ioDeps = { fetchImpl, sleepImpl, retryDelayMs };
+  const ioDeps = {
+    fetchImpl,
+    sleepImpl,
+    retryDelayMs,
+    overallDeadlineMs,
+    nowImpl,
+  };
+  let budgetExceeded = false;
+  const hasBudget = () => nowImpl() < overallDeadlineMs;
 
   const missingTokenForSha = Boolean(expectedSha && !canaryToken);
   let shaVerification = 'skipped_no_expected_sha';
@@ -341,13 +419,17 @@ export async function runCanary(options = {}) {
   const healthHeaders = canaryToken ? { 'X-Canary-Token': canaryToken } : {};
   const healthUrl = `${apiUrl}/health`;
   const shouldSettleSha = Boolean(expectedSha && canaryToken);
-  const deadlineMs = startMs + settleTimeoutMs;
+  const deadlineMs = Math.min(startMs + settleTimeoutMs, overallDeadlineMs);
 
   let healthResult = null;
   let healthBody = null;
   let shaMatched = false;
 
   while (true) {
+    if (!hasBudget()) {
+      budgetExceeded = true;
+      break;
+    }
     const attempt = await fetchWithRetry(
       healthUrl,
       { method: 'GET', headers: healthHeaders },
@@ -374,8 +456,8 @@ export async function runCanary(options = {}) {
       break;
     }
 
-    const observedSha = String(healthBody?.buildSha || '').trim().slice(0, 12);
-    if (attempt.res.ok && observedSha === expectedSha) {
+    const observedSha = sanitizeObservedSha(healthBody?.buildSha);
+    if (attempt.res.ok && observedSha === expectedSha.toLowerCase()) {
       shaMatched = true;
       break;
     }
@@ -391,7 +473,9 @@ export async function runCanary(options = {}) {
       name: 'api_health',
       ok: false,
       status: null,
-      error: classifyNetworkError(healthResult?.error),
+      error: budgetExceeded
+        ? 'Health probe skipped: max duration budget exceeded'
+        : classifyNetworkError(healthResult?.error),
     });
     if (shouldSettleSha) {
       shaVerification = 'mismatch_timeout';
@@ -403,10 +487,12 @@ export async function runCanary(options = {}) {
       });
     }
   } else {
-    const statusText = String(healthBody?.status || '').toLowerCase();
+    const safeStatus = sanitizeAllowlistedEnum(healthBody?.status, ALLOWED_HEALTH_STATUS);
     const dbStatus = healthBody?.services?.database;
+    const safeDb = sanitizeAllowlistedEnum(dbStatus, ALLOWED_SERVICE_STATUS);
     const cacheEnabled = healthBody?.cache?.enabled;
     const redisStatus = healthBody?.cache?.redisStatus;
+    const safeRedis = sanitizeAllowlistedEnum(redisStatus, ALLOWED_SERVICE_STATUS);
     const dbOk = dbStatus === 'healthy';
     const cacheContractOk = typeof cacheEnabled === 'boolean';
     const redisOk =
@@ -416,7 +502,7 @@ export async function runCanary(options = {}) {
         : redisStatus === 'ready');
     const healthOk =
       healthResult.res.ok &&
-      (statusText === 'ok' || statusText === 'healthy') &&
+      (safeStatus === 'ok' || safeStatus === 'healthy') &&
       dbOk &&
       redisOk;
 
@@ -427,17 +513,14 @@ export async function runCanary(options = {}) {
       ...(healthOk
         ? {}
         : {
-            error: redactTelemetryText(
-              `Health check degraded (status=${statusText || 'missing'}, db=${dbStatus ?? 'missing'}, cacheEnabled=${cacheContractOk ? cacheEnabled : 'missing'}, redis=${redisStatus ?? 'missing'})`,
-              180
-            ),
+            error: `Health check degraded (status=${safeStatus}, db=${safeDb}, cacheEnabled=${cacheContractOk ? cacheEnabled : 'missing'}, redis=${safeRedis})`,
           }),
     });
 
     evaluateHealthSecurityHeaders(healthResult.res, checks);
 
     if (shouldSettleSha) {
-      const observedSha = String(healthBody?.buildSha || '').trim().slice(0, 12);
+      const observedSha = sanitizeObservedSha(healthBody?.buildSha);
       if (shaMatched) {
         shaVerification = 'matched';
         checks.push({
@@ -451,7 +534,7 @@ export async function runCanary(options = {}) {
           name: 'sha_match',
           ok: false,
           status: healthResult.res.status,
-          error: `Expected buildSha ${expectedSha}, got ${observedSha || 'missing'} before settle timeout`,
+          error: `Expected buildSha ${sanitizeObservedSha(expectedSha)}, got ${observedSha} before settle timeout`,
         });
       }
     } else if (missingTokenForSha && !allowMissingToken) {
@@ -466,38 +549,42 @@ export async function runCanary(options = {}) {
 
   // 2. Public templates endpoint + CORS rejection
   const evilOrigin = 'https://evil.example';
-  const templatesAttempt = await fetchWithRetry(
-    `${apiUrl}/api/templates`,
-    { method: 'GET', headers: { Origin: evilOrigin } },
-    ioDeps
-  );
-  if (!templatesAttempt.res) {
-    checks.push({
-      name: 'api_templates',
-      ok: false,
-      status: null,
-      error: classifyNetworkError(templatesAttempt.error),
-    });
+  if (!hasBudget()) {
+    budgetExceeded = true;
   } else {
-    await consumeBodyText(templatesAttempt.res);
-    const templatesOk = templatesAttempt.res.status === 200;
-    checks.push({
-      name: 'api_templates',
-      ok: templatesOk,
-      status: templatesAttempt.res.status,
-      ...(templatesOk ? {} : { error: `Expected 200, got ${templatesAttempt.res.status}` }),
-    });
+    const templatesAttempt = await fetchWithRetry(
+      `${apiUrl}/api/templates`,
+      { method: 'GET', headers: { Origin: evilOrigin } },
+      ioDeps
+    );
+    if (!templatesAttempt.res) {
+      checks.push({
+        name: 'api_templates',
+        ok: false,
+        status: null,
+        error: classifyNetworkError(templatesAttempt.error),
+      });
+    } else {
+      await consumeBodyText(templatesAttempt.res);
+      const templatesOk = templatesAttempt.res.status === 200;
+      checks.push({
+        name: 'api_templates',
+        ok: templatesOk,
+        status: templatesAttempt.res.status,
+        ...(templatesOk ? {} : { error: `Expected 200, got ${templatesAttempt.res.status}` }),
+      });
 
-    const acao = (getHeader(templatesAttempt.res, 'access-control-allow-origin') || '').trim();
-    const corsOk = acao !== '*' && acao.toLowerCase() !== evilOrigin;
-    checks.push({
-      name: 'api_cors_reject_evil_origin',
-      ok: corsOk,
-      status: templatesAttempt.res.status,
-      ...(corsOk
-        ? {}
-        : { error: `Disallowed Access-Control-Allow-Origin: ${redactTelemetryText(acao, 80)}` }),
-    });
+      const acao = (getHeader(templatesAttempt.res, 'access-control-allow-origin') || '').trim();
+      const corsOk = acao !== '*' && acao.toLowerCase() !== evilOrigin;
+      checks.push({
+        name: 'api_cors_reject_evil_origin',
+        ok: corsOk,
+        status: templatesAttempt.res.status,
+        ...(corsOk
+          ? {}
+          : { error: `Disallowed Access-Control-Allow-Origin: ${redactTelemetryText(acao, 80)}` }),
+      });
+    }
   }
 
   // 3. Anonymous logout + public share 404 probes
@@ -506,13 +593,22 @@ export async function runCanary(options = {}) {
     { name: 'api_share_meta_404', method: 'GET', url: `${apiUrl}/api/thumbnails/share/nonexistent-canary-probe`, expected: 404 },
     { name: 'api_share_image_404', method: 'GET', url: `${apiUrl}/api/thumbnails/share/nonexistent-canary-probe/image`, expected: 404 },
     { name: 'api_auth_gate', method: 'GET', url: `${apiUrl}/api/thumbnails`, expected: [401] },
-    { name: 'api_auth_gate_demo_complete', method: 'POST', url: `${apiUrl}/api/subscription/demo-complete`, expected: [401, 404] },
+    {
+      name: 'api_auth_gate_demo_complete',
+      method: 'POST',
+      url: `${apiUrl}/api/subscription/demo-complete`,
+      expected: expectDemoUnmounted ? [401, 404] : [401],
+    },
     { name: 'api_auth_gate_admin_reviews', method: 'GET', url: `${apiUrl}/api/admin/reviews`, expected: [401] },
     { name: 'api_auth_gate_perf_metrics', method: 'GET', url: `${apiUrl}/api/performance/metrics`, expected: [401] },
     { name: 'api_auth_gate_video_info', method: 'GET', url: `${apiUrl}/api/video/info?url=https://youtube.com/watch?v=dQw4w9WgXcQ`, expected: [401] },
   ];
 
   for (const probe of simpleApiProbes) {
+    if (!hasBudget()) {
+      budgetExceeded = true;
+      break;
+    }
     const attempt = await fetchWithRetry(probe.url, { method: probe.method }, ioDeps);
     if (!attempt.res) {
       checks.push({
@@ -537,24 +633,28 @@ export async function runCanary(options = {}) {
   }
 
   // 4. Netlify web root (+ HSTS + CSP invariants) & SPA routes + proxied API
-  const webAttempt = await fetchWithRetry(`${webUrl}/`, { method: 'GET' }, ioDeps);
-  if (!webAttempt.res) {
-    checks.push({
-      name: 'web_root',
-      ok: false,
-      status: null,
-      error: classifyNetworkError(webAttempt.error),
-    });
+  if (!hasBudget()) {
+    budgetExceeded = true;
   } else {
-    await consumeBodyText(webAttempt.res);
-    const webOk = webAttempt.res.status === 200;
-    checks.push({
-      name: 'web_root',
-      ok: webOk,
-      status: webAttempt.res.status,
-      ...(webOk ? {} : { error: `Expected 200, got ${webAttempt.res.status}` }),
-    });
-    evaluateWebSecurityHeaders(webAttempt.res, checks);
+    const webAttempt = await fetchWithRetry(`${webUrl}/`, { method: 'GET' }, ioDeps);
+    if (!webAttempt.res) {
+      checks.push({
+        name: 'web_root',
+        ok: false,
+        status: null,
+        error: classifyNetworkError(webAttempt.error),
+      });
+    } else {
+      await consumeBodyText(webAttempt.res);
+      const webOk = webAttempt.res.status === 200;
+      checks.push({
+        name: 'web_root',
+        ok: webOk,
+        status: webAttempt.res.status,
+        ...(webOk ? {} : { error: `Expected 200, got ${webAttempt.res.status}` }),
+      });
+      evaluateWebSecurityHeaders(webAttempt.res, checks);
+    }
   }
 
   const webRouteProbes = [
@@ -564,6 +664,10 @@ export async function runCanary(options = {}) {
   ];
 
   for (const probe of webRouteProbes) {
+    if (!hasBudget()) {
+      budgetExceeded = true;
+      break;
+    }
     const attempt = await fetchWithRetry(probe.url, { method: 'GET' }, ioDeps);
     if (!attempt.res) {
       checks.push({
@@ -582,6 +686,15 @@ export async function runCanary(options = {}) {
         ...(ok ? {} : { error: `Expected ${probe.expected}, got ${attempt.res.status}` }),
       });
     }
+  }
+
+  if (budgetExceeded) {
+    checks.push({
+      name: 'canary_budget_exceeded',
+      ok: false,
+      status: null,
+      error: 'Canary exceeded max duration budget before completing all probes',
+    });
   }
 
   // 5. Synthetic force-failure probe (only when explicitly requested)
@@ -606,10 +719,6 @@ export async function runCanary(options = {}) {
   };
 }
 
-function escapeMarkdownCell(value) {
-  return String(value ?? '').replace(/\|/g, '\\|').replace(/`/g, "'");
-}
-
 /**
  * Renders a concise, redacted Markdown summary suitable for $GITHUB_STEP_SUMMARY.
  */
@@ -619,15 +728,15 @@ export function renderMarkdownSummary(report) {
     .map(c => {
       const icon = c.ok ? 'PASS' : 'FAIL';
       const status = c.status === undefined || c.status === null ? 'n/a' : String(c.status);
-      const err = c.error ? escapeMarkdownCell(redactTelemetryText(c.error, 200)) : '';
-      return `| \`${escapeMarkdownCell(redactTelemetryText(c.name, 80))}\` | ${icon} | \`${status}\` | ${err} |`;
+      const err = c.error ? sanitizeMarkdownCell(c.error, 200) : '';
+      return `| \`${sanitizeCodeToken(c.name, 80)}\` | ${icon} | \`${sanitizeCodeToken(status, 24)}\` | ${err} |`;
     })
     .join('\n');
 
   return [
     `## Staging Smoke Canary: ${statusEmoji}`,
     '',
-    `- **SHA Verification:** \`${redactTelemetryText(report?.shaVerification || 'unknown', 40)}\``,
+    `- **SHA Verification:** \`${sanitizeCodeToken(report?.shaVerification || 'unknown', 40)}\``,
     `- **Duration:** \`${formatDurationMs(report?.durationMs ?? 0)}\``,
     `- **Failed Checks:** \`${(report?.failedChecks ?? []).length}\``,
     '',
@@ -639,20 +748,55 @@ export function renderMarkdownSummary(report) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const report = await runCanary(opts);
+  try {
+    const report = await runCanary(opts);
 
-  if (opts.output) {
-    await fs.mkdir(path.dirname(path.resolve(opts.output)), { recursive: true });
-    await fs.writeFile(opts.output, JSON.stringify(report, null, 2), 'utf8');
+    if (opts.output) {
+      await fs.mkdir(path.dirname(path.resolve(opts.output)), { recursive: true });
+      await fs.writeFile(opts.output, JSON.stringify(report, null, 2), 'utf8');
+    }
+
+    if (opts.markdown) {
+      process.stdout.write(`${renderMarkdownSummary(report)}\n`);
+    } else {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    }
+
+    process.exitCode = report.ok ? 0 : 1;
+  } catch (err) {
+    const safeError = classifyNetworkError(err);
+    if (opts.output) {
+      const crashReport = {
+        ok: false,
+        shaVerification: 'runner_crash',
+        durationMs: 0,
+        checks: [
+          {
+            name: 'canary_runner_crash',
+            ok: false,
+            status: null,
+            error: safeError,
+          },
+        ],
+        failedChecks: [
+          {
+            name: 'canary_runner_crash',
+            ok: false,
+            status: null,
+            error: safeError,
+          },
+        ],
+      };
+      try {
+        await fs.mkdir(path.dirname(path.resolve(opts.output)), { recursive: true });
+        await fs.writeFile(opts.output, JSON.stringify(crashReport, null, 2), 'utf8');
+      } catch {
+        // Reconcile step synthesizes a crash report if file write also failed.
+      }
+    }
+    process.stderr.write(`${safeError}\n`);
+    process.exitCode = 1;
   }
-
-  if (opts.markdown) {
-    process.stdout.write(`${renderMarkdownSummary(report)}\n`);
-  } else {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  }
-
-  process.exitCode = report.ok ? 0 : 1;
 }
 
 const isMain =
@@ -660,8 +804,5 @@ const isMain =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMain) {
-  main().catch(err => {
-    process.stderr.write(`${classifyNetworkError(err)}\n`);
-    process.exitCode = 1;
-  });
+  main();
 }

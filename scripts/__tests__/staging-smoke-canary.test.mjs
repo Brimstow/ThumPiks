@@ -425,11 +425,12 @@ describe('runCanary', () => {
     );
   });
 
-  it('accepts cache disabled (redisStatus: null), demo-complete 404, transient settle drop, and 0ms CLI flags', async () => {
+  it('accepts cache disabled (redisStatus: null), transient settle drop, and 0ms CLI flags, and requires explicit flag for demo-complete 404', async () => {
     const { parseArgs } = await import('../staging-smoke-canary.mjs');
-    const parsed = parseArgs(['--retry-delay-ms', '0', '--settle-interval-ms', '0']);
+    const parsed = parseArgs(['--retry-delay-ms', '0', '--settle-interval-ms', '0', '--expect-demo-unmounted']);
     assert.equal(parsed.retryDelayMs, 0);
     assert.equal(parsed.settleIntervalMs, 0);
+    assert.equal(parsed.expectDemoUnmounted, true);
 
     let healthAttempt = 0;
     const { fetchImpl } = makeHealthyFetch({
@@ -460,16 +461,102 @@ describe('runCanary', () => {
       return fetchImpl(url, opts);
     };
 
-    const report = await runCanary({
+    const strictDemoReport = await runCanary({
       ...baseOpts,
       expectedSha: 'abcdef1234567890',
       canaryToken: 'probe-secret',
       fetchImpl: wrappedFetch,
       ...makeClock(),
     });
+    assert.equal(strictDemoReport.ok, false);
+    assert.ok(strictDemoReport.failedChecks.some(c => c.name === 'api_auth_gate_demo_complete'));
+
+    healthAttempt = 0;
+    const report = await runCanary({
+      ...baseOpts,
+      expectedSha: 'abcdef1234567890',
+      canaryToken: 'probe-secret',
+      expectDemoUnmounted: true,
+      fetchImpl: wrappedFetch,
+      ...makeClock(),
+    });
     assert.equal(report.ok, true);
     assert.equal(report.shaVerification, 'matched');
     assert.ok(healthAttempt >= 3);
+  });
+
+  it('sets redirect: manual on every fetch call and fails on 302 redirect without following', async () => {
+    const { fetchImpl, calls } = makeHealthyFetch({
+      apiOverrides: {
+        health: () =>
+          makeResponse({
+            status: 302,
+            headers: {
+              ...VALID_API_HEADERS,
+              location: 'https://attacker.example/steal',
+            },
+            body: '',
+          }),
+      },
+    });
+
+    const report = await runCanary({
+      ...baseOpts,
+      expectedSha: 'abcdef1234567890',
+      canaryToken: 'super-secret-canary',
+      fetchImpl,
+      ...makeClock(),
+    });
+
+    assert.equal(report.ok, false);
+    assert.ok(calls.length > 0);
+    for (const c of calls) {
+      assert.equal(c.opts?.redirect, 'manual', `Expected redirect: manual for ${c.url}`);
+      assert.equal(c.url.includes('attacker.example'), false);
+    }
+  });
+
+  it('replaces untrusted /health strings with invalid_value and enforces maxDurationMs budget', async () => {
+    const { fetchImpl } = makeHealthyFetch({
+      healthBody: {
+        status: '[phish](https://evil.test) @everyone <!-- hack -->',
+        buildSha: '![x](https://evil.test)',
+        services: { database: '<script>alert(1)</script>' },
+        cache: { enabled: true, redisStatus: '&#64;admin' },
+      },
+    });
+
+    const markupReport = await runCanary({
+      ...baseOpts,
+      expectedSha: 'abcdef1234567890',
+      canaryToken: 'probe-secret',
+      fetchImpl,
+      ...makeClock(),
+    });
+    assert.equal(markupReport.ok, false);
+    const serialized = JSON.stringify(markupReport);
+    assert.equal(serialized.includes('evil.test'), false);
+    assert.equal(serialized.includes('<script>'), false);
+    assert.equal(serialized.includes('@everyone'), false);
+    assert.equal(serialized.includes('&#64;admin'), false);
+    assert.ok(serialized.includes('invalid_value'));
+
+    const budgetFetch = makeHealthyFetch().fetchImpl;
+    let tick = 1_000_000;
+    const budgetReport = await runCanary({
+      ...baseOpts,
+      maxDurationMs: 500,
+      fetchImpl: async (url, opts) => {
+        tick += 600;
+        return budgetFetch(url, opts);
+      },
+      nowImpl: () => tick,
+      sleepImpl: async ms => {
+        tick += ms;
+      },
+    });
+    assert.equal(budgetReport.ok, false);
+    assert.ok(budgetReport.failedChecks.some(c => c.name === 'canary_budget_exceeded'));
   });
 
   it('renderMarkdownSummary outputs status, check table, and redacted errors', () => {

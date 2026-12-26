@@ -73,26 +73,27 @@ Anonymous `GET /health` responses are unchanged — attackers cannot fingerprint
 
 ### Probe Surface (`scripts/staging-smoke-canary.mjs`)
 
-- **API Liveness & Deploy Settlement:** `GET /health` requires `status` (`OK`/`healthy`), `services.database === 'healthy'`, explicit boolean `cache.enabled`, and `cache.redisStatus === 'ready'` when cache is enabled. All triggers resolve the latest backend-impacting commit via `git log` matching `.railway/railway.ts` `watchPatterns` (`thumpiks/**`, excluding `thumpiks/client/**` and `*.md`). Once repo variable `CANARY_SHA_ENFORCED=true` is enabled alongside `CANARY_PROBE_TOKEN`, missing tokens **fail closed** (`shaVerification: 'missing_token'`).
+- **Trigger & Deploy Identity (Deadlock-Free):** `.github/workflows/staging-smoke-canary.yml` triggers on `deployment_status` (filtering `state == 'success'`, `environment == 'divine-wonder / staging'`, `creator.login == 'railway-app[bot]'`) rather than `push`. This breaks the circular deadlock with Railway `checkSuites: true`, works on `staging` before merging to `main`, and reads the exact deployed `deployment.sha` (immune to `--no-ff` merges or trailing client/docs commits). Scheduled/manual runs resolve the latest successful Railway staging SHA via GitHub's Deployments API (`deployments: read`).
+- **API Liveness & Deploy Settlement:** `GET /health` requires `status` (`OK`/`healthy`), `services.database === 'healthy'`, explicit boolean `cache.enabled`, and `cache.redisStatus === 'ready'` when cache is enabled. All requests enforce `redirect: 'manual'` so `X-Canary-Token` can never leak cross-origin. Untrusted `/health` fields are allowlisted (`invalid_value` / `invalid_sha`) and Markdown output escapes links, images, HTML comments/tags, and `@mentions` (including entity forms). Once repo variable `CANARY_SHA_ENFORCED=true` is enabled alongside `CANARY_PROBE_TOKEN`, missing tokens **fail closed** (`shaVerification: 'missing_token'`).
+- **3-Tier Nested Timeouts & Crash Fallback:** Internal wall-clock budget (`--max-duration-ms 240000`) < probe step `timeout-minutes: 5` < job `timeout-minutes: 8`; the reconcile step runs under `if: ${{ !cancelled() }}` and synthesizes a `canary_runner_crash` incident if `canary-report.json` is missing or corrupt.
 - **API Security Headers:** HSTS `max-age >= 31536000`, `x-content-type-options: nosniff`, `x-frame-options: SAMEORIGIN/DENY`, CSP `frame-ancestors 'none'`, `referrer-policy` present, `x-powered-by` absent.
 - **Public API & CORS Hardening:** `GET /api/templates` with `Origin: https://evil.example` must return `200` without wildcard `*` or origin reflection; `POST /api/auth/logout` returns `200`; `/api/thumbnails/share/nonexistent-canary-probe` and `/image` return `404`.
-- **Fail-Closed Auth Gates:** Anonymous `GET /api/thumbnails`, `GET /api/admin/reviews`, `GET /api/performance/metrics`, and `GET /api/video/info?url=...` must return `401`; `POST /api/subscription/demo-complete` must return `401` (staging) or `404` (unmounted in strict production).
-- **Frontend Edge Security & Routing:** Netlify `/` must return `200`, HSTS `max-age >= 31536000`, CSP containing `media-src`, `frame-ancestors 'none'`, `object-src 'none'`, and no bare `https:` wildcard in `script-src`; `/dashboard/pricing`, `/admin/dashboard`, and proxied `/api/templates` must return `200`.
-- **Fault Injection & Auto-Close Drills:** `--force-failure` appends a synthetic `force_failure_probe` isolated under marker `<!-- aiops-canary:test -->` and label `aiops-test`; the workflow **always** reconciles real probe failures against `aiops-canary` in parallel so drills never mask real outages. Dispatching `resolve_test_incident: true` closes open `aiops-test` incidents with MTTR once real probes pass.
+- **Fail-Closed Auth Gates:** Anonymous `GET /api/thumbnails`, `GET /api/admin/reviews`, `GET /api/performance/metrics`, `GET /api/video/info?url=...`, and `POST /api/subscription/demo-complete` must return `401` on staging (`--expect-demo-unmounted` allows `404` when explicitly probing strict production).
+- **Idempotent Recovery & Drills:** On recovery, incidents are closed **first** (`issues.update({ state: 'closed' })`), followed by a best-effort recovery comment (skipping locked issues) so partial failures never spam duplicate comments. `--force-failure` appends a synthetic `force_failure_probe` isolated under `aiops-test`; the workflow **always** reconciles real probe failures against `aiops-canary` in parallel so drills never mask real outages. Dispatching `resolve_test_incident: true` closes open `aiops-test` incidents with MTTR once real probes pass.
 - **Concurrency Safety:** `.github/workflows/railway-config.yml` isolates `plan` (`railway-plan-<pr>`) and `apply` (`railway-apply-<base>`) concurrency groups at job level so a PR plan can never cancel a queued merge apply.
 
 ---
 
 ## 5. Honest MTTD / MTTR Math & Billing Budget
 
-| Metric                       | Value                       | Notes                                                      |
-| ---------------------------- | --------------------------- | ---------------------------------------------------------- |
-| **Post-deploy MTTD**         | `~1–3 min`                  | Push-triggered canary on `staging` with SHA settle polling |
-| **Drift MTTD (avg / worst)** | `3h / 6h`                   | Scheduled every 6 hours (`17 */6 * * *`)                   |
-| **Scheduled runs / month**   | `120`                       | `4 runs/day × 30 days`                                     |
-| **Push runs / month (est.)** | `~20`                       | Typical active staging merge cadence                       |
-| **Avg job runtime**          | `~0.8 min` (billed `1 min`) | Zero `npm ci`; native Node 22 `fetch` + `node:test`        |
-| **Monthly Actions budget**   | `~120–140 min / mo`         | ~6–7% of GitHub Free tier (2,000 min/mo)                   |
+| Metric                         | Value                       | Notes                                                      |
+| ------------------------------ | --------------------------- | ---------------------------------------------------------- |
+| **Post-deploy MTTD**           | `~1 min`                    | `deployment_status`-triggered canary after Railway cutover |
+| **Drift MTTD (avg / worst)**   | `3h / 6h`                   | Scheduled every 6 hours (`17 */6 * * *`)                   |
+| **Scheduled runs / month**     | `120`                       | `4 runs/day × 30 days`                                     |
+| **Deploy runs / month (est.)** | `~20`                       | Typical active staging deploy cadence                      |
+| **Avg job runtime**            | `~0.8 min` (billed `1 min`) | Zero `npm ci`; native Node 22 `fetch` + `node:test`        |
+| **Monthly Actions budget**     | `~120–140 min / mo`         | ~6–7% of GitHub Free tier (2,000 min/mo)                   |
 
 ---
 

@@ -132,8 +132,37 @@ function parseIssueMeta(body) {
   }
 }
 
-function escapeMarkdownCell(value) {
-  return String(value ?? '').replace(/\|/g, '\\|').replace(/`/g, "'");
+/**
+ * Sanitizes short identifier tokens placed inside Markdown inline code spans.
+ * Strips backticks, pipes, angle brackets, control chars, and @mentions while
+ * keeping snake_case / hyphenated identifiers readable.
+ */
+export function sanitizeCodeToken(value, maxLen = 80) {
+  let text = redactTelemetryText(value, maxLen);
+  text = text.replace(/&(?:#64|#x40|commat);/gi, '@');
+  text = text.replace(/[@`|<>\r\n]/g, '_');
+  return text;
+}
+
+/**
+ * Sanitizes untrusted text for safe inert rendering inside Markdown tables/comments.
+ * Truncates BEFORE escaping so truncation can never split an escape or activate markup.
+ */
+export function sanitizeMarkdownCell(value, maxLen = 220) {
+  let text = redactTelemetryText(value, maxLen);
+
+  // Neutralize HTML comments and tags (prevents marker spoofing and raw HTML injection)
+  text = text.replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
+  text = text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  // Neutralize @mentions including HTML-entity encodings decoded by GitHub
+  text = text.replace(/&(?:#64|#x40|commat);/gi, '@');
+  text = text.replace(/@/g, '@\u200b');
+
+  // Escape Markdown syntax characters so links, images, emphasis, code spans, and tables stay inert
+  text = text.replace(/([\\`[\]()!|*_~#])/g, '\\$1');
+
+  return text;
 }
 
 function sanitizeFailedChecks(failedChecks = []) {
@@ -172,7 +201,7 @@ export function renderIncidentBody({
   const rows = safeChecks
     .map(
       c =>
-        `| \`${escapeMarkdownCell(c.name)}\` | \`${escapeMarkdownCell(c.status)}\` | ${escapeMarkdownCell(c.error || 'failed')} |`
+        `| \`${sanitizeCodeToken(c.name, 80)}\` | \`${sanitizeCodeToken(c.status, 24)}\` | ${sanitizeMarkdownCell(c.error || 'failed', 220)} |`
     )
     .join('\n');
 
@@ -323,23 +352,8 @@ export async function reconcileCanaryIncident({
           ? Math.max(0, resolvedMs - issueFirstSeenMs)
           : 0;
 
-      const recoveryBody = renderRecoveryComment({
-        marker,
-        mttrMs: issueMttrMs,
-        resolvedAt: nowIso,
-        runUrl,
-        shaVerification: report.shaVerification,
-        previousConsecutiveFailures: issueMeta.consecutiveFailures ?? 1,
-      });
-
-      await octokit.rest.issues.createComment({
-        owner,
-        repo,
-        issue_number: issue.number,
-        body: recoveryBody,
-      });
-      commentsPosted += 1;
-
+      // Close FIRST so a transient createComment failure can never leave the
+      // issue open and trigger duplicate recovery comments on the next green run.
       await octokit.rest.issues.update({
         owner,
         repo,
@@ -347,6 +361,29 @@ export async function reconcileCanaryIncident({
         state: 'closed',
         state_reason: 'completed',
       });
+
+      if (!issue.locked) {
+        const recoveryBody = renderRecoveryComment({
+          marker,
+          mttrMs: issueMttrMs,
+          resolvedAt: nowIso,
+          runUrl,
+          shaVerification: report.shaVerification,
+          previousConsecutiveFailures: issueMeta.consecutiveFailures ?? 1,
+        });
+
+        try {
+          await octokit.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: issue.number,
+            body: recoveryBody,
+          });
+          commentsPosted += 1;
+        } catch {
+          // Best-effort comment after authoritative close; prevents duplicate comment storms.
+        }
+      }
     }
 
     return {
@@ -471,7 +508,10 @@ export async function reconcileCanaryIncident({
   if (signatureChanged) {
     const safeChecks = sanitizeFailedChecks(failedChecks);
     const summaryLines = safeChecks
-      .map(c => `- \`${c.name}\` (\`${c.status}\`): ${c.error || 'failed'}`)
+      .map(
+        c =>
+          `- \`${sanitizeCodeToken(c.name, 80)}\` (\`${sanitizeCodeToken(c.status, 24)}\`): ${sanitizeMarkdownCell(c.error || 'failed', 220)}`
+      )
       .join('\n');
 
     await octokit.rest.issues.createComment({

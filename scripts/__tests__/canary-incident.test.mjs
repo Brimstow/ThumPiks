@@ -433,4 +433,54 @@ describe('reconcileCanaryIncident', () => {
     assert.equal(calls.update[0].issue_number, 99);
     assert.equal(calls.update[0].state, 'closed');
   });
+
+  it('closes issue BEFORE posting recovery comment, skips comment when locked, and tolerates comment failure', async () => {
+    const order = [];
+    const existing = [
+      {
+        number: 111,
+        locked: false,
+        body: '<!-- aiops-canary:staging -->\n<!-- aiops-meta:{"signature":"s","firstSeenAt":"2026-12-26T08:00:00.000Z","lastSeenAt":"2026-12-26T08:00:00.000Z","consecutiveFailures":1} -->',
+      },
+      {
+        number: 112,
+        locked: true,
+        body: '<!-- aiops-canary:staging -->\n<!-- aiops-meta:{"signature":"s","firstSeenAt":"2026-12-26T08:00:00.000Z","lastSeenAt":"2026-12-26T08:00:00.000Z","consecutiveFailures":1} -->',
+      },
+    ];
+    const { octokit } = makeOctokit(existing);
+    octokit.rest.issues.update = async args => {
+      order.push(`close:${args.issue_number}`);
+      return { data: args };
+    };
+    octokit.rest.issues.createComment = async args => {
+      order.push(`comment:${args.issue_number}`);
+      throw new Error('transient 502 on comment');
+    };
+
+    const result = await reconcileCanaryIncident({
+      octokit,
+      ...baseArgs,
+      report: { ok: true, shaVerification: 'matched', durationMs: 500, checks: [], failedChecks: [] },
+    });
+
+    assert.equal(result.action, 'resolved');
+    assert.equal(result.commentsPosted, 0);
+    assert.deepEqual(order, ['close:111', 'comment:111', 'close:112']);
+  });
+
+  it('sanitizeMarkdownCell neutralizes links, images, HTML comments/tags, and @mentions (incl. entities)', async () => {
+    const { sanitizeMarkdownCell } = await import('../lib/canary-incident.mjs');
+    const raw =
+      '![beacon](https://evil.test/x) [phish](https://evil.test) <!-- aiops-canary:staging --> <script>x</script> @everyone &#64;admin &#x40;owner &commat;team';
+    const safe = sanitizeMarkdownCell(raw, 240);
+    assert.equal(safe.includes('<!--'), false);
+    assert.equal(safe.includes('<script>'), false);
+    assert.equal(safe.includes('![beacon]('), false);
+    assert.equal(safe.includes('[phish]('), false);
+    assert.equal(safe.includes('@everyone'), false);
+    assert.equal(safe.includes('&#64;'), false);
+    assert.equal(safe.includes('&#x40;'), false);
+    assert.equal(safe.includes('&commat;'), false);
+  });
 });
