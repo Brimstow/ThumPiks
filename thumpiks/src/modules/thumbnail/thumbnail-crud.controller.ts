@@ -5,6 +5,7 @@ import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import {
   cleanupExpiredOriginals,
+  resolveServerCleanOriginal,
   shouldApplyWatermark,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -31,15 +32,7 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const {
-      title,
-      imageUrl,
-      prompt,
-      parameters,
-      projectId,
-      originalImageUrl,
-      originalPublicId,
-    } = req.body;
+    const { title, imageUrl, prompt, parameters, projectId } = req.body;
 
     // Validate required fields — prompt is optional for non-AI flows
     if (!title || !projectId) {
@@ -48,6 +41,13 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const serverOriginal =
+      typeof imageUrl === 'string' &&
+      imageUrl.length > 0 &&
+      typeof resolveServerCleanOriginal === 'function'
+        ? await resolveServerCleanOriginal(user.id, imageUrl)
+        : null;
+
     const thumbnail = await getThumbnailService().createThumbnail({
       title,
       imageUrl: imageUrl || '',
@@ -55,11 +55,18 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
       parameters: parameters || {},
       projectId,
       userId: user.id,
-      ...(originalImageUrl && { originalImageUrl }),
-      ...(originalPublicId && { originalPublicId }),
+      ...(serverOriginal
+        ? {
+            originalImageUrl: serverOriginal.originalImageUrl,
+            originalPublicId: serverOriginal.originalPublicId,
+          }
+        : {}),
     });
 
-    return res.status(201).json({ thumbnail });
+    const shouldStrip = await shouldStripOriginalsForUser(user.id);
+    return res.status(201).json({
+      thumbnail: sanitizeThumbnailForPlan(thumbnail, shouldStrip),
+    });
   } catch (error) {
     if (isZodError(error)) {
       return res.status(400).json({
@@ -321,7 +328,7 @@ export const updateThumbnail = async (req: AuthRequest, res: Response) => {
       const { ProjectService } = await import('../project/project.service');
       const projectService = new ProjectService();
       const targetProject = await projectService.getProjectById(projectId);
-      if (!targetProject || targetProject.userId !== user.id) {
+      if (targetProject?.userId !== user.id) {
         return res
           .status(403)
           .json({ error: 'Target project not found or not owned by you' });
@@ -408,7 +415,7 @@ export const bulkMoveThumbnails = async (req: AuthRequest, res: Response) => {
     const { ProjectService } = await import('../project/project.service');
     const projectService = new ProjectService();
     const targetProject = await projectService.getProjectById(targetProjectId);
-    if (!targetProject || targetProject.userId !== user.id) {
+    if (targetProject?.userId !== user.id) {
       return res
         .status(403)
         .json({ error: 'Target project not found or not owned by you' });

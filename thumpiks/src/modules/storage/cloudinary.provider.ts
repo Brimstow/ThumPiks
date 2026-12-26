@@ -235,6 +235,10 @@ export class CloudinaryProvider implements StorageProvider {
       uploadOptions.tags = options.tags;
     }
 
+    if (options.allowedFormats?.length) {
+      uploadOptions.allowed_formats = options.allowedFormats;
+    }
+
     if (options.metadata) {
       uploadOptions.context = options.metadata;
     }

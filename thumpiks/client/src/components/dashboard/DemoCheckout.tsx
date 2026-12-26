@@ -19,7 +19,10 @@ export default function DemoCheckout() {
   const sessionId = searchParams.get('session');
   const userId = searchParams.get('user');
   const planId = searchParams.get('plan');
-  const cycle = searchParams.get('cycle');
+  const isCreditPack =
+    searchParams.get('type') === 'credit_pack' ||
+    Boolean(planId?.endsWith('_pack') || planId?.startsWith('pack_'));
+  const cycle = searchParams.get('cycle') || (isCreditPack ? 'one_time' : null);
 
   const { plans, loading: pricingLoading } = usePricingData();
 
@@ -62,16 +65,25 @@ export default function DemoCheckout() {
     setAutoComplete(false);
 
     try {
-      // Check if this is a credit pack purchase (packId starts with 'pack_')
-      const isCreditPack = planId?.startsWith('pack_');
-      
+      const effectiveCycle = cycle || (isCreditPack ? 'one_time' : 'monthly');
       if (isCreditPack) {
-        // For credit packs, redirect back to credits page with success
-        // In production, the webhook would handle adding credits
-        // In demo mode, we simulate instant credit addition
-        setTimeout(() => {
+        const response = await authPost('/api/subscription/demo-complete', {
+          session: sessionId,
+          plan: planId,
+          cycle: effectiveCycle,
+          type: 'credit_pack',
+        });
+
+        if (response.ok) {
           navigate('/dashboard/credits?success=true');
-        }, 500);
+        } else {
+          const data = (await response.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          setError(
+            data?.error || 'Failed to complete demo credit pack checkout'
+          );
+        }
       } else {
         // Original subscription flow
         const response = await authPost('/api/subscription/demo-complete', {
@@ -118,7 +130,7 @@ export default function DemoCheckout() {
           <h2 className="text-2xl font-bold text-white mb-4">Invalid Session</h2>
           <p className="text-slate-300 mb-6">Missing checkout parameters</p>
           <button
-            onClick={() => navigate('/pricing')}
+            onClick={() => navigate('/dashboard/pricing')}
             className="px-6 py-3 bg-purple-600 text-white rounded-lg hover:bg-purple-700 transition-colors"
           >
             Back to Pricing
@@ -158,7 +170,7 @@ export default function DemoCheckout() {
             <p className="text-slate-300 mb-6">{error}</p>
             <div className="flex gap-4">
               <button
-                onClick={() => navigate('/pricing')}
+                onClick={() => navigate('/dashboard/pricing')}
                 className="flex-1 px-6 py-3 bg-slate-700 text-white rounded-lg hover:bg-slate-600 transition-colors"
               >
                 Back to Pricing
@@ -243,7 +255,7 @@ export default function DemoCheckout() {
               {/* Action Buttons */}
               <div className="flex gap-3">
                 <button
-                  onClick={() => navigate('/pricing')}
+                  onClick={() => navigate('/dashboard/pricing')}
                   className="flex-1 px-6 py-3 bg-slate-700 text-white rounded-lg hover:bg-slate-600 transition-colors font-medium"
                 >
                   Cancel

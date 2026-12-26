@@ -287,6 +287,8 @@ describe('ThumbnailService', () => {
         data: {
           title: 'Updated Title',
           imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/new.png',
+          displayImageUrl:
+            'https://res.cloudinary.com/demo/image/upload/v2/new.png',
           editCount: { increment: 1 },
         },
       });

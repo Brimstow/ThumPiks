@@ -547,7 +547,7 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
     expect(content).not.toContain('invalidateCacheMiddleware');
   });
 
-  it('ProjectService mutations invalidate projects:user:<id>* once and do NOT call delPattern for api:v1:u:...:/api/projects*', async () => {
+  it('ProjectService mutations bump cache:v:projects:u:<id> with zero delPattern project scans', async () => {
     const service = new ProjectService();
 
     // createProject
@@ -557,15 +557,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
       name: 'New',
     });
     await service.createProject({ name: 'New', userId: 'u-1' });
-    const createPatterns = mockCache.delPattern.mock.calls.map(
-      (c: any[]) => c[0]
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(
-      createPatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(createPatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
 
     // updateProject
     jest.clearAllMocks();
@@ -580,15 +577,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
       name: 'Updated',
     });
     await service.updateProject('p-1', { name: 'Updated' });
-    const updatePatterns = mockCache.delPattern.mock.calls.map(
-      (c: any[]) => c[0]
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(
-      updatePatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(updatePatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
 
     // duplicateProject
     jest.clearAllMocks();
@@ -606,13 +600,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
       name: 'Orig (Copy)',
     });
     await service.duplicateProject('p-1', 'u-1');
-    const dupPatterns = mockCache.delPattern.mock.calls.map((c: any[]) => c[0]);
-    expect(
-      dupPatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(dupPatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
 
     // archiveProject
     jest.clearAllMocks();
@@ -622,15 +615,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
       isArchived: true,
     });
     await service.archiveProject('p-1', 'u-1');
-    const archPatterns = mockCache.delPattern.mock.calls.map(
-      (c: any[]) => c[0]
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(
-      archPatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(archPatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
 
     // unarchiveProject
     jest.clearAllMocks();
@@ -640,15 +630,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
       isArchived: false,
     });
     await service.unarchiveProject('p-1', 'u-1');
-    const unarchPatterns = mockCache.delPattern.mock.calls.map(
-      (c: any[]) => c[0]
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(
-      unarchPatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(unarchPatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
 
     // setFeaturedThumbnail
     jest.clearAllMocks();
@@ -662,15 +649,12 @@ describe('Qodo #4 (3d139226): Single-owner project cache invalidation without du
     });
     mockPrisma.project.findUnique.mockResolvedValue({ userId: 'u-1' });
     await service.setFeaturedThumbnail('p-1', 't-1');
-    const featPatterns = mockCache.delPattern.mock.calls.map(
-      (c: any[]) => c[0]
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:u-1',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(
-      featPatterns.filter((p: string) => p === 'projects:user:u-1*')
-    ).toHaveLength(1);
-    expect(featPatterns.some((p: string) => p.includes('api:v1:u:'))).toBe(
-      false
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
   });
 });
 
@@ -731,7 +715,7 @@ describe('Qodo #5 (5cbeeea1): No secondary clean-original leaks for free-tier us
     expect(rows[0]?.imageUrl).toBe('/api/thumbnails/t-del/image?v=2');
   });
 
-  it('ProjectService.getProjectById omits originalImageUrl and originalPublicId on nested thumbnails', async () => {
+  it('ProjectService.getProjectById omits imageUrl, originalImageUrl, and originalPublicId on nested thumbnails', async () => {
     const service = new ProjectService();
     mockPrisma.project.findUnique.mockResolvedValue({
       id: 'p-1',
@@ -744,10 +728,18 @@ describe('Qodo #5 (5cbeeea1): No secondary clean-original leaks for free-tier us
       expect.objectContaining({
         include: expect.objectContaining({
           Thumbnail_Project_featuredThumbnailIdToThumbnail: {
-            omit: { originalImageUrl: true, originalPublicId: true },
+            omit: {
+              imageUrl: true,
+              originalImageUrl: true,
+              originalPublicId: true,
+            },
           },
           Thumbnail_Thumbnail_projectIdToProject: expect.objectContaining({
-            omit: { originalImageUrl: true, originalPublicId: true },
+            omit: {
+              imageUrl: true,
+              originalImageUrl: true,
+              originalPublicId: true,
+            },
           }),
         }),
       })
@@ -956,7 +948,7 @@ describe('Qodo #6 (62641e9e): Brand Kit untyped / octet-stream raster image vali
     expect(mockUploadFromBuffer).toHaveBeenCalledTimes(3);
   });
 
-  it('rejects explicit image/svg+xml and text/html even when PNG magic bytes are prepended', async () => {
+  it('rejects explicit image/svg+xml on raster-only endpoints and text/html even when PNG magic bytes are prepended', async () => {
     const service = new BrandKitService();
 
     mockSafeFetchExternalUrl.mockResolvedValueOnce({
@@ -964,12 +956,11 @@ describe('Qodo #6 (62641e9e): Brand Kit untyped / octet-stream raster image vali
       contentType: 'image/svg+xml',
     });
     await expect(
-      service.addLogo({
+      service.addPhoto({
         userId: 'u-1',
-        name: 'SvgLogo',
-        variant: 'full',
-        isPrimary: false,
-        fileType: 'png',
+        name: 'SvgPhoto',
+        category: 'other',
+        tags: [],
         imageUrl: 'https://example.com/evil.svg',
       })
     ).rejects.toThrow(MockSafeUrlError);
@@ -979,11 +970,12 @@ describe('Qodo #6 (62641e9e): Brand Kit untyped / octet-stream raster image vali
       contentType: 'text/html',
     });
     await expect(
-      service.addPhoto({
+      service.addLogo({
         userId: 'u-1',
-        name: 'HtmlPhoto',
-        category: 'other',
-        tags: [],
+        name: 'HtmlLogo',
+        variant: 'full',
+        isPrimary: false,
+        fileType: 'png',
         imageUrl: 'https://example.com/page.html',
       })
     ).rejects.toThrow(MockSafeUrlError);

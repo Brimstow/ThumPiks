@@ -841,6 +841,40 @@ export async function handlePolarSubscriptionRenewed(
 // =========================================================================
 
 /**
+ * Ensure a user has a subscription row (creates a default free subscription if missing).
+ */
+export async function ensureFreeSubscription(userId: string): Promise<void> {
+  const existing = await prisma.subscription.findFirst({
+    where: { userId },
+    select: { id: true },
+  });
+  if (existing) {
+    return;
+  }
+
+  const { periodStart, periodEnd } = computePeriodBounds('monthly');
+  const freeCredits = getPlanById('free')?.credits ?? 150;
+
+  await prisma.subscription.create({
+    data: {
+      id: `sub_${crypto.randomUUID()}`,
+      userId,
+      planType: 'free',
+      billingCycle: 'monthly',
+      status: 'active',
+      cancelAtPeriodEnd: false,
+      creditsBalance: freeCredits,
+      creditsUsed: 0,
+      addonCreditsBalance: 0,
+      addonCreditsUsed: 0,
+      periodStart,
+      periodEnd,
+      billingProvider: 'none',
+    },
+  });
+}
+
+/**
  * Complete simulated subscription after demo checkout
  */
 export async function completeDemoCheckout(

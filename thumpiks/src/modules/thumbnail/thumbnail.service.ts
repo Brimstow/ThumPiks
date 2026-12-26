@@ -13,6 +13,7 @@ import {
 import { logger } from '../../utils/logger';
 import { isDataUri, normalizeThumbnailImageUrl } from './thumbnail-image.util';
 import { THUMBNAIL_LIST_OMIT } from './thumbnail-sanitizer.util';
+import { bumpUserProjectCacheVersion } from '../project/project-cache.util';
 
 export const DEFAULT_THUMBNAILS_LIMIT = 500;
 export const MAX_THUMBNAILS_LIMIT = 1000;
@@ -77,10 +78,16 @@ export class ThumbnailService {
       'Thumbnail.parameters'
     );
 
+    const id = uuidv4();
+    const displayImageUrl = isDataUri(data.imageUrl)
+      ? `/api/thumbnails/${id}/image`
+      : data.imageUrl;
+
     const thumbnail = await this.prisma.thumbnail.create({
       data: {
-        id: uuidv4(),
+        id,
         ...data,
+        displayImageUrl,
         parameters: data.parameters as never,
         storageProvider: data.storageProvider || 'cloudinary',
       },
@@ -98,7 +105,7 @@ export class ThumbnailService {
 
     // Invalidate related caches
     await this.invalidateUserThumbnailsCache(data.userId);
-    await this.invalidateProjectCache(data.projectId);
+    await this.invalidateProjectCache(data.projectId, data.userId);
 
     logger.info('Thumbnail created', {
       thumbnailId: thumbnail.id,
@@ -294,28 +301,35 @@ export class ThumbnailService {
     });
   }
 
+  private fetchThumbnailWithProject(id: string) {
+    return this.prisma.thumbnail.findUnique({
+      where: { id },
+      include: {
+        Project_Thumbnail_projectIdToProject: true,
+      },
+    });
+  }
+
   async getThumbnailById(id: string, includeDeleted = false) {
     const cacheKey = `thumbnail:${id}`;
+    type ThumbnailWithProject = Awaited<
+      ReturnType<ThumbnailService['fetchThumbnailWithProject']>
+    >;
+    let thumbnail = await this.cache.get<ThumbnailWithProject>(cacheKey);
 
-    return this.cache.getOrSet(
-      cacheKey,
-      async () => {
-        const thumbnail = await this.prisma.thumbnail.findUnique({
-          where: { id },
-          include: {
-            Project_Thumbnail_projectIdToProject: true,
-          },
-        });
+    if (!thumbnail) {
+      thumbnail = await this.fetchThumbnailWithProject(id);
+      if (thumbnail) {
+        await this.cache.set(cacheKey, thumbnail, 600);
+      }
+    }
 
-        // Filter out soft-deleted unless explicitly requested
-        if (thumbnail && thumbnail.deletedAt && !includeDeleted) {
-          return null;
-        }
+    // Filter out soft-deleted AFTER cache lookup so includeDeleted=true/false never poison each other
+    if (!thumbnail || (thumbnail.deletedAt && !includeDeleted)) {
+      return null;
+    }
 
-        return thumbnail;
-      },
-      600 // Cache for 10 minutes (individual thumbnails change less frequently)
-    );
+    return thumbnail;
   }
 
   async updateThumbnail(
@@ -347,7 +361,13 @@ export class ThumbnailService {
 
     const updateData =
       data.imageUrl !== undefined
-        ? { ...data, editCount: { increment: 1 } }
+        ? {
+            ...data,
+            displayImageUrl: isDataUri(data.imageUrl)
+              ? `/api/thumbnails/${id}/image`
+              : data.imageUrl,
+            editCount: { increment: 1 },
+          }
         : data;
 
     const thumbnail = await this.prisma.thumbnail.update({
@@ -385,11 +405,10 @@ export class ThumbnailService {
     await this.cache.del(`thumbnail:${id}`);
     if (existingThumbnail) {
       await this.invalidateUserThumbnailsCache(existingThumbnail.userId);
-      await this.invalidateProjectCache(existingThumbnail.projectId);
-      // If projectId changed, also invalidate the NEW project's cache
-      if (data.projectId && data.projectId !== existingThumbnail.projectId) {
-        await this.invalidateProjectCache(data.projectId);
-      }
+      await this.invalidateProjectCache(
+        existingThumbnail.projectId,
+        existingThumbnail.userId
+      );
     }
 
     logger.info('Thumbnail updated', { thumbnailId: id });
@@ -442,7 +461,10 @@ export class ThumbnailService {
     await this.cache.del(`thumbnail:${id}`);
     if (existingThumbnail) {
       await this.invalidateUserThumbnailsCache(existingThumbnail.userId);
-      await this.invalidateProjectCache(existingThumbnail.projectId);
+      await this.invalidateProjectCache(
+        existingThumbnail.projectId,
+        existingThumbnail.userId
+      );
     }
 
     logger.info('Thumbnail soft-deleted', {
@@ -461,7 +483,7 @@ export class ThumbnailService {
     // Invalidate caches
     await this.cache.del(`thumbnail:${id}`);
     await this.invalidateUserThumbnailsCache(thumbnail.userId);
-    await this.invalidateProjectCache(thumbnail.projectId);
+    await this.invalidateProjectCache(thumbnail.projectId, thumbnail.userId);
 
     logger.info('Thumbnail restored', { thumbnailId: id });
     return thumbnail;
@@ -513,7 +535,10 @@ export class ThumbnailService {
     await this.cache.del(`thumbnail:${id}`);
     if (existingThumbnail) {
       await this.invalidateUserThumbnailsCache(existingThumbnail.userId);
-      await this.invalidateProjectCache(existingThumbnail.projectId);
+      await this.invalidateProjectCache(
+        existingThumbnail.projectId,
+        existingThumbnail.userId
+      );
     }
 
     logger.info('Thumbnail permanently deleted', { thumbnailId: id });
@@ -587,6 +612,7 @@ export class ThumbnailService {
     // Invalidate caches
     await this.cache.del(`thumbnail:${id}`);
     await this.invalidateUserThumbnailsCache(userId);
+    await this.invalidateProjectCache(thumbnail.projectId, userId);
 
     logger.info('Thumbnail recategorized', { thumbnailId: id, platform });
     return updated;
@@ -622,6 +648,8 @@ export class ThumbnailService {
       }
     );
 
+    await this.invalidateProjectCache(projectId, thumbnail.userId);
+
     logger.info('Thumbnail set as featured', { thumbnailId, projectId });
     return thumbnail;
   }
@@ -645,11 +673,6 @@ export class ThumbnailService {
       throw new Error('No valid thumbnails found');
     }
 
-    // Collect unique source project IDs for cache invalidation
-    const sourceProjectIds = [
-      ...new Set(existingThumbnails.map(t => t.projectId)),
-    ];
-
     // Batch update all thumbnails to the new project
     const result = await this.prisma.thumbnail.updateMany({
       where: {
@@ -659,12 +682,9 @@ export class ThumbnailService {
       data: { projectId: targetProjectId },
     });
 
-    // Invalidate caches for all affected projects + user thumbnails
+    // Invalidate caches for all affected projects + user thumbnails (single O(1) version bump)
     await this.invalidateUserThumbnailsCache(userId);
-    await this.invalidateProjectCache(targetProjectId);
-    for (const pid of sourceProjectIds) {
-      await this.invalidateProjectCache(pid);
-    }
+    await this.invalidateProjectCache(targetProjectId, userId);
 
     // Invalidate individual thumbnail caches
     for (const tid of existingThumbnails.map(t => t.id)) {
@@ -685,8 +705,9 @@ export class ThumbnailService {
     await this.cache.delPattern(pattern);
   }
 
-  private async invalidateProjectCache(projectId: string) {
-    // Invalidate project-related caches if needed
-    await this.cache.del(`project:${projectId}`);
+  private async invalidateProjectCache(_projectId: string, userId?: string) {
+    if (userId) {
+      await bumpUserProjectCacheVersion(this.cache, userId);
+    }
   }
 }

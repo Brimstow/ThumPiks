@@ -4,7 +4,11 @@ import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 import { normalizeThumbnailImageUrl } from '../thumbnail/thumbnail-image.util';
-import { CLEAN_ORIGINAL_OMIT } from '../thumbnail/thumbnail-sanitizer.util';
+import { THUMBNAIL_LIST_OMIT } from '../thumbnail/thumbnail-sanitizer.util';
+import {
+  bumpUserProjectCacheVersion,
+  getUserProjectCacheVersion,
+} from './project-cache.util';
 
 const FEATURED_THUMBNAIL_SELECT = {
   id: true,
@@ -127,34 +131,6 @@ export class ProjectService {
     }
   }
 
-  private async invalidateProjectApiRoutes(
-    userId: string,
-    projectId?: string,
-    parentProjectId?: string | null,
-    includeSubtree = false
-  ): Promise<void> {
-    if (includeSubtree) {
-      await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
-      return;
-    }
-
-    const keys: string[] = [];
-    if (projectId) {
-      keys.push(
-        `api:v1:u:${userId}:/api/projects/${projectId}:`,
-        `api:v1:u:${userId}:/api/projects/${projectId}/children:`,
-        `api:v1:u:${userId}:/api/projects/${projectId}/breadcrumb:`
-      );
-    }
-    if (parentProjectId) {
-      keys.push(
-        `api:v1:u:${userId}:/api/projects/${parentProjectId}/children:`
-      );
-    }
-
-    await Promise.all(keys.map(key => this.cache.del(key)));
-  }
-
   async createProject(data: {
     name: string;
     description?: string;
@@ -186,17 +162,8 @@ export class ProjectService {
       },
     });
 
-    // Invalidate related caches
-    await this.cache.delPattern(`projects:user:${data.userId}*`);
-    await this.cache.del(`projects:tree:${data.userId}`);
-    if (data.parentProjectId) {
-      await this.cache.del(`projects:children:${data.parentProjectId}`);
-    }
-    await this.invalidateProjectApiRoutes(
-      data.userId,
-      undefined,
-      data.parentProjectId
-    );
+    // O(1) generational cache invalidation for this user's project caches
+    await bumpUserProjectCacheVersion(this.cache, data.userId);
 
     return project;
   }
@@ -212,7 +179,8 @@ export class ProjectService {
       isArchived?: boolean;
     }
   ) {
-    const cacheKey = `projects:user:${userId}:${JSON.stringify(filters || {})}`;
+    const version = await getUserProjectCacheVersion(this.cache, userId);
+    const cacheKey = `proj:u:${userId}:v${version}:list:${JSON.stringify(filters || {})}`;
 
     return this.cache.getOrSet(
       cacheKey,
@@ -307,30 +275,58 @@ export class ProjectService {
     );
   }
 
-  async getProjectById(id: string) {
-    const cacheKey = `project:${id}`;
-
-    return this.cache.getOrSet(
-      cacheKey,
-      async () => {
-        return this.prisma.project.findUnique({
-          where: { id },
-          include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
-              omit: CLEAN_ORIGINAL_OMIT,
-            },
-            Thumbnail_Thumbnail_projectIdToProject: {
-              take: 5, // Get the 5 most recent thumbnails
-              orderBy: {
-                createdAt: 'desc',
-              },
-              omit: CLEAN_ORIGINAL_OMIT,
-            },
+  async getProjectById(id: string, userId?: string) {
+    const fetchProject = async () => {
+      const project = await this.prisma.project.findUnique({
+        where: { id },
+        include: {
+          Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+            omit: THUMBNAIL_LIST_OMIT,
           },
-        });
-      },
-      600 // Cache for 10 minutes
-    );
+          Thumbnail_Thumbnail_projectIdToProject: {
+            take: 5, // Get the 5 most recent thumbnails
+            orderBy: {
+              createdAt: 'desc',
+            },
+            omit: THUMBNAIL_LIST_OMIT,
+          },
+        },
+      });
+      if (!project) {
+        return null;
+      }
+      const featured = project.Thumbnail_Project_featuredThumbnailIdToThumbnail
+        ? mapSafeFeaturedThumbnail(
+            project.Thumbnail_Project_featuredThumbnailIdToThumbnail
+          )
+        : null;
+      const recentThumbs = Array.isArray(
+        project.Thumbnail_Thumbnail_projectIdToProject
+      )
+        ? project.Thumbnail_Thumbnail_projectIdToProject.map(t => ({
+            ...t,
+            imageUrl: normalizeThumbnailImageUrl(
+              t.id,
+              (t as { displayImageUrl?: string | null }).displayImageUrl,
+              undefined,
+              (t as { editCount?: number }).editCount
+            ),
+          }))
+        : project.Thumbnail_Thumbnail_projectIdToProject;
+      return {
+        ...project,
+        Thumbnail_Project_featuredThumbnailIdToThumbnail: featured,
+        Thumbnail_Thumbnail_projectIdToProject: recentThumbs,
+      };
+    };
+
+    if (!userId) {
+      return fetchProject();
+    }
+
+    const version = await getUserProjectCacheVersion(this.cache, userId);
+    const cacheKey = `proj:u:${userId}:v${version}:detail:${id}`;
+    return this.cache.getOrSet(cacheKey, fetchProject, 600);
   }
 
   async updateProject(
@@ -352,11 +348,9 @@ export class ProjectService {
       data,
     });
 
-    // Invalidate caches
-    await this.cache.del(`project:${id}`);
+    // O(1) generational cache invalidation for this user's project caches
     if (existingProject) {
-      await this.cache.delPattern(`projects:user:${existingProject.userId}*`);
-      await this.invalidateProjectApiRoutes(existingProject.userId, id);
+      await bumpUserProjectCacheVersion(this.cache, existingProject.userId);
     }
 
     return project;
@@ -378,7 +372,7 @@ export class ProjectService {
     //   - Thumbnail.projectId → Project.id (no onDelete cascade)
     //   - Project.parentProjectId → Project.id (no onDelete cascade for children)
     //   - SocialShare/Template/ABTestVariant → Thumbnail.id (no onDelete cascade)
-    await this.prisma.$transaction(async tx => {
+    const deletedThumbnailIds = await this.prisma.$transaction(async tx => {
       // 1. Get all thumbnail IDs belonging to this project
       const thumbnails = await tx.thumbnail.findMany({
         where: { projectId: id },
@@ -438,6 +432,8 @@ export class ProjectService {
       await tx.project.delete({
         where: { id },
       });
+
+      return thumbnailIds;
     });
 
     // Invalidate ALL cache layers after successful deletion.
@@ -451,16 +447,16 @@ export class ProjectService {
 
     const userId = existingProject.userId;
 
-    // 1. Exact service-level keys
-    await this.cache.del(`project:${id}`);
-    await this.cache.del(`projects:tree:${userId}`);
-    await this.cache.del(`projects:children:${id}`);
+    // O(1) generational cache invalidation for this user's project caches
+    await bumpUserProjectCacheVersion(this.cache, userId);
 
-    // 2. Pattern-based invalidation for service-level keys (covers all filter combos)
-    await this.cache.delPattern(`projects:user:${userId}*`);
-
-    // 3. Pattern-based invalidation for subtree middleware-level keys
-    await this.invalidateProjectApiRoutes(userId, id, undefined, true);
+    // Invalidate thumbnail caches affected by cascading deletion
+    await this.cache.delPattern(`thumbnails:user:${userId}*`);
+    await Promise.all(
+      deletedThumbnailIds.map((tid: string) =>
+        this.cache.del(`thumbnail:${tid}`)
+      )
+    );
 
     return { success: true };
   }
@@ -520,19 +516,8 @@ export class ProjectService {
       },
     });
 
-    // Invalidate caches
-    await this.cache.delPattern(`projects:user:${userId}*`);
-    await this.cache.del(`projects:tree:${userId}`);
-    if (originalProject.parentProjectId) {
-      await this.cache.del(
-        `projects:children:${originalProject.parentProjectId}`
-      );
-    }
-    await this.invalidateProjectApiRoutes(
-      userId,
-      id,
-      originalProject.parentProjectId
-    );
+    // O(1) generational cache invalidation for this user's project caches
+    await bumpUserProjectCacheVersion(this.cache, userId);
 
     return duplicateProject;
   }
@@ -559,11 +544,8 @@ export class ProjectService {
       data: { isArchived: true, updatedAt: new Date() },
     });
 
-    // Invalidate caches
-    await this.cache.del(`project:${id}`);
-    await this.cache.delPattern(`projects:user:${userId}*`);
-    await this.cache.del(`projects:tree:${userId}`);
-    await this.invalidateProjectApiRoutes(userId, id);
+    // O(1) generational cache invalidation for this user's project caches
+    await bumpUserProjectCacheVersion(this.cache, userId);
 
     return archivedProject;
   }
@@ -590,11 +572,8 @@ export class ProjectService {
       data: { isArchived: false, updatedAt: new Date() },
     });
 
-    // Invalidate caches
-    await this.cache.del(`project:${id}`);
-    await this.cache.delPattern(`projects:user:${userId}*`);
-    await this.cache.del(`projects:tree:${userId}`);
-    await this.invalidateProjectApiRoutes(userId, id);
+    // O(1) generational cache invalidation for this user's project caches
+    await bumpUserProjectCacheVersion(this.cache, userId);
 
     return unarchivedProject;
   }
@@ -617,18 +596,14 @@ export class ProjectService {
       },
     });
 
-    // Invalidate project cache
-    await this.cache.del(`project:${projectId}`);
-
-    // Get user ID for invalidating user projects cache
+    // Get user ID for O(1) generational cache invalidation
     const projectInfo = await this.prisma.project.findUnique({
       where: { id: projectId },
       select: { userId: true },
     });
 
     if (projectInfo) {
-      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
-      await this.invalidateProjectApiRoutes(projectInfo.userId, projectId);
+      await bumpUserProjectCacheVersion(this.cache, projectInfo.userId);
     }
 
     return project;
@@ -640,7 +615,8 @@ export class ProjectService {
    * Get projects in hierarchical tree structure
    */
   async getProjectsTree(userId: string) {
-    const cacheKey = `projects:tree:${userId}`;
+    const version = await getUserProjectCacheVersion(this.cache, userId);
+    const cacheKey = `proj:u:${userId}:v${version}:tree`;
 
     return this.cache.getOrSet(
       cacheKey,
@@ -723,47 +699,46 @@ export class ProjectService {
   /**
    * Get direct children of a project
    */
-  async getProjectChildren(parentProjectId: string) {
-    const cacheKey = `projects:children:${parentProjectId}`;
-
-    return this.cache.getOrSet(
-      cacheKey,
-      async () => {
-        const children = await this.prisma.project.findMany({
-          where: { parentProjectId },
-          orderBy: [
-            { folderType: 'asc' }, // Projects first, then folders
-            { name: 'asc' },
-          ],
-          include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
-              select: FEATURED_THUMBNAIL_SELECT,
-            },
-            _count: {
-              select: {
-                other_Project: true,
-                Thumbnail_Thumbnail_projectIdToProject: true,
-              },
+  async getProjectChildren(parentProjectId: string, userId?: string) {
+    const fetchChildren = async () => {
+      const children = await this.prisma.project.findMany({
+        where: { parentProjectId },
+        orderBy: [
+          { folderType: 'asc' }, // Projects first, then folders
+          { name: 'asc' },
+        ],
+        include: {
+          Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+            select: FEATURED_THUMBNAIL_SELECT,
+          },
+          _count: {
+            select: {
+              other_Project: true,
+              Thumbnail_Thumbnail_projectIdToProject: true,
             },
           },
-        });
+        },
+      });
 
-        return children.map(child => ({
-          ...child,
-          Thumbnail_Project_featuredThumbnailIdToThumbnail:
-            mapSafeFeaturedThumbnail(
-              child.Thumbnail_Project_featuredThumbnailIdToThumbnail
-            ),
-        }));
-      },
-      300
-    );
+      return children.map(child => ({
+        ...child,
+        Thumbnail_Project_featuredThumbnailIdToThumbnail:
+          mapSafeFeaturedThumbnail(
+            child.Thumbnail_Project_featuredThumbnailIdToThumbnail
+          ),
+      }));
+    };
+
+    if (!userId) {
+      return fetchChildren();
+    }
+
+    const version = await getUserProjectCacheVersion(this.cache, userId);
+    const cacheKey = `proj:u:${userId}:v${version}:children:${parentProjectId}`;
+    return this.cache.getOrSet(cacheKey, fetchChildren, 300);
   }
 
-  /**
-   * Get project breadcrumb path
-   */
-  async getProjectBreadcrumb(
+  private async fetchProjectBreadcrumbUncached(
     projectId: string
   ): Promise<Array<{ id: string; name: string; folderType: string }>> {
     const project = await this.prisma.project.findUnique({
@@ -782,13 +757,33 @@ export class ProjectService {
     ];
 
     if (project.parentProjectId) {
-      const parentBreadcrumb = await this.getProjectBreadcrumb(
+      const parentBreadcrumb = await this.fetchProjectBreadcrumbUncached(
         project.parentProjectId
       );
       return [...parentBreadcrumb, ...breadcrumb];
     }
 
     return breadcrumb;
+  }
+
+  /**
+   * Get project breadcrumb path
+   */
+  async getProjectBreadcrumb(
+    projectId: string,
+    userId?: string
+  ): Promise<Array<{ id: string; name: string; folderType: string }>> {
+    if (!userId) {
+      return this.fetchProjectBreadcrumbUncached(projectId);
+    }
+
+    const version = await getUserProjectCacheVersion(this.cache, userId);
+    const cacheKey = `proj:u:${userId}:v${version}:breadcrumb:${projectId}`;
+    return this.cache.getOrSet(
+      cacheKey,
+      () => this.fetchProjectBreadcrumbUncached(projectId),
+      600
+    );
   }
 
   /**
@@ -800,7 +795,7 @@ export class ProjectService {
       await this.validateHierarchy(newParentId, 'project');
 
       // Check for circular reference
-      const breadcrumb = await this.getProjectBreadcrumb(newParentId);
+      const breadcrumb = await this.fetchProjectBreadcrumbUncached(newParentId);
       if (breadcrumb.some(item => item.id === projectId)) {
         throw new Error('Cannot move project: would create circular reference');
       }
@@ -825,14 +820,7 @@ export class ProjectService {
     });
 
     if (projectInfo) {
-      await this.cache.del(`projects:tree:${projectInfo.userId}`);
-      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
-      await this.invalidateProjectApiRoutes(
-        projectInfo.userId,
-        projectId,
-        newParentId,
-        true
-      );
+      await bumpUserProjectCacheVersion(this.cache, projectInfo.userId);
     }
 
     return project;

@@ -1,6 +1,6 @@
 /**
  * Storage Provider Types
- * 
+ *
  * Unified interface for multiple storage backends:
  * - Cloudinary (ephemeral + transformations)
  * - Storacha (permanent, decentralized) - future
@@ -19,6 +19,8 @@ export interface StorageUploadOptions {
   transformation?: ImageTransformation;
   /** Tags for organization */
   tags?: string[];
+  /** Explicit allowlist of Cloudinary resource formats */
+  allowedFormats?: string[];
   /** Additional metadata */
   metadata?: Record<string, string>;
 }
@@ -68,27 +70,43 @@ export interface StorageDeleteResult {
 export interface StorageProvider {
   /** Provider name */
   name: 'cloudinary' | 'storacha' | 'local';
-  
+
   /** Check if provider is configured and available */
   isAvailable(): Promise<boolean>;
-  
+
   /** Upload from URL */
-  uploadFromUrl(url: string, options?: StorageUploadOptions): Promise<StorageUploadResult>;
-  
+  uploadFromUrl(
+    url: string,
+    options?: StorageUploadOptions
+  ): Promise<StorageUploadResult>;
+
   /** Upload from Buffer */
-  uploadFromBuffer(buffer: Buffer, options?: StorageUploadOptions): Promise<StorageUploadResult>;
-  
+  uploadFromBuffer(
+    buffer: Buffer,
+    options?: StorageUploadOptions
+  ): Promise<StorageUploadResult>;
+
   /** Upload from local file path */
-  uploadFromPath(filePath: string, options?: StorageUploadOptions): Promise<StorageUploadResult>;
-  
+  uploadFromPath(
+    filePath: string,
+    options?: StorageUploadOptions
+  ): Promise<StorageUploadResult>;
+
   /** Delete an asset by public ID */
   delete(publicId: string): Promise<StorageDeleteResult>;
-  
+
   /** Get a transformed URL (Cloudinary only) */
-  getTransformedUrl?(publicId: string, transformation: ImageTransformation): string;
-  
+  getTransformedUrl?(
+    publicId: string,
+    transformation: ImageTransformation
+  ): string;
+
   /** Health check */
-  healthCheck(): Promise<{ healthy: boolean; latency?: number; error?: string }>;
+  healthCheck(): Promise<{
+    healthy: boolean;
+    latency?: number;
+    error?: string;
+  }>;
 }
 
 export interface HybridStorageConfig {

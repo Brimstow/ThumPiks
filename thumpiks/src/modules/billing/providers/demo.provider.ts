@@ -8,6 +8,7 @@
 import { getPrisma } from '../../../utils/prisma-factory';
 import { logger } from '../../../utils/logger';
 import { getClientUrl, isDemoBillingAllowed } from '../../../utils/env';
+import { signDemoCreditPackSession } from '../demo-checkout-token.util';
 import type {
   BillingProvider,
   BillingProviderName,
@@ -76,12 +77,15 @@ export class DemoBillingProvider implements BillingProvider {
 
     const { userId, packId } = params;
 
+    const sessionId = signDemoCreditPackSession(userId, packId);
     const clientUrl = getClientUrl();
     const demoUrl =
-      `${clientUrl}/demo-checkout?` +
-      `userId=${userId}&` +
-      `planId=${packId}&` +
-      `sessionId=demo_pack_${Date.now()}`;
+      `${clientUrl}/demo-checkout` +
+      `?session=${encodeURIComponent(sessionId)}` +
+      `&user=${encodeURIComponent(userId)}` +
+      `&plan=${encodeURIComponent(packId)}` +
+      `&cycle=one_time` +
+      `&type=credit_pack`;
 
     logger.info('DEMO MODE: Credit pack checkout created', { userId, packId });
     return demoUrl;

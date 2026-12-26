@@ -46,9 +46,10 @@ const DEFAULT_DISCONNECT_TIMEOUT_MS = 3000;
 export function getPrisma(): PrismaClient {
   if (!prismaInstance) {
     prismaInstance = new PrismaClient({
+      omit: { thumbnail: { originalPublicId: true } } as const,
       log:
         process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
-    });
+    }) as unknown as PrismaClient;
 
     // Auto-disconnect on process exit (graceful shutdown) — register once
     if (!beforeExitRegistered) {

@@ -70,19 +70,13 @@ export async function get2FAStatus(userId: string): Promise<TwoFactorStatus> {
 
 /**
  * Get active sessions for user
- * Returns real data from UserSession table, or mock if unavailable
+ * Returns real data from UserSession table (empty array if none; rethrows on DB error)
  */
 export async function getActiveSessions(
   userId: string,
   currentSessionId?: string
 ): Promise<ActiveSession[]> {
   try {
-    // NODE_ENV=test → Always use mock
-    if (process.env.NODE_ENV === 'test') {
-      return getMockActiveSessions(userId, currentSessionId);
-    }
-
-    // Try to fetch real sessions
     const sessions = await prisma.userSession.findMany({
       where: {
         userId,
@@ -93,78 +87,48 @@ export async function getActiveSessions(
       take: 10,
     });
 
-    if (sessions.length > 0) {
-      return sessions.map(session => ({
-        id: session.id,
-        device: parseUserAgent(session.userAgent),
-        location: session.ipAddress || 'Unknown',
-        ipAddress: session.ipAddress || 'Unknown',
-        lastActivity: session.lastActivity,
-        loginAt: session.loginAt,
-        isCurrent: session.sessionId === currentSessionId,
-      }));
-    }
-
-    // Fallback to mock if no sessions found
-    logger.info('MOCK DATA: No active sessions found, returning mock data', {
-      userId,
-    });
-    return getMockActiveSessions(userId, currentSessionId);
+    return sessions.map(session => ({
+      id: session.id,
+      device: parseUserAgent(session.userAgent),
+      location: session.ipAddress || 'Unknown',
+      ipAddress: session.ipAddress || 'Unknown',
+      lastActivity: session.lastActivity,
+      loginAt: session.loginAt,
+      isCurrent: session.sessionId === currentSessionId,
+    }));
   } catch (error) {
-    logger.error(
-      'Failed to fetch active sessions, using mock data',
-      error as Error,
-      { userId }
-    );
-    return getMockActiveSessions(userId, currentSessionId);
+    logger.error('Failed to fetch active sessions', error as Error, { userId });
+    throw error;
   }
 }
 
 /**
  * Get login history for user
- * Returns real data from UserSession table, or mock if unavailable
+ * Returns real data from UserSession table (empty array if none; rethrows on DB error)
  */
 export async function getLoginHistory(
   userId: string,
   limit = 20
 ): Promise<LoginHistoryEntry[]> {
   try {
-    // NODE_ENV=test → Always use mock
-    if (process.env.NODE_ENV === 'test') {
-      return getMockLoginHistory(userId, limit);
-    }
-
-    // Try to fetch real login history
     const sessions = await prisma.userSession.findMany({
       where: { userId },
       orderBy: { loginAt: 'desc' },
       take: limit,
     });
 
-    if (sessions.length > 0) {
-      return sessions.map(session => ({
-        id: session.id,
-        ipAddress: session.ipAddress || 'Unknown',
-        userAgent: session.userAgent || 'Unknown',
-        location: session.ipAddress || 'Unknown',
-        loginAt: session.loginAt,
-        logoutAt: session.logoutAt,
-        success: true, // If it exists in DB, login was successful
-      }));
-    }
-
-    // Fallback to mock if no history found
-    logger.info('MOCK DATA: No login history found, returning mock data', {
-      userId,
-    });
-    return getMockLoginHistory(userId, limit);
+    return sessions.map(session => ({
+      id: session.id,
+      ipAddress: session.ipAddress || 'Unknown',
+      userAgent: session.userAgent || 'Unknown',
+      location: session.ipAddress || 'Unknown',
+      loginAt: session.loginAt,
+      logoutAt: session.logoutAt,
+      success: true, // If it exists in DB, login was successful
+    }));
   } catch (error) {
-    logger.error(
-      'Failed to fetch login history, using mock data',
-      error as Error,
-      { userId }
-    );
-    return getMockLoginHistory(userId, limit);
+    logger.error('Failed to fetch login history', error as Error, { userId });
+    throw error;
   }
 }
 
@@ -196,105 +160,6 @@ export async function terminateSession(
     });
     throw new Error('Failed to terminate session');
   }
-}
-
-// ============================================
-// MOCK DATA GENERATORS
-// ============================================
-
-/**
- * Generate mock active sessions using static test fixtures
- */
-function getMockActiveSessions(
-  _userId: string,
-  currentSessionId?: string
-): ActiveSession[] {
-  // Static predefined sessions for deterministic testing
-  const staticSessions: ActiveSession[] = [
-    {
-      id: 'session-001',
-      device: 'Chrome on Windows',
-      location: 'New York, USA',
-      ipAddress: '192.168.1.100',
-      lastActivity: new Date(Date.now() - 5 * 60 * 1000), // 5 minutes ago
-      loginAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), // 2 days ago
-      isCurrent: !!currentSessionId,
-    },
-    {
-      id: 'session-002',
-      device: 'Safari on macOS',
-      location: 'San Francisco, USA',
-      ipAddress: '192.168.1.101',
-      lastActivity: new Date(Date.now() - 30 * 60 * 1000), // 30 minutes ago
-      loginAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // 7 days ago
-      isCurrent: false,
-    },
-  ];
-
-  return staticSessions;
-}
-
-/**
- * Generate mock login history using static test fixtures
- */
-function getMockLoginHistory(
-  _userId: string,
-  limit: number
-): LoginHistoryEntry[] {
-  // Static login history entries for deterministic testing
-  const baseEntries: Omit<LoginHistoryEntry, 'id'>[] = [
-    {
-      ipAddress: '192.168.1.100',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0',
-      location: 'New York, USA',
-      loginAt: new Date(Date.now() - 1 * 60 * 60 * 1000), // 1 hour ago
-      logoutAt: null, // Still active
-      success: true,
-    },
-    {
-      ipAddress: '192.168.1.101',
-      userAgent:
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15',
-      location: 'San Francisco, USA',
-      loginAt: new Date(Date.now() - 24 * 60 * 60 * 1000), // 1 day ago
-      logoutAt: new Date(Date.now() - 2 * 60 * 60 * 1000), // Logged out 2 hours ago
-      success: true,
-    },
-    {
-      ipAddress: '192.168.1.102',
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/121.0',
-      location: 'Seattle, USA',
-      loginAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000), // 3 days ago
-      logoutAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000), // 1 hour session
-      success: true,
-    },
-    {
-      ipAddress: '192.168.1.103',
-      userAgent:
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Safari/604.1',
-      location: 'Boston, USA',
-      loginAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // 7 days ago
-      logoutAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000), // 30 min session
-      success: true,
-    },
-    {
-      ipAddress: '10.0.0.50',
-      userAgent: 'Unknown',
-      location: 'Unknown',
-      loginAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000), // 10 days ago
-      logoutAt: null,
-      success: false, // Failed login attempt
-    },
-  ];
-
-  // Take only the requested number of entries
-  const entries = baseEntries.slice(0, Math.min(limit, baseEntries.length));
-
-  // Add unique IDs
-  return entries.map((entry, index) => ({
-    ...entry,
-    id: `login-${String(index + 1).padStart(3, '0')}`,
-  }));
 }
 
 /**
