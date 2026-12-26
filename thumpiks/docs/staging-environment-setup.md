@@ -203,6 +203,29 @@ git push origin main
 
 Or use Railway's manual promote feature in the dashboard.
 
+## Post-Deploy AIOps Canary & Collective Comp Helper
+
+Staging deployments are automatically verified by `.github/workflows/staging-smoke-canary.yml` (triggered on Railway `deployment_status`, never on `push` to avoid deadlocking Railway's Wait-for-CI gate).
+
+### Canary Environment Variables & Secrets
+
+- **Railway `staging` service:**
+  - `CANARY_PROBE_TOKEN` — 256-bit secret matching the GitHub secret below; enables timing-safe `X-Canary-Token` verification on `GET /health` so `buildSha` is omitted from anonymous responses (`CWE-200`).
+- **GitHub Environment `staging-canary` (`deployment: false`):**
+  - `CANARY_PROBE_TOKEN` — same secret value as Railway `staging` (never echoed in workflow logs; isolated without creating duplicate GitHub Deployments).
+  - `CANARY_SHA_ENFORCED=true` — fails closed (`shaVerification: 'missing_token'`) if the token is missing during canary runs.
+
+See [../../docs/ARCHITECTURE-AIOPS.md](../../docs/ARCHITECTURE-AIOPS.md) for the full threat model, 27-probe contract, and incident lifecycle.
+
+### Collective Comp Helper (`comp-user.ts`)
+
+To grant teammates comp access on staging without modifying payment billing logic directly:
+
+```bash
+# Run from thumpiks/ with DATABASE_URL pointed at the target environment
+npx ts-node scripts/comp-user.ts <email> [--revoke] [--credits 999999] [--dry-run]
+```
+
 ## CLI Fallback Cheatsheet
 
 When git integration has issues:

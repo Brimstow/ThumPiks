@@ -81,6 +81,7 @@ Anonymous `GET /health` responses are unchanged — attackers cannot fingerprint
 - **Fail-Closed Auth Gates:** Anonymous `GET /api/thumbnails`, `GET /api/admin/reviews`, `GET /api/performance/metrics`, `GET /api/video/info?url=...`, and `POST /api/subscription/demo-complete` must return `401` on staging (`--expect-demo-unmounted` allows `404` when explicitly probing strict production).
 - **Idempotent Recovery & Drills:** On recovery, incidents are closed **first** (`issues.update({ state: 'closed' })`), followed by a best-effort recovery comment (skipping locked issues) so partial failures never spam duplicate comments. `--force-failure` appends a synthetic `force_failure_probe` isolated under `aiops-test`; the workflow **always** reconciles real probe failures against `aiops-canary` in parallel so drills never mask real outages. Dispatching `resolve_test_incident: true` closes open `aiops-test` incidents with MTTR once real probes pass.
 - **Concurrency Safety:** `.github/workflows/railway-config.yml` isolates `plan` (`railway-plan-<pr>`) and `apply` (`railway-apply-<base>`) concurrency groups at job level so a PR plan can never cancel a queued merge apply.
+- **Verified Live Baseline (`716195a`):** `CANARY_PROBE_TOKEN` and `CANARY_SHA_ENFORCED=true` are active on `staging-canary` (`deployment: false`), `Staging Smoke Canary` run `52002578553` passed **27/27 checks in 17s** with `SHA Verification: matched`, Issue #30 auto-closed cleanly with MTTR recorded, zero duplicate GitHub Deployments were created, and anonymous/wrong-token `/health` omits `buildSha` (`CWE-200`).
 
 ---
 
@@ -108,7 +109,7 @@ Anonymous `GET /health` responses are unchanged — attackers cannot fingerprint
 
 ---
 
-## 7. Deferred Follow-Up PRs
+## 7. Completed & Deferred Follow-Up PRs
 
-- **Admin UI Comp Toggle:** Self-service UI control backed by the hardened `comp-user` transactional logic.
-- **`proxy-addr` / Dependency Advisories:** Targeted dependency upgrade PR following Dependabot's 7-day cooldown window and full regression run.
+- **Completed — `proxy-addr` Upgrade (PR #32, `716195a`):** Upgraded `proxy-addr` (`2.0.7` → `2.0.8`) to resolve Critical `CVE-2026-90711` / `GHSA-jqcg-44mw-7w3h`. Remaining production `npm audit --omit=dev` critical finding is unreachable build-time `tar` (tracked under Dependabot's 7-day cooldown).
+- **Deferred — Admin UI PR:** Self-service Collective Comp Access toggle backed by the hardened `comp-user` transactional logic, HttpOnly `admin_token` cookie migration off `localStorage`, and remaining excluded Admin UI items.

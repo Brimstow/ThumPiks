@@ -3,6 +3,22 @@
 > Mirrors the public changelog at https://thumpiks.com/changelog.
 > The site remains the canonical source; this file is a snapshot for repository readers.
 
+## [Unreleased — Staging] — December 26, 2026
+
+Engineering, reliability, security, and AIOps hardening merged to `staging` (PRs #26–#32, pending `main` promotion).
+
+### AIOps & DevSecOps Control Loop (PRs #29, #31)
+
+- Added three-loop closed-loop verification: shift-left `shell: false` pre-PR gate (`scripts/aiops-pre-pr-gate.mjs`), `deployment_status`-triggered 27-probe post-deploy staging canary (`scripts/staging-smoke-canary.mjs`), and 6-hour drift detection with idempotent `LLM02:2026`-redacted GitHub Issue auto-open/update/auto-close (`scripts/lib/canary-incident.mjs`).
+- Added timing-safe SHA-256 `X-Canary-Token` gating on `/health` `buildSha` (`CWE-200`, `thumpiks/src/utils/canary-token.util.ts`) isolated in the `staging-canary` GitHub Environment (`deployment: false`) with explicit `RESOLVED_SHA` wiring.
+- Hardened all GitHub Actions workflows to OWASP CI/CD Top 10 standards (40-char SHA pinning, `permissions: {}`, `persist-credentials: false`, zero `${{ }}` script interpolation, job-level concurrency on `railway-config.yml`) and added weekly `.github/dependabot.yml` with a 7-day cooldown.
+
+### Security & Reliability Hardening (PRs #26, #27, #28, #32)
+
+- Upgraded `proxy-addr` (`2.0.7` → `2.0.8`) fixing Critical `CVE-2026-90711` / `GHSA-jqcg-44mw-7w3h` (PR #32).
+- Added Prisma 6 global sensitive-field omission, domain-separated HMAC-SHA256 demo checkout tokens, and hardened Brand Kit SVG/AVIF/ICO validation.
+- Added runtime reliability, DB indexes, graceful shutdown, Cloudinary health/watermark fixes, O(1) generational project cache with Redis reconnect reconciliation, clean-original AI linking, `BillingTab` empty-state, and `thumpiks/scripts/comp-user.ts`.
+
 ## 1.2.0 (MAJOR) — January 20, 2026
 
 ### New Pricing Tiers (Feature)
