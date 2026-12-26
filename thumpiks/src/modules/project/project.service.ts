@@ -158,7 +158,8 @@ export class ProjectService {
     });
 
     // Invalidate related caches
-    await this.cache.del(`projects:user:${data.userId}`);
+    await this.cache.delPattern(`projects:user:${data.userId}*`);
+    await this.cache.delPattern(`api:v1:u:${data.userId}:/api/projects*`);
     await this.cache.del(`projects:tree:${data.userId}`);
     if (data.parentProjectId) {
       await this.cache.del(`projects:children:${data.parentProjectId}`);
@@ -318,7 +319,10 @@ export class ProjectService {
     // Invalidate caches
     await this.cache.del(`project:${id}`);
     if (existingProject) {
-      await this.cache.del(`projects:user:${existingProject.userId}`);
+      await this.cache.delPattern(`projects:user:${existingProject.userId}*`);
+      await this.cache.delPattern(
+        `api:v1:u:${existingProject.userId}:/api/projects*`
+      );
     }
 
     return project;
@@ -422,7 +426,7 @@ export class ProjectService {
     await this.cache.delPattern(`projects:user:${userId}*`);
 
     // 3. Pattern-based invalidation for middleware-level keys (covers GET /api/projects)
-    await this.cache.delPattern(`api:${userId}:*`);
+    await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
 
     return { success: true };
   }
@@ -483,7 +487,8 @@ export class ProjectService {
     });
 
     // Invalidate caches
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
+    await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
     await this.cache.del(`projects:tree:${userId}`);
     if (originalProject.parentProjectId) {
       await this.cache.del(
@@ -518,7 +523,8 @@ export class ProjectService {
 
     // Invalidate caches
     await this.cache.del(`project:${id}`);
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
+    await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
     await this.cache.del(`projects:tree:${userId}`);
 
     return archivedProject;
@@ -548,7 +554,8 @@ export class ProjectService {
 
     // Invalidate caches
     await this.cache.del(`project:${id}`);
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
+    await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
     await this.cache.del(`projects:tree:${userId}`);
 
     return unarchivedProject;
@@ -582,7 +589,10 @@ export class ProjectService {
     });
 
     if (projectInfo) {
-      await this.cache.del(`projects:user:${projectInfo.userId}`);
+      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
+      await this.cache.delPattern(
+        `api:v1:u:${projectInfo.userId}:/api/projects*`
+      );
     }
 
     return project;
@@ -780,7 +790,10 @@ export class ProjectService {
 
     if (projectInfo) {
       await this.cache.del(`projects:tree:${projectInfo.userId}`);
-      await this.cache.del(`projects:user:${projectInfo.userId}`);
+      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
+      await this.cache.delPattern(
+        `api:v1:u:${projectInfo.userId}:/api/projects*`
+      );
     }
 
     return project;

@@ -150,14 +150,9 @@ export function createAuthRoutes(
 
   /**
    * POST /api/auth/logout
-   * Logout user by clearing cookies
+   * Logout user by revoking session (if verifiable) and clearing cookies
    */
-  router.post(
-    '/logout',
-    limiters.logout,
-    authenticate,
-    logout as unknown as RequestHandler
-  );
+  router.post('/logout', limiters.logout, logout as unknown as RequestHandler);
 
   /**
    * GET /api/auth/verify-email/:token

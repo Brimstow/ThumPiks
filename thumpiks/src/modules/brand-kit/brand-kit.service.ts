@@ -4,6 +4,10 @@ import { getCloudinaryProvider } from '../storage/cloudinary.provider';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
 import { sanitizeSvg } from '../../utils/svg-sanitizer.util';
+import {
+  safeFetchExternalUrl,
+  SafeUrlError,
+} from '../../utils/safe-fetch.util';
 
 const defaultPrisma = getPrisma();
 
@@ -151,6 +155,27 @@ export class BrandKitService {
     };
   }
 
+  private async fetchAndUploadImageUrl(
+    imageUrl: string,
+    folder: string,
+    tags: string[]
+  ) {
+    const { buffer, contentType } = await safeFetchExternalUrl(imageUrl, {
+      maxBytes: 10 * 1024 * 1024,
+      timeoutMs: 15_000,
+    });
+    const mimeType =
+      (contentType || '').split(';')[0]?.trim().toLowerCase() || '';
+    if (!mimeType.startsWith('image/') || mimeType === 'image/svg+xml') {
+      throw new SafeUrlError('URL did not return a supported image');
+    }
+    const cloudinary = getCloudinaryProvider();
+    return cloudinary.uploadFromBuffer(buffer, {
+      folder,
+      tags,
+    });
+  }
+
   // ── LOGOS ─────────────────────────────────────────────────────────────
 
   async addLogo(data: {
@@ -182,10 +207,11 @@ export class BrandKitService {
           publicId = result.publicId;
         }
       } else if (data.imageUrl) {
-        const result = await cloudinary.uploadFromUrl(data.imageUrl, {
+        const result = await this.fetchAndUploadImageUrl(
+          data.imageUrl,
           folder,
-          tags: ['brand-logo', data.userId],
-        });
+          ['brand-logo', data.userId]
+        );
         url = result.secureUrl;
         publicId = result.publicId;
       }
@@ -480,10 +506,11 @@ export class BrandKitService {
           thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
         }
       } else if (data.imageUrl) {
-        const result = await cloudinary.uploadFromUrl(data.imageUrl, {
+        const result = await this.fetchAndUploadImageUrl(
+          data.imageUrl,
           folder,
-          tags: ['brand-photo', data.userId],
-        });
+          ['brand-photo', data.userId]
+        );
         url = result.secureUrl;
         publicId = result.publicId;
         thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
@@ -565,10 +592,11 @@ export class BrandKitService {
           thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
         }
       } else if (data.imageUrl) {
-        const result = await cloudinary.uploadFromUrl(data.imageUrl, {
+        const result = await this.fetchAndUploadImageUrl(
+          data.imageUrl,
           folder,
-          tags: ['brand-graphic', data.userId],
-        });
+          ['brand-graphic', data.userId]
+        );
         url = result.secureUrl;
         publicId = result.publicId;
         thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');

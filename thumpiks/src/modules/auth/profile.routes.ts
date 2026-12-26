@@ -41,9 +41,7 @@ router.put(
     profileController.updateProfile(req, res)) as unknown as RequestHandler
 );
 
-// User settings routes
-router.get('/settings', authenticateToken, ((req: AuthRequest, res: Response) =>
-  profileController.getUserSettings(req, res)) as unknown as RequestHandler);
+// User settings routes (GET /settings is served by the unified user-settings route)
 router.put(
   '/settings',
   authenticateToken,

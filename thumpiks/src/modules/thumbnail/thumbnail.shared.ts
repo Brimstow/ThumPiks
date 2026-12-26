@@ -15,6 +15,7 @@ import { CacheService } from '../../services/cache.service';
 import { isDevelopmentEnv } from '../../utils/env';
 import {
   SafeUrlError,
+  assertSafeExternalUrl,
   safeFetchExternalUrl,
 } from '../../utils/safe-fetch.util';
 
@@ -163,7 +164,19 @@ export async function ensureBase64(image: string): Promise<string> {
  */
 export async function ensureUrl(image: string): Promise<string> {
   if (image.startsWith('http://') || image.startsWith('https://')) {
-    return image;
+    if (isDevelopmentEnv()) {
+      try {
+        const parsed = new URL(image);
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'localhost' || host === '127.0.0.1') {
+          return parsed.toString();
+        }
+      } catch {
+        // fall through to assertSafeExternalUrl
+      }
+    }
+    const safeUrl = await assertSafeExternalUrl(image);
+    return safeUrl ? safeUrl.toString() : image;
   }
   // Convert base64 -> Cloudinary ephemeral URL
   const base64 = image.startsWith('data:')

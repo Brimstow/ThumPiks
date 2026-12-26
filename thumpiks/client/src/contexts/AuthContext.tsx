@@ -27,7 +27,7 @@ interface AuthContextType {
     email: string,
     password: string
   ) => Promise<{ success: boolean; error?: string }>;
-  logout: () => void;
+  logout: () => Promise<void>;
   register: (
     email: string,
     password: string,
@@ -138,22 +138,23 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
 
   const logout = async () => {
     try {
-      // Call backend logout to clear HttpOnly cookies
+      // Call backend logout to revoke session and clear HttpOnly cookies
       await authPost('/api/auth/logout', {});
     } catch {
       // Ignore error, clear local state anyway
+    } finally {
+      // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
+      setTokenExpiration(0);
+      clearSessionHint();
+      clearPostAuthRedirect();
+      // Clear client-side auth/session artifacts
+      try {
+        localStorage.removeItem('sessionId');
+        localStorage.removeItem('thumpiks_session'); // written by useSessionPersistence
+      } catch { /* Safari Private Browsing */ }
+      setUser(null);
+      navigate('/', { replace: true, state: null });
     }
-    // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
-    setTokenExpiration(0);
-    clearSessionHint();
-    clearPostAuthRedirect();
-    // Clear client-side auth/session artifacts
-    try {
-      localStorage.removeItem('sessionId');
-      localStorage.removeItem('thumpiks_session'); // written by useSessionPersistence
-    } catch { /* Safari Private Browsing */ }
-    setUser(null);
-    navigate('/', { replace: true, state: null });
   };
 
   const value = {

@@ -16,6 +16,7 @@ import {
   getPrisma,
   getImageProcessingService,
 } from './thumbnail.shared';
+import { normalizeThumbnailImageUrl } from './thumbnail-image.util';
 
 // Apply edits to thumbnail endpoint
 export const applyEdits = async (req: AuthRequest, res: Response) => {
@@ -294,7 +295,7 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Share token is required' });
     }
 
-    // Find thumbnail by share token using JSON path filter
+    // Find thumbnail by share token using JSON path filter with strict allowlist projection
     const thumbnail = await getPrisma().thumbnail.findFirst({
       where: {
         parameters: {
@@ -303,8 +304,18 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
         },
         deletedAt: null,
       },
-      include: {
-        Project_Thumbnail_projectIdToProject: true,
+      select: {
+        id: true,
+        title: true,
+        imageUrl: true,
+        displayImageUrl: true,
+        editCount: true,
+        prompt: true,
+        createdAt: true,
+        parameters: true,
+        User: {
+          select: { name: true },
+        },
       },
     });
 
@@ -324,7 +335,23 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
       return res.status(410).json({ error: 'Share link has expired' });
     }
 
-    return res.status(200).json({ thumbnail });
+    return res.status(200).json({
+      thumbnail: {
+        id: thumbnail.id,
+        title: thumbnail.title,
+        imageUrl: normalizeThumbnailImageUrl(
+          thumbnail.id,
+          thumbnail.displayImageUrl,
+          thumbnail.imageUrl,
+          thumbnail.editCount
+        ),
+        prompt: thumbnail.prompt,
+        createdAt: thumbnail.createdAt,
+        user: {
+          name: thumbnail.User?.name ?? null,
+        },
+      },
+    });
   } catch (error) {
     logger.error(
       'Error accessing shared thumbnail',

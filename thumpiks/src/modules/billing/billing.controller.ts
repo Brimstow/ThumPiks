@@ -74,6 +74,16 @@ export async function createBillingPortal(
     );
     res.status(200).json(result);
   } catch (error) {
+    if (
+      error instanceof billingService.NoBillingAccountError ||
+      (error as { code?: string } | null)?.code === 'NO_BILLING_ACCOUNT'
+    ) {
+      res.status(400).json({
+        error: (error as Error).message,
+        code: 'NO_BILLING_ACCOUNT',
+      });
+      return;
+    }
     logger.error('Failed to create billing portal session', error as Error);
     res.status(500).json({ error: 'Failed to create billing portal session' });
   }

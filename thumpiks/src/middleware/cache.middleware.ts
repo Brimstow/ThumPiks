@@ -81,6 +81,12 @@ function isCacheableResponse(res: Response): boolean {
 }
 
 function scopePatternToUser(pattern: string, userId: string): string {
+  if (pattern.includes('{userId}')) {
+    return pattern.replace(/\{userId\}/g, userId);
+  }
+  if (pattern.includes(':userId')) {
+    return pattern.replace(/:userId\b/g, userId);
+  }
   if (pattern.startsWith('api:v1:u:*:')) {
     return pattern.replace('api:v1:u:*:', `api:v1:u:${userId}:`);
   }
@@ -174,7 +180,9 @@ export const cacheMiddleware = (options: CacheOptions = {}) => {
  * Scopes user wildcard patterns to the authenticated `req.user.id` so mutations
  * never scan or evict another tenant's cache keys.
  */
-export const invalidateCacheMiddleware = (patterns: string[]) => {
+export const invalidateCacheMiddleware = (
+  patterns: string[] | ((req: Request) => string[])
+) => {
   return async (req: Request, res: Response, next: NextFunction) => {
     const cache = CacheService.getInstance();
     if (!cache.isEnabled()) {
@@ -187,9 +195,11 @@ export const invalidateCacheMiddleware = (patterns: string[]) => {
     res.json = function (data: unknown): any {
       if (res.statusCode >= 200 && res.statusCode < 300) {
         const userId = (req as AuthRequest).user?.id;
+        const rawPatterns =
+          typeof patterns === 'function' ? patterns(req) : patterns;
         const scopedPatterns = userId
-          ? patterns.map(pattern => scopePatternToUser(pattern, userId))
-          : patterns;
+          ? rawPatterns.map(pattern => scopePatternToUser(pattern, userId))
+          : rawPatterns;
 
         Promise.all(scopedPatterns.map(pattern => cache.delPattern(pattern)))
           .then(() => {
@@ -225,7 +235,7 @@ export const invalidateUserCache = (req: Request) => {
   if (userId) {
     const cache = CacheService.getInstance();
     const patterns = [
-      `api:${userId}:*`,
+      `api:v1:u:${userId}:*`,
       `user:${userId}*`,
       `analytics:${userId}*`,
     ];

@@ -49,13 +49,16 @@ describe('PR B Auth, Rate-Limit & Webhook Hardening', () => {
   });
 
   describe('Route wiring assertions', () => {
-    it('wires authenticate middleware on POST /api/auth/logout', () => {
+    it('does not gate POST /api/auth/logout behind strict authenticate (H-1 cookie-expiry logout fix)', () => {
       const authRoutesSrc = fs.readFileSync(
         path.resolve(__dirname, '../auth.routes.ts'),
         'utf-8'
       );
       expect(authRoutesSrc).toMatch(
-        /router\.post\(\s*'\/logout',\s*limiters\.logout,\s*authenticate,\s*logout/
+        /router\.post\(\s*'\/logout',\s*limiters\.logout,\s*logout/
+      );
+      expect(authRoutesSrc).not.toMatch(
+        /router\.post\(\s*'\/logout',\s*limiters\.logout,\s*authenticate,/
       );
     });
 

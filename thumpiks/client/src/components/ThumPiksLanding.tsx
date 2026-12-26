@@ -518,40 +518,56 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
     setGenerationError(null);
     
     try {
-      const response = await authPost('/thumbnails/generate', {
+      const response = await authPost('/api/thumbnails/generate', {
         videoUrl,
         includeFace,
-      }) as unknown as {
-        success: boolean;
+      });
+
+      if (!response.ok) {
+        const errorData = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          message?: string;
+        };
+        setGenerationError(
+          errorData.error || errorData.message || 'Failed to generate thumbnail'
+        );
+        return false;
+      }
+
+      const data = (await response.json()) as {
+        success?: boolean;
         thumbnailUrl?: string;
         thumbnailId?: string;
-        thumbnail?: { title?: string };
+        thumbnail?: { id?: string; title?: string; imageUrl?: string };
         creditCost?: number;
         error?: string;
       };
-      
-      if (response.success && response.thumbnailUrl) {
+
+      const resolvedUrl = data.thumbnailUrl || data.thumbnail?.imageUrl;
+      const resolvedId = data.thumbnailId || data.thumbnail?.id;
+
+      if (resolvedUrl && data.success !== false) {
         const thumbnailData = {
-          thumbnailUrl: response.thumbnailUrl,
-          thumbnailId: response.thumbnailId,
-          videoTitle: response.thumbnail?.title,
+          thumbnailUrl: resolvedUrl,
+          thumbnailId: resolvedId,
+          videoTitle: data.thumbnail?.title,
         };
-        
+
         setGeneratedThumbnail(thumbnailData);
-        
+
         // Save to localStorage for persistence
         savePendingThumbnail({
-          thumbnailUrl: response.thumbnailUrl,
-          thumbnailId: response.thumbnailId,
-          videoTitle: response.thumbnail?.title,
+          thumbnailUrl: resolvedUrl,
+          thumbnailId: resolvedId,
+          videoTitle: data.thumbnail?.title,
           videoUrl,
-          creditCost: response.creditCost || 1,
+          creditCost: data.creditCost || 1,
         });
-        
+
         setShowResultModal(true);
         return true;
       } else {
-        setGenerationError(response.error || 'Failed to generate thumbnail');
+        setGenerationError(data.error || 'Failed to generate thumbnail');
         return false;
       }
     } catch (err) {

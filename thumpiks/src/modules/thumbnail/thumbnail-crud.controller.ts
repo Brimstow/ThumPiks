@@ -3,7 +3,11 @@ import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
-import { cleanupExpiredOriginals } from './watermark.service';
+import {
+  cleanupExpiredOriginals,
+  shouldApplyWatermark,
+} from './watermark.service';
+import { getCurrentSubscription } from '../subscription/subscription.service';
 import { getThumbnailService } from './thumbnail.shared';
 import {
   isAllowedRedirectImageUrl,
@@ -179,6 +183,20 @@ export const getThumbnailById = async (req: AuthRequest, res: Response) => {
     // Check if user owns this thumbnail
     if (thumbnail.userId !== user.id) {
       return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    // Strip clean unwatermarked original references for free-tier users (DB row untouched)
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
+    if (shouldApplyWatermark(planType)) {
+      const {
+        originalImageUrl: ignoredOriginalImageUrl,
+        originalPublicId: ignoredOriginalPublicId,
+        ...safeThumbnail
+      } = thumbnail as unknown as Record<string, unknown>;
+      void ignoredOriginalImageUrl;
+      void ignoredOriginalPublicId;
+      return res.status(200).json({ thumbnail: safeThumbnail });
     }
 
     return res.status(200).json({ thumbnail });

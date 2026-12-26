@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 import { AuthRequest } from '../../types/auth';
 import { AuthService } from './auth.service';
 import { passwordResetService } from './password-reset.service';
@@ -151,37 +152,99 @@ export const login = async (req: Request, res: Response) => {
   }
 };
 
+function verifyLogoutToken(
+  token: string | undefined,
+  secret: string | undefined
+): { userId: string; sessionId: string } | null {
+  if (!token || !secret) {
+    return null;
+  }
+  try {
+    const decoded = jwt.verify(token, secret, {
+      algorithms: ['HS256'],
+      ignoreExpiration: true,
+    });
+    if (
+      decoded &&
+      typeof decoded === 'object' &&
+      typeof (decoded as Record<string, unknown>).userId === 'string' &&
+      typeof (decoded as Record<string, unknown>).sessionId === 'string'
+    ) {
+      return {
+        userId: (decoded as Record<string, unknown>).userId as string,
+        sessionId: (decoded as Record<string, unknown>).sessionId as string,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
- * Logout user by clearing authentication cookies
+ * Logout user by revoking session (when cryptographically verifiable, even if expired)
+ * and unconditionally clearing authentication cookies.
  * POST /api/auth/logout
  */
 export const logout = async (req: AuthRequest, res: Response) => {
   try {
-    const userId = req.user?.id;
-    const sessionId = req.user?.sessionId;
+    let userId = req.user?.id;
+    let sessionId = req.user?.sessionId;
 
-    // Call service to terminate session if user is authenticated
-    if (userId && sessionId) {
-      await authService.logout(userId, sessionId);
+    if (!userId || !sessionId) {
+      const refreshTokenCookie = req.cookies?.refreshToken as
+        | string
+        | undefined;
+      const fromRefresh = verifyLogoutToken(
+        refreshTokenCookie,
+        process.env.REFRESH_TOKEN_SECRET
+      );
+      if (fromRefresh) {
+        userId = fromRefresh.userId;
+        sessionId = fromRefresh.sessionId;
+      } else {
+        const authHeader = req.headers?.authorization;
+        const accessToken =
+          (req.cookies?.token as string | undefined) ||
+          (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice(7).trim()
+            : undefined);
+        const fromAccess = verifyLogoutToken(
+          accessToken,
+          process.env.JWT_SECRET
+        );
+        if (fromAccess) {
+          userId = fromAccess.userId;
+          sessionId = fromAccess.sessionId;
+        }
+      }
     }
 
-    // Clear HttpOnly auth cookies + UI session hint cookie
-    clearAuthCookies(res);
-
-    return res.status(200).json({
-      success: true,
-      message: 'Logged out successfully',
-    });
+    if (userId && sessionId) {
+      try {
+        await authService.logout(userId, sessionId);
+      } catch (serviceError: unknown) {
+        logger.error(
+          'Logout session revocation failed; proceeding to clear cookies',
+          serviceError instanceof Error
+            ? serviceError
+            : new Error(String(serviceError))
+        );
+      }
+    }
   } catch (error: unknown) {
     logger.error(
-      'Logout failed',
+      'Logout error; proceeding to clear cookies',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      success: false,
-      error: 'Logout failed. Please try again.',
-    });
+  } finally {
+    clearAuthCookies(res);
   }
+
+  return res.status(200).json({
+    success: true,
+    message: 'Logged out successfully',
+  });
 };
 
 /**
