@@ -5,6 +5,7 @@ import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import {
   cleanupExpiredOriginals,
+  resolveServerCleanOriginal,
   shouldApplyWatermark,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -40,6 +41,13 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const serverOriginal =
+      typeof imageUrl === 'string' &&
+      imageUrl.length > 0 &&
+      typeof resolveServerCleanOriginal === 'function'
+        ? await resolveServerCleanOriginal(user.id, imageUrl)
+        : null;
+
     const thumbnail = await getThumbnailService().createThumbnail({
       title,
       imageUrl: imageUrl || '',
@@ -47,6 +55,12 @@ export const createThumbnail = async (req: AuthRequest, res: Response) => {
       parameters: parameters || {},
       projectId,
       userId: user.id,
+      ...(serverOriginal
+        ? {
+            originalImageUrl: serverOriginal.originalImageUrl,
+            originalPublicId: serverOriginal.originalPublicId,
+          }
+        : {}),
     });
 
     const shouldStrip = await shouldStripOriginalsForUser(user.id);

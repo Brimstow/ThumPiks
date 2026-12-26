@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import Redis from 'ioredis';
 import { LRUCache } from 'lru-cache';
 import { logger } from '../utils/logger';
@@ -53,6 +54,13 @@ export class CacheService {
   private enabled: boolean;
   private capacityWarningLogged = false;
   private inflightRequests = new Map<string, Promise<unknown>>();
+  private pendingVersionBumps = new Map<
+    string,
+    { value: string; ttlSeconds: number }
+  >();
+  private readonly maxPendingVersionBumps = 5000;
+  private pendingVersionOverflow = false;
+  private isReconcilingVersions = false;
 
   private constructor() {
     this.enabled = isCacheEnabled();
@@ -115,6 +123,7 @@ export class CacheService {
     this.redis.on('ready', () => {
       logger.info('Redis ready - using Redis cache');
       this.isRedisAvailable = true;
+      void this.reconcilePendingVersions();
     });
 
     this.redis.on('error', _error => {
@@ -161,6 +170,12 @@ export class CacheService {
   async get<T>(key: string): Promise<T | null> {
     if (!this.enabled) {
       return null;
+    }
+
+    // Never serve stale pre-outage Redis version tokens while a local bump awaits flush
+    if (this.pendingVersionBumps.has(key)) {
+      const localValue = this.inMemoryCache.get(key);
+      return localValue === undefined ? null : (localValue as T);
     }
 
     let result: T | null = null;
@@ -317,6 +332,107 @@ export class CacheService {
       ttl: ttlSeconds > 0 ? ttlSeconds * MILLISECONDS_PER_SECOND : 0,
     });
     return true;
+  }
+
+  /**
+   * Write a cache version token and track it locally if Redis is unavailable
+   * or reconciling so bumped versions are never lost across reconnects.
+   */
+  async setVersionToken(
+    key: string,
+    value: string,
+    ttlSeconds: number
+  ): Promise<void> {
+    if (!this.enabled) {
+      return;
+    }
+
+    if (!this.isReconcilingVersions && this.canUseRedis()) {
+      try {
+        await this.redis!.setex(key, ttlSeconds, JSON.stringify(value));
+        this.pendingVersionBumps.delete(key);
+        return;
+      } catch {
+        this.isRedisAvailable = false;
+      }
+    }
+
+    this.inMemoryCache.set(key, value as CacheValue, {
+      ttl: ttlSeconds > 0 ? ttlSeconds * MILLISECONDS_PER_SECOND : 0,
+    });
+    if (
+      this.pendingVersionBumps.has(key) ||
+      this.pendingVersionBumps.size < this.maxPendingVersionBumps
+    ) {
+      this.pendingVersionBumps.set(key, { value, ttlSeconds });
+    } else {
+      this.pendingVersionOverflow = true;
+    }
+  }
+
+  /**
+   * Reconcile version tokens bumped while Redis was unavailable and discard
+   * stale non-version fallback entries from the local LRU cache.
+   */
+  async reconcilePendingVersions(): Promise<void> {
+    if (this.isReconcilingVersions || !this.canUseRedis()) {
+      return;
+    }
+
+    this.isReconcilingVersions = true;
+    try {
+      const entries = Array.from(this.pendingVersionBumps.entries());
+
+      const staleKeys: string[] = [];
+      for (const key of this.inMemoryCache.keys()) {
+        if (!this.pendingVersionBumps.has(key)) {
+          staleKeys.push(key);
+        }
+      }
+      for (const key of staleKeys) {
+        this.inMemoryCache.delete(key);
+      }
+
+      if (this.pendingVersionOverflow) {
+        logger.warn(
+          'Pending cache version bump overflow during Redis outage; clearing version keys on reconnect'
+        );
+        try {
+          await this.scanAndDelete(this.redis!, 'cache:v:*');
+          this.pendingVersionOverflow = false;
+        } catch (error) {
+          logger.warn('Failed to clear Redis version keys after overflow', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      for (const [key, entry] of entries) {
+        try {
+          const freshToken = `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
+          await this.redis!.setex(
+            key,
+            entry.ttlSeconds,
+            JSON.stringify(freshToken)
+          );
+          if (this.pendingVersionBumps.get(key)?.value === entry.value) {
+            this.pendingVersionBumps.delete(key);
+            this.inMemoryCache.delete(key);
+          }
+        } catch (error) {
+          logger.warn('Failed to reconcile pending cache version token', {
+            key,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      if (this.pendingVersionBumps.size === 0) {
+        this.pendingVersionOverflow = false;
+      }
+    } finally {
+      this.isReconcilingVersions = false;
+    }
   }
 
   /**

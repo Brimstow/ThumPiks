@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import sharp from 'sharp';
 import axios from 'axios';
 import { WATERMARK_CONFIG } from '../../config/watermark.config';
@@ -14,9 +15,85 @@ const lazyGetStorageService = () =>
   import('../storage').then(m => m.getStorageService);
 const lazyGetPrisma = () =>
   import('../../utils/prisma-factory').then(m => m.getPrisma);
+const lazyGetCacheService = () =>
+  import('../../services/cache.service').then(m => m.CacheService);
 
 /** TTL in days for clean originals before they are eligible for cleanup. */
 const CLEAN_ORIGINAL_TTL_DAYS = 45;
+
+/** TTL in seconds (24h) for server-side clean-original bindings in cache. */
+export const CLEAN_ORIGINAL_BINDING_TTL_SECONDS = 86400;
+
+export interface ServerCleanOriginalBinding {
+  originalImageUrl: string;
+  originalPublicId: string;
+}
+
+function getCleanOriginalCacheKey(userId: string, displayUrl: string): string {
+  const hash = crypto.createHash('sha256').update(displayUrl).digest('hex');
+  return `ai:original:u:${userId}:${hash}`;
+}
+
+/**
+ * Record a server-trusted mapping from a watermarked display URL to its clean
+ * original URL and Cloudinary public ID, strictly scoped to `userId`.
+ */
+export async function recordServerCleanOriginal(
+  userId: string,
+  displayUrl: string,
+  originalImageUrl: string,
+  originalPublicId: string
+): Promise<void> {
+  try {
+    const CacheService = await lazyGetCacheService();
+    const key = getCleanOriginalCacheKey(userId, displayUrl);
+    await CacheService.getInstance().set(
+      key,
+      { originalImageUrl, originalPublicId },
+      CLEAN_ORIGINAL_BINDING_TTL_SECONDS
+    );
+  } catch (error) {
+    logger.warn('[Watermark] Failed to cache clean-original binding', {
+      userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Resolve a previously recorded server-trusted clean original binding for
+ * `(userId, displayUrl)`. Returns `null` on miss or error.
+ */
+export async function resolveServerCleanOriginal(
+  userId: string,
+  displayUrl: string
+): Promise<ServerCleanOriginalBinding | null> {
+  try {
+    const CacheService = await lazyGetCacheService();
+    const key = getCleanOriginalCacheKey(userId, displayUrl);
+    const entry =
+      await CacheService.getInstance().get<ServerCleanOriginalBinding>(key);
+    if (
+      entry &&
+      typeof entry.originalImageUrl === 'string' &&
+      entry.originalImageUrl.length > 0 &&
+      typeof entry.originalPublicId === 'string' &&
+      entry.originalPublicId.length > 0
+    ) {
+      return {
+        originalImageUrl: entry.originalImageUrl,
+        originalPublicId: entry.originalPublicId,
+      };
+    }
+    return null;
+  } catch (error) {
+    logger.warn('[Watermark] Failed to resolve clean-original binding', {
+      userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
 
 // =========================================================================
 // Types
@@ -183,6 +260,12 @@ export async function watermarkImageUrls(
             tags: ['watermarked', 'freemium'],
           });
           displayUrls[index] = wmResult.secureUrl;
+          await recordServerCleanOriginal(
+            userId,
+            wmResult.secureUrl,
+            cleanResult.secureUrl,
+            cleanResult.publicId
+          );
         } else {
           // Fallback: base64 data URLs (no clean original storage)
           const wmBuffer = await applyFreemiumWatermark(cleanBuffer);

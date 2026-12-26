@@ -281,6 +281,10 @@ import {
   getLoginHistory,
 } from '../modules/security/security.service';
 import { DemoBillingProvider } from '../modules/billing/providers/demo.provider';
+import {
+  signDemoCreditPackSession,
+  verifyDemoCreditPackSession,
+} from '../modules/billing/demo-checkout-token.util';
 
 function makeRes() {
   return {
@@ -1064,14 +1068,20 @@ describe('PR #28 Shift-Left: Staging demo credit-pack fulfillment (ddcb3caf)', (
       jest.dontMock('../utils/env');
     }
 
-    // Valid credit pack when allowed
+    // Valid credit pack when allowed (signed HMAC token)
     mockIsDemoAllowed.mockReturnValue(true);
+    const validSession = signDemoCreditPackSession('u-1', 'starter_pack', 300);
+    const verifiedSession = verifyDemoCreditPackSession(
+      validSession,
+      'u-1',
+      'starter_pack'
+    );
     const resOk = makeRes();
     await demoCompleteFn(
       {
         user: { id: 'u-1', email: 'u1@example.com' },
         body: {
-          session: 'demo_pack_1',
+          session: validSession,
           plan: 'starter_pack',
           cycle: 'one_time',
           type: 'credit_pack',
@@ -1082,13 +1092,14 @@ describe('PR #28 Shift-Left: Staging demo credit-pack fulfillment (ddcb3caf)', (
     expect(mockAddPurchasedCredits).toHaveBeenCalledWith(
       'u-1',
       'starter_pack',
-      'demo_pack:demo_pack_1',
+      `demo_pack:${verifiedSession!.sid}`,
       'demo'
     );
     expect(resOk.status).toHaveBeenCalledWith(200);
     expect(resOk.json).toHaveBeenCalledWith({
       success: true,
       type: 'credit_pack',
+      alreadyApplied: false,
       message: expect.any(String),
     });
 
@@ -1371,12 +1382,17 @@ describe('PR #28 Round 2 Qodo Fixes', () => {
       jest.dontMock('../utils/env');
     }
 
+    const validNewSession = signDemoCreditPackSession(
+      'u-new',
+      'starter_pack',
+      300
+    );
     const resOk = makeRes();
     await demoCompleteFn(
       {
         user: { id: 'u-new', email: 'new@example.com' },
         body: {
-          session: 'demo_pack_new',
+          session: validNewSession,
           plan: 'starter_pack',
           cycle: 'one_time',
           type: 'credit_pack',

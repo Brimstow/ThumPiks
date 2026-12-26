@@ -41,6 +41,10 @@ export async function bumpUserProjectCacheVersion(
 ): Promise<string> {
   const key = getProjectVersionKey(userId);
   const token = newVersionToken();
-  await cache.set(key, token, PROJECT_VERSION_TTL_SECONDS);
+  if (typeof cache.setVersionToken === 'function') {
+    await cache.setVersionToken(key, token, PROJECT_VERSION_TTL_SECONDS);
+  } else {
+    await cache.set(key, token, PROJECT_VERSION_TTL_SECONDS);
+  }
   return token;
 }

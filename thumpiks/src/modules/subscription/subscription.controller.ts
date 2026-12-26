@@ -30,6 +30,7 @@ import {
   isDemoBillingAllowed,
   isDemoBillingEmailAllowed,
 } from '../../utils/env';
+import { verifyDemoCreditPackSession } from '../billing/demo-checkout-token.util';
 
 /**
  * Get public pricing plans, credit packs, and FAQs
@@ -527,15 +528,32 @@ export const demoComplete = async (req: AuthRequest, res: Response) => {
         });
       }
 
+      const verified = verifyDemoCreditPackSession(
+        String(session),
+        userId,
+        String(plan)
+      );
+      if (!verified) {
+        return res.status(400).json({
+          error: 'Invalid or expired demo checkout session',
+        });
+      }
+
+      let added: boolean;
       try {
-        await addPurchasedCredits(userId, plan, `demo_pack:${session}`, 'demo');
+        added = await addPurchasedCredits(
+          userId,
+          plan,
+          `demo_pack:${verified.sid}`,
+          'demo'
+        );
       } catch (err) {
         if (err instanceof Error && err.message === 'No subscription found') {
           await ensureFreeSubscription(userId);
-          await addPurchasedCredits(
+          added = await addPurchasedCredits(
             userId,
             plan,
-            `demo_pack:${session}`,
+            `demo_pack:${verified.sid}`,
             'demo'
           );
         } else {
@@ -546,7 +564,10 @@ export const demoComplete = async (req: AuthRequest, res: Response) => {
       return res.status(200).json({
         success: true,
         type: 'credit_pack',
-        message: 'Demo credits added successfully',
+        alreadyApplied: !added,
+        message: added
+          ? 'Demo credits added successfully'
+          : 'Demo credits were already applied for this session',
       });
     }
 
