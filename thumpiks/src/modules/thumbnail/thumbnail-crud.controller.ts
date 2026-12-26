@@ -3,8 +3,13 @@ import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
-import { cleanupExpiredOriginals } from './watermark.service';
+import {
+  cleanupExpiredOriginals,
+  shouldApplyWatermark,
+} from './watermark.service';
+import { getCurrentSubscription } from '../subscription/subscription.service';
 import { getThumbnailService } from './thumbnail.shared';
+import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
 import {
   isAllowedRedirectImageUrl,
   isDataUri,
@@ -15,6 +20,11 @@ import {
   MAX_THUMBNAILS_LIMIT,
 } from './thumbnail.service';
 import type { Request } from 'express';
+
+async function shouldStripOriginalsForUser(userId: string): Promise<boolean> {
+  const subscription = await getCurrentSubscription(userId);
+  return shouldApplyWatermark(subscription?.planType || 'free');
+}
 
 export const createThumbnail = async (req: AuthRequest, res: Response) => {
   try {
@@ -181,7 +191,14 @@ export const getThumbnailById = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'Forbidden' });
     }
 
-    return res.status(200).json({ thumbnail });
+    // Always prevent caching of per-plan sanitized thumbnail details
+    res.set('Cache-Control', 'private, no-store');
+
+    // Strip clean unwatermarked original references for free-tier users (DB row untouched)
+    const shouldStrip = await shouldStripOriginalsForUser(user.id);
+    return res
+      .status(200)
+      .json({ thumbnail: sanitizeThumbnailForPlan(thumbnail, shouldStrip) });
   } catch (error) {
     logger.error(
       'Error fetching thumbnail',
@@ -319,7 +336,10 @@ export const updateThumbnail = async (req: AuthRequest, res: Response) => {
       projectId,
     });
 
-    return res.status(200).json({ thumbnail: updatedThumbnail });
+    const shouldStrip = await shouldStripOriginalsForUser(user.id);
+    return res.status(200).json({
+      thumbnail: sanitizeThumbnailForPlan(updatedThumbnail, shouldStrip),
+    });
   } catch (error) {
     if (isZodError(error)) {
       return res.status(400).json({
@@ -473,10 +493,11 @@ export const restoreThumbnail = async (req: AuthRequest, res: Response) => {
     }
 
     const restored = await getThumbnailService().restoreThumbnail(id);
+    const shouldStrip = await shouldStripOriginalsForUser(user.id);
 
     return res.status(200).json({
       message: 'Thumbnail restored successfully',
-      thumbnail: restored,
+      thumbnail: sanitizeThumbnailForPlan(restored, shouldStrip),
     });
   } catch (error) {
     logger.error(
@@ -511,10 +532,11 @@ export const hardDeleteThumbnail = async (req: AuthRequest, res: Response) => {
     }
 
     const deleted = await getThumbnailService().hardDeleteThumbnail(id);
+    const shouldStrip = await shouldStripOriginalsForUser(user.id);
 
     return res.status(200).json({
       message: 'Thumbnail permanently deleted',
-      thumbnail: deleted,
+      thumbnail: sanitizeThumbnailForPlan(deleted, shouldStrip),
     });
   } catch (error: unknown) {
     if (

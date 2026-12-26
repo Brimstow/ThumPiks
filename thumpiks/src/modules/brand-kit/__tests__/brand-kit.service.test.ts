@@ -10,6 +10,21 @@ const mockCloudinary = {
   delete: jest.fn(),
 };
 
+const VALID_PNG_BYTES = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+
+const mockSafeFetchExternalUrl = jest.fn().mockResolvedValue({
+  buffer: VALID_PNG_BYTES,
+  contentType: 'image/png',
+});
+
+jest.mock('../../../utils/safe-fetch.util', () => ({
+  SafeUrlError: class SafeUrlError extends Error {},
+  safeFetchExternalUrl: (...args: unknown[]) =>
+    mockSafeFetchExternalUrl(...args),
+}));
+
 jest.mock('../../storage/cloudinary.provider', () => ({
   getCloudinaryProvider: jest.fn(() => mockCloudinary),
 }));
@@ -208,8 +223,12 @@ describe('BrandKitService', () => {
       });
     });
 
-    it('uploads from URL to Cloudinary', async () => {
-      mockCloudinary.uploadFromUrl.mockResolvedValue({
+    it('uploads from URL to Cloudinary via safeFetchExternalUrl and buffer stream', async () => {
+      mockSafeFetchExternalUrl.mockResolvedValueOnce({
+        buffer: VALID_PNG_BYTES,
+        contentType: 'image/png',
+      });
+      mockCloudinary.uploadFromBuffer.mockResolvedValue({
         secureUrl: 'https://cdn.test/logo.png',
         publicId: 'pub-id',
       });
@@ -223,14 +242,19 @@ describe('BrandKitService', () => {
         name: 'Logo',
         variant: 'icon',
         isPrimary: false,
-        fileType: 'svg',
-        imageUrl: 'https://example.com/logo.svg',
+        fileType: 'png',
+        imageUrl: 'https://example.com/logo.png',
       });
 
-      expect(mockCloudinary.uploadFromUrl).toHaveBeenCalledWith(
-        'https://example.com/logo.svg',
+      expect(mockSafeFetchExternalUrl).toHaveBeenCalledWith(
+        'https://example.com/logo.png',
+        expect.any(Object)
+      );
+      expect(mockCloudinary.uploadFromBuffer).toHaveBeenCalledWith(
+        expect.any(Buffer),
         expect.objectContaining({ folder: 'brand-kit/user-1/logos' })
       );
+      expect(mockCloudinary.uploadFromUrl).not.toHaveBeenCalled();
     });
 
     it('sets first logo as primary regardless of isPrimary flag', async () => {
@@ -624,7 +648,11 @@ describe('BrandKitService', () => {
 
   describe('addGraphic', () => {
     it('uploads from URL and creates record', async () => {
-      mockCloudinary.uploadFromUrl.mockResolvedValue({
+      mockSafeFetchExternalUrl.mockResolvedValueOnce({
+        buffer: VALID_PNG_BYTES,
+        contentType: 'image/png',
+      });
+      mockCloudinary.uploadFromBuffer.mockResolvedValue({
         secureUrl: 'https://res.cloudinary.com/x/image/upload/v1/graphic.png',
         publicId: 'pub-id',
       });
@@ -637,6 +665,12 @@ describe('BrandKitService', () => {
         imageUrl: 'https://example.com/graphic.png',
       });
 
+      expect(mockSafeFetchExternalUrl).toHaveBeenCalledWith(
+        'https://example.com/graphic.png',
+        expect.any(Object)
+      );
+      expect(mockCloudinary.uploadFromBuffer).toHaveBeenCalled();
+      expect(mockCloudinary.uploadFromUrl).not.toHaveBeenCalled();
       expect(mockPrisma.brandGraphic.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
           type: 'decorative',

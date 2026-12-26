@@ -30,6 +30,7 @@ export {
   applyImageEnhancement,
   generateShareLink,
   accessSharedThumbnail,
+  accessSharedThumbnailImage,
   revokeShareLink,
   setAsFeatured,
   recategorizeThumbnail,

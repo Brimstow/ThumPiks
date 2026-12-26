@@ -27,7 +27,7 @@ interface AuthContextType {
     email: string,
     password: string
   ) => Promise<{ success: boolean; error?: string }>;
-  logout: () => void;
+  logout: () => Promise<{ success: boolean; error?: string }>;
   register: (
     email: string,
     password: string,
@@ -136,13 +136,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
     }
   };
 
-  const logout = async () => {
+  const logout = async (): Promise<{ success: boolean; error?: string }> => {
     try {
-      // Call backend logout to clear HttpOnly cookies
-      await authPost('/api/auth/logout', {});
+      // Call backend logout to revoke session and clear HttpOnly cookies
+      const response = await authPost('/api/auth/logout', {});
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        return {
+          success: false,
+          error: data?.error || 'Failed to sign out. Please try again.',
+        };
+      }
     } catch {
-      // Ignore error, clear local state anyway
+      return {
+        success: false,
+        error: 'Network error. Please try again.',
+      };
     }
+
     // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
     setTokenExpiration(0);
     clearSessionHint();
@@ -154,6 +167,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
     } catch { /* Safari Private Browsing */ }
     setUser(null);
     navigate('/', { replace: true, state: null });
+    return { success: true };
   };
 
   const value = {

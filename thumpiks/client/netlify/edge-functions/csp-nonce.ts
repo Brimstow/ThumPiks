@@ -48,7 +48,7 @@ export default async (request: Request, context: Context) => {
     `connect-src 'self' https: ws: wss:`,
     `font-src 'self' https: data: blob:`,
     `object-src 'none'`,
-    `media-src 'self' data:`,
+    `media-src 'self' data: blob:`,
     `frame-src 'none'`,
     `frame-ancestors 'none'`,
     `base-uri 'self'`,

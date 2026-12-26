@@ -16,6 +16,13 @@ import {
   getPrisma,
   getImageProcessingService,
 } from './thumbnail.shared';
+import {
+  normalizeThumbnailImageUrl,
+  isAllowedRedirectImageUrl,
+  isDataUri,
+  parseAndValidateInlineImage,
+} from './thumbnail-image.util';
+import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
 
 // Apply edits to thumbnail endpoint
 export const applyEdits = async (req: AuthRequest, res: Response) => {
@@ -44,13 +51,14 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
     // Process the image with the edits
     let processedImageUrl = thumbnail.imageUrl;
     let consumedWatermarkFree = false;
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
+    const isFreeTier = shouldApplyWatermark(planType);
     try {
       // Only process if there are actual edits
       if (edits && Object.keys(edits).length > 0) {
         // Check if free-tier watermark should be baked into the processed image
-        const subscription = await getCurrentSubscription(user.id);
-        const planType = subscription?.planType || 'free';
-        let needsWatermark = shouldApplyWatermark(planType);
+        let needsWatermark = isFreeTier;
 
         // If user requests watermark-free and has quota, skip the watermark
         if (needsWatermark && watermarkFree) {
@@ -124,7 +132,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
 
     return res.status(200).json({
       message: 'Edits applied successfully',
-      thumbnail: updatedThumbnail,
+      thumbnail: sanitizeThumbnailForPlan(updatedThumbnail, isFreeTier),
     });
   } catch (error) {
     if (isZodError(error)) {
@@ -176,7 +184,14 @@ export const applyStyleTransfer = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    return res.status(200).json({ thumbnail: updatedThumbnail });
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
+    return res.status(200).json({
+      thumbnail: sanitizeThumbnailForPlan(
+        updatedThumbnail,
+        shouldApplyWatermark(planType)
+      ),
+    });
   } catch (error) {
     logger.error(
       'Error applying style transfer',
@@ -221,7 +236,14 @@ export const applyImageEnhancement = async (
       },
     });
 
-    return res.status(200).json({ thumbnail: updatedThumbnail });
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
+    return res.status(200).json({
+      thumbnail: sanitizeThumbnailForPlan(
+        updatedThumbnail,
+        shouldApplyWatermark(planType)
+      ),
+    });
   } catch (error) {
     logger.error(
       'Error applying image enhancement',
@@ -294,7 +316,7 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Share token is required' });
     }
 
-    // Find thumbnail by share token using JSON path filter
+    // Find thumbnail by share token using JSON path filter with strict allowlist projection
     const thumbnail = await getPrisma().thumbnail.findFirst({
       where: {
         parameters: {
@@ -303,8 +325,18 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
         },
         deletedAt: null,
       },
-      include: {
-        Project_Thumbnail_projectIdToProject: true,
+      select: {
+        id: true,
+        title: true,
+        imageUrl: true,
+        displayImageUrl: true,
+        editCount: true,
+        prompt: true,
+        createdAt: true,
+        parameters: true,
+        User: {
+          select: { name: true },
+        },
       },
     });
 
@@ -324,10 +356,127 @@ export const accessSharedThumbnail = async (req: Request, res: Response) => {
       return res.status(410).json({ error: 'Share link has expired' });
     }
 
-    return res.status(200).json({ thumbnail });
+    const normalizedUrl = normalizeThumbnailImageUrl(
+      thumbnail.id,
+      thumbnail.displayImageUrl,
+      thumbnail.imageUrl,
+      thumbnail.editCount
+    );
+    const versionSuffix =
+      typeof thumbnail.editCount === 'number' && thumbnail.editCount > 0
+        ? `?v=${thumbnail.editCount}`
+        : '';
+    const sharedImageUrl = normalizedUrl.startsWith('/api/thumbnails/')
+      ? `/api/thumbnails/share/${encodeURIComponent(token)}/image${versionSuffix}`
+      : normalizedUrl;
+
+    return res.status(200).json({
+      thumbnail: {
+        id: thumbnail.id,
+        title: thumbnail.title,
+        imageUrl: sharedImageUrl,
+        prompt: thumbnail.prompt,
+        createdAt: thumbnail.createdAt,
+        user: {
+          name: thumbnail.User?.name ?? null,
+        },
+      },
+    });
   } catch (error) {
     logger.error(
       'Error accessing shared thumbnail',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+// Public shared thumbnail image serving endpoint (no auth; gated by shareToken)
+export const accessSharedThumbnailImage = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const token = req.params.token as string;
+
+    if (!token) {
+      return res.status(400).json({ error: 'Share token is required' });
+    }
+
+    const thumbnail = await getPrisma().thumbnail.findFirst({
+      where: {
+        parameters: {
+          path: ['shareToken'],
+          equals: token,
+        },
+        deletedAt: null,
+      },
+      select: {
+        id: true,
+        imageUrl: true,
+        displayImageUrl: true,
+        editCount: true,
+        parameters: true,
+      },
+    });
+
+    if (!thumbnail) {
+      return res.status(404).json({ error: 'Shared thumbnail not found' });
+    }
+
+    const shareExpiresAt =
+      thumbnail.parameters &&
+      typeof thumbnail.parameters === 'object' &&
+      'shareExpiresAt' in thumbnail.parameters
+        ? thumbnail.parameters.shareExpiresAt
+        : null;
+
+    if (shareExpiresAt && new Date(String(shareExpiresAt)) < new Date()) {
+      return res.status(410).json({ error: 'Share link has expired' });
+    }
+
+    res.set({
+      'Cache-Control': 'private, no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Content-Disposition': 'inline',
+    });
+
+    if (
+      thumbnail.displayImageUrl &&
+      !thumbnail.displayImageUrl.startsWith('/api/thumbnails/') &&
+      !isDataUri(thumbnail.displayImageUrl)
+    ) {
+      if (isAllowedRedirectImageUrl(thumbnail.displayImageUrl)) {
+        return res.redirect(302, thumbnail.displayImageUrl);
+      }
+      return res.status(404).json({ error: 'Image not available' });
+    }
+
+    if (!thumbnail.imageUrl) {
+      return res.status(404).json({ error: 'Image not found' });
+    }
+
+    if (isAllowedRedirectImageUrl(thumbnail.imageUrl)) {
+      return res.redirect(302, thumbnail.imageUrl);
+    }
+
+    if (!isDataUri(thumbnail.imageUrl)) {
+      return res.status(404).json({ error: 'Image not available' });
+    }
+
+    const parsed = parseAndValidateInlineImage(thumbnail.imageUrl);
+    if (!parsed) {
+      return res.status(415).json({ error: 'Unsupported image format' });
+    }
+
+    res.set('Content-Type', parsed.mimeType);
+    return res.status(200).send(parsed.buffer);
+  } catch (error) {
+    logger.error(
+      'Error serving shared thumbnail image',
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Internal server error' });

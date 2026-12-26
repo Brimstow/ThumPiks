@@ -4,6 +4,7 @@ import {
   getAssets,
   uploadAsset,
   deleteAsset,
+  recategorizeAsset,
   getStorageUsage,
 } from './user-asset.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
@@ -20,6 +21,11 @@ router.get('/', (req, res) => getAssets(req as AuthRequest, res));
 // POST /api/user-assets — upload a new asset (base64 imageData or imageUrl)
 router.post('/', userUploadRateLimit, (req, res) =>
   uploadAsset(req as AuthRequest, res)
+);
+
+// PATCH /api/user-assets/:id/recategorize — recategorize an asset
+router.patch('/:id/recategorize', (req, res) =>
+  recategorizeAsset(req as unknown as AuthRequest, res)
 );
 
 // DELETE /api/user-assets/:id — delete an asset

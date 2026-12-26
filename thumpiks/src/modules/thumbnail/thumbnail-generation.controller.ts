@@ -12,7 +12,6 @@ import { systemMonitoringService } from '../admin/system-monitoring.service';
 import {
   shouldApplyWatermark,
   getWatermarkFreeStatus,
-  isCleanOriginalExpired,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { getService } from '../../utils/service-factory';
@@ -492,19 +491,12 @@ export const downloadThumbnail = async (req: AuthRequest, res: Response) => {
     const planType = subscription?.planType || 'free';
     const needsWatermark = shouldApplyWatermark(planType);
 
-    // Check watermark-free export availability for free users
+    // Check watermark-free export availability for free users (never expose raw cleanOriginalUrl)
     let watermarkFreeRemaining = 0;
-    let cleanOriginalUrl: string | null = null;
+    const cleanOriginalUrl: string | null = null;
     if (needsWatermark) {
       const wmStatus = await getWatermarkFreeStatus(user.id);
       watermarkFreeRemaining = wmStatus.remaining;
-      // Provide clean original if available and not expired
-      if (
-        thumbnail.originalImageUrl &&
-        !isCleanOriginalExpired(thumbnail.createdAt)
-      ) {
-        cleanOriginalUrl = thumbnail.originalImageUrl;
-      }
     }
 
     // Download logic here - normally would serve file

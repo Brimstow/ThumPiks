@@ -7,9 +7,9 @@ interface SharedThumbnail {
   imageUrl: string;
   prompt: string;
   createdAt: string;
-  user: {
-    name?: string;
-  };
+  user?: {
+    name?: string | null;
+  } | null;
 }
 
 const SharedThumbnailPage: React.FC = () => {
@@ -82,7 +82,7 @@ const SharedThumbnailPage: React.FC = () => {
             Shared Thumbnail
           </h1>
           <p className="text-gray-600 dark:text-gray-400">
-            Created by {thumbnail.user.name || 'ThumbnailMaker User'}
+            Created by {thumbnail.user?.name || 'ThumbnailMaker User'}
           </p>
         </div>
 

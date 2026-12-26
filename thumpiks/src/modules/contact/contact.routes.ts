@@ -11,8 +11,8 @@
  * - Admin API: GET/PATCH endpoints require authentication + admin role
  */
 
-import { Router, Request, Response, NextFunction } from 'express';
-import { authenticateToken } from '../../middleware/auth.middleware';
+import { Router, Request, Response } from 'express';
+import { optionalAuth } from '../../middleware/auth.middleware';
 import {
   authenticateAdmin,
   requirePermission,
@@ -27,40 +27,6 @@ import {
 } from './contact.controller';
 
 const router = Router();
-
-// ============================================
-// MIDDLEWARE
-// ============================================
-
-/**
- * Optional authentication middleware
- * Adds user info if token is present, but doesn't require it
- */
-const optionalAuth = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  const authHeader = req.headers.authorization;
-
-  // If no auth header, continue without user
-  if (!authHeader) {
-    next();
-    return;
-  }
-
-  // If auth header present, try to authenticate
-  // If it fails, continue without user (don't block the request)
-  try {
-    await authenticateToken(req, res, () => {
-      // Authentication succeeded, user is now on request
-      next();
-    });
-  } catch (error) {
-    // Authentication failed, but continue anyway
-    next();
-  }
-};
 
 // ============================================
 // PUBLIC ROUTES (No Authentication Required)

@@ -188,6 +188,9 @@ export const addLogo = async (req: AuthRequest, res: Response) => {
 
     return res.status(201).json({ logo });
   } catch (error) {
+    if (error instanceof SafeUrlError) {
+      return res.status(400).json({ error: error.message });
+    }
     logger.error(
       'Error adding logo',
       error instanceof Error ? error : new Error(String(error))
@@ -542,6 +545,9 @@ export const addPhoto = async (req: AuthRequest, res: Response) => {
 
     return res.status(201).json({ photo });
   } catch (error) {
+    if (error instanceof SafeUrlError) {
+      return res.status(400).json({ error: error.message });
+    }
     logger.error(
       'Error adding photo',
       error instanceof Error ? error : new Error(String(error))
@@ -617,6 +623,9 @@ export const addGraphic = async (req: AuthRequest, res: Response) => {
 
     return res.status(201).json({ graphic });
   } catch (error) {
+    if (error instanceof SafeUrlError) {
+      return res.status(400).json({ error: error.message });
+    }
     logger.error(
       'Error adding graphic',
       error instanceof Error ? error : new Error(String(error))

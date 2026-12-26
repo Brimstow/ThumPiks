@@ -470,28 +470,31 @@ describe('BillingService', () => {
 
   describe('createBillingPortalSession', () => {
     describe('demo mode (no Stripe)', () => {
-      it('returns demo URL when Stripe is not configured', async () => {
+      it('returns demo URL when subscription uses demo provider in non-production', async () => {
         const savedKey = process.env.STRIPE_SECRET_KEY;
         delete process.env.STRIPE_SECRET_KEY;
 
-        // With no STRIPE_SECRET_KEY, getBillingProviderByName('stripe') falls back to demo
-        mp().user.findUnique.mockResolvedValue({
-          stripeCustomerId: null,
-          polarCustomerId: null,
-          email: 'test@test.com',
-        });
-        mp().user.update.mockResolvedValue({});
+        try {
+          mp().user.findUnique.mockResolvedValue({
+            stripeCustomerId: null,
+            polarCustomerId: null,
+            email: 'test@test.com',
+          });
+          mp().subscription.findFirst.mockResolvedValueOnce({
+            billingProvider: 'demo',
+          });
 
-        const result = await createBillingPortalSession(
-          'user-123',
-          'https://app.test/billing'
-        );
+          const result = await createBillingPortalSession(
+            'user-123',
+            'https://app.test/billing'
+          );
 
-        process.env.STRIPE_SECRET_KEY = savedKey;
-
-        expect(result).toEqual({
-          url: '/dashboard/account/billing?demo=true',
-        });
+          expect(result).toEqual({
+            url: '/dashboard/account/billing?demo=true',
+          });
+        } finally {
+          process.env.STRIPE_SECRET_KEY = savedKey;
+        }
       });
     });
 
@@ -504,31 +507,22 @@ describe('BillingService', () => {
         ).rejects.toThrow('Failed to create billing portal session');
       });
 
-      it('creates Stripe customer if user has no stripeCustomerId', async () => {
+      it('throws NoBillingAccountError instead of eagerly creating a Stripe customer when user has no stripeCustomerId', async () => {
         mp().user.findUnique.mockResolvedValue({
           stripeCustomerId: null,
           polarCustomerId: null,
           email: 'test@test.com',
         });
-        ms().customers.create.mockResolvedValue({ id: 'cus_new' });
-        mp().user.update.mockResolvedValue({});
-        ms().billingPortal.sessions.create.mockResolvedValue({
-          url: 'https://billing.stripe.com/session',
+
+        await expect(
+          createBillingPortalSession('user-123', 'https://app.test/billing')
+        ).rejects.toMatchObject({
+          code: 'NO_BILLING_ACCOUNT',
+          statusCode: 400,
         });
 
-        await createBillingPortalSession(
-          'user-123',
-          'https://app.test/billing'
-        );
-
-        expect(ms().customers.create).toHaveBeenCalledWith({
-          email: 'test@test.com',
-          metadata: { userId: 'user-123' },
-        });
-        expect(mp().user.update).toHaveBeenCalledWith({
-          where: { id: 'user-123' },
-          data: { stripeCustomerId: 'cus_new' },
-        });
+        expect(ms().customers.create).not.toHaveBeenCalled();
+        expect(mp().user.update).not.toHaveBeenCalled();
       });
 
       it('uses existing stripeCustomerId without creating customer', async () => {

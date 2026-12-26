@@ -15,6 +15,7 @@ import {
   accessSharedThumbnail,
   revokeShareLink,
   setAsFeatured,
+  recategorizeThumbnail,
   applyStyleTransfer,
   applyImageEnhancement,
   getAvailableStyles,
@@ -102,8 +103,8 @@ router.get('/:id/image', (req, res) =>
   getThumbnailImage(req as unknown as AuthRequest, res)
 );
 
-router.get('/:id', cacheMiddleware({ ttl: 600 }), (req, res) =>
-  getThumbnailById(req as AuthRequest, res)
+router.get('/:id', (req, res) =>
+  getThumbnailById(req as unknown as AuthRequest, res)
 );
 
 // PUT - invalidate cache after updating thumbnail
@@ -192,6 +193,17 @@ router.post(
     `thumbnail:*`,
   ]),
   (req, res) => setAsFeatured(req as unknown as AuthRequest, res)
+);
+
+// Recategorize thumbnail platform
+router.patch(
+  '/:id/recategorize',
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
+  (req, res) => recategorizeThumbnail(req as unknown as AuthRequest, res)
 );
 
 // AI Enhancement routes with caching for static data

@@ -120,11 +120,23 @@ router.get('/security/sessions', async (req, res) => {
  */
 router.delete('/security/sessions/:sessionId', async (req, res) => {
   try {
+    const userId = (req as unknown as AuthRequest).user?.id;
+    if (!userId) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
     const { sessionId } = req.params;
-    await securityService.terminateSession(sessionId);
-    res.json({ success: true });
+    const terminated = await securityService.terminateSession(
+      sessionId,
+      userId
+    );
+    if (!terminated) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    return res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to terminate session' });
+    return res.status(500).json({ error: 'Failed to terminate session' });
   }
 });
 

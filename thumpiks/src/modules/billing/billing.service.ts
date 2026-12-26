@@ -14,6 +14,59 @@ import { logger } from '../../utils/logger';
 
 const prisma = getPrisma();
 
+export class NoBillingAccountError extends Error {
+  readonly code = 'NO_BILLING_ACCOUNT';
+  readonly statusCode = 400;
+
+  constructor(
+    message = 'No billing account found. Upgrade your plan or purchase credits first.'
+  ) {
+    super(message);
+    this.name = 'NoBillingAccountError';
+    Object.setPrototypeOf(this, NoBillingAccountError.prototype);
+  }
+}
+
+export interface ResolvedBillingProvider {
+  providerName: BillingProviderName | null;
+  customerId: string | null;
+}
+
+/**
+ * Resolve the effective billing provider and customer ID for a user without
+ * passing sentinel values such as `'none'` to `getBillingProviderByName`.
+ */
+export function resolveUserBillingProvider(
+  subscriptionProvider: string | null | undefined,
+  user: {
+    stripeCustomerId?: string | null;
+    polarCustomerId?: string | null;
+  } | null
+): ResolvedBillingProvider {
+  if (subscriptionProvider === 'polar') {
+    return {
+      providerName: 'polar',
+      customerId: user?.polarCustomerId ?? null,
+    };
+  }
+  if (subscriptionProvider === 'stripe') {
+    return {
+      providerName: 'stripe',
+      customerId: user?.stripeCustomerId ?? null,
+    };
+  }
+  if (subscriptionProvider === 'demo') {
+    return { providerName: 'demo', customerId: null };
+  }
+  if (user?.polarCustomerId) {
+    return { providerName: 'polar', customerId: user.polarCustomerId };
+  }
+  if (user?.stripeCustomerId) {
+    return { providerName: 'stripe', customerId: user.stripeCustomerId };
+  }
+  return { providerName: null, customerId: null };
+}
+
 /**
  * Get payment methods for a user.
  * Uses the provider that the user's subscription is associated with.
@@ -32,16 +85,17 @@ export async function getPaymentMethods(userId: string) {
       select: { billingProvider: true },
     });
 
-    const providerName = (subscription?.billingProvider ||
-      'stripe') as BillingProviderName;
-    const customerId =
-      providerName === 'polar' ? user?.polarCustomerId : user?.stripeCustomerId;
+    const { providerName, customerId } = resolveUserBillingProvider(
+      subscription?.billingProvider,
+      user
+    );
 
-    if (!customerId) {
-      if (providerName === 'demo' && isDemoBillingAllowed()) {
-        const demo = getBillingProviderByName('demo');
-        return await demo.getPaymentMethods('');
-      }
+    if (providerName === 'demo' && isDemoBillingAllowed()) {
+      const demo = getBillingProviderByName('demo');
+      return await demo.getPaymentMethods('');
+    }
+
+    if (!providerName || !customerId) {
       return [];
     }
 
@@ -71,24 +125,24 @@ export async function getBillingHistory(userId: string) {
       select: { billingProvider: true },
     });
 
-    const providerName = (subscription?.billingProvider ||
-      'stripe') as BillingProviderName;
-    const customerId =
-      providerName === 'polar' ? user?.polarCustomerId : user?.stripeCustomerId;
+    const { providerName, customerId } = resolveUserBillingProvider(
+      subscription?.billingProvider,
+      user
+    );
 
     let providerInvoices: Array<{ date: string; [key: string]: unknown }> = [];
-    if (customerId) {
-      const provider = getBillingProviderByName(providerName);
-      providerInvoices = (await provider.getInvoices(
-        customerId,
-        50
-      )) as unknown as Array<{ date: string; [key: string]: unknown }>;
-    } else if (providerName === 'demo' && isDemoBillingAllowed()) {
+    if (providerName === 'demo' && isDemoBillingAllowed()) {
       const demo = getBillingProviderByName('demo');
       providerInvoices = (await demo.getInvoices('', 50)) as unknown as Array<{
         date: string;
         [key: string]: unknown;
       }>;
+    } else if (providerName && customerId) {
+      const provider = getBillingProviderByName(providerName);
+      providerInvoices = (await provider.getInvoices(
+        customerId,
+        50
+      )) as unknown as Array<{ date: string; [key: string]: unknown }>;
     }
 
     // Get credit pack purchases from database
@@ -169,24 +223,28 @@ export async function createBillingPortalSession(
       select: { billingProvider: true },
     });
 
-    const providerName = (subscription?.billingProvider ||
-      'stripe') as BillingProviderName;
-    const provider = getBillingProviderByName(providerName);
+    const { providerName, customerId } = resolveUserBillingProvider(
+      subscription?.billingProvider,
+      user
+    );
 
-    const customerId =
-      providerName === 'polar' ? user.polarCustomerId : user.stripeCustomerId;
-
-    if (!customerId) {
-      // Create customer if needed
-      const newCustomerId = await provider.createOrGetCustomer(
-        userId,
-        user.email
-      );
-      return await provider.createPortalSession(newCustomerId, returnUrl);
+    if (providerName === 'demo' && isDemoBillingAllowed()) {
+      const demo = getBillingProviderByName('demo');
+      return await demo.createPortalSession('', returnUrl);
     }
 
+    if (!providerName || !customerId) {
+      throw new NoBillingAccountError(
+        'No billing account found. Upgrade your plan or purchase credits first.'
+      );
+    }
+
+    const provider = getBillingProviderByName(providerName);
     return await provider.createPortalSession(customerId, returnUrl);
   } catch (error) {
+    if (error instanceof NoBillingAccountError) {
+      throw error;
+    }
     logger.error('Failed to create billing portal session', error as Error);
     throw new Error('Failed to create billing portal session');
   }

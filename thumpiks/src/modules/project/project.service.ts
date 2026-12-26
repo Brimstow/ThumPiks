@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
 import { normalizeThumbnailImageUrl } from '../thumbnail/thumbnail-image.util';
+import { CLEAN_ORIGINAL_OMIT } from '../thumbnail/thumbnail-sanitizer.util';
 
 const FEATURED_THUMBNAIL_SELECT = {
   id: true,
@@ -126,6 +127,34 @@ export class ProjectService {
     }
   }
 
+  private async invalidateProjectApiRoutes(
+    userId: string,
+    projectId?: string,
+    parentProjectId?: string | null,
+    includeSubtree = false
+  ): Promise<void> {
+    if (includeSubtree) {
+      await this.cache.delPattern(`api:v1:u:${userId}:/api/projects*`);
+      return;
+    }
+
+    const keys: string[] = [];
+    if (projectId) {
+      keys.push(
+        `api:v1:u:${userId}:/api/projects/${projectId}:`,
+        `api:v1:u:${userId}:/api/projects/${projectId}/children:`,
+        `api:v1:u:${userId}:/api/projects/${projectId}/breadcrumb:`
+      );
+    }
+    if (parentProjectId) {
+      keys.push(
+        `api:v1:u:${userId}:/api/projects/${parentProjectId}/children:`
+      );
+    }
+
+    await Promise.all(keys.map(key => this.cache.del(key)));
+  }
+
   async createProject(data: {
     name: string;
     description?: string;
@@ -158,11 +187,16 @@ export class ProjectService {
     });
 
     // Invalidate related caches
-    await this.cache.del(`projects:user:${data.userId}`);
+    await this.cache.delPattern(`projects:user:${data.userId}*`);
     await this.cache.del(`projects:tree:${data.userId}`);
     if (data.parentProjectId) {
       await this.cache.del(`projects:children:${data.parentProjectId}`);
     }
+    await this.invalidateProjectApiRoutes(
+      data.userId,
+      undefined,
+      data.parentProjectId
+    );
 
     return project;
   }
@@ -282,12 +316,15 @@ export class ProjectService {
         return this.prisma.project.findUnique({
           where: { id },
           include: {
-            Thumbnail_Project_featuredThumbnailIdToThumbnail: true,
+            Thumbnail_Project_featuredThumbnailIdToThumbnail: {
+              omit: CLEAN_ORIGINAL_OMIT,
+            },
             Thumbnail_Thumbnail_projectIdToProject: {
               take: 5, // Get the 5 most recent thumbnails
               orderBy: {
                 createdAt: 'desc',
               },
+              omit: CLEAN_ORIGINAL_OMIT,
             },
           },
         });
@@ -318,7 +355,8 @@ export class ProjectService {
     // Invalidate caches
     await this.cache.del(`project:${id}`);
     if (existingProject) {
-      await this.cache.del(`projects:user:${existingProject.userId}`);
+      await this.cache.delPattern(`projects:user:${existingProject.userId}*`);
+      await this.invalidateProjectApiRoutes(existingProject.userId, id);
     }
 
     return project;
@@ -421,8 +459,8 @@ export class ProjectService {
     // 2. Pattern-based invalidation for service-level keys (covers all filter combos)
     await this.cache.delPattern(`projects:user:${userId}*`);
 
-    // 3. Pattern-based invalidation for middleware-level keys (covers GET /api/projects)
-    await this.cache.delPattern(`api:${userId}:*`);
+    // 3. Pattern-based invalidation for subtree middleware-level keys
+    await this.invalidateProjectApiRoutes(userId, id, undefined, true);
 
     return { success: true };
   }
@@ -483,13 +521,18 @@ export class ProjectService {
     });
 
     // Invalidate caches
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
     await this.cache.del(`projects:tree:${userId}`);
     if (originalProject.parentProjectId) {
       await this.cache.del(
         `projects:children:${originalProject.parentProjectId}`
       );
     }
+    await this.invalidateProjectApiRoutes(
+      userId,
+      id,
+      originalProject.parentProjectId
+    );
 
     return duplicateProject;
   }
@@ -518,8 +561,9 @@ export class ProjectService {
 
     // Invalidate caches
     await this.cache.del(`project:${id}`);
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
     await this.cache.del(`projects:tree:${userId}`);
+    await this.invalidateProjectApiRoutes(userId, id);
 
     return archivedProject;
   }
@@ -548,8 +592,9 @@ export class ProjectService {
 
     // Invalidate caches
     await this.cache.del(`project:${id}`);
-    await this.cache.del(`projects:user:${userId}`);
+    await this.cache.delPattern(`projects:user:${userId}*`);
     await this.cache.del(`projects:tree:${userId}`);
+    await this.invalidateProjectApiRoutes(userId, id);
 
     return unarchivedProject;
   }
@@ -582,7 +627,8 @@ export class ProjectService {
     });
 
     if (projectInfo) {
-      await this.cache.del(`projects:user:${projectInfo.userId}`);
+      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
+      await this.invalidateProjectApiRoutes(projectInfo.userId, projectId);
     }
 
     return project;
@@ -780,7 +826,13 @@ export class ProjectService {
 
     if (projectInfo) {
       await this.cache.del(`projects:tree:${projectInfo.userId}`);
-      await this.cache.del(`projects:user:${projectInfo.userId}`);
+      await this.cache.delPattern(`projects:user:${projectInfo.userId}*`);
+      await this.invalidateProjectApiRoutes(
+        projectInfo.userId,
+        projectId,
+        newParentId,
+        true
+      );
     }
 
     return project;

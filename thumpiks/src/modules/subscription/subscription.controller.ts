@@ -435,6 +435,12 @@ export const deduct = async (req: AuthRequest, res: Response) => {
       'Manual credit deduction via subscription API'
     );
 
+    if (!result) {
+      return res.status(402).json({
+        error: 'Insufficient credits',
+      });
+    }
+
     return res.status(200).json(result);
   } catch (error: unknown) {
     logger.error(

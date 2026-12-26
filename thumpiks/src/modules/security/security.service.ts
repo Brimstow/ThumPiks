@@ -172,19 +172,28 @@ export async function getLoginHistory(
  * Terminate a session
  * Only affects real database, never mock data
  */
-export async function terminateSession(sessionId: string): Promise<void> {
+export async function terminateSession(
+  sessionId: string,
+  userId: string
+): Promise<boolean> {
   try {
-    await prisma.userSession.update({
-      where: { id: sessionId },
+    const result = await prisma.userSession.updateMany({
+      where: { id: sessionId, userId },
       data: {
         isActive: false,
         logoutAt: new Date(),
       },
     });
 
-    logger.info('Session terminated', { sessionId });
+    if (result.count > 0) {
+      logger.info('Session terminated', { sessionId, userId });
+    }
+    return result.count > 0;
   } catch (error) {
-    logger.error('Failed to terminate session', error as Error, { sessionId });
+    logger.error('Failed to terminate session', error as Error, {
+      sessionId,
+      userId,
+    });
     throw new Error('Failed to terminate session');
   }
 }

@@ -706,7 +706,7 @@ const ProjectDetail: React.FC = () => {
                   isSelected={selectedIds.has(thumbnail.id)}
                   bulkSelectMode={bulkSelectMode}
                   onToggleSelect={toggleSelect}
-                  onEdit={() => navigate(`/editor/${thumbnail.id}`)}
+                  onEdit={() => navigate(`/dashboard/editor/${thumbnail.id}`)}
                   onDownload={() => handleDownload(thumbnail)}
                   onDelete={() => handleDeleteThumbnail(thumbnail.id)}
                   onMove={() => openMoveModal([thumbnail.id])}

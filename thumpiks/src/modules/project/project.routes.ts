@@ -2,11 +2,7 @@ import { Router } from 'express';
 import { ProjectController } from './project.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
-import {
-  cacheMiddleware,
-  invalidateCacheMiddleware,
-} from '../../middleware/cache.middleware';
-import { CacheKeys } from '../../services/cache.service';
+import { cacheMiddleware } from '../../middleware/cache.middleware';
 
 const router = Router();
 const projectController = new ProjectController();
@@ -18,18 +14,10 @@ router.get('/tree', authenticateToken, (req, res) => {
 });
 
 // Project CRUD operations with authentication and caching
-// POST - invalidate user cache after creating project to ensure fresh data
-router.post(
-  '/',
-  authenticateToken,
-  invalidateCacheMiddleware([
-    `api:v1:u:*:/api/projects*`,
-    CacheKeys.userProjects('*'), // Invalidate projects cache
-  ]),
-  (req, res) => {
-    projectController.createProject(req as AuthRequest, res);
-  }
-);
+// Cache invalidation is owned exclusively by ProjectService.
+router.post('/', authenticateToken, (req, res) => {
+  projectController.createProject(req as AuthRequest, res);
+});
 // GET - cached by ProjectService.getProjectsByUser()
 router.get('/', authenticateToken, (req, res) => {
   projectController.getProjects(req as AuthRequest, res);
@@ -42,28 +30,12 @@ router.get(
     projectController.getProjectById(req as AuthRequest, res);
   }
 );
-router.put(
-  '/:id',
-  authenticateToken,
-  invalidateCacheMiddleware([
-    `api:v1:u:*:/api/projects*`,
-    CacheKeys.userProjects('*'), // Invalidate projects cache
-  ]),
-  (req, res) => {
-    projectController.updateProject(req as AuthRequest, res);
-  }
-);
-router.delete(
-  '/:id',
-  authenticateToken,
-  invalidateCacheMiddleware([
-    `api:v1:u:*:/api/projects*`,
-    CacheKeys.userProjects('*'), // Invalidate projects cache
-  ]),
-  (req, res) => {
-    projectController.deleteProject(req as AuthRequest, res);
-  }
-);
+router.put('/:id', authenticateToken, (req, res) => {
+  projectController.updateProject(req as AuthRequest, res);
+});
+router.delete('/:id', authenticateToken, (req, res) => {
+  projectController.deleteProject(req as AuthRequest, res);
+});
 
 // Duplicate project
 router.post('/:id/duplicate', authenticateToken, (req, res) => {

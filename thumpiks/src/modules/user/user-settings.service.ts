@@ -46,7 +46,10 @@ export async function getUserSettings(userId: string) {
       throw new Error('User not found');
     }
 
+    const settings = user.settings || {};
+
     return {
+      settings,
       email: {
         verified: user.isVerified,
         preferences: {
@@ -57,7 +60,7 @@ export async function getUserSettings(userId: string) {
         },
         unsubscribedAt: user.emailUnsubscribedAt,
       },
-      other: user.settings || {},
+      other: settings,
     };
   } catch (error) {
     logger.error('Failed to fetch user settings', error as Error, { userId });

@@ -16,6 +16,7 @@ jest.mock('../../admin/admin-auth.service', () => {
 
 jest.mock('../../../middleware/auth.middleware', () => ({
   authenticateToken: jest.fn((_req, _res, next) => next()),
+  optionalAuth: jest.fn((_req, _res, next) => next()),
 }));
 
 jest.mock('../contact.controller', () => ({
