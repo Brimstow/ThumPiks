@@ -180,3 +180,136 @@ describe('ThumPiksLanding - PR #26 AuthContext contract', () => {
     expect(screen.getByText('Create your account')).toBeInTheDocument();
   });
 });
+
+describe('ThumPiksLanding - Qodo d2759a07 auth loading deferral', () => {
+  const renderWithRerender = () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const ui = (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ThumPiksLanding />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const result = render(ui);
+    return {
+      ...result,
+      rerenderLanding: () => result.rerender(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <ThumPiksLanding />
+          </MemoryRouter>
+        </QueryClientProvider>
+      ),
+    };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    localStorage.clear();
+    mockAuthPost.mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: false, error: 'Stubbed in test' }),
+    });
+    global.fetch = jest.fn(() =>
+      Promise.resolve({ ok: true, json: async () => ({ reviews: [] }) })
+    ) as unknown as typeof fetch;
+  });
+
+  it('defers CTA click during auth.loading and navigates to /dashboard once when auth resolves authenticated', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      isAuthenticated: false,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: true,
+    });
+
+    const { rerenderLanding } = renderWithRerender();
+    const getStartedButtons = screen.getAllByText(/Get Started/);
+    fireEvent.click(getStartedButtons[0]);
+
+    expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+    expect(mockNavigate).not.toHaveBeenCalledWith('/dashboard');
+
+    mockUseAuth.mockReturnValue({
+      user: { id: 'u1', email: 'auth@example.com' },
+      isAuthenticated: true,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: false,
+    });
+    rerenderLanding();
+
+    expect(mockNavigate).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).toHaveBeenCalledWith('/dashboard');
+    expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+  });
+
+  it('defers CTA click during auth.loading and opens signup modal when auth resolves unauthenticated', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      isAuthenticated: false,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: true,
+    });
+
+    const { rerenderLanding } = renderWithRerender();
+    const getStartedButtons = screen.getAllByText(/Get Started/);
+    fireEvent.click(getStartedButtons[0]);
+
+    expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+
+    mockUseAuth.mockReturnValue({
+      user: null,
+      isAuthenticated: false,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: false,
+    });
+    rerenderLanding();
+
+    expect(screen.getByText('Create your account')).toBeInTheDocument();
+    expect(mockNavigate).not.toHaveBeenCalledWith('/dashboard');
+  });
+
+  it('defers Generate Thumbnail submit during auth.loading and triggers generation when auth resolves authenticated', async () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      isAuthenticated: false,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: true,
+    });
+
+    const { rerenderLanding } = renderWithRerender();
+    const input = screen.getByPlaceholderText(/Drop link to your/);
+    fireEvent.change(input, { target: { value: 'https://youtube.com/watch?v=deferred' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Generate Thumbnail'));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+    expect(mockAuthPost).not.toHaveBeenCalled();
+
+    mockUseAuth.mockReturnValue({
+      user: { id: 'u1', email: 'auth@example.com' },
+      isAuthenticated: true,
+      login: jest.fn(),
+      register: jest.fn(),
+      loading: false,
+    });
+    await act(async () => {
+      rerenderLanding();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('Create your account')).not.toBeInTheDocument();
+    expect(mockAuthPost).toHaveBeenCalled();
+  });
+});

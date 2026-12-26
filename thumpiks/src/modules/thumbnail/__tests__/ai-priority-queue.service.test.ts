@@ -17,6 +17,12 @@ const mockJobFromId = jest.fn();
 
 jest.mock('bullmq', () => {
   return {
+    UnrecoverableError: class UnrecoverableError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = 'UnrecoverableError';
+      }
+    },
     Job: {
       fromId: (...args: unknown[]) => mockJobFromId(...args),
     },
@@ -61,7 +67,7 @@ jest.mock('../../../config/redis.config', () => ({
 }));
 
 import { AIPriorityQueueService } from '../ai-priority-queue.service';
-import { Queue, Worker } from 'bullmq';
+import { Queue, Worker, UnrecoverableError } from 'bullmq';
 
 describe('AIPriorityQueueService', () => {
   let service: AIPriorityQueueService;
@@ -503,6 +509,108 @@ describe('AIPriorityQueueService', () => {
         mockQueue,
         'generate-job-pending'
       );
+    });
+  });
+
+  describe('Qodo ba18e14e - single-attempt & deadline expiry contracts', () => {
+    const baseJobParams = {
+      operationType: 'generate' as const,
+      userId: 'user-123',
+      planType: 'ultra_pro',
+      provider: 'comet',
+      model: 'model-v1',
+      tier: 'pro',
+      payload: { prompt: 'deadline test' },
+      toolTimeout: 60000,
+    };
+
+    it('configures Worker with maxStalledCount: 0, maxStartedAttempts: 1, and lockDuration: 90000', async () => {
+      await service.initialize();
+
+      const workerOpts = (Worker as unknown as jest.Mock).mock.calls[0]?.[2];
+      expect(workerOpts).toEqual(
+        expect.objectContaining({
+          maxStalledCount: 0,
+          maxStartedAttempts: 1,
+          lockDuration: 90000,
+        })
+      );
+    });
+
+    it('attaches worker.on("stalled", ...) listener during initialize()', async () => {
+      await service.initialize();
+
+      const mockWorker = mockWorkerInstances[0]!;
+      expect(mockWorker.on).toHaveBeenCalledWith(
+        'stalled',
+        expect.any(Function)
+      );
+    });
+
+    it('includes expiresAt timestamp in queue.add job data around now + toolTimeout + 15_000', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      mockQueue.getWaitingCount.mockResolvedValue(0);
+      mockQueue.add.mockResolvedValue({
+        id: 'generate-with-expiry',
+        waitUntilFinished: jest.fn().mockResolvedValue({ ok: true }),
+      });
+
+      const before = Date.now();
+      await service.executeViaQueue(baseJobParams, jest.fn());
+      const after = Date.now();
+
+      const jobData = mockQueue.add.mock.calls[0]?.[1];
+      expect(typeof jobData?.expiresAt).toBe('number');
+      expect(jobData.expiresAt).toBeGreaterThanOrEqual(
+        before + baseJobParams.toolTimeout + 15_000
+      );
+      expect(jobData.expiresAt).toBeLessThanOrEqual(
+        after + baseJobParams.toolTimeout + 15_000
+      );
+    });
+
+    it.each([
+      ['already expired (Date.now() - 1000)', () => Date.now() - 1000],
+      ['less than 3000ms remaining (Date.now() + 500)', () => Date.now() + 500],
+    ])(
+      'rejects with UnrecoverableError without invoking handler when job expiresAt is %s',
+      async (_label, getExpiresAt) => {
+        const handler = jest
+          .fn()
+          .mockResolvedValue({ images: ['should-not-run.png'] });
+        service.registerHandler('generate', handler);
+        await service.initialize();
+
+        const processor = mockWorkerProcessors[0]!;
+        await expect(
+          processor({
+            id: 'expired-job',
+            name: 'generate',
+            data: { ...baseJobParams, expiresAt: getExpiresAt() },
+          })
+        ).rejects.toThrow(UnrecoverableError);
+
+        expect(handler).not.toHaveBeenCalled();
+      }
+    );
+
+    it('executes the handler normally when job.data.expiresAt has plenty of time remaining', async () => {
+      const handler = jest.fn().mockResolvedValue({ images: ['fresh.png'] });
+      service.registerHandler('generate', handler);
+      await service.initialize();
+
+      const processor = mockWorkerProcessors[0]!;
+      const jobData = { ...baseJobParams, expiresAt: Date.now() + 60_000 };
+      const result = await processor({
+        id: 'fresh-job',
+        name: 'generate',
+        data: jobData,
+      });
+
+      expect(handler).toHaveBeenCalledWith(jobData);
+      expect(result).toEqual({ images: ['fresh.png'] });
     });
   });
 });

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { Queue, Worker, Job, QueueEvents } from 'bullmq';
+import { Queue, Worker, Job, QueueEvents, UnrecoverableError } from 'bullmq';
 import {
   getBullMQWorkerRedisOptions,
   getFailFastRedisOptions,
@@ -16,6 +16,7 @@ const DEFAULT_CONCURRENCY = parseInt(
 );
 const MAX_QUEUE_SIZE = parseInt(process.env.AI_QUEUE_MAX_SIZE || '500', 10);
 const WORKER_LOCK_DURATION_MS = 90_000;
+const MIN_SAFE_EXECUTION_MS = 3_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000;
 
 // Priority defaults
@@ -30,6 +31,7 @@ export interface AIJobParams {
   tier: string;
   payload: Record<string, unknown>;
   toolTimeout: number;
+  expiresAt?: number;
 }
 
 export interface AIJobResult {
@@ -189,6 +191,14 @@ export class AIPriorityQueueService {
     this.worker = new Worker(
       QUEUE_NAME,
       async (job: Job) => {
+        const expiresAt = job.data?.expiresAt;
+        if (
+          typeof expiresAt === 'number' &&
+          expiresAt - Date.now() < MIN_SAFE_EXECUTION_MS
+        ) {
+          throw new UnrecoverableError('AI job expired before processing');
+        }
+
         const op = job.data?.operationType ?? job.name;
         const handler = this.operationHandlers.get(op);
         if (!handler) {
@@ -200,8 +210,16 @@ export class AIPriorityQueueService {
         connection: workerRedisConfig,
         concurrency: DEFAULT_CONCURRENCY,
         lockDuration: WORKER_LOCK_DURATION_MS,
+        maxStalledCount: 0,
+        maxStartedAttempts: 1,
       }
     );
+
+    this.worker.on?.('stalled', (jobId: string) => {
+      logger.warn('AIPriorityQueue: Job stalled and failed without retry', {
+        jobId,
+      });
+    });
 
     this.worker.on('lockRenewalFailed', (jobIds: string[]) => {
       logger.warn('AIPriorityQueue: Worker lock renewal failed', { jobIds });
@@ -268,10 +286,16 @@ export class AIPriorityQueueService {
 
     // Phase A: enqueue job. Only fall back to directExecutor if enqueue itself fails
     // due to a Redis connectivity/offline-queue error (job was never persisted).
+    const waitTimeoutMs = params.toolTimeout + 15_000;
+    const jobData: AIJobParams = {
+      ...params,
+      expiresAt: params.expiresAt ?? Date.now() + waitTimeoutMs,
+    };
+
     let job: Job;
     try {
       const jobId = `${params.operationType}-${crypto.randomUUID()}`;
-      job = await this.queue.add(params.operationType, params, {
+      job = await this.queue.add(params.operationType, jobData, {
         jobId,
         priority,
       });
@@ -287,7 +311,7 @@ export class AIPriorityQueueService {
     try {
       const result = await job.waitUntilFinished(
         this.queueEvents,
-        params.toolTimeout + 15000
+        waitTimeoutMs
       );
       return result;
     } catch (waitErr: unknown) {
