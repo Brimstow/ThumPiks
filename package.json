@@ -6,7 +6,10 @@
     "test": "cd thumpiks && npm test",
     "test:ci": "cd thumpiks && npm run test:ci",
     "lint": "cd thumpiks && npm run lint",
-    "format": "cd thumpiks && npm run format"
+    "format": "cd thumpiks && npm run format",
+    "test:aiops": "node --test scripts/__tests__/*.test.mjs",
+    "aiops:gate": "node scripts/aiops-pre-pr-gate.mjs",
+    "aiops:canary": "node scripts/staging-smoke-canary.mjs --markdown"
   },
   "devDependencies": {
     "@prisma/client": "^6.18.0",

@@ -1,0 +1,163 @@
+name: Staging Smoke Canary
+
+on:
+  push:
+    branches: [staging]
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run probes without mutating GitHub Issues or failing the workflow'
+        required: false
+        default: false
+        type: boolean
+      force_failure:
+        description: 'Append synthetic force_failure_probe (isolated under aiops-test)'
+        required: false
+        default: false
+        type: boolean
+      resolve_test_incident:
+        description: 'Auto-close open aiops-test drill incident when real probes pass'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: '${{ github.workflow }}-staging'
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Staging smoke & security canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'staging' }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+
+      - name: Run staging smoke canary
+        id: probe
+        continue-on-error: true
+        env:
+          CANARY_API_URL: https://thumbnail-maker-studio-staging.up.railway.app
+          CANARY_WEB_URL: https://staging--thumbnail-maker-studio.netlify.app
+          CANARY_PROBE_TOKEN: ${{ secrets.CANARY_PROBE_TOKEN }}
+          CANARY_SHA_ENFORCED: ${{ vars.CANARY_SHA_ENFORCED }}
+          FORCE_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure && 'true' || 'false' }}
+          REPORT_PATH: canary-report.json
+          SUMMARY_PATH: canary-summary.md
+        run: |
+          set -euo pipefail
+          BACKEND_EXPECTED_SHA=$(git log -n 1 --format=%H -- 'thumpiks/' ':(exclude)thumpiks/client/**' ':(exclude)thumpiks/**/*.md')
+          ARGS=(--output "$REPORT_PATH")
+          if [ "$CANARY_SHA_ENFORCED" = "true" ] && [ -n "$BACKEND_EXPECTED_SHA" ]; then
+            ARGS+=(--expected-sha "$BACKEND_EXPECTED_SHA" --settle-timeout-ms 480000 --settle-interval-ms 15000)
+          elif [ -n "$BACKEND_EXPECTED_SHA" ]; then
+            echo "::notice::CANARY_SHA_ENFORCED is not true yet; skipping buildSha lock for ${BACKEND_EXPECTED_SHA:0:12} until CANARY_PROBE_TOKEN is provisioned."
+          fi
+          if [ "$FORCE_FAILURE" = "true" ]; then
+            ARGS+=(--force-failure)
+          fi
+          node scripts/staging-smoke-canary.mjs "${ARGS[@]}" --markdown > "$SUMMARY_PATH" || true
+          if [ -f "$SUMMARY_PATH" ]; then
+            cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Reconcile canary incident issue
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          REPORT_PATH: canary-report.json
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          FORCE_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure && 'true' || 'false' }}
+          RESOLVE_TEST_INCIDENT: ${{ github.event_name == 'workflow_dispatch' && inputs.resolve_test_incident && 'true' || 'false' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = await import('node:fs/promises');
+            const { pathToFileURL } = await import('node:url');
+            const path = await import('node:path');
+            const modUrl = pathToFileURL(path.resolve('scripts/lib/canary-incident.mjs')).href;
+            const { reconcileCanaryIncident } = await import(modUrl);
+
+            const reportPath = process.env.REPORT_PATH || 'canary-report.json';
+            const dryRun = process.env.DRY_RUN === 'true';
+            const forceFailure = process.env.FORCE_FAILURE === 'true';
+            const resolveTestIncident = process.env.RESOLVE_TEST_INCIDENT === 'true';
+            const runUrl = process.env.RUN_URL || '';
+
+            const raw = await fs.readFile(reportPath, 'utf8');
+            const report = JSON.parse(raw);
+
+            // Always reconcile real staging probes against the real staging incident
+            // so a forced-failure drill can never hide a simultaneous real outage.
+            const realChecks = (report.checks ?? []).filter(c => c.name !== 'force_failure_probe');
+            const realFailedChecks = (report.failedChecks ?? []).filter(c => c.name !== 'force_failure_probe');
+            const realReport = {
+              ...report,
+              checks: realChecks,
+              failedChecks: realFailedChecks,
+              ok: realFailedChecks.length === 0,
+            };
+
+            const stagingResult = await reconcileCanaryIncident({
+              octokit: github,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              report: realReport,
+              runUrl,
+              targetEnv: 'staging',
+              forceFailure: false,
+              dryRun,
+            });
+            core.info(`Staging incident reconciliation: ${JSON.stringify(stagingResult)}`);
+
+            if (forceFailure) {
+              const syntheticFailed = (report.failedChecks ?? []).filter(c => c.name === 'force_failure_probe');
+              const testReport = {
+                ...report,
+                checks: syntheticFailed,
+                failedChecks: syntheticFailed,
+                ok: syntheticFailed.length === 0,
+              };
+              const testResult = await reconcileCanaryIncident({
+                octokit: github,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                report: testReport,
+                runUrl,
+                targetEnv: 'test',
+                forceFailure: true,
+                dryRun,
+              });
+              core.info(`Synthetic test incident reconciliation: ${JSON.stringify(testResult)}`);
+            } else if (resolveTestIncident && realReport.ok) {
+              const resolveResult = await reconcileCanaryIncident({
+                octokit: github,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                report: { ...realReport, ok: true, failedChecks: [] },
+                runUrl,
+                targetEnv: 'test',
+                resolveTestIncident: true,
+                dryRun,
+              });
+              core.info(`Synthetic test incident resolution: ${JSON.stringify(resolveResult)}`);
+            }
+
+            if (!report.ok && !dryRun) {
+              core.setFailed(`Staging smoke canary failed (${report.failedChecks.length} check(s))`);
+            }
