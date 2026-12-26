@@ -1,3 +1,9 @@
+import { SafeUrlError } from './safe-fetch.util';
+import {
+  sanitizeSvgStrict,
+  stripLeadingSvgPrologue,
+} from './svg-sanitizer.util';
+
 export type AllowedImageMime =
   | 'image/png'
   | 'image/jpeg'
@@ -141,4 +147,147 @@ export function validateBase64ImageUpload(
   }
 
   return { valid: true, mimeType: detectedMime };
+}
+
+/**
+ * Detect AVIF container magic bytes (`ftyp` box with `avif`/`avis` major or compatible brand).
+ */
+export function detectAvifMagicBytes(buffer: Buffer): boolean {
+  if (buffer.length < 12) {
+    return false;
+  }
+  const boxSize = buffer.readUInt32BE(0);
+  if (boxSize < 12) {
+    return false;
+  }
+  const boxType = buffer.subarray(4, 8).toString('ascii');
+  if (boxType !== 'ftyp') {
+    return false;
+  }
+  const majorBrand = buffer.subarray(8, 12).toString('ascii');
+  if (majorBrand === 'avif' || majorBrand === 'avis') {
+    return true;
+  }
+  if (majorBrand === 'mif1' || majorBrand === 'msf1') {
+    const limit = Math.min(boxSize, buffer.length);
+    for (let offset = 16; offset + 4 <= limit; offset += 4) {
+      const compatBrand = buffer.subarray(offset, offset + 4).toString('ascii');
+      if (compatBrand === 'avif' || compatBrand === 'avis') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Detect Windows ICO header and validate ICONDIRENTRY bounds strictly.
+ */
+export function detectIcoMagicBytes(buffer: Buffer): boolean {
+  if (buffer.length < 22) {
+    return false;
+  }
+  if (
+    buffer[0] !== 0x00 ||
+    buffer[1] !== 0x00 ||
+    buffer[2] !== 0x01 ||
+    buffer[3] !== 0x00
+  ) {
+    return false;
+  }
+  const count = buffer.readUInt16LE(4);
+  if (count < 1 || count > 64) {
+    return false;
+  }
+  const dirEnd = 6 + 16 * count;
+  if (buffer.length < dirEnd) {
+    return false;
+  }
+  for (let i = 0; i < count; i++) {
+    const entryOffset = 6 + 16 * i;
+    const bytesInRes = buffer.readUInt32LE(entryOffset + 8);
+    const imageOffset = buffer.readUInt32LE(entryOffset + 12);
+    if (
+      bytesInRes === 0 ||
+      imageOffset < dirEnd ||
+      imageOffset + bytesInRes > buffer.length
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const ALLOWED_BRAND_ASSET_MIMES = new Set([
+  '',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+
+/**
+ * Unified validator for Brand Kit image uploads (URL-fetched or base64-decoded).
+ * Accepts PNG, JPEG, WebP, GIF, AVIF, ICO — and strictly sanitized SVG only when
+ * `options.allowSvg` is true (logos only). Throws `SafeUrlError` on invalid inputs.
+ */
+export function validateBrandAssetBuffer(
+  buffer: Buffer,
+  declaredMime: string,
+  options: { allowSvg: boolean }
+): { mimeType: string; buffer: Buffer } {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new SafeUrlError('URL did not return a supported image');
+  }
+
+  const normalizedMime =
+    (declaredMime || '').split(';')[0]?.trim().toLowerCase() || '';
+  const isAllowedDeclared =
+    ALLOWED_BRAND_ASSET_MIMES.has(normalizedMime) ||
+    (options.allowSvg && normalizedMime === 'image/svg+xml');
+
+  if (!isAllowedDeclared) {
+    throw new SafeUrlError('URL did not return a supported image');
+  }
+
+  const rasterMime = detectImageMimeFromMagicBytes(buffer);
+  if (rasterMime) {
+    return { mimeType: rasterMime, buffer };
+  }
+
+  if (detectAvifMagicBytes(buffer)) {
+    return { mimeType: 'image/avif', buffer };
+  }
+
+  if (detectIcoMagicBytes(buffer)) {
+    return { mimeType: 'image/x-icon', buffer };
+  }
+
+  if (options.allowSvg && !buffer.includes(0)) {
+    const rawText = buffer.toString('utf8');
+    if (/<!ENTITY/i.test(rawText) || /<!DOCTYPE\b[^>]*\[/i.test(rawText)) {
+      throw new SafeUrlError('URL did not return a supported image');
+    }
+    const stripped = stripLeadingSvgPrologue(rawText);
+    if (/^<svg\b/i.test(stripped)) {
+      let sanitized: string;
+      try {
+        sanitized = sanitizeSvgStrict(rawText);
+      } catch {
+        throw new SafeUrlError('URL did not return a supported image');
+      }
+      return {
+        mimeType: 'image/svg+xml',
+        buffer: Buffer.from(sanitized, 'utf8'),
+      };
+    }
+  }
+
+  throw new SafeUrlError('URL did not return a supported image');
 }

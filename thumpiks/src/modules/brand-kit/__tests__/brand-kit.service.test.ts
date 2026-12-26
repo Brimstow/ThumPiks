@@ -603,7 +603,7 @@ describe('BrandKitService', () => {
         name: 'Hero',
         category: 'hero',
         tags: ['main'],
-        imageData: 'data:image/jpeg;base64,/9j/4AAQ=',
+        imageData: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
       });
 
       expect(mockPrisma.brandPhoto.create).toHaveBeenCalledWith({

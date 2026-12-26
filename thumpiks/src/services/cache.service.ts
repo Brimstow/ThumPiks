@@ -265,6 +265,61 @@ export class CacheService {
   }
 
   /**
+   * Atomically set a key only if it does not already exist (Redis `SET EX NX`).
+   * Returns `true` if this caller wrote the key, `false` if it already existed.
+   */
+  async setIfNotExists(
+    key: string,
+    value: unknown,
+    ttlSeconds = CacheTTL.MEDIUM
+  ): Promise<boolean> {
+    if (!this.enabled || value === undefined) {
+      return false;
+    }
+
+    let serialized: string | null = null;
+    try {
+      serialized = JSON.stringify(value);
+      const byteLength = Buffer.byteLength(serialized, 'utf8');
+      if (byteLength > MAX_CACHE_VALUE_BYTES) {
+        logger.warn('Skipping cache NX write for oversized payload', {
+          category: 'cache',
+          key,
+          byteLength,
+          maxBytes: MAX_CACHE_VALUE_BYTES,
+        });
+        return false;
+      }
+    } catch {
+      serialized = null;
+    }
+
+    if (serialized !== null && this.canUseRedis()) {
+      try {
+        const res = await this.redis!.set(
+          key,
+          serialized,
+          'EX',
+          ttlSeconds,
+          'NX'
+        );
+        return res === 'OK';
+      } catch {
+        this.isRedisAvailable = false;
+      }
+    }
+
+    // In-memory fallback (single-threaded Node = atomic check-and-set)
+    if (this.inMemoryCache.has(key)) {
+      return false;
+    }
+    this.inMemoryCache.set(key, value as CacheValue, {
+      ttl: ttlSeconds > 0 ? ttlSeconds * MILLISECONDS_PER_SECOND : 0,
+    });
+    return true;
+  }
+
+  /**
    * Delete cached data using non-blocking UNLINK when supported.
    */
   async del(key: string): Promise<void> {

@@ -381,7 +381,38 @@ export async function cleanupExpiredOriginals(): Promise<number> {
   for (const thumbnail of expired) {
     try {
       if (thumbnail.originalPublicId) {
-        await storage.delete(thumbnail.originalPublicId);
+        const hasUnsafeChars =
+          thumbnail.originalPublicId.includes('..') ||
+          Array.from(thumbnail.originalPublicId).some(
+            ch => ch.charCodeAt(0) <= 0x1f
+          );
+        if (hasUnsafeChars) {
+          logger.warn(
+            '[Cleanup] Skipping unsafe originalPublicId (leaving DB row intact for investigation)',
+            {
+              thumbnailId: thumbnail.id,
+            }
+          );
+          continue;
+        } else {
+          const otherRefs = await prisma.thumbnail.count({
+            where: {
+              originalPublicId: thumbnail.originalPublicId,
+              id: { not: thumbnail.id },
+            },
+          });
+          if (otherRefs === 0) {
+            await storage.delete(thumbnail.originalPublicId);
+          } else {
+            logger.warn(
+              '[Cleanup] Skipping delete for shared originalPublicId',
+              {
+                thumbnailId: thumbnail.id,
+                otherRefs,
+              }
+            );
+          }
+        }
       }
 
       await prisma.thumbnail.update({

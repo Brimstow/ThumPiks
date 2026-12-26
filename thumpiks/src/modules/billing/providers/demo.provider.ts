@@ -76,12 +76,15 @@ export class DemoBillingProvider implements BillingProvider {
 
     const { userId, packId } = params;
 
+    const sessionId = `demo_pack_${Date.now()}`;
     const clientUrl = getClientUrl();
     const demoUrl =
-      `${clientUrl}/demo-checkout?` +
-      `userId=${userId}&` +
-      `planId=${packId}&` +
-      `sessionId=demo_pack_${Date.now()}`;
+      `${clientUrl}/demo-checkout` +
+      `?session=${encodeURIComponent(sessionId)}` +
+      `&user=${encodeURIComponent(userId)}` +
+      `&plan=${encodeURIComponent(packId)}` +
+      `&cycle=one_time` +
+      `&type=credit_pack`;
 
     logger.info('DEMO MODE: Credit pack checkout created', { userId, packId });
     return demoUrl;

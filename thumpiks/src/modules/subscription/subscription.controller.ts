@@ -3,6 +3,7 @@ import { AuthRequest } from '../../types/auth';
 import {
   createCheckoutSession,
   getCurrentSubscription,
+  ensureFreeSubscription,
   cancelSubscription,
   deductCredits,
   handleCheckoutComplete,
@@ -16,7 +17,7 @@ import {
   PRICING_FAQS,
 } from './subscription.config';
 import { getCurrentPricing } from './pricing.service';
-import { addPurchasedCredits } from '../credit/credit.service';
+import { addPurchasedCredits, CREDIT_PACKS } from '../credit/credit.service';
 import { executeIdempotentWebhook } from '../billing';
 import { logger } from '../../utils/logger';
 import {
@@ -493,7 +494,7 @@ export const getPricing = async (_req: Request, res: Response) => {
  */
 export const demoComplete = async (req: AuthRequest, res: Response) => {
   try {
-    const { session, plan, cycle } = req.body;
+    const { session, plan, cycle, type } = req.body;
     const userId = req.user?.id;
 
     if (!userId) {
@@ -514,6 +515,44 @@ export const demoComplete = async (req: AuthRequest, res: Response) => {
     if (!session || !plan || !cycle) {
       return res.status(400).json({
         error: 'Session, plan, and cycle are required',
+      });
+    }
+
+    const isCreditPack =
+      type === 'credit_pack' || CREDIT_PACKS.some(p => p.id === plan);
+    if (isCreditPack) {
+      if (!CREDIT_PACKS.some(p => p.id === plan)) {
+        return res.status(400).json({
+          error: 'Invalid credit pack ID',
+        });
+      }
+
+      try {
+        await addPurchasedCredits(userId, plan, `demo_pack:${session}`, 'demo');
+      } catch (err) {
+        if (err instanceof Error && err.message === 'No subscription found') {
+          await ensureFreeSubscription(userId);
+          await addPurchasedCredits(
+            userId,
+            plan,
+            `demo_pack:${session}`,
+            'demo'
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        type: 'credit_pack',
+        message: 'Demo credits added successfully',
+      });
+    }
+
+    if (cycle !== 'monthly' && cycle !== 'annual') {
+      return res.status(400).json({
+        error: 'Invalid billing cycle for subscription plan',
       });
     }
 

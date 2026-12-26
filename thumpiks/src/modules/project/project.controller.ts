@@ -62,7 +62,7 @@ export class ProjectController {
       if (parentProjectId) {
         const parentProject =
           await getProjectService().getProjectById(parentProjectId);
-        if (!parentProject || parentProject.userId !== user.id) {
+        if (parentProject?.userId !== user.id) {
           return res.status(400).json({
             error: 'Invalid parent project or access denied',
           });
@@ -79,7 +79,10 @@ export class ProjectController {
 
       return res.status(201).json({ project });
     } catch (error: unknown) {
-      logger.error('Error creating project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error creating project',
+        error instanceof Error ? error : new Error(String(error))
+      );
 
       const message = error instanceof Error ? error.message : String(error);
       // Handle hierarchy validation errors
@@ -159,7 +162,10 @@ export class ProjectController {
         },
       });
     } catch (error) {
-      logger.error('Error fetching projects', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error fetching projects',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -174,7 +180,7 @@ export class ProjectController {
         return res.status(400).json({ error: 'Project ID is required' });
       }
 
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -187,7 +193,10 @@ export class ProjectController {
 
       return res.status(200).json({ project });
     } catch (error) {
-      logger.error('Error fetching project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error fetching project',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -203,7 +212,7 @@ export class ProjectController {
       }
       const { name, description, featuredThumbnailId } = req.body;
 
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -222,7 +231,10 @@ export class ProjectController {
 
       return res.status(200).json({ project: updatedProject });
     } catch (error) {
-      logger.error('Error updating project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error updating project',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -236,7 +248,7 @@ export class ProjectController {
       if (!id) {
         return res.status(400).json({ error: 'Project ID is required' });
       }
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -250,7 +262,10 @@ export class ProjectController {
       await getProjectService().deleteProject(id);
       return res.status(200).json({ success: true });
     } catch (error) {
-      logger.error('Error deleting project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error deleting project',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -266,7 +281,7 @@ export class ProjectController {
       }
 
       // Verify project exists and user owns it
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -282,7 +297,10 @@ export class ProjectController {
       );
       return res.status(201).json({ project: duplicateProject });
     } catch (error: unknown) {
-      logger.error('Error duplicating project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error duplicating project',
+        error instanceof Error ? error : new Error(String(error))
+      );
 
       const message = error instanceof Error ? error.message : String(error);
       if (
@@ -306,7 +324,7 @@ export class ProjectController {
         return res.status(400).json({ error: 'Project ID is required' });
       }
 
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -322,7 +340,10 @@ export class ProjectController {
       );
       return res.status(200).json({ project: archivedProject });
     } catch (error: unknown) {
-      logger.error('Error archiving project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error archiving project',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -337,7 +358,7 @@ export class ProjectController {
         return res.status(400).json({ error: 'Project ID is required' });
       }
 
-      const project = await getProjectService().getProjectById(id);
+      const project = await getProjectService().getProjectById(id, user.id);
 
       if (!project) {
         return res.status(404).json({ error: 'Project not found' });
@@ -353,7 +374,10 @@ export class ProjectController {
       );
       return res.status(200).json({ project: unarchivedProject });
     } catch (error: unknown) {
-      logger.error('Error unarchiving project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error unarchiving project',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -396,7 +420,10 @@ export class ProjectController {
         return res.status(400).json({ error: message });
       }
 
-      logger.error('Error setting featured thumbnail', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error setting featured thumbnail',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -412,12 +439,13 @@ export class ProjectController {
       const user = requireUser(req, res);
       if (!user) return;
 
-      const projectsTree = await getProjectService().getProjectsTree(
-        user.id
-      );
+      const projectsTree = await getProjectService().getProjectsTree(user.id);
       return res.status(200).json({ projectsTree });
     } catch (error) {
-      logger.error('Error fetching projects tree', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error fetching projects tree',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -438,14 +466,20 @@ export class ProjectController {
 
       // Verify the parent project belongs to the user
       const parentProject = await getProjectService().getProjectById(id);
-      if (!parentProject || parentProject.userId !== user.id) {
+      if (parentProject?.userId !== user.id) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
-      const children = await getProjectService().getProjectChildren(id);
+      const children = await getProjectService().getProjectChildren(
+        id,
+        user.id
+      );
       return res.status(200).json({ children });
     } catch (error) {
-      logger.error('Error fetching project children', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error fetching project children',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -463,15 +497,21 @@ export class ProjectController {
       if (!id) {
         return res.status(400).json({ error: 'Project ID is required' });
       }
-      const project = await getProjectService().getProjectById(id);
-      if (!project || project.userId !== user.id) {
+      const project = await getProjectService().getProjectById(id, user.id);
+      if (project?.userId !== user.id) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
-      const breadcrumb = await getProjectService().getProjectBreadcrumb(id);
+      const breadcrumb = await getProjectService().getProjectBreadcrumb(
+        id,
+        user.id
+      );
       return res.status(200).json({ breadcrumb });
     } catch (error) {
-      logger.error('Error fetching project breadcrumb', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error fetching project breadcrumb',
+        error instanceof Error ? error : new Error(String(error))
+      );
       return res.status(500).json({ error: 'Internal server error' });
     }
   }
@@ -492,15 +532,15 @@ export class ProjectController {
       const { newParentId } = req.body;
 
       // Verify the project belongs to the user
-      const project = await getProjectService().getProjectById(id);
-      if (!project || project.userId !== user.id) {
+      const project = await getProjectService().getProjectById(id, user.id);
+      if (project?.userId !== user.id) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
       // If new parent is specified, verify it belongs to the user
       if (newParentId) {
         const newParent = await getProjectService().getProjectById(newParentId);
-        if (!newParent || newParent.userId !== user.id) {
+        if (newParent?.userId !== user.id) {
           return res.status(400).json({ error: 'Invalid new parent project' });
         }
       }
@@ -511,7 +551,10 @@ export class ProjectController {
       );
       return res.status(200).json({ project: movedProject });
     } catch (error: unknown) {
-      logger.error('Error moving project', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error moving project',
+        error instanceof Error ? error : new Error(String(error))
+      );
 
       const message = error instanceof Error ? error.message : String(error);
       // Handle specific move validation errors

@@ -2,7 +2,6 @@ import { Router } from 'express';
 import { ProjectController } from './project.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
-import { cacheMiddleware } from '../../middleware/cache.middleware';
 
 const router = Router();
 const projectController = new ProjectController();
@@ -22,14 +21,9 @@ router.post('/', authenticateToken, (req, res) => {
 router.get('/', authenticateToken, (req, res) => {
   projectController.getProjects(req as AuthRequest, res);
 });
-router.get(
-  '/:id',
-  authenticateToken,
-  cacheMiddleware({ ttl: 600 }),
-  (req, res) => {
-    projectController.getProjectById(req as AuthRequest, res);
-  }
-);
+router.get('/:id', authenticateToken, (req, res) => {
+  projectController.getProjectById(req as AuthRequest, res);
+});
 router.put('/:id', authenticateToken, (req, res) => {
   projectController.updateProject(req as AuthRequest, res);
 });
@@ -57,22 +51,12 @@ router.put('/:projectId/featured-thumbnail', authenticateToken, (req, res) => {
 });
 
 // More hierarchy routes
-router.get(
-  '/:id/children',
-  authenticateToken,
-  cacheMiddleware({ ttl: 300 }),
-  (req, res) => {
-    projectController.getProjectChildren(req as AuthRequest, res);
-  }
-);
-router.get(
-  '/:id/breadcrumb',
-  authenticateToken,
-  cacheMiddleware({ ttl: 600 }),
-  (req, res) => {
-    projectController.getProjectBreadcrumb(req as AuthRequest, res);
-  }
-);
+router.get('/:id/children', authenticateToken, (req, res) => {
+  projectController.getProjectChildren(req as AuthRequest, res);
+});
+router.get('/:id/breadcrumb', authenticateToken, (req, res) => {
+  projectController.getProjectBreadcrumb(req as AuthRequest, res);
+});
 router.put('/:id/move', authenticateToken, (req, res) => {
   projectController.moveProject(req as AuthRequest, res);
 });

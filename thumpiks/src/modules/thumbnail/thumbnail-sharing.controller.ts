@@ -516,9 +516,14 @@ export const revokeShareLink = async (req: AuthRequest, res: Response) => {
       parameters: updatedParameters,
     });
 
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       message: 'Share link revoked successfully',
-      thumbnail: updatedThumbnail,
+      thumbnail: sanitizeThumbnailForPlan(
+        updatedThumbnail,
+        shouldApplyWatermark(planType)
+      ),
     });
   } catch (error) {
     logger.error(
@@ -603,7 +608,14 @@ export const recategorizeThumbnail = async (
       user.id
     );
 
-    return res.status(200).json({ thumbnail });
+    const subscription = await getCurrentSubscription(user.id);
+    const planType = subscription?.planType || 'free';
+    return res.status(200).json({
+      thumbnail: sanitizeThumbnailForPlan(
+        thumbnail,
+        shouldApplyWatermark(planType)
+      ),
+    });
   } catch (error: unknown) {
     const errMsg = error instanceof Error ? error.message : '';
     if (errMsg === 'Thumbnail not found') {

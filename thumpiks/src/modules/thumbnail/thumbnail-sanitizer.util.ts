@@ -9,22 +9,44 @@ export const THUMBNAIL_LIST_OMIT = {
   originalPublicId: true,
 } as const;
 
+function sanitizeValue(
+  value: unknown,
+  shouldStrip: boolean,
+  visited: WeakMap<object, unknown>
+): unknown {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    value instanceof Date ||
+    Buffer.isBuffer(value) ||
+    value instanceof RegExp
+  ) {
+    return value;
+  }
+  if (visited.has(value)) {
+    return visited.get(value);
+  }
+  if (Array.isArray(value)) {
+    const arr: unknown[] = [];
+    visited.set(value, arr);
+    for (const item of value) {
+      arr.push(sanitizeValue(item, shouldStrip, visited));
+    }
+    return arr;
+  }
+  const result: Record<string, unknown> = {};
+  visited.set(value, result);
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'originalPublicId') continue;
+    if (shouldStrip && key === 'originalImageUrl') continue;
+    result[key] = sanitizeValue(val, shouldStrip, visited);
+  }
+  return result;
+}
+
 export function sanitizeThumbnailForPlan<T>(
   thumbnail: T,
   shouldStrip: boolean
 ): T {
-  if (!thumbnail || typeof thumbnail !== 'object') {
-    return thumbnail;
-  }
-  const record = thumbnail as Record<string, unknown>;
-  const { originalPublicId: ignoredOriginalPublicId, ...withoutPublicId } =
-    record;
-  void ignoredOriginalPublicId;
-  if (!shouldStrip) {
-    return withoutPublicId as T;
-  }
-  const { originalImageUrl: ignoredOriginalImageUrl, ...withoutOriginals } =
-    withoutPublicId;
-  void ignoredOriginalImageUrl;
-  return withoutOriginals as T;
+  return sanitizeValue(thumbnail, shouldStrip, new WeakMap()) as T;
 }

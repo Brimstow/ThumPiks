@@ -317,7 +317,7 @@ describe('PR #27 Track A - M-1: Tenant-scoped cache invalidation', () => {
     expect(patterns).not.toContain('api:tenant-42:*');
   });
 
-  it('ProjectService.updateProject invalidates projects:user:<id>* once and evicts exact route cache keys', async () => {
+  it('ProjectService.updateProject bumps cache:v:projects:u:<id> with zero delPattern project scans', async () => {
     const projectService = new ProjectService();
     mockPrisma.project.findUnique.mockResolvedValue({
       id: 'proj-1',
@@ -332,17 +332,12 @@ describe('PR #27 Track A - M-1: Tenant-scoped cache invalidation', () => {
 
     await projectService.updateProject('proj-1', { name: 'New' });
 
-    const patterns = mockCache.delPattern.mock.calls.map((c: any[]) => c[0]);
-    expect(patterns).toEqual(['projects:user:tenant-42*']);
-    expect(mockCache.del).toHaveBeenCalledWith(
-      'api:v1:u:tenant-42:/api/projects/proj-1:'
+    expect(mockCache.set).toHaveBeenCalledWith(
+      'cache:v:projects:u:tenant-42',
+      expect.any(String),
+      expect.any(Number)
     );
-    expect(mockCache.del).toHaveBeenCalledWith(
-      'api:v1:u:tenant-42:/api/projects/proj-1/children:'
-    );
-    expect(mockCache.del).toHaveBeenCalledWith(
-      'api:v1:u:tenant-42:/api/projects/proj-1/breadcrumb:'
-    );
+    expect(mockCache.delPattern).not.toHaveBeenCalled();
   });
 
   it('project.routes.ts delegates project cache invalidation to ProjectService (no invalidateCacheMiddleware)', () => {

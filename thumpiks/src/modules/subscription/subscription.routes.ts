@@ -13,6 +13,7 @@ import {
 import { validateRequest } from '../../middleware/validation.middleware';
 import { authenticate } from '../../middleware/auth.middleware';
 import { isStrictProduction } from '../../utils/env';
+import { CREDIT_PACKS } from './subscription.config';
 
 const router = Router();
 
@@ -135,13 +136,25 @@ if (!isStrictProduction()) {
           field: 'plan',
           required: true,
           type: 'string',
-          whitelist: ['free', 'starter', 'pro', 'ultra_pro'],
+          whitelist: [
+            'free',
+            'starter',
+            'pro',
+            'ultra_pro',
+            ...CREDIT_PACKS.map(p => p.id),
+          ],
         },
         {
           field: 'cycle',
           required: true,
           type: 'string',
-          whitelist: ['monthly', 'annual'],
+          whitelist: ['monthly', 'annual', 'one_time'],
+        },
+        {
+          field: 'type',
+          required: false,
+          type: 'string',
+          whitelist: ['subscription', 'credit_pack'],
         },
       ],
     }),

@@ -63,6 +63,12 @@ const BillingTab: React.FC = () => {
   const [billingHistory, setBillingHistory] = useState<BillingHistoryItem[]>([]);
   const [loadingBilling, setLoadingBilling] = useState(false);
   const [currentSubscription, setCurrentSubscription] = useState<Subscription | null>(null);
+  const [portalLoading, setPortalLoading] = useState(false);
+  const [portalNotice, setPortalNotice] = useState<{
+    type: 'info' | 'error';
+    text: string;
+    showUpgradeCta?: boolean;
+  } | null>(null);
 
   useEffect(() => {
     fetchBillingData();
@@ -88,10 +94,47 @@ const BillingTab: React.FC = () => {
   };
 
   const handleManagePaymentMethods = async () => {
+    if (portalLoading) return;
+    setPortalLoading(true);
+    setPortalNotice(null);
     try {
-      const response = await authPost('/api/billing/portal', { returnUrl: window.location.href });
-      if (response.ok) { const data = await response.json(); window.location.href = data.url; }
-    } catch (error) { console.error('Failed to create billing portal session:', error); }
+      const response = await authPost('/api/billing/portal', {
+        returnUrl: window.location.href,
+      });
+      if (response.ok) {
+        const data = await response.json();
+        window.location.href = data.url;
+        return;
+      }
+
+      const data = (await response.json().catch(() => null)) as {
+        code?: string;
+        error?: string;
+      } | null;
+      if (data?.code === 'NO_BILLING_ACCOUNT') {
+        setPortalNotice({
+          type: 'info',
+          text:
+            data.error ||
+            'No billing profile yet. Choose a plan or credit pack to set up billing.',
+          showUpgradeCta: true,
+        });
+      } else {
+        setPortalNotice({
+          type: 'error',
+          text:
+            data?.error || 'Unable to open billing portal. Please try again.',
+        });
+      }
+    } catch (error) {
+      console.error('Failed to create billing portal session:', error);
+      setPortalNotice({
+        type: 'error',
+        text: 'Unable to open billing portal. Please try again.',
+      });
+    } finally {
+      setPortalLoading(false);
+    }
   };
 
   const findPlan = (planType: string) => pricingPlans.find(p => p.id === planType);
@@ -158,10 +201,30 @@ const BillingTab: React.FC = () => {
       <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 sm:p-6">
         <div className="flex items-center justify-between gap-2 mb-4">
           <h2 className="text-lg font-semibold text-slate-100">Payment Methods</h2>
-          <button onClick={handleManagePaymentMethods} className="flex items-center gap-2 text-sm text-blue-400 hover:text-blue-300 transition-colors whitespace-nowrap">
+          <button onClick={handleManagePaymentMethods} disabled={portalLoading} className="flex items-center gap-2 text-sm text-blue-400 hover:text-blue-300 transition-colors whitespace-nowrap disabled:opacity-50">
             <Plus className="w-4 h-4" /><span className="hidden sm:inline">Manage Payment Methods</span><span className="sm:hidden">Manage</span>
           </button>
         </div>
+        {portalNotice && (
+          <div
+            role={portalNotice.type === 'info' ? 'status' : 'alert'}
+            className={`mb-4 p-3 rounded-xl border text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              portalNotice.type === 'info'
+                ? 'bg-blue-500/10 border-blue-500/30 text-blue-200'
+                : 'bg-red-500/10 border-red-500/30 text-red-300'
+            }`}
+          >
+            <span>{portalNotice.text}</span>
+            {portalNotice.showUpgradeCta && (
+              <button
+                onClick={() => navigate('/dashboard/pricing')}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+              >
+                Choose a Plan
+              </button>
+            )}
+          </div>
+        )}
         {loadingBilling ? (
           <div className="flex items-center justify-center py-8"><RefreshCw className="w-6 h-6 animate-spin text-slate-500" /></div>
         ) : paymentMethods.length > 0 ? (
@@ -187,7 +250,7 @@ const BillingTab: React.FC = () => {
           <div className="text-center py-8">
             <CreditCard className="w-12 h-12 mx-auto text-slate-600 mb-3" />
             <p className="text-slate-400 text-sm mb-4">No payment methods on file</p>
-            <button onClick={handleManagePaymentMethods} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors">Add Payment Method</button>
+            <button onClick={handleManagePaymentMethods} disabled={portalLoading} className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50">Add Payment Method</button>
           </div>
         )}
       </div>

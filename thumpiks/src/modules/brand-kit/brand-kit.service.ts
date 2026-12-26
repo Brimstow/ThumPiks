@@ -8,18 +8,18 @@ import {
   safeFetchExternalUrl,
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
-import { detectImageMimeFromMagicBytes } from '../../utils/image-validation.util';
+import { validateBrandAssetBuffer } from '../../utils/image-validation.util';
 
-const ALLOWED_FETCH_CONTENT_TYPES = new Set([
-  '',
-  'application/octet-stream',
-  'binary/octet-stream',
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-  'image/gif',
-]);
+const RASTER_ALLOWED_FORMATS = [
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'avif',
+  'ico',
+];
+const LOGO_ALLOWED_FORMATS = [...RASTER_ALLOWED_FORMATS, 'svg'];
 
 const defaultPrisma = getPrisma();
 
@@ -167,29 +167,104 @@ export class BrandKitService {
     };
   }
 
-  private async fetchAndUploadImageUrl(
-    imageUrl: string,
-    folder: string,
-    tags: string[]
-  ) {
-    const { buffer, contentType } = await safeFetchExternalUrl(imageUrl, {
-      maxBytes: 10 * 1024 * 1024,
-      timeoutMs: 15_000,
-    });
-    const mimeType =
-      (contentType || '').split(';')[0]?.trim().toLowerCase() || '';
-    if (!ALLOWED_FETCH_CONTENT_TYPES.has(mimeType)) {
-      throw new SafeUrlError('URL did not return a supported image');
-    }
-    const detectedMime = detectImageMimeFromMagicBytes(buffer);
-    if (!detectedMime) {
-      throw new SafeUrlError('URL did not return a supported image');
-    }
+  private async validateAndUploadBrandAsset(params: {
+    buffer: Buffer;
+    declaredMime: string;
+    folder: string;
+    tags: string[];
+    allowSvg: boolean;
+  }) {
+    const validated = validateBrandAssetBuffer(
+      params.buffer,
+      params.declaredMime,
+      { allowSvg: params.allowSvg }
+    );
     const cloudinary = getCloudinaryProvider();
-    return cloudinary.uploadFromBuffer(buffer, {
-      folder,
-      tags,
+    return cloudinary.uploadFromBuffer(validated.buffer, {
+      folder: params.folder,
+      tags: params.tags,
+      allowedFormats: params.allowSvg
+        ? LOGO_ALLOWED_FORMATS
+        : RASTER_ALLOWED_FORMATS,
     });
+  }
+
+  private parseBase64DataUri(input: string): {
+    buffer: Buffer;
+    declaredMime: string;
+  } {
+    const commaIdx = input.indexOf(',');
+    if (commaIdx <= 5 || input.slice(0, 5).toLowerCase() !== 'data:') {
+      throw new SafeUrlError('Invalid image data URI');
+    }
+
+    const headerParts = input.slice(5, commaIdx).split(';');
+    const encoding = headerParts.pop()?.trim().toLowerCase();
+    if (encoding !== 'base64') {
+      throw new SafeUrlError('Image data URI must be base64-encoded');
+    }
+
+    const declaredMime =
+      headerParts
+        .map(part => part.trim())
+        .find(part => part.length > 0 && !part.includes('='))
+        ?.toLowerCase() || '';
+
+    const cleaned = input.slice(commaIdx + 1).replace(/\s+/g, '');
+    const maxBytes = 10 * 1024 * 1024;
+    if (
+      cleaned.length === 0 ||
+      cleaned.length % 4 !== 0 ||
+      Math.ceil((cleaned.length * 3) / 4) > maxBytes ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)
+    ) {
+      throw new SafeUrlError('Invalid base64 image payload');
+    }
+
+    return {
+      buffer: Buffer.from(cleaned, 'base64'),
+      declaredMime,
+    };
+  }
+
+  private async uploadBrandImageSource(params: {
+    imageData?: string | undefined;
+    imageUrl?: string | undefined;
+    folder: string;
+    tags: string[];
+    allowSvg: boolean;
+  }) {
+    if (params.imageData) {
+      const { buffer, declaredMime } = this.parseBase64DataUri(
+        params.imageData
+      );
+      return this.validateAndUploadBrandAsset({
+        buffer,
+        declaredMime,
+        folder: params.folder,
+        tags: params.tags,
+        allowSvg: params.allowSvg,
+      });
+    }
+
+    if (params.imageUrl) {
+      const { buffer, contentType } = await safeFetchExternalUrl(
+        params.imageUrl,
+        {
+          maxBytes: 10 * 1024 * 1024,
+          timeoutMs: 15_000,
+        }
+      );
+      return this.validateAndUploadBrandAsset({
+        buffer,
+        declaredMime: contentType || '',
+        folder: params.folder,
+        tags: params.tags,
+        allowSvg: params.allowSvg,
+      });
+    }
+
+    return null;
   }
 
   // ── LOGOS ─────────────────────────────────────────────────────────────
@@ -206,28 +281,16 @@ export class BrandKitService {
     let url = '';
     let publicId: string | null = null;
 
-    // Upload to Cloudinary if image data provided
+    // Upload to Cloudinary if image data provided (logos allow sanitized SVG)
     if (data.imageData || data.imageUrl) {
-      const cloudinary = getCloudinaryProvider();
-      const folder = `brand-kit/${data.userId}/logos`;
-
-      if (data.imageData) {
-        const matches = data.imageData.match(/^data:([^;]+);base64,(.+)$/);
-        if (matches?.[2]) {
-          const buffer = Buffer.from(matches[2], 'base64');
-          const result = await cloudinary.uploadFromBuffer(buffer, {
-            folder,
-            tags: ['brand-logo', data.userId],
-          });
-          url = result.secureUrl;
-          publicId = result.publicId;
-        }
-      } else if (data.imageUrl) {
-        const result = await this.fetchAndUploadImageUrl(
-          data.imageUrl,
-          folder,
-          ['brand-logo', data.userId]
-        );
+      const result = await this.uploadBrandImageSource({
+        imageData: data.imageData,
+        imageUrl: data.imageUrl,
+        folder: `brand-kit/${data.userId}/logos`,
+        tags: ['brand-logo', data.userId],
+        allowSvg: true,
+      });
+      if (result) {
         url = result.secureUrl;
         publicId = result.publicId;
       }
@@ -505,28 +568,14 @@ export class BrandKitService {
     let thumbnailUrl: string | null = null;
 
     if (data.imageData || data.imageUrl) {
-      const cloudinary = getCloudinaryProvider();
-      const folder = `brand-kit/${data.userId}/photos`;
-
-      if (data.imageData) {
-        const matches = data.imageData.match(/^data:([^;]+);base64,(.+)$/);
-        if (matches?.[2]) {
-          const buffer = Buffer.from(matches[2], 'base64');
-          const result = await cloudinary.uploadFromBuffer(buffer, {
-            folder,
-            tags: ['brand-photo', data.userId],
-          });
-          url = result.secureUrl;
-          publicId = result.publicId;
-          // Create thumbnail URL
-          thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
-        }
-      } else if (data.imageUrl) {
-        const result = await this.fetchAndUploadImageUrl(
-          data.imageUrl,
-          folder,
-          ['brand-photo', data.userId]
-        );
+      const result = await this.uploadBrandImageSource({
+        imageData: data.imageData,
+        imageUrl: data.imageUrl,
+        folder: `brand-kit/${data.userId}/photos`,
+        tags: ['brand-photo', data.userId],
+        allowSvg: false,
+      });
+      if (result) {
         url = result.secureUrl;
         publicId = result.publicId;
         thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
@@ -592,27 +641,14 @@ export class BrandKitService {
     let thumbnailUrl: string | null = null;
 
     if (data.imageData || data.imageUrl) {
-      const cloudinary = getCloudinaryProvider();
-      const folder = `brand-kit/${data.userId}/graphics`;
-
-      if (data.imageData) {
-        const matches = data.imageData.match(/^data:([^;]+);base64,(.+)$/);
-        if (matches?.[2]) {
-          const buffer = Buffer.from(matches[2], 'base64');
-          const result = await cloudinary.uploadFromBuffer(buffer, {
-            folder,
-            tags: ['brand-graphic', data.userId],
-          });
-          url = result.secureUrl;
-          publicId = result.publicId;
-          thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
-        }
-      } else if (data.imageUrl) {
-        const result = await this.fetchAndUploadImageUrl(
-          data.imageUrl,
-          folder,
-          ['brand-graphic', data.userId]
-        );
+      const result = await this.uploadBrandImageSource({
+        imageData: data.imageData,
+        imageUrl: data.imageUrl,
+        folder: `brand-kit/${data.userId}/graphics`,
+        tags: ['brand-graphic', data.userId],
+        allowSvg: false,
+      });
+      if (result) {
         url = result.secureUrl;
         publicId = result.publicId;
         thumbnailUrl = url.replace('/upload/', '/upload/c_fill,h_150,w_150/');
