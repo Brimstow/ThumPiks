@@ -135,7 +135,7 @@ export interface GracefulShutdownServer {
 }
 
 export interface GracefulShutdownDeps {
-  server: GracefulShutdownServer;
+  server?: GracefulShutdownServer | null | undefined;
   shutdownSse: () => void;
   stopMonitoring: () => void;
   stopDigest: () => void;
@@ -196,39 +196,50 @@ export async function executeGracefulShutdown(
   try {
     logger.info(`Received ${signal}, shutting down gracefully`);
 
-    // 1. Stop accepting new TCP connections (do NOT await yet — open SSE streams block close())
-    const serverClosed = new Promise<void>(resolve => {
-      deps.server.close(() => {
-        logger.info('HTTP server closed');
-        resolve();
+    // 1. Drain HTTP server when it has bound a listening socket
+    if (deps.server) {
+      const server = deps.server;
+      const serverClosed = new Promise<void>(resolve => {
+        server.close(() => {
+          logger.info('HTTP server closed');
+          resolve();
+        });
       });
-    });
 
-    // 2. Actively end long-lived SSE streams so server.close() can complete
-    try {
-      deps.shutdownSse();
-    } catch (err) {
-      logger.warn('SSE shutdown error', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      // Actively end long-lived SSE streams so server.close() can complete
+      try {
+        deps.shutdownSse();
+      } catch (err) {
+        logger.warn('SSE shutdown error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // Close any keep-alive sockets that are now idle
+      server.closeIdleConnections?.();
+
+      // Wait for active HTTP requests with a bounded timeout fallback
+      const drainTimer = setTimeout(() => {
+        logger.warn(
+          'HTTP drain timeout reached; forcing remaining sockets closed'
+        );
+        server.closeAllConnections?.();
+      }, HTTP_DRAIN_TIMEOUT_MS);
+      drainTimer.unref?.();
+
+      await serverClosed;
+      clearTimeout(drainTimer);
+    } else {
+      try {
+        deps.shutdownSse();
+      } catch (err) {
+        logger.warn('SSE shutdown error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
-    // 3. Close any keep-alive sockets that are now idle
-    deps.server.closeIdleConnections?.();
-
-    // 4. Wait for active HTTP requests with a bounded timeout fallback
-    const drainTimer = setTimeout(() => {
-      logger.warn(
-        'HTTP drain timeout reached; forcing remaining sockets closed'
-      );
-      deps.server.closeAllConnections?.();
-    }, HTTP_DRAIN_TIMEOUT_MS);
-    drainTimer.unref?.();
-
-    await serverClosed;
-    clearTimeout(drainTimer);
-
-    // 5. Stop background work before tearing down dependencies
+    // 2. Stop background work before tearing down dependencies
     try {
       deps.abortBackfill();
     } catch {
@@ -245,38 +256,38 @@ export async function executeGracefulShutdown(
       // ignore
     }
 
-    // 6. Drain BullMQ queues BEFORE disconnecting Prisma
-    await runBoundedStep(
-      'replicateQueue.shutdown',
-      deps.shutdownReplicateQueue,
-      QUEUE_SHUTDOWN_TIMEOUT_MS
-    );
-    await runBoundedStep(
-      'aiQueue.shutdown',
-      deps.shutdownAiQueue,
-      QUEUE_SHUTDOWN_TIMEOUT_MS
-    );
+    // 3. Drain BullMQ queues in parallel BEFORE disconnecting Prisma
+    await Promise.allSettled([
+      runBoundedStep(
+        'replicateQueue.shutdown',
+        deps.shutdownReplicateQueue,
+        QUEUE_SHUTDOWN_TIMEOUT_MS
+      ),
+      runBoundedStep(
+        'aiQueue.shutdown',
+        deps.shutdownAiQueue,
+        QUEUE_SHUTDOWN_TIMEOUT_MS
+      ),
+    ]);
 
-    // 7. Tear down email, rate-limit Redis, cache, and database
-    await runBoundedStep('email.disconnect', deps.disconnectEmail, 5_000);
-    await runBoundedStep(
-      'rateLimitRedis.close',
-      deps.closeRateLimitRedis,
-      5_000
-    );
+    // 4. Clean up cache timers synchronously, then disconnect downstream deps in parallel
     try {
       deps.cleanupCache();
     } catch {
       // ignore
     }
-    await runBoundedStep('cache.disconnect', deps.disconnectCache, 5_000);
-    await runBoundedStep(
-      'prisma.disconnect',
-      deps.disconnectPrisma,
-      PRISMA_DISCONNECT_TIMEOUT_MS
-    );
+    await Promise.allSettled([
+      runBoundedStep('email.disconnect', deps.disconnectEmail, 4_000),
+      runBoundedStep('rateLimitRedis.close', deps.closeRateLimitRedis, 4_000),
+      runBoundedStep('cache.disconnect', deps.disconnectCache, 4_000),
+      runBoundedStep(
+        'prisma.disconnect',
+        deps.disconnectPrisma,
+        PRISMA_DISCONNECT_TIMEOUT_MS
+      ),
+    ]);
 
-    // 8. Flush structured logs last
+    // 5. Flush structured logs last
     await deps.flushLogger(LOGGER_FLUSH_TIMEOUT_MS);
   } finally {
     clearTimeout(safetyTimer);
@@ -717,6 +728,12 @@ async function initializeServer() {
       }
     }
 
+    // Do not bind a port if SIGTERM/SIGINT arrived during async boot
+    if (shuttingDown) {
+      logger.info('Shutdown requested during startup; skipping app.listen()');
+      return null;
+    }
+
     // Start server - bind to 0.0.0.0 for Railway
     const server = app.listen(PORT, '0.0.0.0', (error?: Error) => {
       if (error) {
@@ -790,8 +807,7 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  // Initialize and start server
-  const serverPromise = initializeServer();
+  let activeServer: GracefulShutdownServer | null = null;
 
   // Graceful shutdown (shared, re-entrancy guarded)
   const gracefulShutdown = async (signal: string) => {
@@ -800,10 +816,8 @@ if (require.main === module) {
     }
     shuttingDown = true;
 
-    const server = await serverPromise;
-
     await executeGracefulShutdown(signal, {
-      server,
+      server: activeServer,
       shutdownSse: () => getService('sse').shutdown(),
       stopMonitoring: () => {
         try {
@@ -840,12 +854,18 @@ if (require.main === module) {
     });
   };
 
+  // Register signal handlers BEFORE initializeServer() so mid-boot SIGTERM is handled immediately
   process.on('SIGTERM', () => {
     void gracefulShutdown('SIGTERM');
   });
 
   process.on('SIGINT', () => {
     void gracefulShutdown('SIGINT');
+  });
+
+  // Initialize and start server
+  void initializeServer().then(server => {
+    activeServer = server;
   });
 
   // Handle unhandled promise rejections

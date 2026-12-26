@@ -27,6 +27,7 @@ import { logger } from './logger';
 // Singleton storage
 let prismaInstance: PrismaClient | null = null;
 let pendingDisconnect: Promise<void> | null = null;
+let beforeExitRegistered = false;
 
 const DEFAULT_DISCONNECT_TIMEOUT_MS = 3000;
 
@@ -49,10 +50,13 @@ export function getPrisma(): PrismaClient {
         process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
     });
 
-    // Auto-disconnect on process exit (graceful shutdown)
-    process.on('beforeExit', async () => {
-      await disconnectPrisma();
-    });
+    // Auto-disconnect on process exit (graceful shutdown) — register once
+    if (!beforeExitRegistered) {
+      beforeExitRegistered = true;
+      process.on('beforeExit', async () => {
+        await disconnectPrisma();
+      });
+    }
   }
 
   return prismaInstance;
@@ -78,6 +82,10 @@ export async function disconnectPrisma(
   if (!client) {
     return;
   }
+
+  // Clear singleton immediately before awaiting so concurrent getPrisma() calls
+  // never receive a client whose $disconnect() is already in flight.
+  prismaInstance = null;
 
   let timer: NodeJS.Timeout | undefined;
   const disconnectTask = (async () => {
@@ -107,7 +115,6 @@ export async function disconnectPrisma(
       if (timer) {
         clearTimeout(timer);
       }
-      prismaInstance = null;
       pendingDisconnect = null;
     }
   })();

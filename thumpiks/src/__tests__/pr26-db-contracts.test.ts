@@ -192,4 +192,82 @@ describe('PR #26 disconnectPrisma(timeoutMs) contract', () => {
     expect(secondOutcome).toBe('RESOLVED');
     expect(neverResolvingDisconnect).toHaveBeenCalledTimes(1);
   });
+
+  it('does not add duplicate beforeExit listeners across repeated getPrisma()/disconnectPrisma() cycles', async () => {
+    let prismaFactory!: typeof import('../utils/prisma-factory');
+    jest.isolateModules(() => {
+      jest.doMock('@prisma/client', () => ({
+        PrismaClient: jest.fn(() => ({
+          $disconnect: jest.fn().mockResolvedValue(undefined),
+          $queryRaw: jest.fn(),
+        })),
+      }));
+      jest.doMock('../utils/logger', () => ({
+        logger: {
+          info: jest.fn(),
+          warn: jest.fn(),
+          error: jest.fn(),
+        },
+      }));
+      prismaFactory = require('../utils/prisma-factory');
+    });
+
+    const baselineCount = process.listenerCount('beforeExit');
+
+    for (let i = 0; i < 5; i++) {
+      prismaFactory.getPrisma();
+      await prismaFactory.disconnectPrisma(50);
+    }
+
+    const afterCount = process.listenerCount('beforeExit');
+    expect(afterCount - baselineCount).toBeLessThanOrEqual(1);
+  });
+
+  it('does not return the disconnecting instance when getPrisma() is called while $disconnect() is in flight', async () => {
+    let releaseDisconnect!: () => void;
+    let instanceCounter = 0;
+    const MockPrismaClient = jest.fn(() => {
+      const id = ++instanceCounter;
+      return {
+        __id: id,
+        $disconnect: jest.fn(
+          () =>
+            new Promise<void>(resolve => {
+              if (id === 1) {
+                releaseDisconnect = resolve;
+              } else {
+                resolve();
+              }
+            })
+        ),
+        $queryRaw: jest.fn(),
+      };
+    });
+
+    let prismaFactory!: typeof import('../utils/prisma-factory');
+    jest.isolateModules(() => {
+      jest.doMock('@prisma/client', () => ({
+        PrismaClient: MockPrismaClient,
+      }));
+      jest.doMock('../utils/logger', () => ({
+        logger: {
+          info: jest.fn(),
+          warn: jest.fn(),
+          error: jest.fn(),
+        },
+      }));
+      prismaFactory = require('../utils/prisma-factory');
+    });
+
+    const firstInstance = prismaFactory.getPrisma();
+    const disconnectPromise = prismaFactory.disconnectPrisma(500);
+
+    // Call getPrisma() while $disconnect() on firstInstance is still in flight
+    const secondInstance = prismaFactory.getPrisma();
+    expect(secondInstance).not.toBe(firstInstance);
+
+    releaseDisconnect?.();
+    await disconnectPromise;
+    await prismaFactory.disconnectPrisma(50);
+  });
 });

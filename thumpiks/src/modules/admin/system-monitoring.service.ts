@@ -85,6 +85,7 @@ export interface Alert {
 
 export class SystemMonitoringService {
   private redis?: Redis | undefined;
+  private redisConnectPromise?: Promise<void> | undefined;
   private healthCheckInterval?: NodeJS.Timeout | undefined;
   private metricsCollectionInterval?: NodeJS.Timeout | undefined;
 
@@ -267,6 +268,67 @@ export class SystemMonitoringService {
     }
   }
 
+  private async ensureRedisConnected(): Promise<void> {
+    const redis = this.redis;
+    if (!redis || redis.status === 'ready') {
+      return;
+    }
+
+    if (!this.redisConnectPromise) {
+      this.redisConnectPromise = (async () => {
+        if (redis.status === 'wait') {
+          await redis.connect();
+          return;
+        }
+        if (redis.status === 'connecting' || redis.status === 'connect') {
+          await new Promise<void>((resolve, reject) => {
+            const cleanup = () => {
+              redis.removeListener?.('ready', onReady);
+              redis.removeListener?.('error', onError);
+              redis.removeListener?.('close', onClose);
+              redis.removeListener?.('end', onEnd);
+            };
+            const onReady = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = (err: unknown) => {
+              cleanup();
+              reject(err instanceof Error ? err : new Error(String(err)));
+            };
+            const onClose = () => {
+              cleanup();
+              reject(new Error('Redis connection closed'));
+            };
+            const onEnd = () => {
+              cleanup();
+              reject(new Error('Redis connection ended'));
+            };
+
+            const attach = (
+              event: string,
+              listener: (...args: unknown[]) => void
+            ) => {
+              if (typeof redis.once === 'function') {
+                redis.once(event, listener);
+              } else {
+                redis.on?.(event, listener);
+              }
+            };
+            attach('ready', onReady);
+            attach('error', onError);
+            attach('close', onClose);
+            attach('end', onEnd);
+          });
+        }
+      })().finally(() => {
+        this.redisConnectPromise = undefined;
+      });
+    }
+
+    await this.redisConnectPromise;
+  }
+
   /**
    * Check Redis connectivity
    */
@@ -283,6 +345,7 @@ export class SystemMonitoringService {
         };
       }
 
+      await this.ensureRedisConnected();
       await this.redis.ping();
       const responseTime = Date.now() - startTime;
 
@@ -778,6 +841,7 @@ export class SystemMonitoringService {
       clearInterval(this.metricsCollectionInterval);
       this.metricsCollectionInterval = undefined;
     }
+    this.redisConnectPromise = undefined;
     if (this.redis) {
       try {
         this.redis.disconnect();

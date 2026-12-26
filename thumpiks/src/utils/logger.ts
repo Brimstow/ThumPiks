@@ -155,12 +155,19 @@ class Logger {
     error?: Error
   ) {
     if (isProductionLike() || process.env.AXIOM_TOKEN) {
-      const logData = {
-        message,
-        ...context,
+      const {
+        message: contextMessage,
+        level: ignoredLevel,
+        ...restContext
+      } = context ?? {};
+      void ignoredLevel;
+      winstonLogger.log({
+        ...restContext,
+        ...(contextMessage !== undefined ? { contextMessage } : {}),
         ...(error && { error: { message: error.message, stack: error.stack } }),
-      };
-      winstonLogger.log(level, message, logData);
+        level,
+        message,
+      });
     }
   }
 
@@ -327,8 +334,26 @@ export function flushLogger(timeoutMs = 2000): Promise<void> {
       }
     }
 
-    // Then close Winston transports (bounded by timeoutMs)
-    if (!winstonLogger.writableFinished) {
+    // Then close Winston transports (bounded by timeoutMs), checking both
+    // standard Node stream getters and readable-stream@3.6.2 _writableState
+    const streamState = winstonLogger as unknown as {
+      writableFinished?: boolean;
+      writableEnded?: boolean;
+      _writableState?: {
+        finished?: boolean;
+        ending?: boolean;
+        ended?: boolean;
+      };
+    };
+    const isFinished = Boolean(
+      streamState.writableFinished || streamState._writableState?.finished
+    );
+    if (!isFinished) {
+      const alreadyEnding = Boolean(
+        streamState.writableEnded ||
+          streamState._writableState?.ending ||
+          streamState._writableState?.ended
+      );
       const loggerFinishPromise = new Promise<void>(resolve => {
         const onFinish = () => resolve();
         if (typeof winstonLogger.once === 'function') {
@@ -336,7 +361,9 @@ export function flushLogger(timeoutMs = 2000): Promise<void> {
         } else {
           winstonLogger.on('finish', onFinish);
         }
-        winstonLogger.end();
+        if (!alreadyEnding) {
+          winstonLogger.end();
+        }
       });
       await raceWithTimeout(loggerFinishPromise, timeoutMs);
     }

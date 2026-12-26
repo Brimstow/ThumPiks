@@ -357,6 +357,148 @@ describe('PR #26 executeGracefulShutdown contract', () => {
     expect(callOrder.indexOf('exit:0')).toBeGreaterThan(flushIdx);
     expect(mockExit).toHaveBeenCalledWith(0);
   });
+
+  it('handles boot-time SIGTERM when deps.server is null and still drains queues/downstream/logger and calls exit(0)', async () => {
+    const { executeGracefulShutdown } = require('../server');
+    const calls: string[] = [];
+    const mockExit = jest.fn(() => calls.push('exit:0'));
+
+    await executeGracefulShutdown('SIGTERM', {
+      server: null,
+      shutdownSse: () => calls.push('sse:shutdown'),
+      stopMonitoring: () => calls.push('monitoring:stop'),
+      stopDigest: () => calls.push('digest:stop'),
+      abortBackfill: () => calls.push('backfill:abort'),
+      shutdownReplicateQueue: async () => {
+        calls.push('replicateQueue:shutdown');
+      },
+      shutdownAiQueue: async () => {
+        calls.push('aiQueue:shutdown');
+      },
+      disconnectEmail: async () => {
+        calls.push('email:disconnect');
+      },
+      closeRateLimitRedis: async () => {
+        calls.push('rateLimitRedis:close');
+      },
+      cleanupCache: () => calls.push('cache:cleanup'),
+      disconnectCache: async () => {
+        calls.push('cache:disconnect');
+      },
+      disconnectPrisma: async () => {
+        calls.push('prisma:disconnect');
+      },
+      flushLogger: async () => {
+        calls.push('logger:flush');
+      },
+      exit: mockExit,
+    });
+
+    expect(calls).toContain('replicateQueue:shutdown');
+    expect(calls).toContain('aiQueue:shutdown');
+    expect(calls).toContain('prisma:disconnect');
+    expect(calls).toContain('logger:flush');
+    expect(mockExit).toHaveBeenCalledWith(0);
+  });
+
+  it('runs queue shutdowns in parallel (both invoked before either resolves)', async () => {
+    const { executeGracefulShutdown } = require('../server');
+    let replicateStarted = false;
+    let aiStarted = false;
+    let releaseQueues!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseQueues = resolve;
+    });
+
+    const mockServer = {
+      close: (cb: () => void) => cb(),
+      closeIdleConnections: jest.fn(),
+      closeAllConnections: jest.fn(),
+    };
+
+    const shutdownPromise = executeGracefulShutdown('SIGTERM', {
+      server: mockServer,
+      shutdownSse: jest.fn(),
+      stopMonitoring: jest.fn(),
+      stopDigest: jest.fn(),
+      abortBackfill: jest.fn(),
+      shutdownReplicateQueue: async () => {
+        replicateStarted = true;
+        await gate;
+      },
+      shutdownAiQueue: async () => {
+        aiStarted = true;
+        await gate;
+      },
+      disconnectEmail: async () => undefined,
+      closeRateLimitRedis: async () => undefined,
+      cleanupCache: jest.fn(),
+      disconnectCache: async () => undefined,
+      disconnectPrisma: async () => undefined,
+      flushLogger: async () => undefined,
+      exit: jest.fn(),
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const bothStartedInParallel = replicateStarted && aiStarted;
+    releaseQueues();
+    await shutdownPromise;
+
+    expect(bothStartedInParallel).toBe(true);
+  });
+
+  it('runs downstream disconnects (email, rateLimitRedis, cache, prisma) in parallel (all invoked before any resolves)', async () => {
+    const { executeGracefulShutdown } = require('../server');
+    const started: string[] = [];
+    let releaseDownstream!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseDownstream = resolve;
+    });
+
+    const mockServer = {
+      close: (cb: () => void) => cb(),
+      closeIdleConnections: jest.fn(),
+      closeAllConnections: jest.fn(),
+    };
+
+    const shutdownPromise = executeGracefulShutdown('SIGTERM', {
+      server: mockServer,
+      shutdownSse: jest.fn(),
+      stopMonitoring: jest.fn(),
+      stopDigest: jest.fn(),
+      abortBackfill: jest.fn(),
+      shutdownReplicateQueue: async () => undefined,
+      shutdownAiQueue: async () => undefined,
+      disconnectEmail: async () => {
+        started.push('email');
+        await gate;
+      },
+      closeRateLimitRedis: async () => {
+        started.push('rateLimitRedis');
+        await gate;
+      },
+      cleanupCache: jest.fn(),
+      disconnectCache: async () => {
+        started.push('cache');
+        await gate;
+      },
+      disconnectPrisma: async () => {
+        started.push('prisma');
+        await gate;
+      },
+      flushLogger: async () => undefined,
+      exit: jest.fn(),
+    });
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const snapshot = [...started];
+    releaseDownstream();
+    await shutdownPromise;
+
+    expect(snapshot).toEqual(
+      expect.arrayContaining(['email', 'rateLimitRedis', 'cache', 'prisma'])
+    );
+  });
 });
 
 describe('PR #26 deployment & CI config contracts', () => {

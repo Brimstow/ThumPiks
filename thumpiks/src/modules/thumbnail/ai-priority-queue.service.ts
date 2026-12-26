@@ -47,8 +47,14 @@ function isRedisFallbackError(err: unknown): boolean {
   const msg = typeof e?.message === 'string' ? e.message : '';
   return (
     e?.code === 'ECONNREFUSED' ||
+    e?.code === 'ECONNRESET' ||
+    e?.code === 'ETIMEDOUT' ||
     e?.name === 'MaxRetriesPerRequestError' ||
     msg.includes('ECONNREFUSED') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes("Stream isn't writeable") ||
+    msg.includes('enableOfflineQueue') ||
     msg.includes('Connection is closed') ||
     msg.includes('Redis connection lost') ||
     msg.includes('MaxRetriesPerRequestError')
@@ -173,6 +179,13 @@ export class AIPriorityQueueService {
       },
     });
 
+    this.queue.on?.('error', err => {
+      logger.error(
+        'AIPriorityQueue: Queue error',
+        err instanceof Error ? err : new Error(String(err))
+      );
+    });
+
     this.worker = new Worker(
       QUEUE_NAME,
       async (job: Job) => {
@@ -253,26 +266,60 @@ export class AIPriorityQueueService {
     // Resolve and clamp priority (BullMQ requires priority >= 1)
     const priority = Math.max(1, this.resolvePriority(params.planType));
 
-    // Dispatch to queue — any replica worker processes via stateless operationHandlers
+    // Phase A: enqueue job. Only fall back to directExecutor if enqueue itself fails
+    // due to a Redis connectivity/offline-queue error (job was never persisted).
+    let job: Job;
     try {
       const jobId = `${params.operationType}-${crypto.randomUUID()}`;
-
-      const job = await this.queue.add(params.operationType, params, {
+      job = await this.queue.add(params.operationType, params, {
         jobId,
         priority,
       });
-
-      // Wait for a worker to process and return the result
-      const result = await job.waitUntilFinished(
-        this.queueEvents,
-        params.toolTimeout + 15000
-      );
-      return result;
     } catch (err: unknown) {
       if (isRedisFallbackError(err)) {
         return directExecutor(params.payload);
       }
       throw err;
+    }
+
+    // Phase B: wait for worker result. Once enqueued, NEVER invoke directExecutor
+    // to prevent double-billing / duplicate AI generation.
+    try {
+      const result = await job.waitUntilFinished(
+        this.queueEvents,
+        params.toolTimeout + 15000
+      );
+      return result;
+    } catch (waitErr: unknown) {
+      let fresh: Job | undefined;
+      let completed = false;
+      let failed = false;
+      let failedReason: string | undefined;
+
+      if (typeof Job?.fromId === 'function' && job.id) {
+        try {
+          fresh = await Job.fromId(this.queue, job.id);
+          if (fresh) {
+            completed = await fresh.isCompleted();
+            if (!completed) {
+              failed = await fresh.isFailed();
+              if (failed) {
+                failedReason = fresh.failedReason;
+              }
+            }
+          }
+        } catch {
+          // Redis probe failed — fall through and rethrow original waitErr
+        }
+      }
+
+      if (completed && fresh) {
+        return fresh.returnvalue as AIJobResult;
+      }
+      if (failed) {
+        throw new Error(failedReason || 'AI job failed');
+      }
+      throw waitErr;
     }
   }
 

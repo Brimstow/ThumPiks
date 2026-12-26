@@ -905,15 +905,65 @@ export const sanitizeInput = (
   next();
 };
 
-function normalizeHostEntry(raw: string): string | null {
+const INVALID_HOST_CHARS = /[\s/\\@?#,]/;
+
+function canonicalizeHost(
+  raw: string,
+  options: { allowOriginUrl?: boolean; allowNonDefaultPort?: boolean } = {}
+): string | null {
   const trimmed = raw.trim().toLowerCase();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return null;
+  }
+
+  const hasScheme = trimmed.includes('://');
+  if (hasScheme && !options.allowOriginUrl) {
+    return null;
+  }
+  if (!hasScheme && INVALID_HOST_CHARS.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: URL;
   try {
-    const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
-    const parsed = new URL(candidate);
-    return parsed.host.toLowerCase();
+    parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
   } catch {
     return null;
+  }
+
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (!hasScheme && (parsed.pathname !== '/' || parsed.search || parsed.hash)) {
+    return null;
+  }
+
+  // WHATWG URL preserves `[...]` brackets around IPv6 hostnames.
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) {
+    return null;
+  }
+
+  if (!parsed.port || parsed.port === '80' || parsed.port === '443') {
+    return hostname;
+  }
+
+  if (!options.allowNonDefaultPort) {
+    return null;
+  }
+
+  return `${hostname}:${parsed.port}`;
+}
+
+function getHostnameOnly(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || INVALID_HOST_CHARS.test(trimmed)) {
+    return '';
+  }
+  try {
+    return new URL(`http://${trimmed}`).hostname.toLowerCase();
+  } catch {
+    return '';
   }
 }
 
@@ -921,17 +971,18 @@ function getAllowedRedirectHosts(): Set<string> {
   const hosts = new Set<string>();
   const addFromUrlOrHost = (value?: string) => {
     if (!value) return;
-    const normalized = normalizeHostEntry(value);
-    if (!normalized) return;
-    hosts.add(normalized);
-    const hostnameOnly = normalized.split(':')[0];
-    if (hostnameOnly) {
-      hosts.add(hostnameOnly);
+    const canonical = canonicalizeHost(value, {
+      allowOriginUrl: true,
+      allowNonDefaultPort: false,
+    });
+    if (canonical) {
+      hosts.add(canonical);
     }
   };
 
   addFromUrlOrHost(process.env.API_PUBLIC_ORIGIN);
   addFromUrlOrHost(process.env.CLIENT_URL);
+  addFromUrlOrHost(process.env.RAILWAY_PUBLIC_DOMAIN);
 
   for (const host of (process.env.ALLOWED_HOSTS || '').split(',')) {
     addFromUrlOrHost(host);
@@ -961,15 +1012,13 @@ export const httpsRedirect = (
 
   const rawUrl = typeof req.url === 'string' ? req.url : '';
   const pathname = req.path || rawUrl.split('?')[0] || '';
-  const rawHost = (req.header('host') || '').trim().toLowerCase();
-  const hostname = rawHost.startsWith('[')
-    ? rawHost.slice(0, rawHost.indexOf(']') + 1)
-    : rawHost.split(':')[0] || '';
+  const rawHost = req.header('host') || '';
+  const exemptHostname = getHostnameOnly(rawHost);
 
   if (
     HEALTHCHECK_PATHS.has(pathname) ||
-    hostname === 'healthcheck.railway.app' ||
-    hostname.endsWith('.railway.internal')
+    exemptHostname === 'healthcheck.railway.app' ||
+    exemptHostname.endsWith('.railway.internal')
   ) {
     return next();
   }
@@ -982,8 +1031,12 @@ export const httpsRedirect = (
     return next();
   }
 
+  const canonicalHost = canonicalizeHost(rawHost, {
+    allowOriginUrl: false,
+    allowNonDefaultPort: false,
+  });
   const allowedHosts = getAllowedRedirectHosts();
-  if (!rawHost || (!allowedHosts.has(rawHost) && !allowedHosts.has(hostname))) {
+  if (!canonicalHost || !allowedHosts.has(canonicalHost)) {
     return res.status(400).json({ error: 'Invalid Host header' });
   }
 
@@ -998,7 +1051,7 @@ export const httpsRedirect = (
     return res.status(400).json({ error: 'Invalid redirect path' });
   }
 
-  const targetOrigin = `https://${rawHost}`;
+  const targetOrigin = `https://${canonicalHost}`;
   let targetUrl: URL;
   try {
     targetUrl = new URL(rawUrl, targetOrigin);

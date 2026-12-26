@@ -13,12 +13,17 @@ const mockWorkerProcessors: Array<(job: any) => Promise<any>> = [];
 const mockQueueInstances: any[] = [];
 const mockWorkerInstances: any[] = [];
 const mockQueueEventInstances: any[] = [];
+const mockJobFromId = jest.fn();
 
 jest.mock('bullmq', () => {
   return {
+    Job: {
+      fromId: (...args: unknown[]) => mockJobFromId(...args),
+    },
     Queue: jest.fn().mockImplementation(() => {
       const instance = {
         add: jest.fn(),
+        on: jest.fn(),
         close: jest.fn().mockResolvedValue(undefined),
         getWaitingCount: jest.fn().mockResolvedValue(0),
         getActiveCount: jest.fn().mockResolvedValue(0),
@@ -367,6 +372,137 @@ describe('AIPriorityQueueService', () => {
         // Restore resolving close so afterEach shutdown does not hang in Red phase
         mockWorker.close.mockResolvedValue(undefined);
       }
+    });
+  });
+
+  describe('PR #26 Part 1 audit-fix contracts', () => {
+    const baseJobParams = {
+      operationType: 'generate' as const,
+      userId: 'user-123',
+      planType: 'ultra_pro',
+      provider: 'comet',
+      model: 'model-v1',
+      tier: 'pro',
+      payload: { prompt: 'audit fix test' },
+      toolTimeout: 60000,
+    };
+
+    it('attaches queue.on("error", ...) listener during initialize()', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      expect(mockQueue.on).toHaveBeenCalledWith('error', expect.any(Function));
+    });
+
+    it('falls back to directExecutor when queue.add() throws enableOfflineQueue stream error', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      mockQueue.getWaitingCount.mockResolvedValue(0);
+      mockQueue.add.mockRejectedValue(
+        new Error(
+          "Stream isn't writeable and enableOfflineQueue options is false"
+        )
+      );
+
+      const fallbackResult = { images: ['fallback-offline.png'] };
+      const directExecutor = jest.fn().mockResolvedValue(fallbackResult);
+
+      const result = await service.executeViaQueue(
+        baseJobParams,
+        directExecutor
+      );
+
+      expect(result).toEqual(fallbackResult);
+      expect(directExecutor).toHaveBeenCalledWith(baseJobParams.payload);
+    });
+
+    it('probes Job.fromId and returns fresh.returnvalue (WITHOUT calling directExecutor) when waitUntilFinished throws Connection is closed', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      mockQueue.getWaitingCount.mockResolvedValue(0);
+      mockQueue.add.mockResolvedValue({
+        id: 'generate-job-completed',
+        waitUntilFinished: jest
+          .fn()
+          .mockRejectedValue(new Error('Connection is closed.')),
+      });
+      mockJobFromId.mockResolvedValueOnce({
+        isCompleted: jest.fn().mockResolvedValue(true),
+        isFailed: jest.fn().mockResolvedValue(false),
+        returnvalue: { images: ['completed-from-redis.png'] },
+      });
+
+      const directExecutor = jest.fn();
+      const result = await service.executeViaQueue(
+        baseJobParams,
+        directExecutor
+      );
+
+      expect(directExecutor).not.toHaveBeenCalled();
+      expect(mockJobFromId).toHaveBeenCalledWith(
+        mockQueue,
+        'generate-job-completed'
+      );
+      expect(result).toEqual({ images: ['completed-from-redis.png'] });
+    });
+
+    it('probes Job.fromId and throws fresh.failedReason (WITHOUT calling directExecutor) when job failed', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      mockQueue.getWaitingCount.mockResolvedValue(0);
+      mockQueue.add.mockResolvedValue({
+        id: 'generate-job-failed',
+        waitUntilFinished: jest
+          .fn()
+          .mockRejectedValue(new Error('Connection is closed.')),
+      });
+      mockJobFromId.mockResolvedValueOnce({
+        isCompleted: jest.fn().mockResolvedValue(false),
+        isFailed: jest.fn().mockResolvedValue(true),
+        failedReason: 'Provider quota exhausted',
+      });
+
+      const directExecutor = jest.fn();
+      await expect(
+        service.executeViaQueue(baseJobParams, directExecutor)
+      ).rejects.toThrow('Provider quota exhausted');
+
+      expect(directExecutor).not.toHaveBeenCalled();
+      expect(mockJobFromId).toHaveBeenCalledWith(
+        mockQueue,
+        'generate-job-failed'
+      );
+    });
+
+    it('rethrows original error (WITHOUT calling directExecutor) when Job.fromId shows pending/unknown state', async () => {
+      await service.initialize();
+
+      const mockQueue = mockQueueInstances[0]!;
+      mockQueue.getWaitingCount.mockResolvedValue(0);
+      mockQueue.add.mockResolvedValue({
+        id: 'generate-job-pending',
+        waitUntilFinished: jest
+          .fn()
+          .mockRejectedValue(new Error('Connection is closed.')),
+      });
+      mockJobFromId.mockResolvedValueOnce({
+        isCompleted: jest.fn().mockResolvedValue(false),
+        isFailed: jest.fn().mockResolvedValue(false),
+      });
+
+      const directExecutor = jest.fn();
+      await expect(
+        service.executeViaQueue(baseJobParams, directExecutor)
+      ).rejects.toThrow('Connection is closed.');
+
+      expect(directExecutor).not.toHaveBeenCalled();
+      expect(mockJobFromId).toHaveBeenCalledWith(
+        mockQueue,
+        'generate-job-pending'
+      );
     });
   });
 });

@@ -17,8 +17,11 @@ process.env.REDIS_URL = 'redis://localhost:6379';
 
 // Mock ioredis
 const mockRedis = {
+  status: 'ready',
+  connect: jest.fn().mockResolvedValue(undefined),
   ping: jest.fn().mockResolvedValue('PONG'),
   disconnect: jest.fn(),
+  on: jest.fn(),
 };
 jest.mock('ioredis', () => {
   return jest.fn().mockImplementation(() => mockRedis);
@@ -104,6 +107,9 @@ describe('SystemMonitoringService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRedis.status = 'ready';
+    mockRedis.connect.mockResolvedValue(undefined);
+    mockRedis.ping.mockResolvedValue('PONG');
     jest.useFakeTimers();
     service = new SystemMonitoringService();
   });
@@ -404,6 +410,54 @@ describe('SystemMonitoringService', () => {
       jest.advanceTimersByTime(60000);
 
       expect(service).toBeTruthy();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════
+  // PR #26 Part 1 lazyConnect Redis first-ping contract
+  // ═════════════════════════════════════════════════════════════
+  describe('PR #26 Part 1 Redis first-ping contract', () => {
+    it('awaits redis.connect() before ping() when status === "wait" and coalesces concurrent calls', async () => {
+      const order: string[] = [];
+      let resolveConnect!: () => void;
+
+      mockRedis.status = 'wait';
+      mockRedis.connect.mockImplementation(() => {
+        order.push('connect:start');
+        return new Promise<void>(resolve => {
+          resolveConnect = () => {
+            mockRedis.status = 'ready';
+            order.push('connect:done');
+            resolve();
+          };
+        });
+      });
+      mockRedis.ping.mockImplementation(async () => {
+        order.push('ping');
+        return 'PONG';
+      });
+
+      const first = service.getSystemHealth();
+      const second = service.getSystemHealth();
+
+      // Wait a microtask tick so both enter checkRedis
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mockRedis.connect).toHaveBeenCalledTimes(1);
+      expect(mockRedis.ping).not.toHaveBeenCalled();
+
+      resolveConnect();
+      const [h1, h2] = await Promise.all([first, second]);
+
+      expect(h1.services.find(s => s.service === 'redis')?.status).toBe(
+        'healthy'
+      );
+      expect(h2.services.find(s => s.service === 'redis')?.status).toBe(
+        'healthy'
+      );
+      expect(order.indexOf('connect:done')).toBeLessThan(order.indexOf('ping'));
+      expect(mockRedis.connect).toHaveBeenCalledTimes(1);
     });
   });
 });
