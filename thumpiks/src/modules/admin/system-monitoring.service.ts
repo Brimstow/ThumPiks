@@ -84,9 +84,9 @@ export interface Alert {
 }
 
 export class SystemMonitoringService {
-  private redis?: Redis;
-  private healthCheckInterval?: NodeJS.Timeout;
-  private metricsCollectionInterval?: NodeJS.Timeout;
+  private redis?: Redis | undefined;
+  private healthCheckInterval?: NodeJS.Timeout | undefined;
+  private metricsCollectionInterval?: NodeJS.Timeout | undefined;
 
   constructor() {
     this.initializeRedis();
@@ -130,6 +130,7 @@ export class SystemMonitoringService {
         );
       }
     }, 30000);
+    this.healthCheckInterval.unref?.();
   }
 
   /**
@@ -147,6 +148,7 @@ export class SystemMonitoringService {
         );
       }
     }, 60000);
+    this.metricsCollectionInterval.unref?.();
   }
 
   /**
@@ -770,12 +772,18 @@ export class SystemMonitoringService {
   stop(): void {
     if (this.healthCheckInterval) {
       clearInterval(this.healthCheckInterval);
+      this.healthCheckInterval = undefined;
     }
     if (this.metricsCollectionInterval) {
       clearInterval(this.metricsCollectionInterval);
+      this.metricsCollectionInterval = undefined;
     }
     if (this.redis) {
-      this.redis.disconnect();
+      try {
+        this.redis.disconnect();
+      } finally {
+        this.redis = undefined;
+      }
     }
   }
 }

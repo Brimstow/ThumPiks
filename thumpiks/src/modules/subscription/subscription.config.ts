@@ -200,6 +200,8 @@ export interface CreditPack {
   polarProductId?: string | undefined;
 }
 
+export type PublicCreditPack = Omit<CreditPack, 'polarProductId'>;
+
 export const CREDIT_PACKS: CreditPack[] = [
   {
     id: 'starter_pack',
@@ -233,6 +235,16 @@ export const CREDIT_PACKS: CreditPack[] = [
     polarProductId: process.env.POLAR_PRODUCT_ULTRA_PACK,
   },
 ];
+
+/**
+ * Format all credit packs for public API responses, stripping polarProductId.
+ */
+export function getPublicCreditPacks(): PublicCreditPack[] {
+  return CREDIT_PACKS.map(({ polarProductId, ...publicFields }) => {
+    void polarProductId;
+    return publicFields;
+  });
+}
 
 // =========================================================================
 // Pricing FAQs

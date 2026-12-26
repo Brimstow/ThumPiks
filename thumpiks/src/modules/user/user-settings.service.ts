@@ -32,7 +32,7 @@ export async function getUserSettings(userId: string) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
-        emailVerified: true,
+        isVerified: true,
         marketingEmails: true,
         productUpdates: true,
         weeklyDigest: true,
@@ -48,7 +48,7 @@ export async function getUserSettings(userId: string) {
 
     return {
       email: {
-        verified: user.emailVerified,
+        verified: user.isVerified,
         preferences: {
           marketingEmails: user.marketingEmails,
           productUpdates: user.productUpdates,

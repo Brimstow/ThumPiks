@@ -202,6 +202,7 @@ describe('OAuthService', () => {
           name: 'Existing User',
           avatarUrl: 'https://example.com/photo.jpg',
           isVerified: true,
+          emailVerified: true,
         },
       });
       expect(done).toHaveBeenCalledWith(null, updatedUser);
@@ -382,6 +383,7 @@ describe('OAuthService', () => {
           name: 'Original Name', // Keeps existing
           avatarUrl: 'https://original-avatar.com/img.jpg', // Keeps existing
           isVerified: true,
+          emailVerified: true,
         },
       });
     });

@@ -1,5 +1,10 @@
+import crypto from 'crypto';
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
-import { getRedisConfig } from '../../config/redis.config';
+import {
+  getBullMQWorkerRedisOptions,
+  getFailFastRedisOptions,
+  getRedisConfig,
+} from '../../config/redis.config';
 import { SUBSCRIPTION_PLANS } from '../subscription/subscription.config';
 import { logger } from '../../utils/logger';
 
@@ -10,6 +15,8 @@ const DEFAULT_CONCURRENCY = parseInt(
   10
 );
 const MAX_QUEUE_SIZE = parseInt(process.env.AI_QUEUE_MAX_SIZE || '500', 10);
+const WORKER_LOCK_DURATION_MS = 90_000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000;
 
 // Priority defaults
 const DEFAULT_PRIORITY = 10;
@@ -33,18 +40,102 @@ export type DirectExecutor = (
   payload: Record<string, unknown>
 ) => Promise<AIJobResult>;
 
+export type AIOperationHandler = (params: AIJobParams) => Promise<AIJobResult>;
+
+function isRedisFallbackError(err: unknown): boolean {
+  const e = err as { name?: string; message?: string; code?: string };
+  const msg = typeof e?.message === 'string' ? e.message : '';
+  return (
+    e?.code === 'ECONNREFUSED' ||
+    e?.name === 'MaxRetriesPerRequestError' ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('Connection is closed') ||
+    msg.includes('Redis connection lost') ||
+    msg.includes('MaxRetriesPerRequestError')
+  );
+}
+
 /**
  * AIPriorityQueueService - Routes AI operations through a BullMQ priority queue.
  *
- * Ultra Pro users get priority 1 (dequeue first), all others get priority 10.
- * Falls back to direct execution when Redis/queue is unavailable.
+ * Stateless, multi-replica safe: workers dispatch via named operationHandlers
+ * instead of per-instance closures. Ultra Pro users get priority 1 (dequeue
+ * first), all others get priority 10. Falls back to direct execution when
+ * Redis/queue is unavailable.
  */
 export class AIPriorityQueueService {
   private queue: Queue | null = null;
   private worker: Worker | null = null;
   private queueEvents: QueueEvents | null = null;
   private initialized = false;
-  private executorRegistry = new Map<string, DirectExecutor>();
+  private operationHandlers = new Map<string, AIOperationHandler>();
+
+  constructor() {
+    this.registerDefaultHandlers();
+  }
+
+  /**
+   * Register a stateless handler for a named AI operation type.
+   */
+  registerHandler(operationType: string, handler: AIOperationHandler): void {
+    this.operationHandlers.set(operationType, handler);
+  }
+
+  /**
+   * Register default stateless handlers using lazy requires to avoid circular imports.
+   */
+  private registerDefaultHandlers(): void {
+    this.registerHandler('generate', async (params: AIJobParams) => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const shared =
+        require('./thumbnail.shared') as typeof import('./thumbnail.shared');
+      const prompt = String(params.payload.prompt ?? '');
+      const style =
+        typeof params.payload.style === 'string' && params.payload.style
+          ? params.payload.style
+          : 'thumbnail';
+      const model =
+        typeof params.payload.model === 'string' && params.payload.model
+          ? params.payload.model
+          : undefined;
+
+      let urls: string[];
+      if (params.provider === 'comet') {
+        urls = await shared.cometService.generateImages(prompt, style);
+      } else if (params.provider === 'zenmux') {
+        urls = await shared.zenmuxService.generateImages(prompt, style);
+      } else {
+        urls = await shared.openRouterService.generateImages(
+          prompt,
+          model || undefined,
+          style
+        );
+      }
+      return { images: urls };
+    });
+
+    this.registerHandler('inpaint', async (params: AIJobParams) => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const shared =
+        require('./thumbnail.shared') as typeof import('./thumbnail.shared');
+      const image = String(params.payload.image ?? '');
+      const mask =
+        typeof params.payload.mask === 'string' ? params.payload.mask : '';
+      const prompt = String(params.payload.prompt ?? '');
+      const model =
+        typeof params.payload.model === 'string' && params.payload.model
+          ? params.payload.model
+          : undefined;
+
+      const urls = await shared.openRouterService.inpaintImage(
+        image,
+        mask || '',
+        prompt,
+        model || undefined
+      );
+      return { images: urls };
+    });
+  }
 
   /**
    * Resolve BullMQ priority from plan type.
@@ -65,35 +156,43 @@ export class AIPriorityQueueService {
   async initialize(): Promise<void> {
     if (this.initialized) return;
 
-    const redisConfig = getRedisConfig();
+    const producerRedisConfig =
+      typeof getFailFastRedisOptions === 'function'
+        ? getFailFastRedisOptions({ maxRetriesPerRequest: 1 })
+        : getRedisConfig();
+    const workerRedisConfig =
+      typeof getBullMQWorkerRedisOptions === 'function'
+        ? getBullMQWorkerRedisOptions()
+        : getRedisConfig();
 
     this.queue = new Queue(QUEUE_NAME, {
-      connection: redisConfig,
+      connection: producerRedisConfig,
       defaultJobOptions: {
-        removeOnComplete: { age: 3600, count: 1000 },
-        removeOnFail: { age: 86400, count: 500 },
+        removeOnComplete: { age: 300, count: 500 },
+        removeOnFail: { age: 3600, count: 500 },
       },
     });
 
     this.worker = new Worker(
       QUEUE_NAME,
       async (job: Job) => {
-        // Worker processor — looks up the executor registered for this job
-        const executor = this.executorRegistry.get(job.id!);
-        if (!executor) {
-          throw new Error(`No executor registered for job ${job.id}`);
+        const op = job.data?.operationType ?? job.name;
+        const handler = this.operationHandlers.get(op);
+        if (!handler) {
+          throw new Error(`No handler registered for AI operation: ${op}`);
         }
-        try {
-          return await executor(job.data.payload);
-        } finally {
-          this.executorRegistry.delete(job.id!);
-        }
+        return handler(job.data);
       },
       {
-        connection: redisConfig,
+        connection: workerRedisConfig,
         concurrency: DEFAULT_CONCURRENCY,
+        lockDuration: WORKER_LOCK_DURATION_MS,
       }
     );
+
+    this.worker.on('lockRenewalFailed', (jobIds: string[]) => {
+      logger.warn('AIPriorityQueue: Worker lock renewal failed', { jobIds });
+    });
 
     this.worker.on('error', err => {
       logger.error(
@@ -103,7 +202,14 @@ export class AIPriorityQueueService {
     });
 
     this.queueEvents = new QueueEvents(QUEUE_NAME, {
-      connection: redisConfig,
+      connection: workerRedisConfig,
+    });
+
+    this.queueEvents.on('error', err => {
+      logger.error(
+        'AIPriorityQueue: QueueEvents error',
+        err instanceof Error ? err : new Error(String(err))
+      );
     });
 
     this.initialized = true;
@@ -144,31 +250,26 @@ export class AIPriorityQueueService {
       return directExecutor(params.payload);
     }
 
-    // Resolve priority from subscription plan
-    const priority = this.resolvePriority(params.planType);
+    // Resolve and clamp priority (BullMQ requires priority >= 1)
+    const priority = Math.max(1, this.resolvePriority(params.planType));
 
-    // Dispatch to queue — worker processes in priority order
+    // Dispatch to queue — any replica worker processes via stateless operationHandlers
     try {
-      const jobId = `${params.operationType}-${params.userId}-${Date.now()}`;
-
-      // Register executor so the worker can invoke it when the job is dequeued
-      this.executorRegistry.set(jobId, directExecutor);
+      const jobId = `${params.operationType}-${crypto.randomUUID()}`;
 
       const job = await this.queue.add(params.operationType, params, {
         jobId,
         priority,
       });
 
-      // Wait for the worker to process and return the result
+      // Wait for a worker to process and return the result
       const result = await job.waitUntilFinished(
         this.queueEvents,
         params.toolTimeout + 15000
       );
       return result;
     } catch (err: unknown) {
-      // If queue dispatch fails, fall back to direct execution
-      const e = err as Error & { code?: string };
-      if (e.message === 'Redis connection lost' || e.code === 'ECONNREFUSED') {
+      if (isRedisFallbackError(err)) {
         return directExecutor(params.payload);
       }
       throw err;
@@ -183,21 +284,61 @@ export class AIPriorityQueueService {
   }
 
   /**
-   * Gracefully shutdown queue, worker, and events.
+   * Gracefully shutdown worker, queueEvents, and queue in order.
+   * Races worker.close() against timeoutMs and forces close(true) if it hangs.
    */
-  async shutdown(): Promise<void> {
-    if (this.worker) {
-      await this.worker.close();
-      this.worker = null;
+  async shutdown(timeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS): Promise<void> {
+    const worker = this.worker;
+    const queueEvents = this.queueEvents;
+    const queue = this.queue;
+
+    if (worker) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          worker.close(),
+          new Promise<void>(resolve => {
+            timer = setTimeout(() => {
+              Promise.resolve(worker.close(true)).catch(() => {});
+              resolve();
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (err) {
+        logger.warn('AIPriorityQueue: Error closing worker', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      }
     }
-    if (this.queueEvents) {
-      await this.queueEvents.close();
-      this.queueEvents = null;
+
+    if (queueEvents) {
+      try {
+        await queueEvents.close();
+      } catch (err) {
+        logger.warn('AIPriorityQueue: Error closing queueEvents', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
-    if (this.queue) {
-      await this.queue.close();
-      this.queue = null;
+
+    if (queue) {
+      try {
+        await queue.close();
+      } catch (err) {
+        logger.warn('AIPriorityQueue: Error closing queue', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
+
+    this.worker = null;
+    this.queueEvents = null;
+    this.queue = null;
     this.initialized = false;
   }
 }

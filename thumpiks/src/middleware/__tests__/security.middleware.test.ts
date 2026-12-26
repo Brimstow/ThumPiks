@@ -15,6 +15,7 @@ import {
   createGeneralRateLimit,
   createAuthRateLimit,
   httpsRedirect,
+  parseCorsOrigins,
   securityLogger,
   requestSizeLimit,
   apiVersioning,
@@ -391,6 +392,7 @@ describe('Security Middleware', () => {
     beforeEach(() => {
       process.env.NODE_ENV = 'production';
       process.env.ENABLE_HTTPS_REDIRECT = 'true';
+      process.env.ALLOWED_HOSTS = 'example.com';
       (mockReq.header as jest.Mock).mockImplementation((name: string) => {
         if (name === 'x-forwarded-proto') return 'http';
         if (name === 'host') return 'example.com';
@@ -401,6 +403,7 @@ describe('Security Middleware', () => {
     afterEach(() => {
       delete process.env.NODE_ENV;
       delete process.env.ENABLE_HTTPS_REDIRECT;
+      delete process.env.ALLOWED_HOSTS;
     });
 
     it('should redirect HTTP to HTTPS in production', () => {
@@ -458,6 +461,96 @@ describe('Security Middleware', () => {
 
       expect(mockRes.redirect).not.toHaveBeenCalled();
       expect(mockNext).toHaveBeenCalled();
+    });
+
+    it.each(['/health', '/healthz'])(
+      'should exempt healthcheck path %s from HTTPS redirect',
+      path => {
+        mockReq.url = path;
+        mockReq.path = path;
+
+        httpsRedirect(
+          mockReq as Request,
+          mockRes as unknown as Response,
+          mockNext
+        );
+
+        expect(mockRes.redirect).not.toHaveBeenCalled();
+        expect(mockNext).toHaveBeenCalled();
+      }
+    );
+
+    it.each(['healthcheck.railway.app', 'api.railway.internal'])(
+      'should exempt internal host %s from HTTPS redirect',
+      host => {
+        mockReq.url = '/some-endpoint';
+        (mockReq.header as jest.Mock).mockImplementation((name: string) => {
+          if (name === 'x-forwarded-proto') return 'http';
+          if (name === 'host') return host;
+          return undefined;
+        });
+
+        httpsRedirect(
+          mockReq as Request,
+          mockRes as unknown as Response,
+          mockNext
+        );
+
+        expect(mockRes.redirect).not.toHaveBeenCalled();
+        expect(mockNext).toHaveBeenCalled();
+      }
+    );
+
+    it('should reject untrusted Host headers with 400 to prevent open redirects', () => {
+      mockReq.url = '/secure-page';
+      (mockReq.header as jest.Mock).mockImplementation((name: string) => {
+        if (name === 'x-forwarded-proto') return 'http';
+        if (name === 'host') return 'evil.com';
+        return undefined;
+      });
+
+      httpsRedirect(
+        mockReq as Request,
+        mockRes as unknown as Response,
+        mockNext
+      );
+
+      expect(mockRes.redirect).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(400);
+      expect(mockNext).not.toHaveBeenCalled();
+    });
+
+    it.each(['//evil.com', '/\\evil.com', '/bad\r\npath'])(
+      'should reject dangerous redirect path %j with 400',
+      dangerousUrl => {
+        mockReq.url = dangerousUrl;
+
+        httpsRedirect(
+          mockReq as Request,
+          mockRes as unknown as Response,
+          mockNext
+        );
+
+        expect(mockRes.redirect).not.toHaveBeenCalled();
+        expect(mockRes.status).toHaveBeenCalledWith(400);
+        expect(mockNext).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe('parseCorsOrigins', () => {
+    it('trims whitespace around comma-separated origins and drops empty entries', () => {
+      expect(typeof parseCorsOrigins).toBe('function');
+      expect(
+        parseCorsOrigins(
+          '  https://app.thumpiks.com , , https://staging.thumpiks.com  ,   '
+        )
+      ).toEqual(['https://app.thumpiks.com', 'https://staging.thumpiks.com']);
+    });
+
+    it('returns empty array when input is undefined or blank', () => {
+      expect(parseCorsOrigins(undefined)).toEqual([]);
+      expect(parseCorsOrigins('   ,  ')).toEqual([]);
     });
   });
 

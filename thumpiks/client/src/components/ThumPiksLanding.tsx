@@ -572,8 +572,7 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
       localStorage.setItem('pendingVideoLink', videoLink);
     }
 
-    const token = localStorage.getItem('token');
-    if (token) {
+    if (auth.isAuthenticated) {
       // User is logged in - generate immediately
       await generateThumbnailFromVideo(videoLink);
     } else {
@@ -597,13 +596,12 @@ export const ThumPiksLanding = (_props: ThumPiksLandingProps) => {
 
   // Unified auth action: authenticated users bypass modals, others see signup
   const handleAuthAction = useCallback(() => {
-    const token = localStorage.getItem('token');
-    if (token) {
+    if (auth.isAuthenticated) {
       navigate('/dashboard');
     } else {
       setShowSignup(true);
     }
-  }, [navigate, setShowSignup]);
+  }, [auth.isAuthenticated, navigate, setShowSignup]);
 
   const scrollToPricing = () => {
     const pricingSection = document.getElementById('pricing');

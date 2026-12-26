@@ -8,8 +8,12 @@ import { getFailFastRedisOptions } from '../config/redis.config';
 import {
   PROD_RATE_LIMIT_DEFAULTS,
   RateLimitSettings,
+  parseCorsOrigins,
   resolveSecurityFeatureFlags,
 } from '../config/security.config';
+import { isDevelopmentEnv } from '../utils/env';
+
+export { parseCorsOrigins };
 import { AuthRequest } from '../types/auth';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
 
@@ -901,18 +905,112 @@ export const sanitizeInput = (
   next();
 };
 
+function normalizeHostEntry(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+    const parsed = new URL(candidate);
+    return parsed.host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedRedirectHosts(): Set<string> {
+  const hosts = new Set<string>();
+  const addFromUrlOrHost = (value?: string) => {
+    if (!value) return;
+    const normalized = normalizeHostEntry(value);
+    if (!normalized) return;
+    hosts.add(normalized);
+    const hostnameOnly = normalized.split(':')[0];
+    if (hostnameOnly) {
+      hosts.add(hostnameOnly);
+    }
+  };
+
+  addFromUrlOrHost(process.env.API_PUBLIC_ORIGIN);
+  addFromUrlOrHost(process.env.CLIENT_URL);
+
+  for (const host of (process.env.ALLOWED_HOSTS || '').split(',')) {
+    addFromUrlOrHost(host);
+  }
+  for (const origin of parseCorsOrigins(process.env.CORS_ORIGIN)) {
+    addFromUrlOrHost(origin);
+  }
+  if (isDevelopmentEnv()) {
+    hosts.add('localhost');
+    hosts.add('127.0.0.1');
+  }
+
+  return hosts;
+}
+
+const HEALTHCHECK_PATHS = new Set(['/health', '/healthz']);
+
 // HTTPS redirect middleware (for production)
 export const httpsRedirect = (
   req: Request,
   res: Response,
   next: NextFunction
 ) => {
-  if (resolveSecurityFeatureFlags().enableHttpsRedirect) {
-    if (req.header('x-forwarded-proto') !== 'https') {
-      return res.redirect(`https://${req.header('host')}${req.url}`);
-    }
+  if (!resolveSecurityFeatureFlags().enableHttpsRedirect) {
+    return next();
   }
-  next();
+
+  const rawUrl = typeof req.url === 'string' ? req.url : '';
+  const pathname = req.path || rawUrl.split('?')[0] || '';
+  const rawHost = (req.header('host') || '').trim().toLowerCase();
+  const hostname = rawHost.startsWith('[')
+    ? rawHost.slice(0, rawHost.indexOf(']') + 1)
+    : rawHost.split(':')[0] || '';
+
+  if (
+    HEALTHCHECK_PATHS.has(pathname) ||
+    hostname === 'healthcheck.railway.app' ||
+    hostname.endsWith('.railway.internal')
+  ) {
+    return next();
+  }
+
+  const forwardedProto = (req.header('x-forwarded-proto') || '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  if (req.secure || forwardedProto === 'https') {
+    return next();
+  }
+
+  const allowedHosts = getAllowedRedirectHosts();
+  if (!rawHost || (!allowedHosts.has(rawHost) && !allowedHosts.has(hostname))) {
+    return res.status(400).json({ error: 'Invalid Host header' });
+  }
+
+  const hasControlChars = /[\x00-\x1f\x7f]/.test(rawUrl); // eslint-disable-line no-control-regex
+  if (
+    !rawUrl.startsWith('/') ||
+    rawUrl.startsWith('//') ||
+    rawUrl.startsWith('/\\') ||
+    rawUrl.includes('\\') ||
+    hasControlChars
+  ) {
+    return res.status(400).json({ error: 'Invalid redirect path' });
+  }
+
+  const targetOrigin = `https://${rawHost}`;
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl, targetOrigin);
+  } catch {
+    return res.status(400).json({ error: 'Invalid redirect path' });
+  }
+
+  if (targetUrl.origin !== targetOrigin) {
+    return res.status(400).json({ error: 'Invalid redirect target' });
+  }
+
+  return res.redirect(targetUrl.toString());
 };
 
 const SENSITIVE_FIELD_KEYS = new Set([

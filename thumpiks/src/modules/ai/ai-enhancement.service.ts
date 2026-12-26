@@ -1,8 +1,10 @@
 import sharp from 'sharp';
 import { promises as fs } from 'fs';
 import path from 'path';
-import axios from 'axios';
 import { logger } from '../../utils/logger';
+import { getStorageService } from '../storage';
+import { isDevelopmentEnv, isProductionLike } from '../../utils/env';
+import { safeFetchExternalUrl } from '../../utils/safe-fetch.util';
 
 // Define type for TensorFlow.js
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -13,7 +15,9 @@ let tf: TensorFlow | null = null;
 try {
   tf = require('@tensorflow/tfjs-node');
 } catch (error) {
-  logger.warn('TensorFlow.js not available, AI features will be limited', { error: String(error) });
+  logger.warn('TensorFlow.js not available, AI features will be limited', {
+    error: String(error),
+  });
 }
 
 // Define tensor types
@@ -26,11 +30,14 @@ type Tensor2D = any;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Tensor = any;
 
-// Ensure the processed images directory exists
+// Ensure the processed images directory exists in non-production environments
 const processedImagesDir = path.join(__dirname, '../../../processed-images');
-if (typeof fs !== 'undefined' && fs.mkdir) {
-  fs.mkdir(processedImagesDir, { recursive: true }).catch((err) => {
-    logger.error('Failed to create processed images directory', err instanceof Error ? err : new Error(String(err)));
+if (!isProductionLike() && typeof fs !== 'undefined' && fs.mkdir) {
+  fs.mkdir(processedImagesDir, { recursive: true }).catch(err => {
+    logger.error(
+      'Failed to create processed images directory',
+      err instanceof Error ? err : new Error(String(err))
+    );
   });
 }
 
@@ -56,7 +63,10 @@ export class AIEnhancementService {
         this.initialized = true;
       }
     } catch (error) {
-      logger.error('Failed to initialize TensorFlow.js', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Failed to initialize TensorFlow.js',
+        error instanceof Error ? error : new Error(String(error))
+      );
     }
   }
 
@@ -111,20 +121,22 @@ export class AIEnhancementService {
       // Convert tensor back to image buffer
       const styledBuffer = await tf.node.encodePng(styledTensor);
 
-      // Generate output filename
-      const outputFilename = `styled_${thumbnailId}_${styleType}_${Date.now()}.png`;
-      const outputPath = path.join(processedImagesDir, outputFilename);
-
-      // Save the processed image
-      await fs.writeFile(outputPath, styledBuffer);
-
       // Clean up tensors
       imageTensor.dispose();
       styledTensor.dispose();
 
-      return outputPath;
+      // Generate output filename
+      const outputFilename = `styled_${thumbnailId}_${styleType}_${Date.now()}.png`;
+      return await this.saveProcessedOutput(
+        Buffer.from(styledBuffer),
+        thumbnailId,
+        outputFilename
+      );
     } catch (error) {
-      logger.error('Error applying style transfer', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error applying style transfer',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error(
         `Failed to apply style transfer: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -173,14 +185,16 @@ export class AIEnhancementService {
 
       // Generate output filename
       const outputFilename = `styled_${thumbnailId}_${styleType}_${Date.now()}.png`;
-      const outputPath = path.join(processedImagesDir, outputFilename);
-
-      // Save the processed image
-      await fs.writeFile(outputPath, styledBuffer);
-
-      return outputPath;
+      return await this.saveProcessedOutput(
+        styledBuffer,
+        thumbnailId,
+        outputFilename
+      );
     } catch (error) {
-      logger.error('Error applying simple style transfer', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error applying simple style transfer',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error(
         `Failed to apply simple style transfer: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -229,14 +243,16 @@ export class AIEnhancementService {
 
       // Generate output filename
       const outputFilename = `enhanced_${thumbnailId}_${enhancementType}_${Date.now()}.png`;
-      const outputPath = path.join(processedImagesDir, outputFilename);
-
-      // Save the processed image
-      await fs.writeFile(outputPath, enhancedBuffer);
-
-      return outputPath;
+      return await this.saveProcessedOutput(
+        enhancedBuffer,
+        thumbnailId,
+        outputFilename
+      );
     } catch (error) {
-      logger.error('Error enhancing image', error instanceof Error ? error : new Error(String(error)));
+      logger.error(
+        'Error enhancing image',
+        error instanceof Error ? error : new Error(String(error))
+      );
       throw new Error(
         `Failed to enhance image: ${error instanceof Error ? error.message : String(error)}`
       );
@@ -588,6 +604,48 @@ export class AIEnhancementService {
   }
 
   /**
+   * Persist processed output via Cloudinary when available; fail closed in production.
+   */
+  private async saveProcessedOutput(
+    buffer: Buffer,
+    thumbnailId: string,
+    outputFilename: string
+  ): Promise<string> {
+    try {
+      const storage = getStorageService();
+      const isAvailable = await storage.isAvailable();
+      if (isAvailable) {
+        const uploadResult = await storage.uploadProcessedImage(
+          buffer,
+          thumbnailId
+        );
+        return uploadResult.secureUrl;
+      }
+    } catch (cloudinaryError) {
+      if (isProductionLike()) {
+        logger.error(
+          'Cloudinary upload failed in production; refusing local disk fallback',
+          cloudinaryError instanceof Error
+            ? cloudinaryError
+            : new Error(String(cloudinaryError))
+        );
+        throw new Error('Processed image storage unavailable');
+      }
+      logger.warn('Cloudinary upload failed, falling back to local storage', {
+        error: String(cloudinaryError),
+      });
+    }
+
+    if (isProductionLike()) {
+      throw new Error('Processed image storage unavailable');
+    }
+
+    const outputPath = path.join(processedImagesDir, outputFilename);
+    await fs.writeFile(outputPath, buffer);
+    return outputPath;
+  }
+
+  /**
    * Fetch image buffer from URL
    * @param imageUrl The URL of the image to fetch
    * @returns Buffer containing the image data
@@ -602,23 +660,59 @@ export class AIEnhancementService {
       return Buffer.from(base64Data, 'base64');
     }
 
-    // Fetch all URLs including placehold.co - no more gray rectangles
-    const response = await axios.get<ArrayBuffer>(imageUrl, {
-      responseType: 'arraybuffer',
-      timeout: 15000,
+    // Allow localhost/127.0.0.1 only during local development
+    if (isDevelopmentEnv()) {
+      try {
+        const parsed = new URL(imageUrl);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          (host === 'localhost' || host === '127.0.0.1')
+        ) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15_000);
+          timer.unref?.();
+          try {
+            const response = await fetch(imageUrl, {
+              signal: controller.signal,
+              headers: { 'User-Agent': 'ThumPiks/1.0' },
+            });
+            if (!response.ok) {
+              throw new Error(`Failed to fetch URL (${response.status})`);
+            }
+            return Buffer.from(await response.arrayBuffer());
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.message.startsWith('Failed to fetch URL')
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    const { buffer } = await safeFetchExternalUrl(imageUrl, {
+      allowHttp: isDevelopmentEnv(),
+      timeoutMs: 15_000,
+      maxBytes: 25 * 1024 * 1024,
       headers: { 'User-Agent': 'ThumPiks/1.0' },
     });
-    return Buffer.from(response.data);
+    return buffer;
   }
 
   /**
    * Get the URL for a processed image
-   * @param imagePath The path to the processed image
+   * @param imagePath The path or URL to the processed image
    * @returns The URL to access the processed image
    */
   getProcessedImageUrl(imagePath: string): string {
-    // In a real implementation, you would serve these images through your API
-    // For now, we'll just return a placeholder
+    if (imagePath.startsWith('https://') || imagePath.startsWith('http://')) {
+      return imagePath;
+    }
     const filename = path.basename(imagePath);
     return `/processed-images/${filename}`;
   }

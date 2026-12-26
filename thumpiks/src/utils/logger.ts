@@ -20,7 +20,7 @@ const logsDir = path.join(process.cwd(), 'logs');
 
 const transports: winston.transport[] = [];
 
-if (!isTestEnv()) {
+if (!isTestEnv() && !isProductionLike()) {
   transports.push(
     // Application logs
     new DailyRotateFile({
@@ -64,6 +64,13 @@ const winstonLogger = winston.createLogger({
     environment: process.env.NODE_ENV || 'development',
   },
   transports,
+});
+
+winstonLogger.on?.('error', err => {
+  console.error(
+    'Winston logger error:',
+    err instanceof Error ? err.message : String(err)
+  );
 });
 
 // Add console transport for development
@@ -159,7 +166,9 @@ class Logger {
 
   info(message: string, context?: LogContext): void {
     const enriched = this.enrichContext(context);
-    console.log(this.formatMessage('info', message, enriched));
+    if (!isProductionLike()) {
+      console.log(this.formatMessage('info', message, enriched));
+    }
     this.logToWinston('info', message, enriched);
   }
 
@@ -172,34 +181,42 @@ class Logger {
     const enriched = this.enrichContext(
       isErrorObj ? context : (errorOrContext as LogContext | undefined)
     );
-    const warnInfo = isErrorObj
-      ? {
-          message: (errorOrContext as Error).message,
-          stack: (errorOrContext as Error).stack,
-          ...enriched,
-        }
-      : enriched;
-    console.warn(this.formatMessage('warn', message, warnInfo));
-    this.logToWinston('warn', message, enriched);
+    if (!isProductionLike()) {
+      const warnInfo = isErrorObj
+        ? {
+            message: (errorOrContext as Error).message,
+            stack: (errorOrContext as Error).stack,
+            ...enriched,
+          }
+        : enriched;
+      console.warn(this.formatMessage('warn', message, warnInfo));
+    }
+    this.logToWinston(
+      'warn',
+      message,
+      enriched,
+      isErrorObj ? (errorOrContext as Error) : undefined
+    );
   }
 
   error(message: string, error?: Error, context?: LogContext): void {
     const enriched = this.enrichContext(context);
-    const errorInfo = error
-      ? {
-          message: error.message,
-          stack: error.stack,
-          ...enriched,
-        }
-      : enriched;
-
-    console.error(this.formatMessage('error', message, errorInfo));
+    if (!isProductionLike()) {
+      const errorInfo = error
+        ? {
+            message: error.message,
+            stack: error.stack,
+            ...enriched,
+          }
+        : enriched;
+      console.error(this.formatMessage('error', message, errorInfo));
+    }
     this.logToWinston('error', message, enriched, error);
   }
 
   debug(message: string, context?: LogContext): void {
     const enriched = this.enrichContext(context);
-    if (isDevelopmentEnv()) {
+    if (!isProductionLike() && isDevelopmentEnv()) {
       console.debug(this.formatMessage('debug', message, enriched));
     }
     this.logToWinston('debug', message, enriched);
@@ -256,28 +273,74 @@ class Logger {
 export const logger = new Logger();
 export type { LogContext };
 
-/** Flush all Winston transports (call before process exit). */
-export async function flushLogger(): Promise<void> {
-  // Explicitly flush Axiom's internal batch buffer (it doesn't implement Winston's close hook)
-  if (
-    axiomTransport &&
-    typeof (axiomTransport as unknown as { flush?: unknown }).flush ===
-      'function'
-  ) {
-    await new Promise<void>(resolve => {
-      (
-        axiomTransport as unknown as {
-          flush: (cb: (err: Error | null) => void) => void;
-        }
-      ).flush((err: Error | null) => {
-        if (err) console.warn('Axiom flush error:', err.message);
-        resolve();
-      });
-    });
-  }
-  // Then close Winston transports (flushes file transports)
-  return new Promise(resolve => {
-    winstonLogger.on('finish', resolve);
-    winstonLogger.end();
+let flushLoggerPromise: Promise<void> | null = null;
+
+function raceWithTimeout(
+  promise: Promise<void>,
+  timeoutMs: number
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) {
+      clearTimeout(timer);
+    }
   });
+}
+
+/** Flush all Winston transports idempotently (call before process exit). */
+export function flushLogger(timeoutMs = 2000): Promise<void> {
+  if (flushLoggerPromise) {
+    return flushLoggerPromise;
+  }
+
+  flushLoggerPromise = (async () => {
+    // Explicitly flush Axiom's internal batch buffer (it doesn't implement Winston's close hook)
+    const axiom = axiomTransport as unknown as {
+      batch?: unknown[];
+      flush?: (cb: (err: Error | null) => void) => void;
+    } | null;
+    if (axiom && typeof axiom.flush === 'function') {
+      const hasPendingBatch =
+        !Array.isArray(axiom.batch) || axiom.batch.length > 0;
+      if (hasPendingBatch) {
+        const axiomFlushPromise = new Promise<void>(resolve => {
+          try {
+            axiom.flush!((err: Error | null) => {
+              if (err) console.warn('Axiom flush error:', err.message);
+              resolve();
+            });
+          } catch (err) {
+            console.warn(
+              'Axiom flush threw:',
+              err instanceof Error ? err.message : String(err)
+            );
+            resolve();
+          }
+        });
+        await raceWithTimeout(axiomFlushPromise, timeoutMs);
+      }
+    }
+
+    // Then close Winston transports (bounded by timeoutMs)
+    if (!winstonLogger.writableFinished) {
+      const loggerFinishPromise = new Promise<void>(resolve => {
+        const onFinish = () => resolve();
+        if (typeof winstonLogger.once === 'function') {
+          winstonLogger.once('finish', onFinish);
+        } else {
+          winstonLogger.on('finish', onFinish);
+        }
+        winstonLogger.end();
+      });
+      await raceWithTimeout(loggerFinishPromise, timeoutMs);
+    }
+  })();
+
+  return flushLoggerPromise;
 }

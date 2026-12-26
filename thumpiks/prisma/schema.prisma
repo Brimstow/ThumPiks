@@ -121,6 +121,8 @@ model SocialShare {
   engagement   Json?
   Thumbnail    Thumbnail @relation(fields: [thumbnailId], references: [id])
   User         User      @relation(fields: [userId], references: [id])
+  @@index([userId, sharedAt])
+  @@index([thumbnailId])
 }
 
 model Subscription {
@@ -310,6 +312,7 @@ model Thumbnail {
   @@index([storagePublicId])
   @@index([deletedAt])
   @@index([userId, deletedAt, createdAt])
+  @@index([projectId, createdAt(sort: Desc)])
 }
 
 model User {

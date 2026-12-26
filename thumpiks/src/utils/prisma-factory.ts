@@ -26,6 +26,9 @@ import { logger } from './logger';
 
 // Singleton storage
 let prismaInstance: PrismaClient | null = null;
+let pendingDisconnect: Promise<void> | null = null;
+
+const DEFAULT_DISCONNECT_TIMEOUT_MS = 3000;
 
 /**
  * Get Prisma client instance (singleton)
@@ -64,11 +67,53 @@ export function getPrisma(): PrismaClient {
  *
  * Safe to call multiple times.
  */
-export async function disconnectPrisma(): Promise<void> {
-  if (prismaInstance) {
-    await prismaInstance.$disconnect();
-    prismaInstance = null;
+export async function disconnectPrisma(
+  timeoutMs = DEFAULT_DISCONNECT_TIMEOUT_MS
+): Promise<void> {
+  if (pendingDisconnect) {
+    return pendingDisconnect;
   }
+
+  const client = prismaInstance;
+  if (!client) {
+    return;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const disconnectTask = (async () => {
+    try {
+      const disconnectCall = Promise.resolve().then(() => client.$disconnect());
+      // Prevent unhandledRejection if the timeout wins the race and $disconnect rejects later.
+      disconnectCall.catch(() => undefined);
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(`Prisma $disconnect() timed out after ${timeoutMs}ms`)
+          );
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+
+      await Promise.race([disconnectCall, timeoutPromise]);
+    } catch (error) {
+      logger.warn('Prisma disconnect did not complete cleanly', {
+        error: error instanceof Error ? error.message : String(error),
+        timeoutMs,
+      });
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      prismaInstance = null;
+      pendingDisconnect = null;
+    }
+  })();
+
+  pendingDisconnect = disconnectTask;
+  return disconnectTask;
 }
 
 /**
@@ -100,7 +145,10 @@ export async function healthCheckPrisma(): Promise<boolean> {
     await prisma.$queryRaw`SELECT 1`;
     return true;
   } catch (error) {
-    logger.error('Prisma health check failed', error instanceof Error ? error : undefined);
+    logger.error(
+      'Prisma health check failed',
+      error instanceof Error ? error : undefined
+    );
     return false;
   }
 }

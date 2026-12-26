@@ -55,16 +55,18 @@ export async function getUserProfile(
         email: true,
         username: true,
         avatarUrl: true,
-        emailVerified: true,
+        isVerified: true,
         createdAt: true,
         settings: true,
       },
     });
 
     if (user) {
+      const { isVerified, settings, ...rest } = user;
       return {
-        ...user,
-        settings: user.settings as Record<string, unknown> | null,
+        ...rest,
+        emailVerified: isVerified,
+        settings: settings as Record<string, unknown> | null,
       };
     }
 

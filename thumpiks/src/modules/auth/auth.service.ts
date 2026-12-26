@@ -96,6 +96,7 @@ export class AuthService {
           name,
           passwordHash: hashedPassword,
           isVerified: false, // Require email verification
+          emailVerified: false,
           emailVerificationToken: verificationToken,
           emailVerificationExpiry: verificationExpiry,
           displayPreference: 'name', // Default to showing name
@@ -207,6 +208,7 @@ export class AuthService {
               name: 'Test User',
               passwordHash: hashedPassword,
               isVerified: true, // Auto-verify test user
+              emailVerified: true,
               displayPreference: 'name',
             },
           });
@@ -383,6 +385,7 @@ export class AuthService {
         where: { id: user.id },
         data: {
           isVerified: true,
+          emailVerified: true,
           emailVerificationToken: null,
           emailVerificationExpiry: null,
         },

@@ -532,6 +532,7 @@ describe('AuthService', () => {
         where: { id: mockUser.id },
         data: {
           isVerified: true,
+          emailVerified: true,
           emailVerificationToken: null,
           emailVerificationExpiry: null,
         },

@@ -13,16 +13,16 @@ import { Polar } from '@polar-sh/sdk';
 import { logger } from '../../utils/logger';
 import {
   BETA_PHASES,
-  CREDIT_PACKS,
   PRICING_FAQS,
   getBetaPhaseById,
   getNextBetaPhase,
   applyDiscount,
   getPublicPlans,
+  getPublicCreditPacks,
   type BetaPhase,
   type BetaPhaseId,
   type PublicSubscriptionPlan,
-  type CreditPack,
+  type PublicCreditPack,
   type PricingFaq,
 } from './subscription.config';
 
@@ -67,7 +67,7 @@ export interface CurrentPricingResponse {
   spotsTotal: number | null;
   endsAt: string | null;
   plans: PhasePricingPlan[];
-  creditPacks: CreditPack[];
+  creditPacks: PublicCreditPack[];
   faqs: PricingFaq[];
 }
 
@@ -474,7 +474,7 @@ export async function getCurrentPricing(): Promise<CurrentPricingResponse> {
     spotsTotal: status.spotsTotal,
     endsAt: status.endsAt,
     plans,
-    creditPacks: CREDIT_PACKS,
+    creditPacks: getPublicCreditPacks(),
     faqs: PRICING_FAQS,
   };
 }
