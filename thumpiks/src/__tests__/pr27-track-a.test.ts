@@ -317,7 +317,7 @@ describe('PR #27 Track A - M-1: Tenant-scoped cache invalidation', () => {
     expect(patterns).not.toContain('api:tenant-42:*');
   });
 
-  it('ProjectService.updateProject invalidates projects:user:<id>* and api:v1:u:<id>:/api/projects*', async () => {
+  it('ProjectService.updateProject invalidates projects:user:<id>* once and evicts exact route cache keys', async () => {
     const projectService = new ProjectService();
     mockPrisma.project.findUnique.mockResolvedValue({
       id: 'proj-1',
@@ -333,12 +333,19 @@ describe('PR #27 Track A - M-1: Tenant-scoped cache invalidation', () => {
     await projectService.updateProject('proj-1', { name: 'New' });
 
     const patterns = mockCache.delPattern.mock.calls.map((c: any[]) => c[0]);
-    expect(patterns).toContain('projects:user:tenant-42*');
-    expect(patterns).toContain('api:v1:u:tenant-42:/api/projects*');
-    expect(patterns).not.toContain('api:tenant-42:*');
+    expect(patterns).toEqual(['projects:user:tenant-42*']);
+    expect(mockCache.del).toHaveBeenCalledWith(
+      'api:v1:u:tenant-42:/api/projects/proj-1:'
+    );
+    expect(mockCache.del).toHaveBeenCalledWith(
+      'api:v1:u:tenant-42:/api/projects/proj-1/children:'
+    );
+    expect(mockCache.del).toHaveBeenCalledWith(
+      'api:v1:u:tenant-42:/api/projects/proj-1/breadcrumb:'
+    );
   });
 
-  it('project.routes.ts mounts tenant-scoped invalidation on mutation routes without cross-tenant wildcard', () => {
+  it('project.routes.ts delegates project cache invalidation to ProjectService (no invalidateCacheMiddleware)', () => {
     const routesPath = path.join(
       SRC_ROOT,
       'modules',
@@ -348,18 +355,7 @@ describe('PR #27 Track A - M-1: Tenant-scoped cache invalidation', () => {
     const content = fs.readFileSync(routesPath, 'utf8');
 
     expect(content).not.toContain('api:v1:u:*:/api/projects*');
-    for (const op of [
-      'duplicate',
-      'archive',
-      'unarchive',
-      'featured-thumbnail',
-      'move',
-    ]) {
-      const idx = content.indexOf(op);
-      expect(idx).toBeGreaterThan(-1);
-      const snippet = content.slice(idx, idx + 220);
-      expect(snippet).toContain('invalidateCacheMiddleware');
-    }
+    expect(content).not.toContain('invalidateCacheMiddleware');
   });
 });
 

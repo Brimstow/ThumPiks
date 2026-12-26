@@ -8,6 +8,18 @@ import {
   safeFetchExternalUrl,
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
+import { detectImageMimeFromMagicBytes } from '../../utils/image-validation.util';
+
+const ALLOWED_FETCH_CONTENT_TYPES = new Set([
+  '',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
 
 const defaultPrisma = getPrisma();
 
@@ -166,7 +178,11 @@ export class BrandKitService {
     });
     const mimeType =
       (contentType || '').split(';')[0]?.trim().toLowerCase() || '';
-    if (!mimeType.startsWith('image/') || mimeType === 'image/svg+xml') {
+    if (!ALLOWED_FETCH_CONTENT_TYPES.has(mimeType)) {
+      throw new SafeUrlError('URL did not return a supported image');
+    }
+    const detectedMime = detectImageMimeFromMagicBytes(buffer);
+    if (!detectedMime) {
       throw new SafeUrlError('URL did not return a supported image');
     }
     const cloudinary = getCloudinaryProvider();

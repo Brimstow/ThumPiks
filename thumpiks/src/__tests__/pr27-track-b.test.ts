@@ -120,6 +120,7 @@ function makeRes() {
   return {
     status: jest.fn().mockReturnThis(),
     json: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
     clearCookie: jest.fn().mockReturnThis(),
   } as any;
 }
@@ -173,7 +174,7 @@ describe('PR #27 Track B - H-1: Logout after access-token expiry', () => {
     expect(res.status).toHaveBeenCalledWith(200);
   });
 
-  it('logout still clears cookies and returns 200 even if authService.logout throws', async () => {
+  it('logout returns 503 with SESSION_REVOCATION_FAILED and does NOT clear cookies when authService.logout throws', async () => {
     mockAuthLogout.mockRejectedValueOnce(new Error('DB down'));
     const req = {
       user: { id: 'u-1', sessionId: 'sess-1' },
@@ -183,8 +184,14 @@ describe('PR #27 Track B - H-1: Logout after access-token expiry', () => {
 
     await logout(req, res);
 
-    expect(mockClearAuthCookies).toHaveBeenCalledWith(res);
-    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: false,
+        code: 'SESSION_REVOCATION_FAILED',
+      })
+    );
+    expect(mockClearAuthCookies).not.toHaveBeenCalled();
   });
 });
 
@@ -215,7 +222,9 @@ describe('PR #27 Track B - M-3: Brand Kit SSRF/LFI & ensureUrl', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockSafeFetchExternalUrl.mockResolvedValue({
-      buffer: Buffer.from('img-bytes'),
+      buffer: Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      ]),
       contentType: 'image/png',
     });
     mockPrisma.brandLogo.create.mockResolvedValue({ id: 'logo-1' });

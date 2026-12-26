@@ -183,7 +183,8 @@ function verifyLogoutToken(
 
 /**
  * Logout user by revoking session (when cryptographically verifiable, even if expired)
- * and unconditionally clearing authentication cookies.
+ * and clearing authentication cookies. Returns 503 WITHOUT clearing cookies if
+ * session revocation fails so the client can safely retry.
  * POST /api/auth/logout
  */
 export const logout = async (req: AuthRequest, res: Response) => {
@@ -225,26 +226,35 @@ export const logout = async (req: AuthRequest, res: Response) => {
         await authService.logout(userId, sessionId);
       } catch (serviceError: unknown) {
         logger.error(
-          'Logout session revocation failed; proceeding to clear cookies',
+          'Logout session revocation failed; preserving cookies for retry',
           serviceError instanceof Error
             ? serviceError
             : new Error(String(serviceError))
         );
+        return res.status(503).json({
+          success: false,
+          code: 'SESSION_REVOCATION_FAILED',
+          error: 'Failed to revoke session. Please try again.',
+        });
       }
     }
+
+    clearAuthCookies(res);
+    return res.status(200).json({
+      success: true,
+      message: 'Logged out successfully',
+    });
   } catch (error: unknown) {
     logger.error(
       'Logout error; proceeding to clear cookies',
       error instanceof Error ? error : new Error(String(error))
     );
-  } finally {
     clearAuthCookies(res);
+    return res.status(200).json({
+      success: true,
+      message: 'Logged out successfully',
+    });
   }
-
-  return res.status(200).json({
-    success: true,
-    message: 'Logged out successfully',
-  });
 };
 
 /**

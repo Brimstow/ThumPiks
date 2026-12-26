@@ -1,9 +1,13 @@
 import { Router } from 'express';
-import { accessSharedThumbnail } from './thumbnail.controller';
+import {
+  accessSharedThumbnail,
+  accessSharedThumbnailImage,
+} from './thumbnail.controller';
 
 const router = Router();
 
-// Public route for accessing shared thumbnails (no authentication required)
+// Public routes for accessing shared thumbnails (no authentication required)
 router.get('/share/:token', accessSharedThumbnail);
+router.get('/share/:token/image', accessSharedThumbnailImage);
 
 export default router;

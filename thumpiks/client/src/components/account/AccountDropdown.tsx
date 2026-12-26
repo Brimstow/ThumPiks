@@ -31,6 +31,8 @@ interface AccountDropdownProps {
 const AccountDropdown: React.FC<AccountDropdownProps> = ({ className = '' }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [subscription, setSubscription] = useState<SubscriptionTier | null>(null);
   const [loadingSubscription, setLoadingSubscription] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -81,6 +83,7 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({ className = '' }) => 
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setIsOpen(false);
         setShowLogoutConfirm(false);
+        setLogoutError(null);
       }
     };
 
@@ -94,6 +97,7 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({ className = '' }) => 
       if (event.key === 'Escape') {
         setIsOpen(false);
         setShowLogoutConfirm(false);
+        setLogoutError(null);
       }
     };
 
@@ -107,13 +111,22 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({ className = '' }) => 
   };
 
   const handleLogoutClick = () => {
+    setLogoutError(null);
     setShowLogoutConfirm(true);
   };
 
-  const handleLogoutConfirm = () => {
-    setIsOpen(false);
-    setShowLogoutConfirm(false);
-    logout();
+  const handleLogoutConfirm = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    setLogoutError(null);
+    const result = await logout();
+    setIsLoggingOut(false);
+    if (result.success) {
+      setIsOpen(false);
+      setShowLogoutConfirm(false);
+    } else {
+      setLogoutError(result.error || 'Failed to sign out. Please try again.');
+    }
   };
 
   const menuItems = [
@@ -269,20 +282,32 @@ const AccountDropdown: React.FC<AccountDropdownProps> = ({ className = '' }) => 
           {/* Logout Section */}
           <div className="p-3 border-t border-slate-800 bg-slate-900/50">
             {showLogoutConfirm ? (
-              <div className="flex items-center gap-2">
-                <span className="text-sm text-slate-400 flex-1">Are you sure?</span>
-                <button
-                  onClick={() => setShowLogoutConfirm(false)}
-                  className="px-3 py-1.5 text-sm font-medium text-slate-400 hover:text-slate-200 transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleLogoutConfirm}
-                  className="px-3 py-1.5 text-sm font-medium bg-red-500/20 text-red-400 hover:bg-red-500/30 rounded-lg transition-colors"
-                >
-                  Log out
-                </button>
+              <div className="space-y-2">
+                {logoutError && (
+                  <p role="alert" className="text-xs text-red-400">
+                    {logoutError}
+                  </p>
+                )}
+                <div className="flex items-center gap-2">
+                  <span className="text-sm text-slate-400 flex-1">Are you sure?</span>
+                  <button
+                    onClick={() => {
+                      setShowLogoutConfirm(false);
+                      setLogoutError(null);
+                    }}
+                    disabled={isLoggingOut}
+                    className="px-3 py-1.5 text-sm font-medium text-slate-400 hover:text-slate-200 transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleLogoutConfirm}
+                    disabled={isLoggingOut}
+                    className="px-3 py-1.5 text-sm font-medium bg-red-500/20 text-red-400 hover:bg-red-500/30 rounded-lg transition-colors disabled:opacity-50"
+                  >
+                    {logoutError ? 'Retry' : 'Log out'}
+                  </button>
+                </div>
               </div>
             ) : (
               <Tooltip content="Sign out of your account" side="top">

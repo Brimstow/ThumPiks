@@ -27,7 +27,7 @@ interface AuthContextType {
     email: string,
     password: string
   ) => Promise<{ success: boolean; error?: string }>;
-  logout: () => Promise<void>;
+  logout: () => Promise<{ success: boolean; error?: string }>;
   register: (
     email: string,
     password: string,
@@ -136,25 +136,38 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({
     }
   };
 
-  const logout = async () => {
+  const logout = async (): Promise<{ success: boolean; error?: string }> => {
     try {
       // Call backend logout to revoke session and clear HttpOnly cookies
-      await authPost('/api/auth/logout', {});
+      const response = await authPost('/api/auth/logout', {});
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        return {
+          success: false,
+          error: data?.error || 'Failed to sign out. Please try again.',
+        };
+      }
     } catch {
-      // Ignore error, clear local state anyway
-    } finally {
-      // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
-      setTokenExpiration(0);
-      clearSessionHint();
-      clearPostAuthRedirect();
-      // Clear client-side auth/session artifacts
-      try {
-        localStorage.removeItem('sessionId');
-        localStorage.removeItem('thumpiks_session'); // written by useSessionPersistence
-      } catch { /* Safari Private Browsing */ }
-      setUser(null);
-      navigate('/', { replace: true, state: null });
+      return {
+        success: false,
+        error: 'Network error. Please try again.',
+      };
     }
+
+    // Clear token expiration tracking, UI session hint, and any abandoned OAuth redirect
+    setTokenExpiration(0);
+    clearSessionHint();
+    clearPostAuthRedirect();
+    // Clear client-side auth/session artifacts
+    try {
+      localStorage.removeItem('sessionId');
+      localStorage.removeItem('thumpiks_session'); // written by useSessionPersistence
+    } catch { /* Safari Private Browsing */ }
+    setUser(null);
+    navigate('/', { replace: true, state: null });
+    return { success: true };
   };
 
   const value = {

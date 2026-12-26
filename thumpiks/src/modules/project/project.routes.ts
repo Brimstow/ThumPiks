@@ -1,26 +1,11 @@
-import { Router, Request } from 'express';
+import { Router } from 'express';
 import { ProjectController } from './project.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
-import {
-  cacheMiddleware,
-  invalidateCacheMiddleware,
-} from '../../middleware/cache.middleware';
-import { CacheKeys } from '../../services/cache.service';
+import { cacheMiddleware } from '../../middleware/cache.middleware';
 
 const router = Router();
 const projectController = new ProjectController();
-
-const getProjectInvalidationPatterns = (req: Request): string[] => {
-  const userId = (req as AuthRequest).user?.id;
-  if (!userId) {
-    return [];
-  }
-  return [
-    `api:v1:u:${userId}:/api/projects*`,
-    `${CacheKeys.userProjects(userId)}*`,
-  ];
-};
 
 // 🏗️ HIERARCHY ROUTES (must come before /:id routes to avoid conflicts)
 // Service layer (`project.service.ts`) caches /tree and / via getOrSet
@@ -29,15 +14,10 @@ router.get('/tree', authenticateToken, (req, res) => {
 });
 
 // Project CRUD operations with authentication and caching
-// POST - invalidate user cache after creating project to ensure fresh data
-router.post(
-  '/',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.createProject(req as AuthRequest, res);
-  }
-);
+// Cache invalidation is owned exclusively by ProjectService.
+router.post('/', authenticateToken, (req, res) => {
+  projectController.createProject(req as AuthRequest, res);
+});
 // GET - cached by ProjectService.getProjectsByUser()
 router.get('/', authenticateToken, (req, res) => {
   projectController.getProjects(req as AuthRequest, res);
@@ -50,61 +30,31 @@ router.get(
     projectController.getProjectById(req as AuthRequest, res);
   }
 );
-router.put(
-  '/:id',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.updateProject(req as AuthRequest, res);
-  }
-);
-router.delete(
-  '/:id',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.deleteProject(req as AuthRequest, res);
-  }
-);
+router.put('/:id', authenticateToken, (req, res) => {
+  projectController.updateProject(req as AuthRequest, res);
+});
+router.delete('/:id', authenticateToken, (req, res) => {
+  projectController.deleteProject(req as AuthRequest, res);
+});
 
 // Duplicate project
-router.post(
-  '/:id/duplicate',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.duplicateProject(req as AuthRequest, res);
-  }
-);
+router.post('/:id/duplicate', authenticateToken, (req, res) => {
+  projectController.duplicateProject(req as AuthRequest, res);
+});
 
 // Archive/Unarchive project
-router.put(
-  '/:id/archive',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.archiveProject(req as AuthRequest, res);
-  }
-);
+router.put('/:id/archive', authenticateToken, (req, res) => {
+  projectController.archiveProject(req as AuthRequest, res);
+});
 
-router.put(
-  '/:id/unarchive',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.unarchiveProject(req as AuthRequest, res);
-  }
-);
+router.put('/:id/unarchive', authenticateToken, (req, res) => {
+  projectController.unarchiveProject(req as AuthRequest, res);
+});
 
 // Additional project operations
-router.put(
-  '/:projectId/featured-thumbnail',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.setFeaturedThumbnail(req as AuthRequest, res);
-  }
-);
+router.put('/:projectId/featured-thumbnail', authenticateToken, (req, res) => {
+  projectController.setFeaturedThumbnail(req as AuthRequest, res);
+});
 
 // More hierarchy routes
 router.get(
@@ -123,13 +73,8 @@ router.get(
     projectController.getProjectBreadcrumb(req as AuthRequest, res);
   }
 );
-router.put(
-  '/:id/move',
-  authenticateToken,
-  invalidateCacheMiddleware(getProjectInvalidationPatterns),
-  (req, res) => {
-    projectController.moveProject(req as AuthRequest, res);
-  }
-);
+router.put('/:id/move', authenticateToken, (req, res) => {
+  projectController.moveProject(req as AuthRequest, res);
+});
 
 export default router;

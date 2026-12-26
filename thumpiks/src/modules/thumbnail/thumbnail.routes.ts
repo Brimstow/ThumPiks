@@ -103,8 +103,8 @@ router.get('/:id/image', (req, res) =>
   getThumbnailImage(req as unknown as AuthRequest, res)
 );
 
-router.get('/:id', cacheMiddleware({ ttl: 600 }), (req, res) =>
-  getThumbnailById(req as AuthRequest, res)
+router.get('/:id', (req, res) =>
+  getThumbnailById(req as unknown as AuthRequest, res)
 );
 
 // PUT - invalidate cache after updating thumbnail

@@ -12,6 +12,7 @@ import {
 } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import { isDataUri, normalizeThumbnailImageUrl } from './thumbnail-image.util';
+import { THUMBNAIL_LIST_OMIT } from './thumbnail-sanitizer.util';
 
 export const DEFAULT_THUMBNAILS_LIMIT = 500;
 export const MAX_THUMBNAILS_LIMIT = 1000;
@@ -223,10 +224,7 @@ export class ThumbnailService {
 
         const rows = await this.prisma.thumbnail.findMany({
           where,
-          omit: {
-            imageUrl: true,
-            originalImageUrl: true,
-          },
+          omit: THUMBNAIL_LIST_OMIT,
           include: {
             Project_Thumbnail_projectIdToProject: true,
           },
@@ -239,8 +237,12 @@ export class ThumbnailService {
           const legacyRow = row as typeof row & {
             imageUrl?: string | null;
             originalImageUrl?: string | null;
+            originalPublicId?: string | null;
             displayImageUrl?: string | null;
           };
+          const { originalPublicId: ignoredOriginalPublicId, ...safeRow } =
+            legacyRow;
+          void ignoredOriginalPublicId;
           const imageUrl = normalizeThumbnailImageUrl(
             row.id,
             legacyRow.displayImageUrl,
@@ -254,7 +256,7 @@ export class ThumbnailService {
               : null;
 
           return {
-            ...row,
+            ...safeRow,
             imageUrl,
             originalImageUrl,
           };
@@ -519,12 +521,40 @@ export class ThumbnailService {
   }
 
   async getDeletedThumbnails(userId: string) {
-    return this.prisma.thumbnail.findMany({
+    const rows = await this.prisma.thumbnail.findMany({
       where: {
         userId,
         deletedAt: { not: null },
       },
+      omit: THUMBNAIL_LIST_OMIT,
       orderBy: { deletedAt: 'desc' },
+    });
+
+    return rows.map(row => {
+      const legacyRow = row as typeof row & {
+        imageUrl?: string | null;
+        originalImageUrl?: string | null;
+        originalPublicId?: string | null;
+        displayImageUrl?: string | null;
+      };
+      const {
+        originalImageUrl: ignoredOriginalImageUrl,
+        originalPublicId: ignoredOriginalPublicId,
+        ...safeRow
+      } = legacyRow;
+      void ignoredOriginalImageUrl;
+      void ignoredOriginalPublicId;
+      const imageUrl = normalizeThumbnailImageUrl(
+        row.id,
+        legacyRow.displayImageUrl,
+        legacyRow.imageUrl,
+        row.editCount
+      );
+
+      return {
+        ...safeRow,
+        imageUrl,
+      };
     });
   }
 

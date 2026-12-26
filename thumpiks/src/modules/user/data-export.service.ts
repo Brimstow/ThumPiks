@@ -12,6 +12,7 @@
 
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
+import { shouldApplyWatermark } from '../thumbnail/watermark.service';
 
 const prisma = getPrisma();
 
@@ -470,6 +471,19 @@ export async function exportUserData(
     'notifications',
   ];
 
+  const activeSubscription = subscriptions.find(
+    s => s.status === 'active' || s.status === 'trialing'
+  );
+  const activePlanType = activeSubscription?.planType || 'free';
+  const sanitizedThumbnails = shouldApplyWatermark(activePlanType)
+    ? thumbnails.map(thumb => {
+        const { originalImageUrl: ignoredOriginalImageUrl, ...safeThumb } =
+          thumb as Record<string, unknown>;
+        void ignoredOriginalImageUrl;
+        return safeThumb;
+      })
+    : thumbnails;
+
   const exportResult: DataExportResult = {
     exportMetadata: {
       exportedAt: new Date().toISOString(),
@@ -510,7 +524,7 @@ export async function exportUserData(
         : null,
     creditTransactions,
     projects,
-    thumbnails,
+    thumbnails: sanitizedThumbnails,
     uploads,
     urlHistory,
     visionAnalyses,

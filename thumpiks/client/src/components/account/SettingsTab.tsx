@@ -52,7 +52,13 @@ const SettingsTab: React.FC = () => {
         method: 'DELETE',
       });
       if (response.ok) {
-        await logout();
+        const logoutResult = await logout();
+        if (!logoutResult.success) {
+          setDeleteError(
+            logoutResult.error ||
+              'Account deleted, but failed to end session. Please retry signing out.'
+          );
+        }
       } else {
         const errorData = await response.json().catch(() => ({}));
         setDeleteError(
@@ -210,7 +216,10 @@ const SettingsTab: React.FC = () => {
             <p className="text-sm text-slate-300">Type <span className="font-mono text-red-400">DELETE</span> to confirm:</p>
             <input type="text" placeholder="DELETE" value={deleteConfirmText} onChange={e => setDeleteConfirmText(e.target.value)} className="w-full max-w-xs bg-slate-800 border border-red-500/50 rounded-lg px-4 py-2.5 text-slate-100 focus:outline-none focus:border-red-500" />
             {deleteError && (
-              <div className="p-3 rounded-lg flex items-center gap-2 text-sm bg-red-500/20 text-red-300">
+              <div
+                role="alert"
+                className="p-3 rounded-lg flex items-center gap-2 text-sm bg-red-500/20 text-red-300"
+              >
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 {deleteError}
               </div>

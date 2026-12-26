@@ -10,8 +10,12 @@ const mockCloudinary = {
   delete: jest.fn(),
 };
 
+const VALID_PNG_BYTES = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+]);
+
 const mockSafeFetchExternalUrl = jest.fn().mockResolvedValue({
-  buffer: Buffer.from('img-bytes'),
+  buffer: VALID_PNG_BYTES,
   contentType: 'image/png',
 });
 
@@ -221,7 +225,7 @@ describe('BrandKitService', () => {
 
     it('uploads from URL to Cloudinary via safeFetchExternalUrl and buffer stream', async () => {
       mockSafeFetchExternalUrl.mockResolvedValueOnce({
-        buffer: Buffer.from('png-bytes'),
+        buffer: VALID_PNG_BYTES,
         contentType: 'image/png',
       });
       mockCloudinary.uploadFromBuffer.mockResolvedValue({
@@ -645,7 +649,7 @@ describe('BrandKitService', () => {
   describe('addGraphic', () => {
     it('uploads from URL and creates record', async () => {
       mockSafeFetchExternalUrl.mockResolvedValueOnce({
-        buffer: Buffer.from('png-bytes'),
+        buffer: VALID_PNG_BYTES,
         contentType: 'image/png',
       });
       mockCloudinary.uploadFromBuffer.mockResolvedValue({

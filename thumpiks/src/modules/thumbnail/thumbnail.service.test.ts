@@ -148,7 +148,11 @@ describe('ThumbnailService', () => {
       expect(mockPrisma.thumbnail.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { userId: 'user-1', deletedAt: null },
-          omit: { imageUrl: true, originalImageUrl: true },
+          omit: {
+            imageUrl: true,
+            originalImageUrl: true,
+            originalPublicId: true,
+          },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 500,
           skip: 10,
@@ -165,7 +169,11 @@ describe('ThumbnailService', () => {
       expect(mockPrisma.thumbnail.findMany).toHaveBeenLastCalledWith(
         expect.objectContaining({
           where: { userId: 'user-1', deletedAt: null },
-          omit: { imageUrl: true, originalImageUrl: true },
+          omit: {
+            imageUrl: true,
+            originalImageUrl: true,
+            originalPublicId: true,
+          },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 1000,
           skip: 0,
