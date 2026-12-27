@@ -33,6 +33,8 @@ jest.mock('../../user-notification/user-notification.service', () => ({
 }));
 
 import {
+  deductCreditsWithReceipt,
+  refundCredits,
   refundPartialCredits,
   type CreditDeductionReceipt,
 } from '../credit.service';
@@ -198,5 +200,43 @@ describe('refundPartialCredits', () => {
 
     expect(ok).toBe(true);
     expect(mp().subscription.update).not.toHaveBeenCalled();
+  });
+
+  it('invokes onBeforeCommit inside the same transaction for deductCreditsWithReceipt, refundCredits, and refundPartialCredits', async () => {
+    const onBeforeCommit = jest.fn().mockResolvedValue(undefined);
+    const receipt = await deductCreditsWithReceipt(
+      'user-1',
+      2,
+      'atomic test',
+      undefined,
+      { onBeforeCommit }
+    );
+    expect(receipt).not.toBeNull();
+    expect(onBeforeCommit).toHaveBeenCalledTimes(1);
+
+    const onBeforeCommitFail = jest
+      .fn()
+      .mockRejectedValue(new Error('fence lost'));
+    await expect(
+      deductCreditsWithReceipt('user-1', 2, 'atomic fail', undefined, {
+        onBeforeCommit: onBeforeCommitFail,
+      })
+    ).rejects.toThrow('fence lost');
+
+    const refundHook = jest.fn().mockResolvedValue(undefined);
+    expect(
+      await refundCredits('user-1', 8, 'full', baseReceipt, {
+        onBeforeCommit: refundHook,
+      })
+    ).toBe(true);
+    expect(refundHook).toHaveBeenCalledTimes(1);
+
+    const partialHook = jest.fn().mockResolvedValue(undefined);
+    expect(
+      await refundPartialCredits('user-1', 2, 'partial', baseReceipt, {
+        onBeforeCommit: partialHook,
+      })
+    ).toBe(true);
+    expect(partialHook).toHaveBeenCalledTimes(1);
   });
 });

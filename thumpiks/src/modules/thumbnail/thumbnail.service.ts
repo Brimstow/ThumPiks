@@ -366,6 +366,8 @@ export class ThumbnailService {
             displayImageUrl: isDataUri(data.imageUrl)
               ? `/api/thumbnails/${id}/image`
               : data.imageUrl,
+            originalImageUrl: null,
+            originalPublicId: null,
             editCount: { increment: 1 },
           }
         : data;

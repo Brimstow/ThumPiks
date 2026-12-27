@@ -140,6 +140,13 @@ export function timingSafeHashEquals(aHex: string, bHex: string): boolean {
 }
 
 /**
+ * Extract the non-secret display prefix used for composite brute-force keys.
+ */
+export function extractApiKeyPrefix(rawKey: string): string {
+  return rawKey.slice(0, KEY_PREFIX_LENGTH);
+}
+
+/**
  * Lightweight check indicating a bearer token claims to be a ThumPiks API key.
  */
 export function looksLikeApiKey(rawToken: string | undefined): boolean {

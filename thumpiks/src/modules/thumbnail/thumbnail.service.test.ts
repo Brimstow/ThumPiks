@@ -289,6 +289,8 @@ describe('ThumbnailService', () => {
           imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/new.png',
           displayImageUrl:
             'https://res.cloudinary.com/demo/image/upload/v2/new.png',
+          originalImageUrl: null,
+          originalPublicId: null,
           editCount: { increment: 1 },
         },
       });

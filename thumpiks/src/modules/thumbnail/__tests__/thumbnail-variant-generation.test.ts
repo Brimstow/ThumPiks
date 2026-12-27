@@ -4,8 +4,11 @@ const mockRefundPartialCredits = jest.fn();
 const mockGetBalance = jest.fn();
 const mockStorageUpload = jest.fn();
 const mockStorageDelete = jest.fn();
+const mockStorageIsAvailable = jest.fn();
+const mockSafeFetchBuffer = jest.fn();
 const mockGenerateSingle = jest.fn();
 const mockGetProject = jest.fn();
+const mockCreateProject = jest.fn();
 const mockGetBrandKit = jest.fn();
 const mockCreateThumbnail = jest.fn();
 
@@ -22,9 +25,16 @@ const mockWatermarkImageUrls = jest.fn(
 
 jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: jest.fn(() => ({
-    project: { findFirst: mockGetProject },
-    thumbnail: { create: mockCreateThumbnail },
+    project: {
+      findFirst: (...args: unknown[]) => mockGetProject(...args),
+      create: (...args: unknown[]) => mockCreateProject(...args),
+    },
+    thumbnail: { create: (...args: unknown[]) => mockCreateThumbnail(...args) },
   })),
+}));
+
+jest.mock('../../../utils/safe-fetch.util', () => ({
+  safeFetchBuffer: (...args: unknown[]) => mockSafeFetchBuffer(...args),
 }));
 
 jest.mock('../../../services/cache.service', () => ({
@@ -34,17 +44,18 @@ jest.mock('../../../services/cache.service', () => ({
 }));
 
 jest.mock('../../project/project-cache.util', () => ({
-  bumpUserProjectCacheVersion: (...args: any[]) =>
+  bumpUserProjectCacheVersion: (...args: unknown[]) =>
     mockBumpUserProjectCacheVersion(...args),
 }));
 
 jest.mock('../watermark.service', () => ({
-  watermarkImageUrls: (...args: any[]) => mockWatermarkImageUrls(...args),
+  watermarkImageUrls: (userId: string, urls: string[]) =>
+    mockWatermarkImageUrls(userId, urls),
 }));
 
 jest.mock('../../brand-kit/brand-kit.service', () => ({
   getBrandKitService: jest.fn(() => ({
-    getBrandKit: (...args: any[]) => mockGetBrandKit(...args),
+    getBrandKit: (...args: unknown[]) => mockGetBrandKit(...args),
   })),
 }));
 
@@ -58,17 +69,19 @@ jest.mock('../../../utils/logger', () => ({
 }));
 
 jest.mock('../../credit/credit.service', () => ({
-  deductCreditsWithReceipt: (...args: any[]) =>
+  deductCreditsWithReceipt: (...args: unknown[]) =>
     mockDeductCreditsWithReceipt(...args),
-  refundCredits: (...args: any[]) => mockRefundCredits(...args),
-  refundPartialCredits: (...args: any[]) => mockRefundPartialCredits(...args),
-  getBalance: (...args: any[]) => mockGetBalance(...args),
+  refundCredits: (...args: unknown[]) => mockRefundCredits(...args),
+  refundPartialCredits: (...args: unknown[]) =>
+    mockRefundPartialCredits(...args),
+  getBalance: (...args: unknown[]) => mockGetBalance(...args),
 }));
 
 jest.mock('../../storage', () => ({
   getStorageService: jest.fn(() => ({
-    uploadThumbnail: (...args: any[]) => mockStorageUpload(...args),
-    delete: (...args: any[]) => mockStorageDelete(...args),
+    isAvailable: (...args: unknown[]) => mockStorageIsAvailable(...args),
+    uploadThumbnail: (...args: unknown[]) => mockStorageUpload(...args),
+    delete: (...args: unknown[]) => mockStorageDelete(...args),
   })),
 }));
 
@@ -97,6 +110,11 @@ describe('thumbnail-variant-generation.service', () => {
     mockRefundCredits.mockResolvedValue(true);
     mockRefundPartialCredits.mockResolvedValue(true);
     mockGetProject.mockResolvedValue({ id: 'proj-1', userId: 'user-1' });
+    mockCreateProject.mockResolvedValue({ id: 'proj-created-1' });
+    mockStorageIsAvailable.mockResolvedValue(true);
+    mockSafeFetchBuffer.mockResolvedValue(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00])
+    );
     mockGetBrandKit.mockResolvedValue({
       logos: [],
       colorPalettes: [],
@@ -351,7 +369,10 @@ describe('thumbnail-variant-generation.service', () => {
 
     it('deletes orphan uploaded asset when DB persistence fails and refunds proportionally', async () => {
       mockGenerateSingle.mockResolvedValue(
-        `data:image/png;base64,${Buffer.from('fake-png-bytes').toString('base64')}`
+        `data:image/png;base64,${Buffer.concat([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          Buffer.from('fake-png-bytes'),
+        ]).toString('base64')}`
       );
       let dbCalls = 0;
       mockCreateThumbnail.mockImplementation(({ data }: any) => {
@@ -416,7 +437,7 @@ describe('thumbnail-variant-generation.service', () => {
       expect(mockBumpUserProjectCacheVersion).toHaveBeenCalled();
     });
 
-    it('reports refundPending and KEEPS completed idempotency record when refundPartialCredits returns false (preventing double-charge)', async () => {
+    it('persists recoverable refund_pending when refundPartialCredits returns false and settles refund on retry without re-charging', async () => {
       let call = 0;
       mockGenerateSingle.mockImplementation(async () => {
         call += 1;
@@ -424,6 +445,11 @@ describe('thumbnail-variant-generation.service', () => {
           return 'https://res.cloudinary.com/demo/image/upload/v1/ok.png';
         }
         throw new Error('Upstream error');
+      });
+      mockDeductCreditsWithReceipt.mockResolvedValueOnce({
+        ...receipt,
+        amount: 4,
+        planDeducted: 4,
       });
       mockRefundPartialCredits.mockResolvedValueOnce(false);
       const store = new InMemoryVariantIdempotencyStore();
@@ -444,8 +470,9 @@ describe('thumbnail-variant-generation.service', () => {
       expect(result.body.creditsCharged).toBe(4);
       expect(result.body.refundPending).toBe(true);
 
-      // Completed record must prevent retry from double-charging while refund is pending
-      const replay = await generateThumbnailVariants(
+      // Same-key retry must settle the refund without re-charging or re-running AI
+      mockRefundPartialCredits.mockResolvedValueOnce(true);
+      const settled = await generateThumbnailVariants(
         'user-1',
         { prompt: 'Refund fails test', variants: 2, tier: 'standard' },
         {
@@ -455,8 +482,11 @@ describe('thumbnail-variant-generation.service', () => {
           idempotencyStore: store,
         }
       );
-      expect(replay.replayed).toBe(true);
-      expect(replay.body.refundPending).toBe(true);
+      expect(settled.replayed).toBe(true);
+      expect(settled.body.creditsRefunded).toBe(2);
+      expect(settled.body.creditsCharged).toBe(2);
+      expect(settled.body.refundPending).toBeUndefined();
+      expect(mockDeductCreditsWithReceipt).toHaveBeenCalledTimes(1);
     });
 
     it('calls full refundCredits and returns 502 when all variants fail', async () => {
@@ -691,7 +721,7 @@ describe('thumbnail-variant-generation.service', () => {
           })
         );
 
-        // Stale 'charged' row (>10 min old) must NEVER allow lease takeover
+        // Stale OR expired 'charged' row must NEVER allow lease takeover or expiry reclaim
         mockPrisma.apiIdempotencyRecord.createMany.mockResolvedValueOnce({
           count: 0,
         });
@@ -702,7 +732,7 @@ describe('thumbnail-variant-generation.service', () => {
           responseStatus: null,
           responseBody: null,
           lockedAt: new Date(Date.now() - 15 * 60_000),
-          expiresAt: new Date(Date.now() + 60_000),
+          expiresAt: new Date(Date.now() - 60_000),
         });
         const chargedRetry = await store.claim(scope, 'hash-a');
         expect(chargedRetry.status).toBe('in_flight');
@@ -711,6 +741,16 @@ describe('thumbnail-variant-generation.service', () => {
           count: 1,
         });
         await store.renew(scope, claimed.lockToken);
+        expect(
+          mockPrisma.apiIdempotencyRecord.updateMany
+        ).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              lockedAt: expect.any(Date),
+              expiresAt: expect.any(Date),
+            }),
+          })
+        );
 
         mockPrisma.apiIdempotencyRecord.updateMany.mockResolvedValueOnce({
           count: 0,
@@ -800,6 +840,126 @@ describe('thumbnail-variant-generation.service', () => {
         }
       );
       expect(retryRes.statusCode).toBe(409);
+    });
+
+    it('rejects malformed Idempotency-Key headers with 400 INVALID_IDEMPOTENCY_KEY and 0 credit deduction', async () => {
+      for (const bad of ['', '   ', 'a'.repeat(256), 'bad\u00e9key']) {
+        const res = await generateThumbnailVariants(
+          'user-1',
+          { prompt: 'Bad key test', variants: 1, tier: 'standard' },
+          {
+            generateVariant: mockGenerateSingle,
+            idempotencyKey: bad,
+            idempotencyKeyPresent: true,
+          }
+        );
+        expect(res.statusCode).toBe(400);
+        expect(res.body.code).toBe('INVALID_IDEMPOTENCY_KEY');
+      }
+      expect(mockDeductCreditsWithReceipt).not.toHaveBeenCalled();
+    });
+
+    it('does not create an empty default project when generation fails, and lazily creates it on first success', async () => {
+      mockGetProject.mockResolvedValue(null);
+      mockGenerateSingle.mockRejectedValue(new Error('All failed'));
+
+      const failed = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'No orphan project', variants: 1, tier: 'standard' },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(failed.statusCode).toBe(502);
+      expect(mockCreateProject).not.toHaveBeenCalled();
+
+      mockGenerateSingle.mockResolvedValueOnce(
+        'https://res.cloudinary.com/demo/image/upload/v1/ok.png'
+      );
+      const ok = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Create lazily', variants: 1, tier: 'standard' },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(ok.statusCode).toBe(200);
+      expect(mockCreateProject).toHaveBeenCalledTimes(1);
+      expect(ok.body.projectId).toBe('proj-created-1');
+    });
+
+    it('normalizes external provider URLs to Cloudinary at generation time and preserves inline fallback during storage outage', async () => {
+      mockGenerateSingle.mockResolvedValueOnce(
+        'https://replicate.delivery/pbxt/temp.png'
+      );
+      const uploaded = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Normalize remote URL', variants: 1, tier: 'standard' },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(uploaded.statusCode).toBe(200);
+      expect(mockSafeFetchBuffer).toHaveBeenCalledWith(
+        'https://replicate.delivery/pbxt/temp.png',
+        expect.anything()
+      );
+      expect(mockStorageUpload).toHaveBeenCalledTimes(1);
+
+      // Storage outage with free-tier inline watermarked fallback must NOT re-upload
+      mockStorageUpload.mockClear();
+      mockStorageIsAvailable.mockResolvedValueOnce(false);
+      const wmInline = `data:image/png;base64,${Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02,
+      ]).toString('base64')}`;
+      mockWatermarkImageUrls.mockResolvedValueOnce({
+        displayUrls: [wmInline],
+        displayPublicIds: [''],
+        originalUrls: [wmInline],
+        originalPublicIds: [''],
+        watermarked: true,
+      });
+      mockGenerateSingle.mockResolvedValueOnce(
+        'https://res.cloudinary.com/demo/image/upload/v1/raw.png'
+      );
+      const fallback = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Preserve fallback', variants: 1, tier: 'standard' },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(fallback.statusCode).toBe(200);
+      expect(mockStorageUpload).not.toHaveBeenCalled();
+    });
+
+    it('settles failed full 502 refund via refund_pending on retry and transitions to refunded', async () => {
+      mockGenerateSingle.mockRejectedValue(new Error('All upstream failed'));
+      mockRefundCredits.mockResolvedValueOnce(false);
+      const store = new InMemoryVariantIdempotencyStore();
+
+      const first = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Full refund pending', variants: 1, tier: 'standard' },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+          idempotencyKey: 'idem-full-refund-pending',
+          idempotencyStore: store,
+        }
+      );
+      expect(first.statusCode).toBe(502);
+      expect(first.body.refundPending).toBe(true);
+      expect(first.body.creditsRefunded).toBe(0);
+
+      mockRefundCredits.mockResolvedValueOnce(true);
+      const retry = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Full refund pending', variants: 1, tier: 'standard' },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+          idempotencyKey: 'idem-full-refund-pending',
+          idempotencyStore: store,
+        }
+      );
+      expect(retry.statusCode).toBe(502);
+      expect(retry.body.refundPending).toBeUndefined();
+      expect(retry.body.creditsCharged).toBe(0);
+      expect(retry.body.creditsRefunded).toBe(2);
+      expect(mockDeductCreditsWithReceipt).toHaveBeenCalledTimes(1);
     });
   });
 });

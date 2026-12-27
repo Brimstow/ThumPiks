@@ -4,6 +4,9 @@ import axios from 'axios';
 import { WATERMARK_CONFIG } from '../../config/watermark.config';
 import { getPlanById } from '../subscription/subscription.config';
 import { logger } from '../../utils/logger';
+import { isDataUri, parseAndValidateInlineImage } from './thumbnail-image.util';
+
+const MAX_WATERMARK_SOURCE_BYTES = 25 * 1024 * 1024;
 
 // Lazy imports to avoid pulling Prisma/billing at module parse time
 // (prevents test failures in image-processing tests that mock fs)
@@ -240,13 +243,30 @@ export async function watermarkImageUrls(
   await Promise.all(
     imageUrls.map(async (url, index) => {
       try {
-        // Fetch the image
-        const response = await axios.get<ArrayBuffer>(url, {
-          responseType: 'arraybuffer',
-          timeout: 15_000,
-          headers: { 'User-Agent': 'ThumPiks/1.0' },
-        });
-        const cleanBuffer = Buffer.from(response.data);
+        let cleanBuffer: Buffer;
+        if (isDataUri(url)) {
+          const commaIdx = url.indexOf(',');
+          const b64Len = commaIdx >= 0 ? url.length - commaIdx - 1 : 0;
+          const estimatedBytes = Math.floor((b64Len * 3) / 4);
+          if (estimatedBytes > MAX_WATERMARK_SOURCE_BYTES) {
+            throw new Error('Inline image exceeds maximum allowed size');
+          }
+          const parsed = parseAndValidateInlineImage(url);
+          if (!parsed) {
+            throw new Error('Invalid inline image data URI for watermarking');
+          }
+          cleanBuffer = parsed.buffer;
+        } else {
+          // Fetch remote provider image with explicit byte bounds
+          const response = await axios.get<ArrayBuffer>(url, {
+            responseType: 'arraybuffer',
+            timeout: 15_000,
+            maxContentLength: MAX_WATERMARK_SOURCE_BYTES,
+            maxBodyLength: MAX_WATERMARK_SOURCE_BYTES,
+            headers: { 'User-Agent': 'ThumPiks/1.0' },
+          });
+          cleanBuffer = Buffer.from(response.data);
+        }
 
         const storage = (await lazyGetStorageService())();
         const isAvailable = await storage.isAvailable();

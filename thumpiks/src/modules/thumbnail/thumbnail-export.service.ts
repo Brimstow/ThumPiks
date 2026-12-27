@@ -18,6 +18,7 @@ import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import {
   applyFreemiumWatermark,
+  isCleanOriginalExpired,
   shouldApplyWatermark,
 } from './watermark.service';
 import {
@@ -237,11 +238,13 @@ export async function exportThumbnailForUser(
       id: true,
       userId: true,
       deletedAt: true,
+      createdAt: true,
+      editCount: true,
       title: true,
       displayImageUrl: true,
       imageUrl: true,
-      // Read ONLY as boolean to determine whether displayImageUrl is already
-      // separated from a clean original — never fetch or return originalImageUrl.
+      // Read ONLY server-side for upgraded paid-user clean exports or to verify
+      // displayImageUrl is separated from a clean original — never returned.
       originalImageUrl: true,
     },
   });
@@ -260,15 +263,25 @@ export async function exportThumbnailForUser(
   } | null;
   const planKey = subscription?.planType ?? subscription?.planId ?? 'free';
   const needsWatermark = shouldApplyWatermark(planKey);
-  const hasSeparateOriginal = Boolean(thumbnail.originalImageUrl);
+  const isUnedited = (thumbnail.editCount ?? 0) === 0;
+  const isOriginalFresh =
+    !(thumbnail.createdAt instanceof Date) ||
+    !isCleanOriginalExpired(thumbnail.createdAt);
+  const canUseCleanOriginal =
+    !needsWatermark &&
+    Boolean(thumbnail.originalImageUrl) &&
+    isUnedited &&
+    isOriginalFresh;
 
   const usedApiRelativeDisplay = Boolean(
     thumbnail.displayImageUrl?.startsWith('/api/thumbnails/')
   );
   const candidateUrl =
-    thumbnail.displayImageUrl && !usedApiRelativeDisplay
-      ? thumbnail.displayImageUrl
-      : thumbnail.imageUrl;
+    canUseCleanOriginal && thumbnail.originalImageUrl
+      ? thumbnail.originalImageUrl
+      : thumbnail.displayImageUrl && !usedApiRelativeDisplay
+        ? thumbnail.displayImageUrl
+        : thumbnail.imageUrl;
 
   if (!candidateUrl) {
     throw new ExportError(
@@ -278,12 +291,13 @@ export async function exportThumbnailForUser(
     );
   }
 
-  // Free-tier users exporting inline/legacy thumbnails (where imageUrl holds
-  // raw image bytes rather than a separately persisted watermarked asset) must
-  // have the watermark applied before PNG bytes leave the server.
-  const mustApplyWatermark =
-    needsWatermark &&
-    (usedApiRelativeDisplay || isDataUri(candidateUrl) || !hasSeparateOriginal);
+  // Only treat display/imageUrl as already watermarked when a distinct clean
+  // original exists and the thumbnail has never been edited after generation.
+  const hasValidSeparateOriginal =
+    Boolean(thumbnail.originalImageUrl) &&
+    thumbnail.originalImageUrl !== candidateUrl &&
+    isUnedited;
+  const mustApplyWatermark = needsWatermark && !hasValidSeparateOriginal;
 
   return withExportSemaphore(async () => {
     let sourceBuffer: Buffer;

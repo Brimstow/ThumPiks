@@ -48,6 +48,7 @@ import {
   createLayeredApiRateLimit,
   DEFAULT_LAYERED_API_RATE_LIMITS,
   invalidApiKeyRateLimit,
+  resetApiKeyBreakerCachesForTest,
 } from '../../../middleware/security.middleware';
 import { EnhancedJWTService } from '../../../services/jwt.enhanced.service';
 import { redactApiKeys } from '../../../utils/logger';
@@ -115,6 +116,7 @@ describe('API key auth isolation', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockVerifyApiKey.mockReset();
+    resetApiKeyBreakerCachesForTest();
     delete process.env.REQUIRE_EMAIL_VERIFICATION;
   });
 
@@ -530,6 +532,138 @@ describe('API key auth isolation', () => {
       });
       expect(bAllowed).toBe(true);
       expect(resB1.status).not.toHaveBeenCalledWith(429);
+    });
+
+    it('isolates one bad/revoked key prefix behind shared NAT and lets established valid keys survive random-key sprays', async () => {
+      const sharedNatIp = '198.51.100.42';
+      const badKey = makeDynamicApiKey('live');
+      const goodKey = makeDynamicApiKey('live');
+
+      mockVerifyApiKey.mockImplementation(async (raw: string) => {
+        if (raw === goodKey) {
+          return {
+            id: 'key-good',
+            userId: 'user-good',
+            name: 'Good CLI',
+            keyPrefix: goodKey.slice(0, 16),
+            scopes: ['brand-kit:read'],
+            expiresAt: null,
+            user: {
+              id: 'user-good',
+              email: 'good@example.com',
+              name: 'Good',
+              isVerified: true,
+              isActive: true,
+            },
+          };
+        }
+        return null;
+      });
+
+      const limiter = createLayeredApiRateLimit({
+        ...DEFAULT_LAYERED_API_RATE_LIMITS,
+        anonPerMin: 200,
+        readPerMin: 100,
+        ipCeilingPerMin: 500,
+      });
+
+      // Establish goodKey once (populates L1 hash hint)
+      const warmRes = createMockRes();
+      let warmAllowed = false;
+      await new Promise<void>(resolve => {
+        limiter(
+          createMockReq({
+            headers: { authorization: `Bearer ${goodKey}` },
+            ip: sharedNatIp,
+          }),
+          warmRes as unknown as Response,
+          () => {
+            warmAllowed = true;
+            resolve();
+          }
+        );
+      });
+      expect(warmAllowed).toBe(true);
+
+      // 15 failures with ONE bad key trip only its composite (ip, prefix) breaker
+      for (let i = 0; i < 15; i += 1) {
+        await new Promise<void>(resolve => {
+          limiter(
+            createMockReq({
+              headers: { authorization: `Bearer ${badKey}` },
+              ip: sharedNatIp,
+            }),
+            createMockRes() as unknown as Response,
+            () => resolve()
+          );
+        });
+      }
+
+      // badKey is now 429 blocked
+      const badBlockedRes = createMockRes();
+      const badNext = jest.fn();
+      limiter(
+        createMockReq({
+          headers: { authorization: `Bearer ${badKey}` },
+          ip: sharedNatIp,
+        }),
+        badBlockedRes as unknown as Response,
+        badNext
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      expect(badBlockedRes.status).toHaveBeenCalledWith(429);
+      expect(badNext).not.toHaveBeenCalled();
+
+      // Spray 14 more distinct random keys (badKey already counted as #1) from
+      // the SAME NAT IP to exhaust the 15-distinct-prefix IP spray breaker
+      for (let i = 0; i < 14; i += 1) {
+        await new Promise<void>(resolve => {
+          limiter(
+            createMockReq({
+              headers: { authorization: `Bearer ${makeDynamicApiKey('live')}` },
+              ip: sharedNatIp,
+            }),
+            createMockRes() as unknown as Response,
+            () => resolve()
+          );
+        });
+      }
+
+      // Unknown new random key from the same NAT IP is now blocked with 429
+      const unknownBlockedRes = createMockRes();
+      const unknownNext = jest.fn();
+      limiter(
+        createMockReq({
+          headers: { authorization: `Bearer ${makeDynamicApiKey('live')}` },
+          ip: sharedNatIp,
+        }),
+        unknownBlockedRes as unknown as Response,
+        unknownNext
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unknownBlockedRes.status).toHaveBeenCalledWith(429);
+      expect(unknownNext).not.toHaveBeenCalled();
+
+      // Established goodKey STILL succeeds on the same NAT IP AND still calls verifyApiKey (0ms revocation)
+      const callsBefore = mockVerifyApiKey.mock.calls.length;
+      const goodRes = createMockRes();
+      let goodAllowed = false;
+      await new Promise<void>(resolve => {
+        limiter(
+          createMockReq({
+            headers: { authorization: `Bearer ${goodKey}` },
+            ip: sharedNatIp,
+          }),
+          goodRes as unknown as Response,
+          () => {
+            goodAllowed = true;
+            resolve();
+          }
+        );
+      });
+      expect(goodAllowed).toBe(true);
+      expect(goodRes.status).not.toHaveBeenCalledWith(429);
+      expect(mockVerifyApiKey).toHaveBeenCalledTimes(callsBefore + 1);
     });
   });
 

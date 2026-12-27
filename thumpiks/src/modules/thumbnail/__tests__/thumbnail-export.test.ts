@@ -1,7 +1,8 @@
 jest.unmock('sharp');
 
 import sharp from 'sharp';
-import type { Request, Response } from 'express';
+import type { Response } from 'express';
+import type { AuthRequest } from '../../../types/auth';
 
 const mockThumbnailFindUnique = jest.fn();
 const mockGetCurrentSubscription = jest.fn();
@@ -224,6 +225,115 @@ describe('thumbnail-export', () => {
       expect(mockSafeFetchBuffer).not.toHaveBeenCalled();
     });
 
+    it('exports clean originalImageUrl for upgraded paid users when unexpired and unedited', async () => {
+      const sourceBuffer = await createSourceJpegWithExif();
+      const watermarkedUrl =
+        'https://res.cloudinary.com/demo/image/upload/v1/watermarked.png';
+      const cleanOriginalUrl =
+        'https://res.cloudinary.com/demo/image/upload/v1/clean-original.png';
+
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planId: 'pro',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-upgraded',
+        userId: 'user-pro',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 0,
+        displayImageUrl: watermarkedUrl,
+        imageUrl: watermarkedUrl,
+        originalImageUrl: cleanOriginalUrl,
+      });
+      mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+      await exportThumbnailForUser('user-pro', 'thumb-upgraded', {
+        width: 1280,
+        height: 720,
+        format: 'png',
+      });
+
+      expect(mockSafeFetchBuffer).toHaveBeenCalledWith(
+        cleanOriginalUrl,
+        expect.anything()
+      );
+    });
+
+    it('watermarks edited free-tier thumbnails even when legacy originalImageUrl is non-null', async () => {
+      const sourceBuffer = await createSourceJpegWithExif();
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planType: 'free',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-edited-free',
+        userId: 'user-free',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 2,
+        displayImageUrl:
+          'https://res.cloudinary.com/demo/image/upload/v2/edited.png',
+        imageUrl: 'https://res.cloudinary.com/demo/image/upload/v2/edited.png',
+        originalImageUrl:
+          'https://res.cloudinary.com/demo/image/upload/v1/stale-orig.png',
+      });
+      mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+      const exported = await exportThumbnailForUser(
+        'user-free',
+        'thumb-edited-free',
+        { width: 1280, height: 720, format: 'png' }
+      );
+      const cleanResized = await renderThumbnailExportPng(sourceBuffer, {
+        width: 1280,
+        height: 720,
+        format: 'png',
+        applyWatermark: false,
+      });
+
+      expect(exported.buffer.equals(cleanResized)).toBe(false);
+    });
+
+    it('does NOT double-watermark inline already-watermarked free-tier fallback thumbnails', async () => {
+      const sourceBuffer = await createSourceJpegWithExif();
+      const watermarkedInline = `data:image/jpeg;base64,${sourceBuffer.toString('base64')}`;
+      const cleanInlineOriginal = `data:image/jpeg;base64,${Buffer.concat([
+        sourceBuffer,
+        Buffer.from('diff'),
+      ]).toString('base64')}`;
+
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planType: 'free',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-inline-wm-free',
+        userId: 'user-free',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 0,
+        displayImageUrl: '/api/thumbnails/thumb-inline-wm-free/image',
+        imageUrl: watermarkedInline,
+        originalImageUrl: cleanInlineOriginal,
+      });
+
+      const exported = await exportThumbnailForUser(
+        'user-free',
+        'thumb-inline-wm-free',
+        { width: 1280, height: 720, format: 'png' }
+      );
+      const unwatermarkedExport = await renderThumbnailExportPng(sourceBuffer, {
+        width: 1280,
+        height: 720,
+        format: 'png',
+        applyWatermark: false,
+      });
+
+      // Must NOT apply a second watermark when originalImageUrl proves separation
+      expect(exported.buffer.equals(unwatermarkedExport)).toBe(true);
+    });
+
     it('rejects excess concurrent exports with 503 EXPORT_BUSY when wait queue is full', async () => {
       const blockers: Array<() => void> = [];
       const hold = () =>
@@ -290,9 +400,18 @@ describe('thumbnail-export', () => {
       mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
 
       const headers: Record<string, string> = {};
-      const res = {
+      interface MockExportRes {
+        set: jest.Mock;
+        status: jest.Mock;
+        send: jest.Mock;
+        json: jest.Mock;
+      }
+      const res: MockExportRes = {
         set: jest.fn(
-          (keyOrMap: string | Record<string, string>, val?: string) => {
+          (
+            keyOrMap: string | Record<string, string>,
+            val?: string
+          ): MockExportRes => {
             if (typeof keyOrMap === 'string' && val !== undefined) {
               headers[keyOrMap.toLowerCase()] = val;
             } else if (typeof keyOrMap === 'object') {
@@ -312,7 +431,7 @@ describe('thumbnail-export', () => {
         params: { id: 'thumb-abc' },
         query: { width: '1280', height: '720', format: 'png' },
         user: { id: 'user-1' },
-      } as unknown as Request;
+      } as unknown as AuthRequest;
 
       await exportThumbnail(req, res as unknown as Response);
 

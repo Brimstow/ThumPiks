@@ -31,7 +31,9 @@ import {
   getBalance,
   refundCredits,
   refundPartialCredits,
+  type CreditDeductionReceipt,
 } from '../credit/credit.service';
+import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { getStorageService } from '../storage';
 import {
   getBrandKitService,
@@ -48,7 +50,12 @@ import {
   openRouterService,
   zenmuxService,
 } from './thumbnail.shared';
-import { isDataUri, normalizeThumbnailImageUrl } from './thumbnail-image.util';
+import {
+  isAllowedRedirectImageUrl,
+  isDataUri,
+  normalizeThumbnailImageUrl,
+  parseAndValidateInlineImage,
+} from './thumbnail-image.util';
 import { watermarkImageUrls } from './watermark.service';
 
 export interface BrandPromptContext {
@@ -121,11 +128,24 @@ export interface IdempotencyScope {
   idempotencyKey: string;
 }
 
+export interface PendingRefundSettlement {
+  kind: 'full' | 'partial';
+  amount: number;
+  reason: string;
+  receipt: CreditDeductionReceipt;
+  baseResult: GenerateVariantsResult;
+}
+
 export type IdempotencyClaimOutcome =
   | { status: 'claimed'; lockToken: string }
   | { status: 'in_flight' }
   | { status: 'mismatch' }
-  | { status: 'completed'; result: GenerateVariantsResult };
+  | { status: 'completed'; result: GenerateVariantsResult }
+  | {
+      status: 'refund_pending';
+      lockToken: string;
+      settlement: PendingRefundSettlement;
+    };
 
 export interface IdempotencyReleaseOptions {
   /** Only true after verified full credit refund on a 502 all-failed batch. */
@@ -138,8 +158,34 @@ export interface VariantIdempotencyStore {
     requestHash: string
   ): Promise<IdempotencyClaimOutcome>;
   markCharged?(scope: IdempotencyScope, lockToken: string): Promise<void>;
+  markChargedInTx?(
+    tx: Prisma.TransactionClient,
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void>;
+  markRefundPending?(
+    scope: IdempotencyScope,
+    lockToken: string,
+    settlement: PendingRefundSettlement
+  ): Promise<void>;
+  markRefunded?(scope: IdempotencyScope, lockToken: string): Promise<void>;
+  markRefundedInTx?(
+    tx: Prisma.TransactionClient,
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void>;
+  releaseSettlementLease?(
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void>;
   renew?(scope: IdempotencyScope, lockToken: string): Promise<void>;
   complete(
+    scope: IdempotencyScope,
+    lockToken: string,
+    result: GenerateVariantsResult
+  ): Promise<void>;
+  completeInTx?(
+    tx: Prisma.TransactionClient,
     scope: IdempotencyScope,
     lockToken: string,
     result: GenerateVariantsResult
@@ -164,6 +210,7 @@ export interface GenerateVariantsDeps {
   ) => Promise<BrandPromptContext | null>;
   unitCost?: number;
   idempotencyKey?: string;
+  idempotencyKeyPresent?: boolean;
   idempotencyStore?: VariantIdempotencyStore;
 }
 
@@ -176,10 +223,13 @@ const MAX_BRAND_BLOCK_LENGTH = 350;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const IDEMPOTENCY_LEASE_MS = 5 * 60 * 1000;
+const REFUND_SETTLE_LEASE_MS = 30 * 1000;
 const IDEMPOTENCY_HEARTBEAT_MS = 90 * 1000;
 const IDEMPOTENCY_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const COMPLETE_MAX_ATTEMPTS = 3;
 const COMPLETE_RETRY_DELAY_MS = 50;
+const MAX_PROVIDER_FETCH_BYTES = 25 * 1024 * 1024;
+const PROVIDER_FETCH_TIMEOUT_MS = 20_000;
 const DEFAULT_PROJECT_NAME = 'AI Generated';
 const GENERATE_VARIANTS_ROUTE = 'POST:/api/thumbnails/generate-variants';
 
@@ -193,11 +243,17 @@ export class InMemoryVariantIdempotencyStore
     string,
     {
       requestHash: string;
-      status: 'processing' | 'charged' | 'completed';
+      status:
+        | 'processing'
+        | 'charged'
+        | 'refund_pending'
+        | 'completed'
+        | 'refunded';
       lockToken: string | null;
       lockedAt: number;
       expiresAt: number;
       result?: GenerateVariantsResult;
+      settlement?: PendingRefundSettlement;
     }
   >();
 
@@ -213,19 +269,47 @@ export class InMemoryVariantIdempotencyStore
     const now = Date.now();
     const existing = this.records.get(k);
 
-    if (existing && existing.expiresAt > now) {
-      if (existing.requestHash !== requestHash) {
-        return { status: 'mismatch' };
-      }
-      if (existing.status === 'completed' && existing.result) {
-        return { status: 'completed', result: existing.result };
-      }
-      // Once credits have been deducted ('charged'), never allow stale-lease takeover
+    if (existing) {
+      // Unsettled 'charged' records must NEVER be reclaimed, even past expiresAt
       if (existing.status === 'charged') {
+        if (existing.requestHash !== requestHash) {
+          return { status: 'mismatch' };
+        }
         return { status: 'in_flight' };
       }
-      if (existing.lockedAt + IDEMPOTENCY_LEASE_MS > now) {
-        return { status: 'in_flight' };
+
+      // Recoverable 'refund_pending' records settle via retry without re-charging
+      if (existing.status === 'refund_pending' && existing.settlement) {
+        if (existing.requestHash !== requestHash) {
+          return { status: 'mismatch' };
+        }
+        if (existing.lockedAt + REFUND_SETTLE_LEASE_MS > now) {
+          return { status: 'in_flight' };
+        }
+        const lockToken = uuidv4();
+        this.records.set(k, {
+          ...existing,
+          lockToken,
+          lockedAt: now,
+          expiresAt: now + IDEMPOTENCY_TTL_MS,
+        });
+        return {
+          status: 'refund_pending',
+          lockToken,
+          settlement: existing.settlement,
+        };
+      }
+
+      if (existing.status !== 'refunded' && existing.expiresAt > now) {
+        if (existing.requestHash !== requestHash) {
+          return { status: 'mismatch' };
+        }
+        if (existing.status === 'completed' && existing.result) {
+          return { status: 'completed', result: existing.result };
+        }
+        if (existing.lockedAt + IDEMPOTENCY_LEASE_MS > now) {
+          return { status: 'in_flight' };
+        }
       }
     }
 
@@ -252,6 +336,66 @@ export class InMemoryVariantIdempotencyStore
     }
   }
 
+  async markRefundPending(
+    scope: IdempotencyScope,
+    lockToken: string,
+    settlement: PendingRefundSettlement
+  ): Promise<void> {
+    const k = this.key(scope);
+    const existing = this.records.get(k);
+    if (
+      (existing?.status !== 'processing' &&
+        existing?.status !== 'charged' &&
+        existing?.status !== 'refund_pending') ||
+      existing.lockToken !== lockToken
+    ) {
+      throw new Error('Idempotency refund_pending fence lost');
+    }
+    this.records.set(k, {
+      ...existing,
+      status: 'refund_pending',
+      lockToken: null,
+      lockedAt: 0,
+      settlement,
+    });
+  }
+
+  async markRefunded(
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    const k = this.key(scope);
+    const existing = this.records.get(k);
+    if (
+      (existing?.status !== 'charged' &&
+        existing?.status !== 'refund_pending') ||
+      existing.lockToken !== lockToken
+    ) {
+      throw new Error('Idempotency refunded fence lost');
+    }
+    this.records.set(k, {
+      requestHash: existing.requestHash,
+      status: 'refunded',
+      lockToken: null,
+      lockedAt: Date.now(),
+      expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+    });
+  }
+
+  async releaseSettlementLease(
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    const k = this.key(scope);
+    const existing = this.records.get(k);
+    if (
+      existing?.status === 'refund_pending' &&
+      existing.lockToken === lockToken
+    ) {
+      this.records.set(k, { ...existing, lockToken: null, lockedAt: 0 });
+    }
+  }
+
   async renew(scope: IdempotencyScope, lockToken: string): Promise<void> {
     const k = this.key(scope);
     const existing = this.records.get(k);
@@ -259,7 +403,12 @@ export class InMemoryVariantIdempotencyStore
       (existing?.status === 'processing' || existing?.status === 'charged') &&
       existing.lockToken === lockToken
     ) {
-      this.records.set(k, { ...existing, lockedAt: Date.now() });
+      const now = Date.now();
+      this.records.set(k, {
+        ...existing,
+        lockedAt: now,
+        expiresAt: now + IDEMPOTENCY_TTL_MS,
+      });
     }
   }
 
@@ -271,15 +420,19 @@ export class InMemoryVariantIdempotencyStore
     const k = this.key(scope);
     const existing = this.records.get(k);
     if (
-      (existing?.status !== 'processing' && existing?.status !== 'charged') ||
+      (existing?.status !== 'processing' &&
+        existing?.status !== 'charged' &&
+        existing?.status !== 'refund_pending') ||
       existing.lockToken !== lockToken
     ) {
       throw new Error('Idempotency completion fence lost');
     }
     this.records.set(k, {
-      ...existing,
+      requestHash: existing.requestHash,
       status: 'completed',
       lockToken: null,
+      lockedAt: existing.lockedAt,
+      expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
       result,
     });
   }
@@ -322,8 +475,14 @@ export class PostgresVariantIdempotencyStore
       return;
     }
     this.lastCleanupAt = now.getTime();
+    // NEVER prune unsettled 'charged' or 'refund_pending' records on TTL expiry
     void this.prisma.apiIdempotencyRecord
-      .deleteMany({ where: { expiresAt: { lt: now } } })
+      .deleteMany({
+        where: {
+          status: { in: ['completed', 'refunded', 'processing'] },
+          expiresAt: { lt: now },
+        },
+      })
       .catch(err => {
         logger.warn('Failed to prune expired idempotency records (non-fatal)', {
           error: err instanceof Error ? err.message : String(err),
@@ -375,11 +534,73 @@ export class PostgresVariantIdempotencyStore
       return { status: 'in_flight' };
     }
 
-    // Expired record: atomically replace for reuse
+    // 1. Unsettled 'charged' records must NEVER be reclaimed or expired
+    if (existing.status === 'charged') {
+      if (existing.requestHash !== requestHash) {
+        return { status: 'mismatch' };
+      }
+      return { status: 'in_flight' };
+    }
+
+    // 2. Recoverable 'refund_pending' records settle on same-key retry
+    if (existing.status === 'refund_pending') {
+      if (existing.requestHash !== requestHash) {
+        return { status: 'mismatch' };
+      }
+      const settleCutoff = new Date(now.getTime() - REFUND_SETTLE_LEASE_MS);
+      if (existing.lockedAt.getTime() > settleCutoff.getTime()) {
+        return { status: 'in_flight' };
+      }
+      const settlement =
+        existing.responseBody as unknown as PendingRefundSettlement | null;
+      if (!settlement?.receipt || !settlement.baseResult) {
+        return { status: 'in_flight' };
+      }
+      const leased = await this.prisma.apiIdempotencyRecord.updateMany({
+        where: {
+          id: existing.id,
+          status: 'refund_pending',
+          lockedAt: { lte: settleCutoff },
+        },
+        data: {
+          lockToken,
+          lockedAt: now,
+          expiresAt,
+        },
+      });
+      return leased.count === 1
+        ? { status: 'refund_pending', lockToken, settlement }
+        : { status: 'in_flight' };
+    }
+
+    // 3. Previously refunded full-failure records may be safely reclaimed
+    if (existing.status === 'refunded') {
+      const reclaimed = await this.prisma.apiIdempotencyRecord.updateMany({
+        where: {
+          id: existing.id,
+          status: 'refunded',
+        },
+        data: {
+          requestHash,
+          status: 'processing',
+          lockToken,
+          lockedAt: now,
+          responseStatus: null,
+          responseBody: Prisma.DbNull,
+          expiresAt,
+        },
+      });
+      return reclaimed.count === 1
+        ? { status: 'claimed', lockToken }
+        : { status: 'in_flight' };
+    }
+
+    // 4. Expired settled ('completed') or pre-charge ('processing') records
     if (existing.expiresAt.getTime() <= now.getTime()) {
       const reclaimed = await this.prisma.apiIdempotencyRecord.updateMany({
         where: {
           id: existing.id,
+          status: { in: ['completed', 'processing'] },
           expiresAt: { lte: now },
         },
         data: {
@@ -415,11 +636,6 @@ export class PostgresVariantIdempotencyStore
       };
     }
 
-    // Once credits have been deducted ('charged'), never allow stale-lease takeover
-    if (existing.status === 'charged') {
-      return { status: 'in_flight' };
-    }
-
     // Stale processing lease takeover applies strictly to pre-charge crashes
     const staleCutoff = new Date(now.getTime() - IDEMPOTENCY_LEASE_MS);
     if (
@@ -447,7 +663,15 @@ export class PostgresVariantIdempotencyStore
   }
 
   async markCharged(scope: IdempotencyScope, lockToken: string): Promise<void> {
-    await this.prisma.apiIdempotencyRecord.updateMany({
+    await this.markChargedInTx(this.prisma, scope, lockToken);
+  }
+
+  async markChargedInTx(
+    tx: Prisma.TransactionClient,
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    const updated = await tx.apiIdempotencyRecord.updateMany({
       where: {
         userId: scope.userId,
         route: scope.route,
@@ -460,9 +684,92 @@ export class PostgresVariantIdempotencyStore
         lockedAt: new Date(),
       },
     });
+    if (updated.count !== 1) {
+      throw new Error('Idempotency charged fence lost or affected 0 rows');
+    }
+  }
+
+  async markRefundPending(
+    scope: IdempotencyScope,
+    lockToken: string,
+    settlement: PendingRefundSettlement
+  ): Promise<void> {
+    const updated = await this.prisma.apiIdempotencyRecord.updateMany({
+      where: {
+        userId: scope.userId,
+        route: scope.route,
+        idempotencyKey: scope.idempotencyKey,
+        status: { in: ['processing', 'charged', 'refund_pending'] },
+        lockToken,
+      },
+      data: {
+        status: 'refund_pending',
+        lockToken: null,
+        lockedAt: new Date(0),
+        responseStatus: settlement.baseResult.statusCode,
+        responseBody: settlement as unknown as never,
+      },
+    });
+    if (updated.count !== 1) {
+      throw new Error(
+        'Idempotency refund_pending fence lost or affected 0 rows'
+      );
+    }
+  }
+
+  async markRefunded(
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    await this.markRefundedInTx(this.prisma, scope, lockToken);
+  }
+
+  async markRefundedInTx(
+    tx: Prisma.TransactionClient,
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    const updated = await tx.apiIdempotencyRecord.updateMany({
+      where: {
+        userId: scope.userId,
+        route: scope.route,
+        idempotencyKey: scope.idempotencyKey,
+        status: { in: ['charged', 'refund_pending'] },
+        lockToken,
+      },
+      data: {
+        status: 'refunded',
+        lockToken: null,
+        responseStatus: null,
+        responseBody: Prisma.DbNull,
+      },
+    });
+    if (updated.count !== 1) {
+      throw new Error('Idempotency refunded fence lost or affected 0 rows');
+    }
+  }
+
+  async releaseSettlementLease(
+    scope: IdempotencyScope,
+    lockToken: string
+  ): Promise<void> {
+    await this.prisma.apiIdempotencyRecord.updateMany({
+      where: {
+        userId: scope.userId,
+        route: scope.route,
+        idempotencyKey: scope.idempotencyKey,
+        status: 'refund_pending',
+        lockToken,
+      },
+      data: {
+        lockToken: null,
+        lockedAt: new Date(0),
+      },
+    });
   }
 
   async renew(scope: IdempotencyScope, lockToken: string): Promise<void> {
+    const now = new Date();
     await this.prisma.apiIdempotencyRecord.updateMany({
       where: {
         userId: scope.userId,
@@ -472,7 +779,8 @@ export class PostgresVariantIdempotencyStore
         lockToken,
       },
       data: {
-        lockedAt: new Date(),
+        lockedAt: now,
+        expiresAt: new Date(now.getTime() + IDEMPOTENCY_TTL_MS),
       },
     });
   }
@@ -482,12 +790,21 @@ export class PostgresVariantIdempotencyStore
     lockToken: string,
     result: GenerateVariantsResult
   ): Promise<void> {
-    const updated = await this.prisma.apiIdempotencyRecord.updateMany({
+    await this.completeInTx(this.prisma, scope, lockToken, result);
+  }
+
+  async completeInTx(
+    tx: Prisma.TransactionClient,
+    scope: IdempotencyScope,
+    lockToken: string,
+    result: GenerateVariantsResult
+  ): Promise<void> {
+    const updated = await tx.apiIdempotencyRecord.updateMany({
       where: {
         userId: scope.userId,
         route: scope.route,
         idempotencyKey: scope.idempotencyKey,
-        status: { in: ['processing', 'charged'] },
+        status: { in: ['processing', 'charged', 'refund_pending'] },
         lockToken,
       },
       data: {
@@ -825,27 +1142,28 @@ function buildPayloadFingerprint(input: ValidatedVariantsInput): string {
     .digest('hex');
 }
 
-async function resolveOrCreateProjectId(
+async function resolveExistingProjectId(
   userId: string,
   explicitProjectId?: string
-): Promise<string | null> {
+): Promise<{ found: boolean; projectId: string | null }> {
   const prisma = getPrisma();
   if (explicitProjectId) {
     const owned = await prisma.project.findFirst({
       where: { id: explicitProjectId, userId },
       select: { id: true },
     });
-    return owned?.id ?? null;
+    return { found: Boolean(owned), projectId: owned?.id ?? null };
   }
 
   const existing = await prisma.project.findFirst({
     where: { userId, name: DEFAULT_PROJECT_NAME },
     select: { id: true },
   });
-  if (existing) {
-    return existing.id;
-  }
+  return { found: true, projectId: existing?.id ?? null };
+}
 
+async function createDefaultProject(userId: string): Promise<string> {
+  const prisma = getPrisma();
   const created = await prisma.project.create({
     data: {
       id: uuidv4(),
@@ -859,15 +1177,46 @@ async function resolveOrCreateProjectId(
   return created.id;
 }
 
-async function uploadVariantIfNeeded(
-  rawUrl: string,
-  fileName: string
+function detectRasterMime(buffer: Buffer): string {
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  ) {
+    return 'image/jpeg';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (
+    buffer.length >= 4 &&
+    buffer.subarray(0, 4).toString('ascii') === 'GIF8'
+  ) {
+    return 'image/gif';
+  }
+  return 'image/png';
+}
+
+async function tryUploadBufferWithFallback(
+  buffer: Buffer,
+  fileName: string,
+  inlineFallback: string
 ): Promise<{ imageUrl: string; publicId?: string }> {
   const storage = getStorageService();
-  if (isDataUri(rawUrl)) {
-    const commaIdx = rawUrl.indexOf(',');
-    const base64Data = commaIdx >= 0 ? rawUrl.slice(commaIdx + 1) : rawUrl;
-    const buffer = Buffer.from(base64Data, 'base64');
+  try {
+    const available =
+      typeof storage.isAvailable === 'function'
+        ? await storage.isAvailable()
+        : true;
+    if (!available) {
+      return { imageUrl: inlineFallback };
+    }
+
     const uploaded = await storage.uploadThumbnail(buffer, {
       folder: 'thumpiks/thumbnails',
       tags: ['ai-generated', 'cli'],
@@ -877,8 +1226,52 @@ async function uploadVariantIfNeeded(
       imageUrl: uploaded.secureUrl,
       ...(uploaded.publicId ? { publicId: uploaded.publicId } : {}),
     };
+  } catch (err) {
+    logger.warn(
+      'Variant storage upload failed; preserving inline fallback image',
+      {
+        fileName,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    );
+    return { imageUrl: inlineFallback };
   }
-  return { imageUrl: rawUrl };
+}
+
+async function uploadVariantIfNeeded(
+  rawUrl: string,
+  fileName: string,
+  options?: { preserveInlineFallback?: boolean }
+): Promise<{ imageUrl: string; publicId?: string }> {
+  // Already persisted on allowlisted Cloudinary CDN
+  if (isAllowedRedirectImageUrl(rawUrl)) {
+    return { imageUrl: rawUrl };
+  }
+
+  if (isDataUri(rawUrl)) {
+    if (options?.preserveInlineFallback) {
+      return { imageUrl: rawUrl };
+    }
+    const parsed = parseAndValidateInlineImage(rawUrl);
+    const buffer = parsed
+      ? parsed.buffer
+      : Buffer.from(
+          rawUrl.includes(',') ? rawUrl.slice(rawUrl.indexOf(',') + 1) : rawUrl,
+          'base64'
+        );
+    return tryUploadBufferWithFallback(buffer, fileName, rawUrl);
+  }
+
+  // Normalize expiring external provider URLs (Replicate/Comet/OpenRouter/ZenMux)
+  // to durable Cloudinary storage at generation time so /export always succeeds.
+  const fetchedBuffer = await safeFetchBuffer(rawUrl, {
+    maxBytes: MAX_PROVIDER_FETCH_BYTES,
+    timeoutMs: PROVIDER_FETCH_TIMEOUT_MS,
+    maxRedirects: 2,
+  });
+  const mime = detectRasterMime(fetchedBuffer);
+  const inlineFallback = `data:${mime};base64,${fetchedBuffer.toString('base64')}`;
+  return tryUploadBufferWithFallback(fetchedBuffer, fileName, inlineFallback);
 }
 
 async function runWithConcurrencyLimit<T, R>(
@@ -972,7 +1365,11 @@ async function persistSingleVariant(params: {
 
   const uploaded = await uploadVariantIfNeeded(
     displayCandidate,
-    `variant-${uuidv4()}`
+    `variant-${uuidv4()}`,
+    {
+      preserveInlineFallback:
+        wmResult.watermarked && isDataUri(displayCandidate),
+    }
   );
   const displayPublicId = uploaded.publicId ?? wmDisplayPublicId;
   const id = uuidv4();
@@ -1061,7 +1458,18 @@ export async function generateThumbnailVariants(
   }
 
   // 2. Durable atomic claim-first idempotency check
-  const normalizedKey = normalizeIdempotencyKey(deps.idempotencyKey);
+  const hasIdempotencyHeader =
+    deps.idempotencyKeyPresent === true || deps.idempotencyKey !== undefined;
+  const normalizedKey = hasIdempotencyHeader
+    ? normalizeIdempotencyKey(deps.idempotencyKey)
+    : null;
+  if (hasIdempotencyHeader && !normalizedKey) {
+    return errorResult(
+      400,
+      'INVALID_IDEMPOTENCY_KEY',
+      'Idempotency-Key must be a non-empty printable ASCII string up to 255 characters'
+    );
+  }
   const idemStore = deps.idempotencyStore ?? getDefaultIdempotencyStore();
   const idemScope: IdempotencyScope | null = normalizedKey
     ? {
@@ -1099,29 +1507,49 @@ export async function generateThumbnailVariants(
         },
       };
     }
+    if (claim.status === 'refund_pending') {
+      return settlePendingRefund(
+        userId,
+        idemScope,
+        claim.lockToken,
+        claim.settlement,
+        idemStore
+      );
+    }
     lockToken = claim.lockToken;
   }
 
   const releaseClaim = async (
     allowChargedAfterFullRefund = false
   ): Promise<void> => {
-    if (idemScope && lockToken) {
-      const token = lockToken;
-      lockToken = null;
-      await idemStore
-        .release(
+    if (!idemScope || !lockToken) {
+      return;
+    }
+    const token = lockToken;
+    for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        await idemStore.release(
           idemScope,
           token,
           allowChargedAfterFullRefund
             ? { allowChargedAfterFullRefund: true }
             : undefined
-        )
-        .catch(err => {
-          logger.warn('Failed to release idempotency claim (non-fatal)', {
-            userId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+        );
+        lockToken = null;
+        return;
+      } catch (err) {
+        logger.warn('Failed to release idempotency claim', {
+          userId,
+          attempt,
+          maxAttempts: COMPLETE_MAX_ATTEMPTS,
+          error: err instanceof Error ? err.message : String(err),
         });
+        if (attempt < COMPLETE_MAX_ATTEMPTS) {
+          await new Promise(resolve =>
+            setTimeout(resolve, COMPLETE_RETRY_DELAY_MS * attempt)
+          );
+        }
+      }
     }
   };
 
@@ -1132,9 +1560,12 @@ export async function generateThumbnailVariants(
   let unitCost = 0;
 
   try {
-    // 3. Ownership check for explicit projectId (fail closed, 0 credits deducted)
-    projectId = await resolveOrCreateProjectId(userId, validated.projectId);
-    if (!projectId) {
+    // 3. Ownership check for explicit projectId / lookup existing default (never create early)
+    const projectLookup = await resolveExistingProjectId(
+      userId,
+      validated.projectId
+    );
+    if (!projectLookup.found) {
       await releaseClaim();
       return errorResult(
         404,
@@ -1142,6 +1573,7 @@ export async function generateThumbnailVariants(
         'Project not found or access denied'
       );
     }
+    projectId = projectLookup.projectId;
 
     // 4. Optional Brand Kit resolution BEFORE deducting credits
     let brandContext: BrandPromptContext | null = null;
@@ -1167,14 +1599,24 @@ export async function generateThumbnailVariants(
       }
     }
 
-    // 5. Atomic upfront credit reservation (all-or-nothing)
+    // 5. Atomic upfront credit reservation + transactional 'charged' recovery point
     unitCost =
       deps.unitCost ?? getCreditCostForTier(validated.tier, 'generate');
     const totalCost = unitCost * validated.variants;
+    let markedChargedInTx = false;
     receipt = await deductCreditsWithReceipt(
       userId,
       totalCost,
-      `Variant generation (${validated.variants}x ${validated.tier})`
+      `Variant generation (${validated.variants}x ${validated.tier})`,
+      undefined,
+      idemScope && lockToken && typeof idemStore.markChargedInTx === 'function'
+        ? {
+            onBeforeCommit: async (tx: Prisma.TransactionClient) => {
+              await idemStore.markChargedInTx!(tx, idemScope, lockToken!);
+              markedChargedInTx = true;
+            },
+          }
+        : undefined
     );
 
     if (!receipt) {
@@ -1186,16 +1628,25 @@ export async function generateThumbnailVariants(
       });
     }
 
-    // Recovery point: mark record 'charged' immediately after credit deduction
-    // commits so stale-lease takeover can NEVER re-charge/re-run AI inference.
-    if (idemScope && lockToken && typeof idemStore.markCharged === 'function') {
-      await idemStore.markCharged(idemScope, lockToken).catch(err => {
-        logger.error(
-          'Failed to transition idempotency record to charged recovery point',
-          err instanceof Error ? err : new Error(String(err)),
-          { userId, transactionId: receipt?.transactionId }
+    // Fallback for stores without transactional markChargedInTx: if transition
+    // fails, immediately refund and abort instead of swallowing the error.
+    if (
+      idemScope &&
+      lockToken &&
+      !markedChargedInTx &&
+      typeof idemStore.markCharged === 'function'
+    ) {
+      try {
+        await idemStore.markCharged(idemScope, lockToken);
+      } catch (err) {
+        await refundCredits(
+          userId,
+          totalCost,
+          'Idempotency charge state transition failed',
+          receipt
         );
-      });
+        throw err;
+      }
     }
 
     enrichedPrompt = buildEnrichedPrompt(validated.prompt, brandContext);
@@ -1209,6 +1660,21 @@ export async function generateThumbnailVariants(
   const totalCost = unitCost * validated.variants;
   const generateFn = deps.generateVariant ?? defaultGenerateSingleVariant;
   const indices = Array.from({ length: validated.variants }, (_, i) => i);
+
+  // Lazy per-batch default project creation (only runs once a variant succeeds)
+  let createProjectPromise: Promise<string> | null = null;
+  const getOrCreateTargetProjectId = async (): Promise<string> => {
+    if (projectId) {
+      return projectId;
+    }
+    if (!createProjectPromise) {
+      createProjectPromise = createDefaultProject(userId).then(id => {
+        projectId = id;
+        return id;
+      });
+    }
+    return createProjectPromise;
+  };
 
   // 6. Bounded parallel fan-out decoupled from client socket close, with
   // fenced lease renewal so long batches never lose their idempotency claim.
@@ -1239,9 +1705,10 @@ export async function generateThumbnailVariants(
           variantIndex: index,
         });
 
+        const targetProjectId = await getOrCreateTargetProjectId();
         return persistSingleVariant({
           userId,
-          projectId: projectId!,
+          projectId: targetProjectId,
           title: buildVariantTitle(validated.prompt, index, validated.variants),
           prompt: validated.prompt,
           style: validated.style,
@@ -1279,14 +1746,25 @@ export async function generateThumbnailVariants(
   const succeeded = variants.length;
   const failed = validated.variants - succeeded;
   let refundFailed = false;
+  let markedRefundedInTx = false;
   let finalResult: GenerateVariantsResult;
+  let pendingSettlement: PendingRefundSettlement | null = null;
 
   if (succeeded === 0) {
+    const refundReason = 'All variant generations failed';
     const refunded = await refundCredits(
       userId,
       totalCost,
-      'All variant generations failed',
-      receipt
+      refundReason,
+      receipt,
+      idemScope && lockToken && typeof idemStore.markRefundedInTx === 'function'
+        ? {
+            onBeforeCommit: async (tx: Prisma.TransactionClient) => {
+              await idemStore.markRefundedInTx!(tx, idemScope, lockToken!);
+              markedRefundedInTx = true;
+            },
+          }
+        : undefined
     );
     if (!refunded) {
       refundFailed = true;
@@ -1314,8 +1792,18 @@ export async function generateThumbnailVariants(
         errors,
       }
     );
+    if (refundFailed) {
+      pendingSettlement = {
+        kind: 'full',
+        amount: totalCost,
+        reason: refundReason,
+        receipt,
+        baseResult: finalResult,
+      };
+    }
   } else {
     const expectedRefund = failed * unitCost;
+    const refundReason = `${failed} of ${validated.variants} variant generations failed`;
     let creditsRefunded = 0;
     let creditsCharged = succeeded * unitCost;
 
@@ -1323,7 +1811,7 @@ export async function generateThumbnailVariants(
       const refunded = await refundPartialCredits(
         userId,
         expectedRefund,
-        `${failed} of ${validated.variants} variant generations failed`,
+        refundReason,
         receipt
       );
       if (refunded) {
@@ -1343,12 +1831,13 @@ export async function generateThumbnailVariants(
       }
     }
 
+    const resolvedProjectId = projectId ?? variants[0]?.projectId ?? '';
     finalResult = {
       statusCode: 200,
       body: {
         status: failed > 0 ? 'partial' : 'completed',
-        projectId,
-        projectUrl: buildProjectUrl(projectId),
+        projectId: resolvedProjectId,
+        projectUrl: buildProjectUrl(resolvedProjectId),
         brandKitApplied,
         requested: validated.variants,
         succeeded,
@@ -1360,15 +1849,64 @@ export async function generateThumbnailVariants(
         ...(errors.length > 0 ? { errors } : {}),
       },
     };
+    if (refundFailed) {
+      pendingSettlement = {
+        kind: 'partial',
+        amount: expectedRefund,
+        reason: refundReason,
+        receipt,
+        baseResult: finalResult,
+      };
+    }
   }
 
-  // Persist completion for ALL post-deduction outcomes (including refundPending
-  // when credits were NOT restored) so retries never double-charge or double-generate.
-  // Release (allowing 'charged') only after a verified full credit refund on 502.
+  // Persist final idempotency state:
+  // - Failed refund -> recoverable 'refund_pending' (retried on same-key retry)
+  // - Success / partial settled -> 'completed'
+  // - Verified full 502 refund -> 'refunded' (committed in refund tx or fallback)
   if (idemScope && lockToken) {
-    if (finalResult.statusCode < 500 || refundFailed) {
+    if (pendingSettlement) {
       const token = lockToken;
-      lockToken = null;
+      let saved = false;
+      for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          if (typeof idemStore.markRefundPending === 'function') {
+            await idemStore.markRefundPending(
+              idemScope,
+              token,
+              pendingSettlement
+            );
+          } else {
+            await idemStore.complete(idemScope, token, {
+              ...finalResult,
+              body: { ...finalResult.body, idempotencyStatus: 'saved' },
+            });
+          }
+          lockToken = null;
+          saved = true;
+          break;
+        } catch (err) {
+          logger.error(
+            'Failed to persist refund_pending idempotency record',
+            err instanceof Error ? err : new Error(String(err)),
+            { userId, attempt, maxAttempts: COMPLETE_MAX_ATTEMPTS }
+          );
+          if (attempt < COMPLETE_MAX_ATTEMPTS) {
+            await new Promise(resolve =>
+              setTimeout(resolve, COMPLETE_RETRY_DELAY_MS * attempt)
+            );
+          }
+        }
+      }
+      finalResult = {
+        ...finalResult,
+        body: {
+          ...finalResult.body,
+          idempotencyStatus: saved ? 'saved' : 'unknown',
+        },
+      };
+    } else if (finalResult.statusCode < 500) {
+      const token = lockToken;
       let saved = false;
       for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
         try {
@@ -1379,6 +1917,7 @@ export async function generateThumbnailVariants(
               idempotencyStatus: 'saved',
             },
           });
+          lockToken = null;
           saved = true;
           break;
         } catch (err) {
@@ -1398,15 +1937,159 @@ export async function generateThumbnailVariants(
         ...finalResult,
         body: {
           ...finalResult.body,
-          // 'unknown' (not 'false') accurately signals a lost/failed ack —
-          // the 'charged' row stays locked so retries return 409 instead of double-charging.
           idempotencyStatus: saved ? 'saved' : 'unknown',
         },
       };
+    } else if (markedRefundedInTx) {
+      lockToken = null;
+    } else if (typeof idemStore.markRefunded === 'function') {
+      const token = lockToken;
+      let marked = false;
+      for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          await idemStore.markRefunded(idemScope, token);
+          lockToken = null;
+          marked = true;
+          break;
+        } catch (err) {
+          logger.warn('Failed to mark idempotency record refunded', {
+            userId,
+            attempt,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (attempt < COMPLETE_MAX_ATTEMPTS) {
+            await new Promise(resolve =>
+              setTimeout(resolve, COMPLETE_RETRY_DELAY_MS * attempt)
+            );
+          }
+        }
+      }
+      if (!marked) {
+        await releaseClaim(true);
+      }
     } else {
       await releaseClaim(true);
     }
   }
 
   return finalResult;
+}
+
+async function settlePendingRefund(
+  userId: string,
+  idemScope: IdempotencyScope,
+  lockToken: string,
+  settlement: PendingRefundSettlement,
+  idemStore: VariantIdempotencyStore
+): Promise<GenerateVariantsResult> {
+  if (settlement.kind === 'full') {
+    let markedInTx = false;
+    const refunded = await refundCredits(
+      userId,
+      settlement.amount,
+      settlement.reason,
+      settlement.receipt,
+      typeof idemStore.markRefundedInTx === 'function'
+        ? {
+            onBeforeCommit: async (tx: Prisma.TransactionClient) => {
+              await idemStore.markRefundedInTx!(tx, idemScope, lockToken);
+              markedInTx = true;
+            },
+          }
+        : undefined
+    );
+
+    if (!refunded) {
+      await idemStore
+        .releaseSettlementLease?.(idemScope, lockToken)
+        .catch(() => {});
+      return settlement.baseResult;
+    }
+
+    if (!markedInTx) {
+      if (typeof idemStore.markRefunded === 'function') {
+        await idemStore.markRefunded(idemScope, lockToken).catch(err => {
+          logger.warn('Standalone markRefunded failed after settlement', {
+            userId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      } else {
+        await idemStore
+          .release(idemScope, lockToken, { allowChargedAfterFullRefund: true })
+          .catch(() => {});
+      }
+    }
+
+    const restBody: GenerateVariantsResponseBody = {
+      ...settlement.baseResult.body,
+    };
+    delete restBody.refundPending;
+    return {
+      ...settlement.baseResult,
+      body: {
+        ...restBody,
+        creditsCharged: 0,
+        creditsRefunded: settlement.amount,
+        idempotencyStatus: 'saved',
+      },
+    };
+  }
+
+  const restBody: GenerateVariantsResponseBody = {
+    ...settlement.baseResult.body,
+  };
+  delete restBody.refundPending;
+  const chargedBeforeRefund =
+    settlement.baseResult.body.creditsCharged ?? settlement.receipt.amount;
+  const settledResult: GenerateVariantsResult = {
+    ...settlement.baseResult,
+    body: {
+      ...restBody,
+      creditsCharged: Math.max(0, chargedBeforeRefund - settlement.amount),
+      creditsRefunded: settlement.amount,
+      idempotencyStatus: 'saved',
+    },
+  };
+
+  let completedInTx = false;
+  const refunded = await refundPartialCredits(
+    userId,
+    settlement.amount,
+    settlement.reason,
+    settlement.receipt,
+    typeof idemStore.completeInTx === 'function'
+      ? {
+          onBeforeCommit: async (tx: Prisma.TransactionClient) => {
+            await idemStore.completeInTx!(
+              tx,
+              idemScope,
+              lockToken,
+              settledResult
+            );
+            completedInTx = true;
+          },
+        }
+      : undefined
+  );
+
+  if (!refunded) {
+    await idemStore
+      .releaseSettlementLease?.(idemScope, lockToken)
+      .catch(() => {});
+    return settlement.baseResult;
+  }
+
+  if (!completedInTx) {
+    await idemStore.complete(idemScope, lockToken, settledResult);
+  }
+
+  return {
+    ...settledResult,
+    replayed: true,
+    headers: {
+      ...(settledResult.headers ?? {}),
+      'Idempotent-Replayed': 'true',
+    },
+  };
 }

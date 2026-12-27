@@ -15,18 +15,27 @@ export async function generateVariantsHandler(
   if (!user) return;
 
   try {
+    const hasIdempotencyHeader = Object.prototype.hasOwnProperty.call(
+      req.headers,
+      'idempotency-key'
+    );
     const rawHeader = req.headers['idempotency-key'];
-    const idempotencyKey =
-      typeof rawHeader === 'string'
-        ? rawHeader
-        : Array.isArray(rawHeader)
-          ? rawHeader[0]
-          : undefined;
+    const idempotencyDeps = hasIdempotencyHeader
+      ? {
+          idempotencyKeyPresent: true,
+          idempotencyKey:
+            typeof rawHeader === 'string'
+              ? rawHeader
+              : Array.isArray(rawHeader) && rawHeader.length === 1
+                ? (rawHeader[0] ?? '')
+                : '',
+        }
+      : {};
 
     const result = await generateThumbnailVariants(
       user.id,
       (req.body ?? {}) as GenerateVariantsInput,
-      idempotencyKey ? { idempotencyKey } : {}
+      idempotencyDeps
     );
 
     if (result.headers) {

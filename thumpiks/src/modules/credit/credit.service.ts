@@ -302,7 +302,13 @@ export async function deductCreditsWithReceipt(
   userId: string,
   amount: number,
   description: string,
-  thumbnailId?: string
+  thumbnailId?: string,
+  options?: {
+    onBeforeCommit?: (
+      tx: Prisma.TransactionClient,
+      receipt: CreditDeductionReceipt
+    ) => Promise<void>;
+  }
 ): Promise<CreditDeductionReceipt | null> {
   if (!Number.isFinite(amount) || amount <= 0) {
     return null;
@@ -359,7 +365,7 @@ export async function deductCreditsWithReceipt(
         },
       });
 
-      return {
+      const builtReceipt: CreditDeductionReceipt = {
         transactionId: txRecord.id,
         subscriptionId: subscription.id,
         amount,
@@ -368,6 +374,12 @@ export async function deductCreditsWithReceipt(
         balanceBefore: totalAvailable,
         balanceAfter,
       };
+
+      if (options?.onBeforeCommit) {
+        await options.onBeforeCommit(tx, builtReceipt);
+      }
+
+      return builtReceipt;
     });
 
     if (!receipt) {
@@ -473,7 +485,10 @@ export async function refundCredits(
   userId: string,
   amount: number,
   reason: string,
-  receipt?: CreditDeductionReceipt | null
+  receipt?: CreditDeductionReceipt | null,
+  options?: {
+    onBeforeCommit?: (tx: Prisma.TransactionClient) => Promise<void>;
+  }
 ): Promise<boolean> {
   const planToRestore = receipt ? Math.max(0, receipt.planDeducted) : amount;
   const addonToRestore = receipt ? Math.max(0, receipt.addonDeducted) : 0;
@@ -547,6 +562,10 @@ export async function refundCredits(
         },
       });
 
+      if (options?.onBeforeCommit) {
+        await options.onBeforeCommit(tx);
+      }
+
       return true;
     });
 
@@ -594,7 +613,10 @@ export async function refundPartialCredits(
   userId: string,
   refundAmount: number,
   reason: string,
-  receipt: CreditDeductionReceipt
+  receipt: CreditDeductionReceipt,
+  options?: {
+    onBeforeCommit?: (tx: Prisma.TransactionClient) => Promise<void>;
+  }
 ): Promise<boolean> {
   if (
     !Number.isInteger(refundAmount) ||
@@ -677,6 +699,10 @@ export async function refundPartialCredits(
             : {}),
         },
       });
+
+      if (options?.onBeforeCommit) {
+        await options.onBeforeCommit(tx);
+      }
 
       return true;
     });
