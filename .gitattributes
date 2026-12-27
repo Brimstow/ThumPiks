@@ -1,3 +1,5 @@
 # Shell scripts run on Linux (Netlify build, CI, git hooks) and must use LF.
 # CRLF here breaks the shebang ("required file not found", exit 127).
 *.sh text eol=lf
+cli/bin/** text eol=lf
+cli/src/** text eol=lf
