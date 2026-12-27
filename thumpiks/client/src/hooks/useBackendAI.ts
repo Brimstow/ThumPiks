@@ -11,6 +11,11 @@
 
 import { useState, useCallback, useRef } from 'react';
 import { authPost, createAIToolAbortController } from '../utils/api';
+import {
+  recordToolStart,
+  recordToolSuccess,
+  reportToolError,
+} from '../utils/editorTelemetry';
 
 export type BackendAIOperation =
   | 'generate'
@@ -88,10 +93,17 @@ export function useBackendAI(): UseBackendAIReturn {
         setProgress(prev => Math.min(prev + 10, 90));
       }, 500);
 
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let lastHttpStatus: number | undefined;
+      let lastRequestId: string | undefined;
+      recordToolStart(operation);
+
       try {
         const endpoint = `/api/thumbnails/ai/${operation}`;
 
         const response = await authPost(endpoint, request, { signal: controller.signal });
+        lastHttpStatus = response.status;
+        lastRequestId = response.headers?.get?.('x-request-id') ?? undefined;
 
         if (progressRef.current) {
           clearInterval(progressRef.current);
@@ -125,6 +137,11 @@ export function useBackendAI(): UseBackendAIReturn {
           throw new Error('No images returned from API');
         }
 
+        const elapsedMs = Math.max(
+          0,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+        );
+        recordToolSuccess(operation, elapsedMs);
         setResult(data.images);
         return data.images;
       } catch (err) {
@@ -139,6 +156,17 @@ export function useBackendAI(): UseBackendAIReturn {
         } else {
           const errorMessage =
             err instanceof Error ? err.message : 'Unknown error';
+          const elapsedMs = Math.max(
+            0,
+            Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+          );
+          reportToolError({
+            action: operation,
+            httpStatus: lastHttpStatus,
+            requestId: lastRequestId,
+            durationMs: elapsedMs,
+            message: errorMessage,
+          });
           setError(errorMessage);
         }
         throw err;

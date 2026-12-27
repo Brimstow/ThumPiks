@@ -3,15 +3,16 @@ import {
   systemMonitoringController,
   alertsValidation,
   errorLogsValidation,
-  logErrorValidation
+  logErrorValidation,
 } from './system-monitoring.controller';
 import {
   authenticateAdmin,
   requirePermission,
   requireSuperAdmin,
-  adminRateLimit
+  adminRateLimit,
 } from './admin-auth.middleware';
 import { ADMIN_PERMISSIONS } from './admin-auth.service';
+import { telemetryController } from '../telemetry/telemetry.controller';
 
 const router = Router();
 
@@ -74,6 +75,17 @@ router.get(
   systemMonitoringController.getErrorLogs
 );
 
+// Get client telemetry summary & recent redacted crash/tool events
+router.get(
+  '/client-telemetry',
+  authenticateAdmin,
+  requirePermission(ADMIN_PERMISSIONS.SYSTEM_LOGS),
+  adminRateLimit(100, 15 * 60 * 1000),
+  (req, res) => {
+    void telemetryController.getAdminTelemetry(req, res);
+  }
+);
+
 // Log system error (internal use)
 router.post(
   '/errors',
@@ -105,7 +117,7 @@ router.get('/status', (_req, res) => {
     success: true,
     service: 'system-monitoring',
     timestamp: new Date().toISOString(),
-    version: '1.0.0'
+    version: '1.0.0',
   });
 });
 

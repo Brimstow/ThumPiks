@@ -1008,3 +1008,45 @@ model CliDeviceAuth {
   @@index([expiresAt])
   @@index([userId])
 }
+
+// ============================================
+// CLIENT TELEMETRY & ANALYTICS EVENTS (PR B)
+// ============================================
+
+model ClientTelemetryEvent {
+  id            String   @id @default(uuid())
+  fingerprint   String
+  kind          String
+  severity      String   @default("error")
+  action        String?
+  httpStatus    Int?
+  message       String
+  stackSummary  String?
+  breadcrumbs   Json?
+  stateSnapshot Json?
+  userId        String?
+  sessionId     String?
+  documentId    String?
+  route         String?
+  buildSha      String?
+  userAgent     String?
+  createdAt     DateTime @default(now())
+
+  @@index([createdAt(sort: Desc)])
+  @@index([fingerprint, createdAt(sort: Desc)])
+  @@index([kind, action, createdAt(sort: Desc)])
+}
+
+model AnalyticsEvent {
+  id         BigInt   @id @default(autoincrement())
+  userId     String   @map("user_id")
+  action     String
+  resource   String
+  resourceId String   @map("resource_id")
+  timestamp  DateTime @default(now())
+  metadata   Json     @default("{}")
+
+  @@index([timestamp(sort: Desc)])
+  @@index([userId, timestamp(sort: Desc)])
+  @@map("analytics_events")
+}
