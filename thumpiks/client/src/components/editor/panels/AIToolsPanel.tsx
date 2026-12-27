@@ -541,17 +541,38 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
     onAddImageLayer(imageUrl, title || 'Web Image');
   }, [onAddImageLayer]);
   
-  const activeDecomposeCreditCost = useMemo(() => {
+  const activeDecomposeToolId = useMemo(() => {
     if (decomposeSubMode === 'quick') {
-      if (useMultiObject && includeTextInDecompose) return 18;
-      if (useMultiObject || includeTextInDecompose) return 16;
-      return 14;
+      if (useMultiObject && includeTextInDecompose) return 'decompose-full';
+      if (useMultiObject || includeTextInDecompose) return 'decompose-multi';
+      return 'decompose';
     }
     if (decomposeSubMode === 'magic-grab') {
-      return eraseFromSource ? 12 : 3;
+      return eraseFromSource ? 'magic-grab' : 'magic-grab-cutout';
     }
-    return eraseFromSource ? 10 : 2;
+    return eraseFromSource ? 'grab-text' : 'grab-text-ocr';
   }, [decomposeSubMode, useMultiObject, includeTextInDecompose, eraseFromSource]);
+
+  const activeDecomposeCreditCost = useMemo(
+    () => modelTiers.getFlatConfig(activeDecomposeToolId)?.credits ?? null,
+    [modelTiers, activeDecomposeToolId]
+  );
+
+  const removeBgCredits = modelTiers.getFlatConfig('remove-bg')?.credits ?? null;
+  const enhanceCredits = modelTiers.getFlatConfig('enhance')?.credits ?? null;
+  const expandCredits = modelTiers.getFlatConfig('expand')?.credits ?? null;
+  const visionConfig = modelTiers.getFlatConfig('vision');
+  const visionCredits = visionConfig?.credits ?? null;
+  const visionModelLabel = visionConfig?.modelLabel ?? null;
+  const generateTextCreditsLabel = useMemo(() => {
+    const tiers = modelTiers.getConfig('generate-text')?.tiers;
+    if (!tiers || tiers.length === 0) return null;
+    const costs = tiers.map(t => t.credits).filter(c => typeof c === 'number');
+    if (costs.length === 0) return null;
+    const min = Math.min(...costs);
+    const max = Math.max(...costs);
+    return min === max ? `${min} credit${min === 1 ? '' : 's'}` : `${min}–${max} credits`;
+  }, [modelTiers]);
 
   const handleDecompose = useCallback(async () => {
     if (!selectedImageLayer) return;
@@ -575,7 +596,8 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 402) {
-          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
+          const req = data.required ?? activeDecomposeCreditCost;
+          throw new Error(typeof req === 'number' ? `Insufficient credits. ${req} credits required.` : 'Insufficient credits.');
         }
         throw new Error(data.error || `Decompose failed (${response.status})`);
       }
@@ -671,7 +693,8 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 402) {
-          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
+          const req = data.required ?? activeDecomposeCreditCost;
+          throw new Error(typeof req === 'number' ? `Insufficient credits. ${req} credits required.` : 'Insufficient credits.');
         }
         throw new Error(data.error || `Magic Grab failed (${response.status})`);
       }
@@ -757,7 +780,8 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 402) {
-          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
+          const req = data.required ?? activeDecomposeCreditCost;
+          throw new Error(typeof req === 'number' ? `Insufficient credits. ${req} credits required.` : 'Insufficient credits.');
         }
         throw new Error(data.error || `Grab Text failed (${response.status})`);
       }
@@ -1125,7 +1149,9 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Eraser /> Remove Background</>
                   )}
                 </button>
-                <p className="ai-hint">4 credits per removal</p>
+                <p className="ai-hint">
+                  {typeof removeBgCredits === 'number' ? `${removeBgCredits} credits per removal` : 'Uses credits per removal'}
+                </p>
               </>
             )}
           </div>
@@ -1313,7 +1339,9 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Maximize /> Apply Enhancement</>
                   )}
                 </button>
-                <p className="ai-hint">4 credits per enhancement</p>
+                <p className="ai-hint">
+                  {typeof enhanceCredits === 'number' ? `${enhanceCredits} credits per enhancement` : 'Uses credits per enhancement'}
+                </p>
               </>
             )}
           </div>
@@ -1405,7 +1433,9 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                     <><Icons.Expand /> Expand Image</>
                   )}
                 </button>
-                <p className="ai-hint">10 credits per expansion</p>
+                <p className="ai-hint">
+                  {typeof expandCredits === 'number' ? `${expandCredits} credits per expansion` : 'Uses credits per expansion'}
+                </p>
                 
                 {error && currentOperation === 'expand' && (
                   <div className="ai-tools-error">
@@ -1515,11 +1545,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                       {isDecomposing ? (
                         <><Icons.Loader /> Decomposing...</>
                       ) : (
-                        <><Icons.Layers /> Smart Decompose ({activeDecomposeCreditCost} cr)</>
+                        <><Icons.Layers /> Smart Decompose{typeof activeDecomposeCreditCost === 'number' ? ` (${activeDecomposeCreditCost} cr)` : ''}</>
                       )}
                     </button>
                     <p className="ai-hint">
-                      {activeDecomposeCreditCost} credits • Tight-cropped cutouts + ghost-free clean plate
+                      {typeof activeDecomposeCreditCost === 'number' ? `${activeDecomposeCreditCost} credits • ` : ''}Tight-cropped cutouts + ghost-free clean plate
                     </p>
                   </>
                 )}
@@ -1570,11 +1600,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                       {isDecomposing ? (
                         <><Icons.Loader /> Grabbing...</>
                       ) : (
-                        <><Icons.Sparkles /> Magic Grab ({activeDecomposeCreditCost} cr)</>
+                        <><Icons.Sparkles /> Magic Grab{typeof activeDecomposeCreditCost === 'number' ? ` (${activeDecomposeCreditCost} cr)` : ''}</>
                       )}
                     </button>
                     <p className="ai-hint">
-                      {activeDecomposeCreditCost} credits • Works on full images or rotated cutouts
+                      {typeof activeDecomposeCreditCost === 'number' ? `${activeDecomposeCreditCost} credits • ` : ''}Works on full images or rotated cutouts
                     </p>
                   </>
                 )}
@@ -1599,11 +1629,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                       {isDecomposing ? (
                         <><Icons.Loader /> Extracting text...</>
                       ) : (
-                        <><Icons.Type /> Grab Text ({activeDecomposeCreditCost} cr)</>
+                        <><Icons.Type /> Grab Text{typeof activeDecomposeCreditCost === 'number' ? ` (${activeDecomposeCreditCost} cr)` : ''}</>
                       )}
                     </button>
                     <p className="ai-hint">
-                      {activeDecomposeCreditCost} credits • Samples real fill/stroke colors → editable TextLayer
+                      {typeof activeDecomposeCreditCost === 'number' ? `${activeDecomposeCreditCost} credits • ` : ''}Samples real fill/stroke colors → editable TextLayer
                     </p>
                   </>
                 )}
@@ -1844,12 +1874,14 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                   disabled={isVisionLoading}
                 >
                   {isVisionLoading && currentOperation === 'analyze' ? (
-                    <><Icons.Loader /> Analyzing with Gemini...</>
+                    <><Icons.Loader /> {visionModelLabel ? `Analyzing with ${visionModelLabel}...` : 'Analyzing...'}</>
                   ) : (
                     <><Icons.Eye /> Analyze with Vision AI</>
                   )}
                 </button>
-                <p className="ai-hint">2 credits per analysis</p>
+                <p className="ai-hint">
+                  {typeof visionCredits === 'number' ? `${visionCredits} credits per analysis` : 'Uses credits per analysis'}
+                </p>
                 
                 {visionError && (
                   <div className="ai-tools-error">
@@ -2100,12 +2132,29 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       <div className="ai-cost-indicator">
         <span>
           {activeTab === 'analyze' ? 'Free • Local analysis' :
-           activeTab === 'vision' ? '2 credits • Gemini 3.8 Flash' :
+           activeTab === 'vision' ? (
+             typeof visionCredits === 'number'
+               ? `${visionCredits} credits${visionModelLabel ? ` • ${visionModelLabel}` : ''}`
+               : visionModelLabel ? `Uses credits • ${visionModelLabel}` : 'Uses credits • Billed per operation'
+           ) :
            activeTab === 'vision-search' ? 'Free • Web search' :
-           activeTab === 'ai-text' ? '1–4 credits • AI text generation' :
-           activeTab === 'remove-bg' || activeTab === 'enhance' ? '4 credits • AI powered' :
-           activeTab === 'expand' ? '10 credits • AI outpaint' :
-           activeTab === 'decompose' ? `${activeDecomposeCreditCost} credits • Smart Decompose` :
+           activeTab === 'ai-text' ? (
+             generateTextCreditsLabel ? `${generateTextCreditsLabel} • AI text generation` : 'Uses credits • AI text generation'
+           ) :
+           activeTab === 'remove-bg' ? (
+             typeof removeBgCredits === 'number' ? `${removeBgCredits} credits • AI powered` : 'Uses credits • AI powered'
+           ) :
+           activeTab === 'enhance' ? (
+             typeof enhanceCredits === 'number' ? `${enhanceCredits} credits • AI powered` : 'Uses credits • AI powered'
+           ) :
+           activeTab === 'expand' ? (
+             typeof expandCredits === 'number' ? `${expandCredits} credits • AI outpaint` : 'Uses credits • AI outpaint'
+           ) :
+           activeTab === 'decompose' ? (
+             typeof activeDecomposeCreditCost === 'number'
+               ? `${activeDecomposeCreditCost} credits • Smart Decompose`
+               : 'Uses credits • Smart Decompose'
+           ) :
            'Uses credits • Billed per operation'}
         </span>
       </div>

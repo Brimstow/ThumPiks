@@ -7,15 +7,15 @@ describe('useEditorState', () => {
     it('initializes with default dimensions when none provided', () => {
       const { result } = renderHook(() => useEditorState());
       
-      expect(result.current.state.canvas.width).toBe(1920);
-      expect(result.current.state.canvas.height).toBe(1080);
+      expect(result.current.state.canvas.width).toBe(1280);
+      expect(result.current.state.canvas.height).toBe(720);
     });
 
     it('initializes with custom dimensions when provided', () => {
-      const { result } = renderHook(() => useEditorState(1280, 720));
+      const { result } = renderHook(() => useEditorState(1920, 1080));
       
-      expect(result.current.state.canvas.width).toBe(1280);
-      expect(result.current.state.canvas.height).toBe(720);
+      expect(result.current.state.canvas.width).toBe(1920);
+      expect(result.current.state.canvas.height).toBe(1080);
     });
 
     it('initializes with default adjustments', () => {
@@ -711,7 +711,7 @@ describe('useEditorState', () => {
 
       // Hook should initialize successfully with the injected store
       expect(result.current.state.layers).toEqual([]);
-      expect(result.current.state.canvas.width).toBe(1920); // Default, since mock store has empty layers
+      expect(result.current.state.canvas.width).toBe(1280); // Default, since mock store has empty layers
     });
 
     it('uses default store when options.store not provided', () => {
@@ -719,7 +719,7 @@ describe('useEditorState', () => {
 
       // Should work without options parameter
       expect(result.current.state).toBeDefined();
-      expect(result.current.state.canvas.width).toBe(1920);
+      expect(result.current.state.canvas.width).toBe(1280);
     });
   });
 });

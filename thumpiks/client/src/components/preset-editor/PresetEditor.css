@@ -7,7 +7,8 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
-  width: 100vw;
+  height: 100dvh;
+  width: 100%;
   background: var(--editor-bg-darkest, #0a0a14);
   color: var(--editor-text-primary, #f9fafb);
   overflow: hidden;
@@ -219,9 +220,22 @@
   overflow: hidden;
 }
 
+.preset-editor__main > .canvas-drop-zone {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
 /* Canvas area */
 .preset-editor__canvas {
+  display: flex;
+  flex-direction: column;
   flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   position: relative;
   overflow: hidden;
   background: var(--editor-bg-darkest, #0a0a14);

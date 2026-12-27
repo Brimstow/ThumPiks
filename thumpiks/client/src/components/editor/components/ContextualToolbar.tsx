@@ -8,6 +8,7 @@
  */
 
 import React, { useMemo, useCallback, useState } from 'react';
+import { useModelTiers } from '../../../features/ai-tools';
 import type { Layer, ImageLayer, TextLayer, ShapeLayer, QuickAction, QuickActionType } from '../types/editor.types';
 
 // ============================================
@@ -123,9 +124,9 @@ const IMAGE_ACTIONS: QuickAction[] = [
   { id: 'enhance', label: 'Enhance', icon: 'Enhance', enabled: true, loading: false, tooltip: 'AI image enhancement' },
   { id: 'replace', label: 'Replace', icon: 'Replace', enabled: true, loading: false, tooltip: 'Replace object with AI' },
   { id: 'expand', label: 'Expand', icon: 'Expand', enabled: true, loading: false, tooltip: 'Generatively expand image' },
-  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Smart Decompose into cutouts + clean plate (14-18 credits)' },
-  { id: 'magic-grab', label: 'Magic Grab', icon: 'MagicGrab', enabled: true, loading: false, tooltip: 'Grab an object or sub-element onto its own layer (3-12 credits)' },
-  { id: 'grab-text', label: 'Grab Text', icon: 'GrabText', enabled: true, loading: false, tooltip: 'Convert baked text into editable TextLayers (2-10 credits)' },
+  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Smart Decompose into cutouts + clean plate' },
+  { id: 'magic-grab', label: 'Magic Grab', icon: 'MagicGrab', enabled: true, loading: false, tooltip: 'Grab an object or sub-element onto its own layer' },
+  { id: 'grab-text', label: 'Grab Text', icon: 'GrabText', enabled: true, loading: false, tooltip: 'Convert baked text into editable TextLayers' },
 ];
 
 const TEXT_ACTIONS: QuickAction[] = [
@@ -150,22 +151,51 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
   onAction,
   loadingActions,
 }) => {
-  // Don't show if no layers selected or no bounds
-  if (selectedLayers.length === 0 || !layerBounds) {
-    return null;
-  }
+  const { getFlatConfig } = useModelTiers();
 
-  // Determine available actions based on selected layer type
+  // Format dynamic credit suffix from server config (empty when loading/unavailable)
+  const formatRangeSuffix = useCallback((toolIds: string[]) => {
+    const costs = toolIds
+      .map(id => getFlatConfig(id)?.credits)
+      .filter((c): c is number => typeof c === 'number');
+    if (costs.length === 0) return '';
+    const min = Math.min(...costs);
+    const max = Math.max(...costs);
+    return min === max
+      ? ` (${min} credit${min === 1 ? '' : 's'})`
+      : ` (${min}-${max} credits)`;
+  }, [getFlatConfig]);
+
+  // Determine available actions based on selected layer type (always called before early return)
   const actions = useMemo(() => {
-    if (selectedLayers.length > 1) {
-      // Multiple selection - show common actions only
+    if (selectedLayers.length !== 1) {
       return [];
     }
 
     const layer = selectedLayers[0];
     switch (layer.type) {
       case 'image':
-        return IMAGE_ACTIONS;
+        return IMAGE_ACTIONS.map(action => {
+          if (action.id === 'decompose') {
+            return {
+              ...action,
+              tooltip: `${action.tooltip}${formatRangeSuffix(['decompose', 'decompose-multi', 'decompose-full'])}`,
+            };
+          }
+          if (action.id === 'magic-grab') {
+            return {
+              ...action,
+              tooltip: `${action.tooltip}${formatRangeSuffix(['magic-grab-cutout', 'magic-grab'])}`,
+            };
+          }
+          if (action.id === 'grab-text') {
+            return {
+              ...action,
+              tooltip: `${action.tooltip}${formatRangeSuffix(['grab-text-ocr', 'grab-text'])}`,
+            };
+          }
+          return action;
+        });
       case 'text':
         return TEXT_ACTIONS;
       case 'shape':
@@ -173,13 +203,16 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
       default:
         return [];
     }
-  }, [selectedLayers]);
+  }, [selectedLayers, formatRangeSuffix]);
 
   // Calculate toolbar position (below layer bounds)
   const toolbarStyle = useMemo(() => {
+    if (!layerBounds) {
+      return null;
+    }
     const x = layerBounds.x + layerBounds.width / 2;
     const y = layerBounds.y + layerBounds.height + 12;
-    
+
     return {
       position: 'absolute' as const,
       left: `${x}px`,
@@ -202,7 +235,7 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
     return IconComponent ? <IconComponent /> : null;
   };
 
-  if (actions.length === 0) {
+  if (selectedLayers.length === 0 || !toolbarStyle || actions.length === 0) {
     return null;
   }
 

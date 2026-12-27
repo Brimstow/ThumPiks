@@ -81,6 +81,11 @@ const CanvasDropZoneInner: React.FC<CanvasDropZoneProps> = ({
       className={`canvas-drop-zone ${className} ${isDragging ? 'canvas-drop-zone--drag-active' : ''} ${isDropTarget ? 'canvas-drop-zone--drag-over' : ''}`}
       style={{
         position: 'relative',
+        display: 'flex',
+        flexDirection: 'column',
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
         width: '100%',
         height: '100%',
       }}

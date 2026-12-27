@@ -114,8 +114,8 @@ const initialToolSettings: ToolSettings = {
 // Initial state — history[0] holds the initial snapshot so undo can return to it
 // Can optionally restore from persisted state
 const createInitialState = (
-  width = 1920, 
-  height = 1080,
+  width = 1280,
+  height = 720,
   persistedState?: Partial<EditorState>
 ): EditorState => {
   // If we have persisted state with layers, use it
