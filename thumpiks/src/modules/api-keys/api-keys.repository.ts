@@ -128,7 +128,7 @@ export class ApiKeyRepository {
     const keyId = uuidv4();
     const source: ApiKeySource = input.source ?? 'manual';
 
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${API_KEY_LOCK_NAMESPACE}, hashtext(${input.userId}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(CAST(${API_KEY_LOCK_NAMESPACE} AS integer), hashtext(${input.userId}))`;
 
     const activeCount = await tx.apiKey.count({
       where: {
