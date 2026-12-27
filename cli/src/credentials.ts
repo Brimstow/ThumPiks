@@ -242,6 +242,44 @@ export async function saveOriginCredential(
   return filePath;
 }
 
+export async function deleteOriginCredentialIfMatching(
+  origin: string,
+  expectedToken: string,
+  options: CredentialOptions = {}
+): Promise<'deleted' | 'missing' | 'changed'> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const normalizedOrigin = normalizeApiOrigin(origin);
+  const filePath = resolveCredentialsPath(env, platform);
+  const lockPath = `${filePath}.lock`;
+
+  return withFileLock(lockPath, async () => {
+    let store: CredentialStoreFile;
+    try {
+      store = await readCredentialStore(filePath, { platform });
+    } catch (err) {
+      if (err instanceof CliError && err.code === 'CREDENTIALS_CORRUPT') {
+        return 'missing';
+      }
+      throw err;
+    }
+
+    if (!Object.hasOwn(store.origins, normalizedOrigin)) {
+      return 'missing';
+    }
+    const existing = store.origins[normalizedOrigin];
+    if (!existing || existing.token !== expectedToken) {
+      return 'changed';
+    }
+
+    delete store.origins[normalizedOrigin];
+    await writeFileAtomic(filePath, JSON.stringify(store, null, 2) + '\n', {
+      mode: 0o600,
+    });
+    return 'deleted';
+  });
+}
+
 export async function deleteOriginCredential(
   origin: string,
   options: CredentialOptions = {}
@@ -272,6 +310,134 @@ export async function deleteOriginCredential(
       mode: 0o600,
     });
     return true;
+  });
+}
+
+export interface PendingDeviceLogin {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresAt: number;
+  intervalSeconds: number;
+  lastPolledAt?: number;
+}
+
+interface PendingLoginStoreFile {
+  version: 1;
+  origins: Record<string, PendingDeviceLogin>;
+}
+
+export function resolvePendingLoginPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  return path.join(resolveConfigDir(env, platform), 'pending-login.json');
+}
+
+function isValidPendingLogin(value: unknown): value is PendingDeviceLogin {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.deviceCode === 'string' &&
+    obj.deviceCode.length > 0 &&
+    typeof obj.userCode === 'string' &&
+    typeof obj.verificationUri === 'string' &&
+    typeof obj.verificationUriComplete === 'string' &&
+    typeof obj.expiresAt === 'number' &&
+    typeof obj.intervalSeconds === 'number'
+  );
+}
+
+async function readPendingStore(filePath: string): Promise<PendingLoginStoreFile> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      parsed.version === 1 &&
+      parsed.origins &&
+      typeof parsed.origins === 'object' &&
+      !Array.isArray(parsed.origins)
+    ) {
+      const origins: Record<string, PendingDeviceLogin> = {};
+      for (const [k, v] of Object.entries(parsed.origins as Record<string, unknown>)) {
+        if (isValidPendingLogin(v)) {
+          origins[k] = v;
+        }
+      }
+      return { version: 1, origins };
+    }
+    return { version: 1, origins: {} };
+  } catch {
+    return { version: 1, origins: {} };
+  }
+}
+
+export async function savePendingLogin(
+  origin: string,
+  entry: PendingDeviceLogin,
+  options: CredentialOptions = {}
+): Promise<string> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const normalizedOrigin = normalizeApiOrigin(origin);
+  const configDir = resolveConfigDir(env, platform);
+  const filePath = path.join(configDir, 'pending-login.json');
+  const lockPath = `${filePath}.lock`;
+
+  await fs.mkdir(
+    configDir,
+    platform !== 'win32' ? { recursive: true, mode: 0o700 } : { recursive: true }
+  );
+  if (platform !== 'win32') {
+    await fs.chmod(configDir, 0o700).catch(() => {});
+  }
+
+  await withFileLock(lockPath, async () => {
+    const store = await readPendingStore(filePath);
+    store.origins[normalizedOrigin] = entry;
+    await writeFileAtomic(filePath, JSON.stringify(store, null, 2) + '\n', {
+      mode: 0o600,
+    });
+  });
+
+  return filePath;
+}
+
+export async function readPendingLogin(
+  origin: string,
+  options: CredentialOptions = {}
+): Promise<PendingDeviceLogin | null> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const normalizedOrigin = normalizeApiOrigin(origin);
+  const filePath = resolvePendingLoginPath(env, platform);
+  const store = await readPendingStore(filePath);
+  return Object.hasOwn(store.origins, normalizedOrigin)
+    ? (store.origins[normalizedOrigin] ?? null)
+    : null;
+}
+
+export async function deletePendingLogin(
+  origin: string,
+  options: CredentialOptions = {}
+): Promise<void> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const normalizedOrigin = normalizeApiOrigin(origin);
+  const filePath = resolvePendingLoginPath(env, platform);
+  const lockPath = `${filePath}.lock`;
+
+  await withFileLock(lockPath, async () => {
+    const store = await readPendingStore(filePath);
+    if (!Object.hasOwn(store.origins, normalizedOrigin)) {
+      return;
+    }
+    delete store.origins[normalizedOrigin];
+    await writeFileAtomic(filePath, JSON.stringify(store, null, 2) + '\n', {
+      mode: 0o600,
+    });
   });
 }
 

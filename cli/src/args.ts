@@ -22,7 +22,7 @@ export type ParsedCommand =
       kind: 'command';
       command: 'auth login';
       global: GlobalFlags;
-      options: { noBrowser: boolean };
+      options: { noBrowser: boolean; noWait: boolean; resume: boolean };
     }
   | {
       kind: 'command';
@@ -99,7 +99,8 @@ Usage:
   thumpiks <command> [options]
 
 Commands:
-  auth login [--no-browser]              Authorize this device via browser (RFC 8628)
+  auth login [--no-browser] [--no-wait | --resume]
+                                         Authorize this device via browser (RFC 8628)
   auth status                            Show active auth source, user, and scopes
   auth logout [--force]                  Revoke current CLI key and clear local creds
   brand-kits list                        List your brand kit settings
@@ -173,14 +174,103 @@ function getBoolFlag(
   return Object.hasOwn(values, key) && values[key] === true;
 }
 
+function buildKnownFlagSets(
+  options: ParseArgsOptionsConfig,
+  includeGlobal: boolean
+): { longFlags: Set<string>; shortChars: Set<string> } {
+  const longFlags = new Set<string>();
+  const shortChars = new Set<string>();
+
+  const register = (cfg: ParseArgsOptionsConfig) => {
+    for (const [name, desc] of Object.entries(cfg)) {
+      longFlags.add(`--${name}`);
+      if (desc.type === 'boolean') {
+        longFlags.add(`--no-${name}`);
+      }
+      if (desc.short) {
+        shortChars.add(desc.short);
+      }
+    }
+  };
+
+  register(options);
+  if (includeGlobal) {
+    register(GLOBAL_OPTIONS);
+  }
+  return { longFlags, shortChars };
+}
+
+function isKnownFlagToken(
+  value: string,
+  known: { longFlags: Set<string>; shortChars: Set<string> }
+): boolean {
+  if (value === '--') return true;
+  if (value.startsWith('--')) {
+    const eqIdx = value.indexOf('=');
+    const flag = eqIdx >= 0 ? value.slice(0, eqIdx) : value;
+    return known.longFlags.has(flag);
+  }
+  if (/^-[a-zA-Z]$/.test(value)) {
+    return known.shortChars.has(value[1]!);
+  }
+  if (/^-[a-zA-Z]{2,}$/.test(value)) {
+    return [...value.slice(1)].every(ch => known.shortChars.has(ch));
+  }
+  return false;
+}
+
+function inlineHyphenValuesForStringOptions(
+  args: string[],
+  options: ParseArgsOptionsConfig,
+  known: { longFlags: Set<string>; shortChars: Set<string> }
+): string[] {
+  const stringLongFlags = new Set<string>();
+  const stringShortFlags = new Set<string>();
+  for (const [name, desc] of Object.entries(options)) {
+    if (desc.type === 'string') {
+      stringLongFlags.add(`--${name}`);
+      if (desc.short) {
+        stringShortFlags.add(`-${desc.short}`);
+      }
+    }
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const cur = args[i]!;
+    if (cur === '--') {
+      out.push(...args.slice(i));
+      break;
+    }
+    const next = args[i + 1];
+    if (
+      (stringLongFlags.has(cur) || stringShortFlags.has(cur)) &&
+      next !== undefined &&
+      next.startsWith('-') &&
+      !isKnownFlagToken(next, known)
+    ) {
+      out.push(`${cur}=${next}`);
+      i += 1;
+      continue;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
 function parseStrict<T extends ParseArgsOptionsConfig>(
   args: string[],
   options: T
 ): { values: Record<string, unknown>; positionals: string[] } {
+  const known = buildKnownFlagSets(options, true);
+  // Node's util.parseArgs({ strict: true }) rejects un-inlined `-...` values via
+  // checkOptionLikeValue; rewrite non-flag values (e.g. `--prompt -draft`) to `--prompt=-draft`.
+  const normalizedArgs = inlineHyphenValuesForStringOptions(args, options, known);
+
   let result;
   try {
     result = parseArgs({
-      args,
+      args: normalizedArgs,
       options,
       strict: true,
       allowPositionals: true,
@@ -199,10 +289,10 @@ function parseStrict<T extends ParseArgsOptionsConfig>(
       token.kind === 'option' &&
       typeof token.value === 'string' &&
       !token.inlineValue &&
-      token.value.startsWith('-')
+      isKnownFlagToken(token.value, known)
     ) {
       throw new CliError(
-        `Option "--${token.name}" is missing a value (got flag-like token "${token.value}").`,
+        `Option "--${token.name}" is missing a value (got flag "${token.value}"). Use "--${token.name}=${token.value}" for literal flag text.`,
         {
           code: 'INVALID_ARGUMENTS',
           exitCode: EXIT_CODES.USAGE,
@@ -251,6 +341,7 @@ function extractGlobalAndRest(argv: string[]): {
   };
 
   // Strip recognized global flags so subcommand strict parsers only see subcommand flags
+  const globalKnown = buildKnownFlagSets(GLOBAL_OPTIONS, false);
   const skipIndexes = new Set<number>();
   for (const token of stage1.tokens) {
     if (token.kind !== 'option') continue;
@@ -258,10 +349,10 @@ function extractGlobalAndRest(argv: string[]): {
       if (
         typeof token.value === 'string' &&
         !token.inlineValue &&
-        token.value.startsWith('-')
+        isKnownFlagToken(token.value, globalKnown)
       ) {
         throw new CliError(
-          `Option "--${token.name}" is missing a value (got flag-like token "${token.value}").`,
+          `Option "--${token.name}" is missing a value (got flag "${token.value}").`,
           {
             code: 'INVALID_ARGUMENTS',
             exitCode: EXIT_CODES.USAGE,
@@ -386,6 +477,8 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     if (secondary === 'login') {
       const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
         'no-browser': { type: 'boolean' },
+        'no-wait': { type: 'boolean' },
+        resume: { type: 'boolean' },
       } as const);
       if (sub.positionals.length > 0) {
         throw new CliError(
@@ -393,11 +486,23 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
           { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
         );
       }
+      const noWait = getBoolFlag(sub.values, 'no-wait');
+      const resume = getBoolFlag(sub.values, 'resume');
+      if (noWait && resume) {
+        throw new CliError(
+          'Cannot combine `--no-wait` and `--resume`. Start login with `--no-wait`, then finish with `--resume`.',
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
       return {
         kind: 'command',
         command: 'auth login',
         global,
-        options: { noBrowser: getBoolFlag(sub.values, 'no-browser') },
+        options: {
+          noBrowser: getBoolFlag(sub.values, 'no-browser'),
+          noWait,
+          resume,
+        },
       };
     }
 
@@ -651,8 +756,8 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       options: {
         id,
         outPath,
-        ...(rawW ? { width: parsePositiveInt(rawW, '--width', 64, 4096) } : {}),
-        ...(rawH ? { height: parsePositiveInt(rawH, '--height', 64, 4096) } : {}),
+        ...(rawW ? { width: parsePositiveInt(rawW, '--width', 256, 3840) } : {}),
+        ...(rawH ? { height: parsePositiveInt(rawH, '--height', 256, 3840) } : {}),
       },
     };
   }

@@ -637,4 +637,244 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
       'POST /api/editor-command',
     ]);
   });
+
+  it('supports two-phase auth login --no-wait and --resume without leaking device_code', async () => {
+    const cfgDir = await fs.mkdtemp(path.join(tmpDir, 'two-phase-'));
+    const minted = syntheticToken('test', 't');
+    const secretDeviceCode = 'secret-device-code-value-1234567890';
+    let tokenStep: 'pending' | 'slow_down' | 'ok' = 'pending';
+
+    handler = (req, res) => {
+      if (req.url === '/api/auth/device/authorize') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            device_code: secretDeviceCode,
+            user_code: 'WXYZ-2345',
+            verification_uri: `${baseUrl}/cli/authorize`,
+            verification_uri_complete: `${baseUrl}/cli/authorize?user_code=WXYZ-2345`,
+            expires_in: 600,
+            interval: 5,
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/auth/device/token') {
+        if (tokenStep === 'pending') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'authorization_pending' }));
+          return;
+        }
+        if (tokenStep === 'slow_down') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'slow_down', interval: 10 }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: minted,
+            token_type: 'Bearer',
+            apiKey: {
+              id: 'k2',
+              name: 'CLI',
+              keyPrefix: minted.slice(0, 16),
+              scopes: ['thumbnails:read'],
+              expiresAt: null,
+              createdAt: '2026-12-27T00:00:00Z',
+            },
+            user: { id: 'u2', email: 'agent@example.com' },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+
+    const startRes = await execCli(['auth', 'login', '--no-wait', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+      now: () => 1_000_000,
+    });
+    assert.equal(startRes.exitCode, EXIT_CODES.OK);
+    assert.equal(startRes.stdout.includes(secretDeviceCode), false);
+    assert.equal(startRes.stderr.includes(secretDeviceCode), false);
+    const startJson = JSON.parse(startRes.stdout);
+    assert.equal(startJson.data.status, 'action_required');
+    assert.equal(startJson.data.userCode, 'WXYZ-2345');
+
+    const pendingRes = await execCli(['auth', 'login', '--resume', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+      now: () => 1_006_000,
+    });
+    assert.equal(pendingRes.exitCode, EXIT_CODES.AUTH);
+    assert.equal(JSON.parse(pendingRes.stdout).error.code, 'AUTHORIZATION_PENDING');
+
+    tokenStep = 'slow_down';
+    const slowRes = await execCli(['auth', 'login', '--resume', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+      now: () => 1_012_000,
+    });
+    assert.equal(slowRes.exitCode, EXIT_CODES.RATE_LIMIT);
+    assert.equal(JSON.parse(slowRes.stdout).error.retryAfterSeconds, 10);
+
+    tokenStep = 'ok';
+    const okRes = await execCli(['auth', 'login', '--resume', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+      now: () => 1_025_000,
+    });
+    assert.equal(okRes.exitCode, EXIT_CODES.OK);
+    assert.equal(okRes.stdout.includes(minted), false);
+    assert.equal(JSON.parse(okRes.stdout).data.user.email, 'agent@example.com');
+  });
+
+  it('compensating-revokes minted token when local credential save fails', async () => {
+    const fileAsDir = path.join(tmpDir, 'not-a-dir');
+    await fs.writeFile(fileAsDir, 'block mkdir');
+    const minted = syntheticToken('test', 'f');
+    const revokeAuthHeaders: Array<string | undefined> = [];
+
+    handler = (req, res) => {
+      if (req.url === '/api/auth/device/authorize') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            device_code: 'd'.repeat(40),
+            user_code: 'BCDF-GHJK',
+            verification_uri: `${baseUrl}/cli/authorize`,
+            verification_uri_complete: `${baseUrl}/cli/authorize?user_code=BCDF-GHJK`,
+            expires_in: 600,
+            interval: 5,
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/auth/device/token') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            access_token: minted,
+            token_type: 'Bearer',
+            apiKey: {
+              id: 'k3',
+              name: 'CLI',
+              keyPrefix: minted.slice(0, 16),
+              scopes: ['thumbnails:read'],
+              expiresAt: null,
+              createdAt: '2026-12-27T00:00:00Z',
+            },
+            user: { id: 'u3', email: 'fail@example.com' },
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/account/api-keys/revoke-current') {
+        revokeAuthHeaders.push(req.headers.authorization);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, id: 'k3' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+
+    const res = await execCli(['auth', 'login', '--no-browser', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: fileAsDir },
+    });
+    assert.equal(res.exitCode, EXIT_CODES.ERROR);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.error.code, 'CREDENTIALS_SAVE_FAILED');
+    assert.equal(parsed.error.details.orphanKeyRevoked, true);
+    assert.deepEqual(revokeAuthHeaders, [`Bearer ${minted}`]);
+    assert.equal(res.stdout.includes(minted), false);
+  });
+
+  it('preserves a concurrent new login when auth logout runs', async () => {
+    const cfgDir = await fs.mkdtemp(path.join(tmpDir, 'logout-race-'));
+    const oldTok = syntheticToken('test', 'o');
+    const newTok = syntheticToken('test', 'n');
+    await saveOriginCredential(
+      baseUrl,
+      { token: oldTok, keyPrefix: oldTok.slice(0, 16), createdAt: '2026-12-27T00:00:00Z' },
+      { env: { THUMPIKS_CONFIG_DIR: cfgDir } }
+    );
+
+    handler = (req, res) => {
+      if (req.url === '/api/account/api-keys/revoke-current') {
+        void saveOriginCredential(
+          baseUrl,
+          { token: newTok, keyPrefix: newTok.slice(0, 16), createdAt: '2026-12-27T00:01:00Z' },
+          { env: { THUMPIKS_CONFIG_DIR: cfgDir } }
+        ).then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true }));
+        });
+        return;
+      }
+      if (req.url === '/api/account/api-keys/whoami') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            authKind: 'api_key',
+            user: { id: 'u1', email: 'new@example.com' },
+            apiKey: { id: 'k-new', name: 'CLI', keyPrefix: newTok.slice(0, 16), scopes: [] },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+
+    const lo = await execCli(['auth', 'logout', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+    });
+    assert.equal(lo.exitCode, EXIT_CODES.OK);
+    const parsed = JSON.parse(lo.stdout);
+    assert.equal(parsed.data.localRemoved, false);
+    assert.match(parsed.warnings[0], /preserved the newer login/i);
+
+    const st = await execCli(['auth', 'status', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_CONFIG_DIR: cfgDir },
+    });
+    assert.equal(st.exitCode, EXIT_CODES.OK);
+    assert.equal(JSON.parse(st.stdout).data.keyPrefix, newTok.slice(0, 16));
+  });
+
+  it('returns INDETERMINATE(6) with idempotencyKey on 302 redirect, 504 HTML, and truncated JSON for generate', async () => {
+    const tok = syntheticToken('test', 'i');
+    for (const [label, fn] of [
+      [
+        'redirect',
+        (res: http.ServerResponse) => {
+          res.writeHead(302, { Location: `${baseUrl}/other` });
+          res.end();
+        },
+      ],
+      [
+        'html504',
+        (res: http.ServerResponse) => {
+          res.writeHead(504, { 'Content-Type': 'text/html' });
+          res.end('<html>Gateway Timeout</html>');
+        },
+      ],
+      [
+        'badjson',
+        (res: http.ServerResponse) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"truncated":');
+        },
+      ],
+    ] as const) {
+      handler = (_req, res) => fn(res);
+      const r = await execCli(
+        ['generate', '--prompt', 'Hi', '--idempotency-key', `idem-${label}`, '--json'],
+        { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+      );
+      assert.equal(r.exitCode, EXIT_CODES.INDETERMINATE);
+      const parsed = JSON.parse(r.stdout);
+      assert.equal(parsed.error.retryable, false);
+      assert.equal(parsed.error.details.idempotencyKey, `idem-${label}`);
+    }
+  });
 });

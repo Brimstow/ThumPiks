@@ -8,7 +8,7 @@ import {
   parseRetryAfterMs,
   validateVerificationUrl,
 } from '../url.js';
-import { preflightOutputPath, writeFileAtomic } from '../fs-atomic.js';
+import { preflightOutputPath, withFileLock, writeFileAtomic } from '../fs-atomic.js';
 import { EXIT_CODES } from '../constants.js';
 import { CliError } from '../errors.js';
 
@@ -129,6 +129,53 @@ describe('fs-atomic helpers', () => {
       const validDir = await preflightOutputPath(path.join(dir, 'out-dir'), 'dir');
       const stat = await fs.stat(validDir);
       assert.equal(stat.isDirectory(), true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims dead-PID locks, preserves live-PID locks >30s old, and verifies token before unlock', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'thumpiks-lock-'));
+    try {
+      const lockPath = path.join(dir, 'creds.json.lock');
+      // Dead PID lock should be reclaimed cleanly
+      await fs.writeFile(
+        lockPath,
+        JSON.stringify({
+          pid: 99_999_999,
+          token: 'dead-token',
+          host: os.hostname(),
+          createdAt: Date.now() - 120_000,
+        })
+      );
+      let ran = false;
+      await withFileLock(lockPath, async () => {
+        ran = true;
+      });
+      assert.equal(ran, true);
+
+      // Token mismatch on release must NOT unlink a newer owner's lockfile
+      await withFileLock(lockPath, async () => {
+        await fs.writeFile(
+          lockPath,
+          JSON.stringify({
+            pid: process.pid,
+            token: 'other-owner-token',
+            host: os.hostname(),
+            createdAt: Date.now(),
+          })
+        );
+      });
+      const preserved = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+      assert.equal(preserved.token, 'other-owner-token');
+
+      // Backdate mtime > 30s on an ALIVE PID lock; withFileLock must NOT steal it
+      const oldTime = new Date(Date.now() - 60_000);
+      await fs.utimes(lockPath, oldTime, oldTime);
+      await assert.rejects(
+        () => withFileLock(lockPath, async () => {}),
+        (err: unknown) => err instanceof CliError && err.code === 'CREDENTIALS_LOCK_TIMEOUT'
+      );
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

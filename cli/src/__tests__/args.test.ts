@@ -167,4 +167,56 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
     assert.equal(parsed.kind, 'command');
     assert.equal(parsed.global.apiUrl, 'https://api.example.com');
   });
+
+  it('accepts hyphen-leading free-text prompts while still rejecting known flags', () => {
+    const draft = parseCliArgs(['generate', '--prompt', '-draft']);
+    assert.equal(draft.kind, 'command');
+    if (draft.kind === 'command' && draft.command === 'generate') {
+      assert.equal(draft.options.prompt, '-draft');
+    }
+
+    assert.throws(
+      () => parseCliArgs(['generate', '--prompt', '--out']),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+  });
+
+  it('enforces backend export dimension bounds 256-3840', () => {
+    for (const bad of ['64', '255', '3841', '4096']) {
+      assert.throws(
+        () => parseCliArgs(['export', 't1', '--out', 'a.png', '--width', bad]),
+        (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+      );
+      assert.throws(
+        () => parseCliArgs(['export', 't1', '--out', 'a.png', '--height', bad]),
+        (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+      );
+    }
+
+    const minOk = parseCliArgs(['export', 't1', '--out', 'a.png', '--width', '256', '--height', '256']);
+    assert.equal(minOk.kind, 'command');
+    const maxOk = parseCliArgs(['export', 't1', '--out', 'a.png', '--width', '3840', '--height', '3840']);
+    assert.equal(maxOk.kind, 'command');
+  });
+
+  it('parses auth login --no-wait and --resume as mutually exclusive', () => {
+    const nw = parseCliArgs(['auth', 'login', '--no-wait', '--json']);
+    assert.equal(nw.kind, 'command');
+    if (nw.kind === 'command' && nw.command === 'auth login') {
+      assert.equal(nw.options.noWait, true);
+      assert.equal(nw.options.resume, false);
+    }
+
+    const rs = parseCliArgs(['auth', 'login', '--resume', '--json']);
+    assert.equal(rs.kind, 'command');
+    if (rs.kind === 'command' && rs.command === 'auth login') {
+      assert.equal(rs.options.noWait, false);
+      assert.equal(rs.options.resume, true);
+    }
+
+    assert.throws(
+      () => parseCliArgs(['auth', 'login', '--no-wait', '--resume']),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+  });
 });

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   deleteOriginCredential,
+  deleteOriginCredentialIfMatching,
   resolveActiveCredential,
   resolveConfigDir,
   resolveCredentialsPath,
@@ -167,6 +168,29 @@ describe('credentials store', () => {
 
       assert.equal((await resolveActiveCredential('https://one.example.com', { env }))?.token, tokA);
       assert.equal((await resolveActiveCredential('https://two.example.com', { env }))?.token, tokB);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deleteOriginCredentialIfMatching preserves a concurrent replacement token', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'thumpiks-creds-cad-'));
+    try {
+      const env = { THUMPIKS_CONFIG_DIR: tmpDir };
+      const origin = 'https://api.example.com';
+      const oldTok = syntheticToken('test', 'o');
+      const newTok = syntheticToken('test', 'n');
+
+      await saveOriginCredential(
+        origin,
+        { token: newTok, keyPrefix: newTok.slice(0, 16), createdAt: '2026-12-27T00:01:00Z' },
+        { env }
+      );
+
+      assert.equal(await deleteOriginCredentialIfMatching(origin, oldTok, { env }), 'changed');
+      assert.equal((await resolveActiveCredential(origin, { env }))?.token, newTok);
+      assert.equal(await deleteOriginCredentialIfMatching(origin, newTok, { env }), 'deleted');
+      assert.equal(await deleteOriginCredentialIfMatching(origin, newTok, { env }), 'missing');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

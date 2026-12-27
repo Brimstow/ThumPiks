@@ -23,10 +23,12 @@ thumpiks auth status --json
 
 - **Exit `0`:** Ready. `data.source` is `"file"` (device login) or `"env"` (`THUMPIKS_API_KEY`). Never print, log, or request raw API keys.
 - **Exit `3` (`AUTH_REQUIRED` / invalid / revoked):**
-  - Run `thumpiks auth login` (or `thumpiks auth login --no-browser` in headless/SSH sessions).
-  - Share the printed `verification_uri_complete` link and 8-character `user_code` from `stderr` with the user so they can click **Approve** in their browser.
-  - Re-run `thumpiks auth status --json` once approved.
-- **Logout / switch accounts:** `thumpiks auth logout --json` (best-effort remote revoke + unconditional local credential removal).
+  - **Non-interactive / agent runners (recommended two-phase flow):**
+    1. Run `thumpiks auth login --no-wait --json` (exits `0` immediately; stashes `device_code` locally in a `0600` pending file so it never enters chat).
+    2. Show `data.verificationUriComplete` and `data.userCode` to the user and ask them to click **Approve** in their browser.
+    3. Run `thumpiks auth login --resume --json` once approved (re-run if it returns `AUTHORIZATION_PENDING`).
+  - **Interactive terminal users:** run `thumpiks auth login` (auto-opens the browser and polls automatically).
+- **Logout / switch accounts:** `thumpiks auth logout --json` revokes the stored device key first and removes it atomically only if unchanged (preserving any concurrent login). On transient remote failure (anything other than `401`/`404`), it keeps the local credential and exits `1` (`LOGOUT_REVOKE_FAILED`) so you can retry — pass `--force` only if you want to clear locally and revoke manually in Account → Security.
 
 ### 2. Optional Brand Kit Check
 
@@ -74,7 +76,7 @@ Key JSON output paths:
 thumpiks export <thumbnailId> --out ./final.png --json
 ```
 
-Optional: `--width <64-4096>` `--height <64-4096>`.
+Optional: `--width <256-3840>` `--height <256-3840>`.
 
 ### 5. Mandatory Visual QA & Handoff
 

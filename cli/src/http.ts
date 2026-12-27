@@ -187,6 +187,18 @@ export class ThumPiksHttpClient {
 
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
+      if (opts.idempotencyKey) {
+        throw new CliError(
+          `Received unexpected HTTP ${res.status} redirect from ${this.apiOrigin} on an idempotent request. Do NOT retry with a new key; inspect projects or reuse the same Idempotency-Key.`,
+          {
+            code: 'INDETERMINATE_OUTCOME',
+            exitCode: EXIT_CODES.INDETERMINATE,
+            statusCode: res.status,
+            retryable: false,
+            details: { idempotencyKey: opts.idempotencyKey },
+          }
+        );
+      }
       throw new CliError(
         `Refused unexpected HTTP ${res.status} redirect from ${this.apiOrigin} to protect credentials.`,
         {
@@ -200,6 +212,18 @@ export class ThumPiksHttpClient {
     const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
     if (!contentType.includes('application/json')) {
       await res.body?.cancel().catch(() => {});
+      if (opts.idempotencyKey) {
+        throw new CliError(
+          `Received non-JSON response (HTTP ${res.status}, content-type: "${contentType || 'none'}") on an idempotent request. Outcome may be indeterminate; do NOT retry with a new key — inspect projects or reuse the same Idempotency-Key. Also verify THUMPIKS_API_URL points directly to the Railway API origin.`,
+          {
+            code: 'INDETERMINATE_OUTCOME',
+            exitCode: EXIT_CODES.INDETERMINATE,
+            statusCode: res.status,
+            retryable: false,
+            details: { idempotencyKey: opts.idempotencyKey },
+          }
+        );
+      }
       throw new CliError(
         `Received non-JSON response (HTTP ${res.status}, content-type: "${contentType || 'none'}"). Check THUMPIKS_API_URL — point directly to the Railway API origin, not the frontend SPA host.`,
         {
@@ -214,6 +238,19 @@ export class ThumPiksHttpClient {
     try {
       parsed = await res.json();
     } catch (err) {
+      if (opts.idempotencyKey) {
+        throw new CliError(
+          `Failed to parse JSON response (HTTP ${res.status}) on an idempotent request. Outcome may be indeterminate; do NOT retry with a new key — inspect projects or reuse the same Idempotency-Key.`,
+          {
+            code: 'INDETERMINATE_OUTCOME',
+            exitCode: EXIT_CODES.INDETERMINATE,
+            statusCode: res.status,
+            retryable: false,
+            details: { idempotencyKey: opts.idempotencyKey },
+            cause: err,
+          }
+        );
+      }
       throw new CliError(
         `Failed to parse JSON response (HTTP ${res.status}).`,
         {

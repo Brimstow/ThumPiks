@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { EXIT_CODES } from './constants.js';
@@ -8,9 +9,116 @@ import { CliError } from './errors.js';
 const WIN32_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 const WIN32_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_BACKOFF_MS = [20, 50, 100, 180, 250];
-const LOCK_STALE_MS = 30_000;
+const HALF_WRITTEN_GRACE_MS = 2_000;
+const FOREIGN_HOST_STALE_MS = 60_000;
 const LOCK_RETRY_MS = 40;
 const LOCK_TIMEOUT_MS = 5_000;
+
+interface LockPayload {
+  pid: number;
+  token: string;
+  host: string;
+  createdAt: number;
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = getErrCode(err);
+    if (code === 'ESRCH') {
+      return false;
+    }
+    // EPERM (process owned by another user) or any unexpected error -> fail-safe ALIVE
+    return true;
+  }
+}
+
+function parseLockPayload(raw: string): LockPayload | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.pid === 'number' &&
+      Number.isInteger(parsed.pid) &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 0 &&
+      typeof parsed.host === 'string' &&
+      typeof parsed.createdAt === 'number'
+    ) {
+      return {
+        pid: parsed.pid,
+        token: parsed.token,
+        host: parsed.host,
+        createdAt: parsed.createdAt,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryReclaimStaleLock(lockPath: string): Promise<boolean> {
+  let st;
+  let raw = '';
+  try {
+    st = await fs.stat(lockPath);
+    raw = await fs.readFile(lockPath, 'utf8');
+  } catch (err) {
+    return getErrCode(err) === 'ENOENT';
+  }
+
+  const now = Date.now();
+  const payload = parseLockPayload(raw);
+  let isStale = false;
+
+  if (!payload) {
+    // Allow creator time between open('wx') and write+close before treating empty/corrupt lock as stale
+    isStale = now - st.mtimeMs > HALF_WRITTEN_GRACE_MS;
+  } else if (payload.host === os.hostname()) {
+    // Never steal a lock on the same host solely due to age while its owner PID is still alive
+    isStale = !isPidAlive(payload.pid);
+  } else {
+    isStale = now - Math.max(st.mtimeMs, payload.createdAt) > FOREIGN_HOST_STALE_MS;
+  }
+
+  if (!isStale) {
+    return false;
+  }
+
+  // TOCTOU-safe reclamation: rename to unique tombstone, verify token matches observed snapshot, then unlink
+  const tombstone = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString('hex')}`;
+  try {
+    await fs.rename(lockPath, tombstone);
+  } catch {
+    return false;
+  }
+
+  try {
+    const tombstoneRaw = await fs.readFile(tombstone, 'utf8');
+    const tombstonePayload = parseLockPayload(tombstoneRaw);
+    if (
+      payload &&
+      tombstonePayload &&
+      tombstonePayload.token !== payload.token
+    ) {
+      // A new owner won the lock right before rename; restore best-effort and do not delete it
+      await fs.rename(tombstone, lockPath).catch(() => {});
+      return false;
+    }
+    await fs.unlink(tombstone).catch(() => {});
+    return true;
+  } catch {
+    await fs.unlink(tombstone).catch(() => {});
+    return true;
+  }
+}
 
 export async function withFileLock<T>(
   lockPath: string,
@@ -24,23 +132,37 @@ export async function withFileLock<T>(
       : { recursive: true }
   );
 
+  const myToken = randomBytes(16).toString('hex');
+  const myPayload: LockPayload = {
+    pid: process.pid,
+    token: myToken,
+    host: os.hostname(),
+    createdAt: Date.now(),
+  };
+
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  let handle: fs.FileHandle | undefined;
-  while (!handle) {
+  let acquired = false;
+  while (!acquired) {
+    let handle: fs.FileHandle | undefined;
     try {
       handle = await fs.open(lockPath, 'wx', 0o600);
+      await handle.writeFile(JSON.stringify(myPayload), 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      acquired = true;
     } catch (err) {
-      if (getErrCode(err) !== 'EEXIST') {
+      if (handle) {
+        await handle.close().catch(() => {});
+        await fs.unlink(lockPath).catch(() => {});
         throw err;
       }
-      // Reclaim stale lock left behind by a crashed CLI process
-      try {
-        const st = await fs.stat(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          await fs.unlink(lockPath).catch(() => {});
-          continue;
-        }
-      } catch {
+      const code = getErrCode(err);
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+      const reclaimed = await tryReclaimStaleLock(lockPath);
+      if (reclaimed) {
         continue;
       }
       if (Date.now() >= deadline) {
@@ -60,8 +182,16 @@ export async function withFileLock<T>(
   try {
     return await fn();
   } finally {
-    await handle.close().catch(() => {});
-    await fs.unlink(lockPath).catch(() => {});
+    // Ownership-verified release: only unlink if the lockfile still belongs to this acquisition
+    try {
+      const currentRaw = await fs.readFile(lockPath, 'utf8');
+      const current = parseLockPayload(currentRaw);
+      if (current?.token === myToken) {
+        await fs.unlink(lockPath).catch(() => {});
+      }
+    } catch {
+      // Lock already removed or unreadable; do not unlink an unknown owner's file
+    }
   }
 }
 
