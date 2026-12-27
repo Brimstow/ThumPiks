@@ -119,6 +119,9 @@ const mockPrisma = {
     findUnique: jest.fn(),
     updateMany: jest.fn(),
   },
+  apiKey: {
+    updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+  },
   auditLog: {
     create: jest.fn(),
   },

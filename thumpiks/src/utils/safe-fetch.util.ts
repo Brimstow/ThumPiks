@@ -767,3 +767,15 @@ export async function safeFetchExternalUrl(
 
   throw new SafeUrlError('Too many redirects');
 }
+
+/**
+ * Convenience wrapper over `safeFetchExternalUrl` that returns only the
+ * validated response bytes.
+ */
+export async function safeFetchBuffer(
+  rawUrl: string,
+  options: SafeFetchOptions = {}
+): Promise<Buffer> {
+  const result = await safeFetchExternalUrl(rawUrl, options);
+  return result.buffer;
+}

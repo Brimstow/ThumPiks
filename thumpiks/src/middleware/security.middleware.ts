@@ -16,6 +16,16 @@ import { isDevelopmentEnv } from '../utils/env';
 export { parseCorsOrigins };
 import { AuthRequest } from '../types/auth';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
+import {
+  extractApiKeyPrefix,
+  hashApiKey,
+  isSyntacticallyValidApiKey,
+  looksLikeApiKey,
+} from '../modules/api-keys/api-keys.crypto';
+import { LRUCache } from 'lru-cache';
+import { getApiKeyService } from '../modules/api-keys/api-keys.service';
+import type { VerifiedApiKeyResult } from '../modules/api-keys/types';
+import { redactApiKeys } from '../utils/logger';
 
 const HSTS_MAX_AGE_SECONDS = 31_536_000; // 1 year
 const RATE_LIMIT_REDIS_TIMEOUT_MS = 3000;
@@ -134,13 +144,22 @@ export function resolveLayeredApiRateLimitConfig(
 }
 
 function hasValidAccessTokenSignature(req: Request): boolean {
+  const authHeader = req.headers['authorization'];
+  const bearerToken =
+    typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader)
+      ? authHeader.replace(/^bearer\s+/i, '').trim()
+      : undefined;
+
+  // Fail-closed: never defer Bearer tpk_... past Stage 1 anonCheck because
+  // offline CRC32 checksums are unauthenticated and forgeable on public/404 routes.
+  if (looksLikeApiKey(bearerToken)) {
+    return false;
+  }
+
   let token = (req as Request & { cookies?: Record<string, string> }).cookies
     ?.token;
   if (!token) {
-    const authHeader = req.headers['authorization'];
-    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7).trim();
-    }
+    token = bearerToken;
   }
   if (!token) return false;
 
@@ -250,9 +269,7 @@ interface LimiterConfig {
   failOpen?: boolean; // true = allow on error (default), false = block on error (auth/credit)
 }
 
-function createLimiterChecker(
-  config: LimiterConfig
-): (req: Request, res: Response) => Promise<boolean> {
+function createLimiterInstance(config: LimiterConfig) {
   const memoryFallback = new RateLimiterMemory({
     points: config.points,
     duration: config.duration,
@@ -260,7 +277,7 @@ function createLimiterChecker(
   });
 
   const redis = getRateLimitRedis();
-  const limiter = redis
+  return redis
     ? new RateLimiterRedis({
         storeClient: redis,
         points: config.points,
@@ -272,6 +289,13 @@ function createLimiterChecker(
         insuranceLimiter: memoryFallback,
       })
     : memoryFallback;
+}
+
+function createLimiterChecker(
+  config: LimiterConfig,
+  sharedLimiter?: RateLimiterRedis | RateLimiterMemory
+): (req: Request, res: Response) => Promise<boolean> {
+  const limiter = sharedLimiter ?? createLimiterInstance(config);
 
   return async (req: Request, res: Response): Promise<boolean> => {
     const key = config.keyGenerator(req);
@@ -467,7 +491,18 @@ export interface LayeredRateLimitHooks {
 export type LayeredRateLimitedRequest = Request & {
   __layeredRateLimit?: LayeredRateLimitHooks;
   __rlUserId?: string;
+  __apiKeyPreChecked?: boolean;
+  __verifiedApiKey?: VerifiedApiKeyResult | null;
 };
+
+function extractBearerTokenForRateLimit(req: Request): string | undefined {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader !== 'string') {
+    return undefined;
+  }
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match?.[1]?.trim();
+}
 
 /**
  * Construct a two-stage layered general API rate limiter tailored for interactive SPAs:
@@ -560,21 +595,101 @@ export function createLayeredApiRateLimit(
       return;
     }
 
-    void ipCeilingCheck(req, res).then(ipAllowed => {
+    void ipCeilingCheck(req, res).then(async ipAllowed => {
       if (!ipAllowed) {
         return;
       }
 
-      if (!hasValidAccessTokenSignature(req)) {
-        void anonCheck(req, res).then(anonAllowed => {
-          if (anonAllowed) {
+      const layeredReq = req as LayeredRateLimitedRequest;
+      const bearerToken = extractBearerTokenForRateLimit(req);
+
+      // NAT-safe API key handling:
+      // 1) Invalid syntax/CRC32 -> immediate anonCheck (0 DB calls).
+      // 2) Valid syntax/CRC32 -> two-tier breaker (composite ip+prefix always
+      //    checked; IP-only spray cap bypassed for recently-verified hashes so
+      //    random-key floods behind a corporate NAT never block coworkers),
+      //    always verify against Postgres (0ms revocation), memoize on req.
+      // 3) Valid active key -> remember hash hint, reset prefix failures, and
+      //    bill Stage 2 per-user quota (u:${userId}) immediately.
+      // 4) Invalid/revoked/expired key -> clear hash hint, consume composite
+      //    prefix failure limiter + (once per distinct prefix) IP spray limiter,
+      //    then anonCheck.
+      if (looksLikeApiKey(bearerToken)) {
+        if (!isSyntacticallyValidApiKey(bearerToken!)) {
+          if (await anonCheck(req, res)) {
             next();
           }
-        });
+          return;
+        }
+
+        const keyPrefix = extractApiKeyPrefix(bearerToken!);
+        const ip = ipKey(req);
+        const tokenHash = hashApiKey(bearerToken!, process.env.API_KEY_PEPPER);
+
+        if (
+          await isInvalidApiKeyBlocked(req, res, {
+            ip,
+            prefix: keyPrefix,
+            tokenHash,
+          })
+        ) {
+          return;
+        }
+
+        let verified: VerifiedApiKeyResult | null = null;
+        try {
+          verified = await getApiKeyService().verifyApiKey(bearerToken!);
+        } catch (err) {
+          logger.warn('Stage 1 API key lookup failed; billing anonymous IP', {
+            category: 'rate-limit',
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (await anonCheck(req, res)) {
+            next();
+          }
+          return;
+        }
+
+        layeredReq.__apiKeyPreChecked = true;
+        layeredReq.__verifiedApiKey = verified;
+
+        if (verified) {
+          knownGoodApiKeyHashes.set(tokenHash, true);
+          void clearInvalidApiKeyPrefixFailures(ip, keyPrefix);
+          layeredReq.__rlUserId = verified.user.id;
+          const isRead = req.method === 'GET' || req.method === 'HEAD';
+          const allowed = isRead
+            ? await authReadCheck(req, res)
+            : await authWriteCheck(req, res);
+          if (allowed) {
+            next();
+          }
+          return;
+        }
+
+        knownGoodApiKeyHashes.delete(tokenHash);
+        const failAllowed = await consumeInvalidApiKeyFailure(
+          req,
+          res,
+          ip,
+          keyPrefix
+        );
+        if (!failAllowed) {
+          return;
+        }
+        if (await anonCheck(req, res)) {
+          next();
+        }
         return;
       }
 
-      const layeredReq = req as LayeredRateLimitedRequest;
+      if (!hasValidAccessTokenSignature(req)) {
+        if (await anonCheck(req, res)) {
+          next();
+        }
+        return;
+      }
+
       let stage2Done = false;
       layeredReq.__layeredRateLimit = {
         enforceVerifiedUser: async (userId: string): Promise<boolean> => {
@@ -800,6 +915,280 @@ export const creditGenerationRateLimit = createLimiter({
   logLabel: 'Per-user credit generation',
   failOpen: false,
 });
+
+const INVALID_API_KEY_LIMITER_CONFIG: LimiterConfig = {
+  points: 15,
+  duration: 900, // 15 minutes
+  keyPrefix: 'rl:auth:apikey-fail:',
+  message: 'Too many invalid API key attempts, please try again later.',
+  keyGenerator: ipKey,
+  logLabel: 'Invalid API key',
+  failOpen: false,
+};
+
+const INVALID_API_KEY_PREFIX_LIMITER_CONFIG: LimiterConfig = {
+  points: 15,
+  duration: 900, // 15 minutes
+  keyPrefix: 'rl:auth:apikey-prefix-fail:',
+  message: 'Too many invalid API key attempts, please try again later.',
+  keyGenerator: ipKey,
+  logLabel: 'Invalid API key prefix',
+  failOpen: false,
+};
+
+function createPairedLimiter(config: LimiterConfig): {
+  primary: RateLimiterRedis | RateLimiterMemory;
+  memory: RateLimiterMemory;
+} {
+  const memory = new RateLimiterMemory({
+    points: config.points,
+    duration: config.duration,
+    keyPrefix: config.keyPrefix,
+  });
+  const redis = getRateLimitRedis();
+  const primary = redis
+    ? new RateLimiterRedis({
+        storeClient: redis,
+        points: config.points,
+        duration: config.duration,
+        keyPrefix: config.keyPrefix,
+        inMemoryBlockOnConsumed: config.points + 1,
+        insuranceLimiter: memory,
+      })
+    : memory;
+  return { primary, memory };
+}
+
+const invalidApiKeySprayPair = createPairedLimiter(
+  INVALID_API_KEY_LIMITER_CONFIG
+);
+const invalidApiKeyPrefixPair = createPairedLimiter(
+  INVALID_API_KEY_PREFIX_LIMITER_CONFIG
+);
+
+// L1 hint set ONLY for bypassing the IP-only spray breaker (never skips DB verification).
+const knownGoodApiKeyHashes = new LRUCache<string, true>({
+  max: 10_000,
+  ttl: 10 * 60 * 1000,
+});
+
+// Tracks distinct failed (ip, prefix) pairs so one broken client hammering a
+// single bad/revoked key consumes at most 1 point on the shared-NAT IP spray cap.
+const seenFailedPrefixOnIp = new LRUCache<string, true>({
+  max: 20_000,
+  ttl: 15 * 60 * 1000,
+});
+
+function setInvalidApiKey429(
+  res: Response,
+  points: number,
+  msBeforeNext: number
+): void {
+  const retryAfter = Math.max(1, Math.ceil(msBeforeNext / 1000));
+  res.set('Retry-After', String(retryAfter));
+  res.set('X-RateLimit-Limit', String(points));
+  res.set('X-RateLimit-Remaining', '0');
+  res.status(429).json({
+    error: INVALID_API_KEY_LIMITER_CONFIG.message,
+    retryAfter: `${retryAfter} seconds`,
+  });
+}
+
+async function getWithMemoryFallback(
+  pair: {
+    primary: RateLimiterRedis | RateLimiterMemory;
+    memory: RateLimiterMemory;
+  },
+  key: string,
+  label: string
+) {
+  try {
+    return await pair.primary.get(key);
+  } catch (err) {
+    logger.warn(
+      `${label} Redis read failed; falling back to in-memory limiter`,
+      {
+        category: 'rate-limit',
+        error: err instanceof Error ? err.message : String(err),
+      }
+    );
+    return pair.memory.get(key);
+  }
+}
+
+async function consumeWithMemoryFallback(
+  pair: {
+    primary: RateLimiterRedis | RateLimiterMemory;
+    memory: RateLimiterMemory;
+  },
+  key: string,
+  label: string
+): Promise<{ blocked: boolean; msBeforeNext: number }> {
+  try {
+    await pair.primary.consume(key);
+    return { blocked: false, msBeforeNext: 0 };
+  } catch (rej: unknown) {
+    if (rej instanceof Error) {
+      logger.warn(
+        `${label} Redis consume failed; falling back to in-memory limiter`,
+        {
+          category: 'rate-limit',
+          error: rej.message,
+        }
+      );
+      try {
+        await pair.memory.consume(key);
+        return { blocked: false, msBeforeNext: 0 };
+      } catch (memRej: unknown) {
+        if (memRej instanceof Error) {
+          return { blocked: false, msBeforeNext: 0 };
+        }
+        const rl = memRej as { msBeforeNext?: number };
+        return { blocked: true, msBeforeNext: rl.msBeforeNext ?? 1000 };
+      }
+    }
+    const rl = rej as { msBeforeNext?: number };
+    return { blocked: true, msBeforeNext: rl.msBeforeNext ?? 1000 };
+  }
+}
+
+async function clearInvalidApiKeyPrefixFailures(
+  ip: string,
+  prefix: string
+): Promise<void> {
+  const compositeKey = `${ip}:${prefix}`;
+  seenFailedPrefixOnIp.delete(compositeKey);
+  await Promise.allSettled([
+    invalidApiKeyPrefixPair.primary.delete(compositeKey),
+    invalidApiKeyPrefixPair.memory.delete(compositeKey),
+  ]);
+}
+
+async function isInvalidApiKeyBlocked(
+  _req: Request,
+  res: Response,
+  ctx: { ip: string; prefix: string; tokenHash: string }
+): Promise<boolean> {
+  const compositeKey = `${ctx.ip}:${ctx.prefix}`;
+  const prefixRes = await getWithMemoryFallback(
+    invalidApiKeyPrefixPair,
+    compositeKey,
+    'Invalid API key prefix'
+  );
+  if (prefixRes && prefixRes.remainingPoints <= 0) {
+    setInvalidApiKey429(
+      res,
+      INVALID_API_KEY_PREFIX_LIMITER_CONFIG.points,
+      prefixRes.msBeforeNext
+    );
+    return true;
+  }
+
+  // Recently verified valid keys bypass the shared-NAT IP spray breaker while
+  // still undergoing full Postgres verification on every request.
+  if (knownGoodApiKeyHashes.has(ctx.tokenHash)) {
+    return false;
+  }
+
+  const ipRes = await getWithMemoryFallback(
+    invalidApiKeySprayPair,
+    ctx.ip,
+    'Invalid API key IP spray'
+  );
+  if (ipRes && ipRes.remainingPoints <= 0) {
+    setInvalidApiKey429(
+      res,
+      INVALID_API_KEY_LIMITER_CONFIG.points,
+      ipRes.msBeforeNext
+    );
+    return true;
+  }
+
+  return false;
+}
+
+async function consumeInvalidApiKeyFailure(
+  _req: Request,
+  res: Response,
+  ip: string,
+  prefix: string
+): Promise<boolean> {
+  const compositeKey = `${ip}:${prefix}`;
+  const prefixOutcome = await consumeWithMemoryFallback(
+    invalidApiKeyPrefixPair,
+    compositeKey,
+    'Invalid API key prefix'
+  );
+  if (prefixOutcome.blocked) {
+    setInvalidApiKey429(
+      res,
+      INVALID_API_KEY_PREFIX_LIMITER_CONFIG.points,
+      prefixOutcome.msBeforeNext
+    );
+    return false;
+  }
+
+  if (!seenFailedPrefixOnIp.has(compositeKey)) {
+    seenFailedPrefixOnIp.set(compositeKey, true);
+    const ipOutcome = await consumeWithMemoryFallback(
+      invalidApiKeySprayPair,
+      ip,
+      'Invalid API key IP spray'
+    );
+    if (ipOutcome.blocked) {
+      setInvalidApiKey429(
+        res,
+        INVALID_API_KEY_LIMITER_CONFIG.points,
+        ipOutcome.msBeforeNext
+      );
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Non-consuming pre-auth check against the invalid-API-key IP breaker.
+ * Returns true (and writes 429) if the caller IP is currently blocked.
+ */
+export async function isInvalidApiKeyIpBlocked(
+  req: Request,
+  res: Response
+): Promise<boolean> {
+  const ip = ipKey(req);
+  const rlRes = await getWithMemoryFallback(
+    invalidApiKeySprayPair,
+    ip,
+    'Invalid API key IP spray'
+  );
+  if (rlRes && rlRes.remainingPoints <= 0) {
+    setInvalidApiKey429(
+      res,
+      INVALID_API_KEY_LIMITER_CONFIG.points,
+      rlRes.msBeforeNext
+    );
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Test helper: clear L1 invalid-key tracking caches between isolated test cases.
+ */
+export function resetApiKeyBreakerCachesForTest(): void {
+  knownGoodApiKeyHashes.clear();
+  seenFailedPrefixOnIp.clear();
+}
+
+/**
+ * Fail-closed per-IP limiter consumed ONLY on invalid/revoked/expired `tpk_`
+ * API key attempts to prevent random Bearer floods from hammering Postgres.
+ */
+export const invalidApiKeyRateLimit = createLimiterChecker(
+  INVALID_API_KEY_LIMITER_CONFIG,
+  invalidApiKeySprayPair.primary
+);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') {
@@ -1098,6 +1487,9 @@ function sanitizeUrlForLog(rawUrl: string | undefined): string {
 function redactSensitiveValue(value: unknown, depth = 0): unknown {
   if (depth > MAX_SANITIZE_DEPTH || value === null || value === undefined) {
     return value;
+  }
+  if (typeof value === 'string') {
+    return redactApiKeys(value);
   }
   if (Array.isArray(value)) {
     return value.map(item => redactSensitiveValue(item, depth + 1));

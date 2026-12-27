@@ -15,6 +15,46 @@ interface LogContext {
 const isTestEnv = (): boolean =>
   process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
 
+const API_KEY_LOG_PATTERN = /\btpk_[A-Za-z0-9_-]{8,}\b/g;
+
+/**
+ * Redact ThumPiks personal API keys (`tpk_...`) from free-form log strings.
+ */
+export function redactApiKeys(input: string): string {
+  return input.replace(API_KEY_LOG_PATTERN, '[REDACTED_API_KEY]');
+}
+
+function redactLogValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet()
+): unknown {
+  if (typeof value === 'string') {
+    return redactApiKeys(value);
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    Buffer.isBuffer(value)
+  ) {
+    return value;
+  }
+  if (seen.has(value)) {
+    return '[Circular]';
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map(item => redactLogValue(item, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = redactLogValue(v, seen);
+  }
+  return out;
+}
+
 // Create logs directory path
 const logsDir = path.join(process.cwd(), 'logs');
 
@@ -144,8 +184,11 @@ class Logger {
     context?: LogContext
   ): string {
     const timestamp = this.getTimestamp();
-    const contextStr = context ? ` | Context: ${JSON.stringify(context)}` : '';
-    return `[${timestamp}] ${level.toUpperCase()}: ${message}${contextStr}`;
+    const safeMessage = redactApiKeys(message);
+    const contextStr = context
+      ? ` | Context: ${JSON.stringify(redactLogValue(context))}`
+      : '';
+    return `[${timestamp}] ${level.toUpperCase()}: ${safeMessage}${contextStr}`;
   }
 
   private logToWinston(
@@ -155,18 +198,26 @@ class Logger {
     error?: Error
   ) {
     if (isProductionLike() || process.env.AXIOM_TOKEN) {
+      const safeContext = context
+        ? (redactLogValue(context) as LogContext)
+        : undefined;
       const {
         message: contextMessage,
         level: ignoredLevel,
         ...restContext
-      } = context ?? {};
+      } = safeContext ?? {};
       void ignoredLevel;
       winstonLogger.log({
         ...restContext,
         ...(contextMessage !== undefined ? { contextMessage } : {}),
-        ...(error && { error: { message: error.message, stack: error.stack } }),
+        ...(error && {
+          error: {
+            message: redactApiKeys(error.message),
+            stack: error.stack ? redactApiKeys(error.stack) : undefined,
+          },
+        }),
         level,
-        message,
+        message: redactApiKeys(message),
       });
     }
   }

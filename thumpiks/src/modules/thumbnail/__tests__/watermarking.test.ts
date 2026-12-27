@@ -237,5 +237,32 @@ describe('Watermark Service', () => {
         'Failed to apply watermark to generated image'
       );
     });
+
+    it('decodes inline data:image/png URIs natively for free-tier users without calling axios.get', async () => {
+      const pngMagic = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00,
+      ]);
+      const dataUri = `data:image/png;base64,${pngMagic.toString('base64')}`;
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      mockStorageIsAvailable.mockResolvedValueOnce(false);
+
+      const result = await watermarkImageUrls('user-free', [dataUri]);
+
+      expect(mockAxiosGet).not.toHaveBeenCalled();
+      expect(result.watermarked).toBe(true);
+      expect(result.displayUrls[0]).toMatch(/^data:image\/png;base64,/);
+      expect(result.originalUrls[0]).toMatch(/^data:image\/png;base64,/);
+      expect(result.displayUrls[0]).not.toBe(result.originalUrls[0]);
+    });
+
+    it('rejects invalid/SVG data URIs for free-tier users without calling axios.get', async () => {
+      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+      const svgUri = `data:image/svg+xml;base64,${Buffer.from('<svg></svg>').toString('base64')}`;
+
+      await expect(watermarkImageUrls('user-free', [svgUri])).rejects.toThrow(
+        'Failed to apply watermark to generated image'
+      );
+      expect(mockAxiosGet).not.toHaveBeenCalled();
+    });
   });
 });

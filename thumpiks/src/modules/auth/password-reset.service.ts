@@ -246,6 +246,18 @@ export class PasswordResetService {
             logoutAt: new Date(),
           },
         });
+
+        // Revoke all active personal API keys for this user
+        await tx.apiKey.updateMany({
+          where: {
+            userId,
+            revokedAt: null,
+          },
+          data: {
+            revokedAt: new Date(),
+            revokedReason: 'password_reset',
+          },
+        });
       });
 
       // Log the audit event

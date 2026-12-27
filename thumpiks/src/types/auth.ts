@@ -1,5 +1,6 @@
 import { Request } from 'express';
 import { SubscriptionPlan } from '../modules/subscription/subscription.config';
+import type { ApiKeyAuthContext } from '../modules/api-keys/types';
 
 // User roles for authorization
 export type UserRole = 'admin' | 'user';
@@ -45,6 +46,8 @@ export interface SecurityContext {
 // Enhanced AuthRequest with security features
 export interface AuthRequest extends Request {
   user?: SecureUser;
+  authKind?: 'session' | 'api_key';
+  apiKey?: ApiKeyAuthContext;
   security?: SecurityContext;
   subscription?: {
     id: string;

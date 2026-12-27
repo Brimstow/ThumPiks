@@ -14,8 +14,15 @@ import { getPlanById } from '../modules/subscription/subscription.config';
 import { isUserSessionActive } from '../modules/auth/user-session.service';
 import {
   getTrustedClientIp,
+  invalidApiKeyRateLimit,
   type LayeredRateLimitedRequest,
 } from './security.middleware';
+import {
+  isSyntacticallyValidApiKey,
+  looksLikeApiKey,
+} from '../modules/api-keys/api-keys.crypto';
+import type { ApiKeyScope } from '../modules/api-keys/api-keys.scopes';
+import { getApiKeyService } from '../modules/api-keys/api-keys.service';
 
 const prisma = getPrisma();
 
@@ -61,21 +68,84 @@ function sendAuth401(
     .json(canRefresh ? { ...body, canRefresh: true } : body);
 }
 
-// Enhanced authentication middleware with better security
+function setNoStoreVaryHeaders(res: Response): void {
+  if (typeof res.set === 'function') {
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Vary', 'Authorization, Cookie');
+  }
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader !== 'string') {
+    return undefined;
+  }
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match?.[1]?.trim();
+}
+
+function hasApiKeyInQuery(req: Request): boolean {
+  const query = req.query;
+  if (!query || typeof query !== 'object') {
+    return false;
+  }
+  for (const val of Object.values(query)) {
+    if (typeof val === 'string' && looksLikeApiKey(val.trim())) {
+      return true;
+    }
+    if (
+      Array.isArray(val) &&
+      val.some(item => typeof item === 'string' && looksLikeApiKey(item.trim()))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sendApiKey401(
+  res: Response,
+  body: { error: string; code: string }
+): Response {
+  setNoStoreVaryHeaders(res);
+  return res.status(401).json(body);
+}
+
+// Enhanced authentication middleware with better security (STRICTLY session-only)
 export const authenticateToken = async (
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<Response | void> => {
   try {
+    const bearerToken = extractBearerToken(req);
+
+    // Fail-closed: personal API keys are NEVER allowed on session-only endpoints,
+    // even if a valid browser cookie is also attached.
+    if (looksLikeApiKey(bearerToken)) {
+      const layeredReq = req as LayeredRateLimitedRequest;
+      const rl = layeredReq.__layeredRateLimit;
+      if (
+        !layeredReq.__apiKeyPreChecked &&
+        rl &&
+        !(await rl.enforceAnonymousIp())
+      ) {
+        return;
+      }
+      setNoStoreVaryHeaders(res);
+      return res.status(403).json({
+        error: 'API keys are not permitted on this endpoint',
+        code: 'API_KEY_NOT_ALLOWED',
+      });
+    }
+
     // Try to get token from cookie first (secure HttpOnly), then fallback to Authorization header
     let token = (req as Request & { cookies?: Record<string, string> }).cookies
       ?.token;
 
     // Fallback to Authorization header for backwards compatibility
     if (!token) {
-      const authHeader = req.headers['authorization'];
-      token = authHeader?.split(' ')[1];
+      token = bearerToken;
     }
 
     if (!token) {
@@ -176,7 +246,9 @@ export const authenticateToken = async (
     }
 
     // Attach user to request with session info
-    (req as AuthRequest).user = buildSecureUser(user, decoded.sessionId);
+    const authReq = req as AuthRequest;
+    authReq.user = buildSecureUser(user, decoded.sessionId);
+    authReq.authKind = 'session';
 
     // Stage 2 layered API rate limiting: bill verified active users only
     // after session validation so revoked tokens cannot exhaust their quota.
@@ -451,6 +523,130 @@ export const requireFeature = (feature: FeatureKey) => {
 
 // Export alias for consistency with route imports
 export const authenticate = authenticateToken;
+
+function createApiKeyOrSessionMiddleware(requiredScope?: ApiKeyScope) {
+  return async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<Response | void> => {
+    if (hasApiKeyInQuery(req)) {
+      return sendApiKey401(res, {
+        error: 'API keys are not accepted in query parameters',
+        code: 'API_KEY_INVALID',
+      });
+    }
+
+    const bearerToken = extractBearerToken(req);
+    if (!looksLikeApiKey(bearerToken)) {
+      return authenticateToken(req, res, next);
+    }
+
+    const rawKey = bearerToken!;
+    setNoStoreVaryHeaders(res);
+    const layeredReq = req as LayeredRateLimitedRequest;
+    const rl = layeredReq.__layeredRateLimit;
+
+    if (!isSyntacticallyValidApiKey(rawKey)) {
+      if (!layeredReq.__apiKeyPreChecked) {
+        const allowed = await invalidApiKeyRateLimit(req, res);
+        if (!allowed) return;
+        if (rl && !(await rl.enforceAnonymousIp())) {
+          return;
+        }
+      }
+      return sendApiKey401(res, {
+        error: 'Invalid or expired API key',
+        code: 'API_KEY_INVALID',
+      });
+    }
+
+    try {
+      // Reuse Stage 1 verification result when present to avoid a duplicate DB lookup
+      const verified = layeredReq.__apiKeyPreChecked
+        ? (layeredReq.__verifiedApiKey ?? null)
+        : await getApiKeyService().verifyApiKey(rawKey);
+      if (!verified) {
+        if (!layeredReq.__apiKeyPreChecked) {
+          const allowed = await invalidApiKeyRateLimit(req, res);
+          if (!allowed) return;
+          if (rl && !(await rl.enforceAnonymousIp())) {
+            return;
+          }
+        }
+        return sendApiKey401(res, {
+          error: 'Invalid or expired API key',
+          code: 'API_KEY_INVALID',
+        });
+      }
+
+      if (
+        process.env.REQUIRE_EMAIL_VERIFICATION === 'true' &&
+        !verified.user.isVerified
+      ) {
+        if (rl && !(await rl.enforceVerifiedUser(verified.user.id))) {
+          return;
+        }
+        return res.status(403).json({
+          error: 'Email verification required',
+          code: 'EMAIL_NOT_VERIFIED',
+        });
+      }
+
+      if (requiredScope && !verified.scopes.includes(requiredScope)) {
+        if (rl && !(await rl.enforceVerifiedUser(verified.user.id))) {
+          return;
+        }
+        return res.status(403).json({
+          error: 'API key lacks required scope',
+          code: 'INSUFFICIENT_SCOPE',
+          requiredScope,
+        });
+      }
+
+      const authReq = req as AuthRequest;
+      authReq.user = buildSecureUser(verified.user, `apikey:${verified.id}`);
+      authReq.authKind = 'api_key';
+      authReq.apiKey = {
+        id: verified.id,
+        name: verified.name,
+        keyPrefix: verified.keyPrefix,
+        scopes: verified.scopes,
+        expiresAt: verified.expiresAt,
+      };
+
+      if (rl && !(await rl.enforceVerifiedUser(verified.user.id))) {
+        return;
+      }
+
+      next();
+    } catch (error: unknown) {
+      logger.error(
+        'API key authentication middleware error',
+        error instanceof Error ? error : new Error(String(error)),
+        { ip: getTrustedClientIp(req), url: req.url }
+      );
+      return res.status(500).json({
+        error: 'Authentication failed',
+        code: 'AUTH_ERROR',
+      });
+    }
+  };
+}
+
+/**
+ * Opt-in middleware for Track D routes supporting both human JWT sessions
+ * and scoped personal API keys (`Authorization: Bearer tpk_...`).
+ */
+export const authenticateWithScope = (scope: ApiKeyScope) =>
+  createApiKeyOrSessionMiddleware(scope);
+
+/**
+ * Opt-in middleware accepting either a valid JWT session or any valid,
+ * non-revoked, non-expired personal API key (e.g. `GET /api/account/api-keys/whoami`).
+ */
+export const authenticateAnyScopeOrSession = () =>
+  createApiKeyOrSessionMiddleware(undefined);
 
 /**
  * Extracts and type-narrows req.user, sending a 401 response if absent.

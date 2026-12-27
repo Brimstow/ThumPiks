@@ -2,6 +2,9 @@
 
 jest.mock('../auth.middleware', () => ({
   authenticateToken: jest.fn((_req, _res, next) => next()),
+  authenticateWithScope: jest.fn(
+    () => (_req: unknown, _res: unknown, next: () => void) => next()
+  ),
 }));
 
 jest.mock('../security.middleware', () => ({

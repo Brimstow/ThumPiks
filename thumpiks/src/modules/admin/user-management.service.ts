@@ -365,11 +365,25 @@ export class UserManagementService {
       if (updateData.settings !== undefined)
         dataToUpdate.settings = updateData.settings;
 
-      // Update user
-      await prisma.user.update({
-        where: { id: userId },
-        data: dataToUpdate,
-      });
+      // Update user (and revoke personal API keys atomically when deactivated)
+      if (updateData.isActive === false) {
+        const now = new Date();
+        await prisma.$transaction(async tx => {
+          await tx.user.update({
+            where: { id: userId },
+            data: dataToUpdate,
+          });
+          await tx.apiKey.updateMany({
+            where: { userId, revokedAt: null },
+            data: { revokedAt: now, revokedReason: 'admin_deactivated' },
+          });
+        });
+      } else {
+        await prisma.user.update({
+          where: { id: userId },
+          data: dataToUpdate,
+        });
+      }
 
       // Log user update
       await adminAuthService.logAdminAction(
@@ -453,13 +467,20 @@ export class UserManagementService {
           'warning'
         );
       } else {
-        // Soft delete - deactivate user
-        await prisma.user.update({
-          where: { id: userId },
-          data: {
-            isActive: false,
-            updatedAt: new Date(),
-          },
+        // Soft delete - deactivate user and revoke active API keys atomically
+        const now = new Date();
+        await prisma.$transaction(async tx => {
+          await tx.user.update({
+            where: { id: userId },
+            data: {
+              isActive: false,
+              updatedAt: now,
+            },
+          });
+          await tx.apiKey.updateMany({
+            where: { userId, revokedAt: null },
+            data: { revokedAt: now, revokedReason: 'admin_deactivated' },
+          });
         });
 
         await adminAuthService.logAdminAction(

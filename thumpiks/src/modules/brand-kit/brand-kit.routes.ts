@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { AuthRequest } from '../../types/auth';
-import { authenticateToken } from '../../middleware/auth.middleware';
+import {
+  authenticateToken,
+  authenticateWithScope,
+} from '../../middleware/auth.middleware';
 import { userAiRateLimit } from '../../middleware/security.middleware';
 import {
   getBrandKit,
@@ -47,15 +50,17 @@ import {
 
 const router = Router();
 
-// All routes require authentication
-router.use(authenticateToken);
-
 // ============================================
-// GET FULL BRAND KIT
+// GET FULL BRAND KIT (Opt-in API key read scope)
 // ============================================
 
 // GET /api/brand-kit — Get user's complete brand kit
-router.get('/', (req, res) => getBrandKit(req as unknown as AuthRequest, res));
+router.get('/', authenticateWithScope('brand-kit:read'), (req, res) =>
+  getBrandKit(req as unknown as AuthRequest, res)
+);
+
+// All remaining brand-kit routes are strictly session-only
+router.use(authenticateToken);
 
 // ============================================
 // BRAND EXTRACTION (URL IMPORT)
