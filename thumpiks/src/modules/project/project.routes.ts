@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { ProjectController } from './project.controller';
-import { authenticateToken } from '../../middleware/auth.middleware';
+import {
+  authenticateToken,
+  authenticateWithScope,
+} from '../../middleware/auth.middleware';
 import { AuthRequest } from '../../types/auth';
 
 const router = Router();
@@ -8,20 +11,20 @@ const projectController = new ProjectController();
 
 // 🏗️ HIERARCHY ROUTES (must come before /:id routes to avoid conflicts)
 // Service layer (`project.service.ts`) caches /tree and / via getOrSet
-router.get('/tree', authenticateToken, (req, res) => {
+router.get('/tree', authenticateWithScope('projects:read'), (req, res) => {
   projectController.getProjectsTree(req as AuthRequest, res);
 });
 
 // Project CRUD operations with authentication and caching
 // Cache invalidation is owned exclusively by ProjectService.
-router.post('/', authenticateToken, (req, res) => {
+router.post('/', authenticateWithScope('projects:write'), (req, res) => {
   projectController.createProject(req as AuthRequest, res);
 });
 // GET - cached by ProjectService.getProjectsByUser()
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateWithScope('projects:read'), (req, res) => {
   projectController.getProjects(req as AuthRequest, res);
 });
-router.get('/:id', authenticateToken, (req, res) => {
+router.get('/:id', authenticateWithScope('projects:read'), (req, res) => {
   projectController.getProjectById(req as AuthRequest, res);
 });
 router.put('/:id', authenticateToken, (req, res) => {

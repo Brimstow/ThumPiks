@@ -579,3 +579,136 @@ export async function refundCredits(
     return false;
   }
 }
+
+/**
+ * Partially (or fully) refund credits from a single batch deduction receipt
+ * using LIFO (addon-first, then plan) restoration.
+ *
+ * Enforces:
+ * - `refundAmount` is a positive integer <= `receipt.amount`.
+ * - `addonToRestore <= receipt.addonDeducted` (prevents monthly->addon laundering).
+ * - Single aggregated `CreditTransaction` row compatible with unique
+ *   `refundOfTransactionId` (duplicate settlements return `true` idempotently).
+ */
+export async function refundPartialCredits(
+  userId: string,
+  refundAmount: number,
+  reason: string,
+  receipt: CreditDeductionReceipt
+): Promise<boolean> {
+  if (
+    !Number.isInteger(refundAmount) ||
+    refundAmount <= 0 ||
+    !Number.isFinite(receipt.amount) ||
+    refundAmount > receipt.amount
+  ) {
+    return false;
+  }
+
+  const maxAddon = Math.max(0, receipt.addonDeducted);
+  const maxPlan = Math.max(0, receipt.planDeducted);
+  const addonToRestore = Math.min(maxAddon, refundAmount);
+  const planToRestore = Math.min(maxPlan, refundAmount - addonToRestore);
+  const totalRestored = planToRestore + addonToRestore;
+
+  if (totalRestored !== refundAmount || totalRestored <= 0) {
+    return false;
+  }
+
+  try {
+    const result = await prisma.$transaction(async tx => {
+      const subscription = receipt.subscriptionId
+        ? ((await lockSubscriptionById(tx, receipt.subscriptionId, userId)) ??
+          (await lockLatestSubscription(tx, userId)))
+        : await lockLatestSubscription(tx, userId);
+
+      if (!subscription) {
+        logger.error(
+          'Partial refund failed: no subscription found',
+          new Error('No subscription'),
+          { userId, amount: totalRestored }
+        );
+        return false;
+      }
+
+      const balanceBefore =
+        Math.max(0, subscription.creditsBalance) +
+        Math.max(0, subscription.addonCreditsBalance);
+      const balanceAfter = balanceBefore + totalRestored;
+
+      await tx.creditTransaction.create({
+        data: {
+          userId,
+          type: 'refund',
+          amount: totalRestored,
+          balanceBefore,
+          balanceAfter,
+          description: `Refund: ${reason}`,
+          refundOfTransactionId: receipt.transactionId,
+          metadata: {
+            planRestored: planToRestore,
+            addonRestored: addonToRestore,
+            originalTransactionId: receipt.transactionId,
+            partial: refundAmount < receipt.amount,
+            originalAmount: receipt.amount,
+          },
+        },
+      });
+
+      const planUsedDecrement = Math.min(
+        Math.max(0, subscription.creditsUsed),
+        planToRestore
+      );
+      const addonUsedDecrement = Math.min(
+        Math.max(0, subscription.addonCreditsUsed),
+        addonToRestore
+      );
+
+      await tx.subscription.update({
+        where: { id: subscription.id },
+        data: {
+          creditsBalance: { increment: planToRestore },
+          creditsUsed: { decrement: planUsedDecrement },
+          ...(addonToRestore > 0
+            ? {
+                addonCreditsBalance: { increment: addonToRestore },
+                addonCreditsUsed: { decrement: addonUsedDecrement },
+              }
+            : {}),
+        },
+      });
+
+      return true;
+    });
+
+    if (result) {
+      logger.info('Partial credits refunded', {
+        userId,
+        amount: totalRestored,
+        planRestored: planToRestore,
+        addonRestored: addonToRestore,
+        reason,
+        originalTransactionId: receipt.transactionId,
+      });
+    }
+
+    return result;
+  } catch (error) {
+    if (isPrismaUniqueConstraintError(error)) {
+      logger.info('Duplicate partial credit refund ignored (idempotent)', {
+        userId,
+        amount: totalRestored,
+        originalTransactionId: receipt.transactionId,
+      });
+      return true;
+    }
+
+    logger.error('Failed to partially refund credits', error as Error, {
+      userId,
+      amount: totalRestored,
+      reason,
+      originalTransactionId: receipt.transactionId,
+    });
+    return false;
+  }
+}

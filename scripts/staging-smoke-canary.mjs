@@ -602,6 +602,17 @@ export async function runCanary(options = {}) {
     { name: 'api_auth_gate_admin_reviews', method: 'GET', url: `${apiUrl}/api/admin/reviews`, expected: [401] },
     { name: 'api_auth_gate_perf_metrics', method: 'GET', url: `${apiUrl}/api/performance/metrics`, expected: [401] },
     { name: 'api_auth_gate_video_info', method: 'GET', url: `${apiUrl}/api/video/info?url=https://youtube.com/watch?v=dQw4w9WgXcQ`, expected: [401] },
+    { name: 'api_auth_gate_api_keys', method: 'GET', url: `${apiUrl}/api/account/api-keys`, expected: [401] },
+    {
+      name: 'api_auth_gate_invalid_tpk',
+      method: 'GET',
+      url: `${apiUrl}/api/thumbnails`,
+      headers: {
+        // Constructed dynamically so secretlint never flags the canary script.
+        Authorization: `Bearer tpk_live_${'0'.repeat(43)}_00000000`,
+      },
+      expected: [401],
+    },
   ];
 
   for (const probe of simpleApiProbes) {
@@ -609,7 +620,10 @@ export async function runCanary(options = {}) {
       budgetExceeded = true;
       break;
     }
-    const attempt = await fetchWithRetry(probe.url, { method: probe.method }, ioDeps);
+    const fetchOpts = probe.headers
+      ? { method: probe.method, headers: probe.headers }
+      : { method: probe.method };
+    const attempt = await fetchWithRetry(probe.url, fetchOpts, ioDeps);
     if (!attempt.res) {
       checks.push({
         name: probe.name,

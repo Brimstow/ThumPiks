@@ -307,7 +307,10 @@ describe('PR #28 Item #1: Clean-original leaks, Prisma global omit & Loop 1 inva
       'utf8'
     );
     expect(content).toMatch(
-      /omit\s*:\s*\{\s*thumbnail\s*:\s*\{\s*originalPublicId\s*:\s*true\s*\}\s*\}/
+      /omit\s*:\s*\{[\s\S]*?thumbnail\s*:\s*\{\s*originalPublicId\s*:\s*true\s*\}/
+    );
+    expect(content).toMatch(
+      /omit\s*:\s*\{[\s\S]*?apiKey\s*:\s*\{\s*keyHash\s*:\s*true\s*\}/
     );
   });
 

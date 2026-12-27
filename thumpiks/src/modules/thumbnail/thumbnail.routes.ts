@@ -37,7 +37,12 @@ import {
   restoreThumbnail,
   hardDeleteThumbnail,
 } from './thumbnail.controller';
-import { authenticateToken } from '../../middleware/auth.middleware';
+import {
+  authenticateToken,
+  authenticateWithScope,
+} from '../../middleware/auth.middleware';
+import { generateVariantsHandler } from './thumbnail-variant-generation.controller';
+import { exportThumbnail } from './thumbnail-export.controller';
 import {
   cacheMiddleware,
   invalidateCacheMiddleware,
@@ -51,8 +56,50 @@ import { getReplicateQueue } from './replicate-queue.service';
 
 const router = Router();
 
-// All routes in this file require authentication (baseline per-user limits
-// are enforced by the global Stage 2 layered API limiter).
+// =============================================================================
+// OPT-IN SCOPED API KEY ROUTES (Track D1)
+// All routes below `router.use(authenticateToken)` remain strictly session-only.
+// =============================================================================
+
+// Service layer (`thumbnail.service.ts`) already caches list queries via getOrSet
+router.get('/', authenticateWithScope('thumbnails:read'), (req, res) =>
+  getThumbnails(req as AuthRequest, res)
+);
+
+router.post(
+  '/generate-variants',
+  authenticateWithScope('thumbnails:generate'),
+  creditGenerationRateLimit,
+  userAiRateLimit,
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+    CacheKeys.userThumbnails('*'),
+  ]),
+  (req, res) => generateVariantsHandler(req as AuthRequest, res)
+);
+
+// Session-only single-segment routes MUST precede GET /:id
+router.get('/trash', authenticateToken, (req, res) =>
+  getDeletedThumbnails(req as unknown as AuthRequest, res)
+);
+
+router.get('/:id/image', authenticateWithScope('thumbnails:read'), (req, res) =>
+  getThumbnailImage(req as unknown as AuthRequest, res)
+);
+
+router.get(
+  '/:id/export',
+  authenticateWithScope('thumbnails:read'),
+  (req, res) => exportThumbnail(req as unknown as AuthRequest, res)
+);
+
+router.get('/:id', authenticateWithScope('thumbnails:read'), (req, res) =>
+  getThumbnailById(req as unknown as AuthRequest, res)
+);
+
+// All remaining routes in this file are strictly session-only
 router.use(authenticateToken);
 
 // Thumbnail CRUD operations
@@ -79,9 +126,6 @@ router.post(
   (req, res) => generateThumbnail(req as AuthRequest, res)
 );
 
-// Service layer (`thumbnail.service.ts`) already caches list queries via getOrSet
-router.get('/', (req, res) => getThumbnails(req as AuthRequest, res));
-
 // Bulk move thumbnails between projects
 router.post(
   '/bulk-move',
@@ -92,19 +136,6 @@ router.post(
     CacheKeys.userThumbnails('*'),
   ]),
   (req, res) => bulkMoveThumbnails(req as AuthRequest, res)
-);
-
-// Trash / Restore routes — MUST be registered before /:id to avoid parameter capture
-router.get('/trash', (req, res) =>
-  getDeletedThumbnails(req as unknown as AuthRequest, res)
-);
-
-router.get('/:id/image', (req, res) =>
-  getThumbnailImage(req as unknown as AuthRequest, res)
-);
-
-router.get('/:id', (req, res) =>
-  getThumbnailById(req as unknown as AuthRequest, res)
 );
 
 // PUT - invalidate cache after updating thumbnail

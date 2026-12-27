@@ -102,7 +102,8 @@ function makeHealthyFetch({
       u.includes('/api/subscription/demo-complete') ||
       u.includes('/api/admin/reviews') ||
       u.includes('/api/performance/metrics') ||
-      u.includes('/api/video/info')
+      u.includes('/api/video/info') ||
+      u.includes('/api/account/api-keys')
     ) {
       return makeResponse({
         status: authGateStatus,

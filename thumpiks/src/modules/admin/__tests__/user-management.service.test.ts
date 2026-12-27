@@ -47,6 +47,10 @@ const mockPrisma: any = {
   teamInvitation: { deleteMany: jest.fn() },
   team: { deleteMany: jest.fn() },
   project: { deleteMany: jest.fn() },
+  apiKey: {
+    updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+    deleteMany: jest.fn(),
+  },
   $transaction: jest.fn((fn: (tx: any) => Promise<void>) => fn(mockPrisma)),
 };
 
@@ -60,7 +64,12 @@ jest.mock('jsonwebtoken', () => ({
   verify: jest.fn(),
 }));
 
-import { UserManagementService, UserFilters, UserSortOptions, PaginationOptions } from '../user-management.service';
+import {
+  UserManagementService,
+  UserFilters,
+  UserSortOptions,
+  PaginationOptions,
+} from '../user-management.service';
 import { AdminRoles } from '../admin-auth.service';
 import bcrypt from 'bcryptjs';
 
@@ -80,8 +89,20 @@ describe('UserManagementService', () => {
   describe('getUsers', () => {
     it('returns paginated user list with defaults', async () => {
       const mockUsers = [
-        { id: 'u1', email: 'user1@test.com', name: 'User 1', AdminRole: [], _count: { Project: 2, Thumbnail: 5 } },
-        { id: 'u2', email: 'user2@test.com', name: 'User 2', AdminRole: [], _count: { Project: 0, Thumbnail: 1 } },
+        {
+          id: 'u1',
+          email: 'user1@test.com',
+          name: 'User 1',
+          AdminRole: [],
+          _count: { Project: 2, Thumbnail: 5 },
+        },
+        {
+          id: 'u2',
+          email: 'user2@test.com',
+          name: 'User 2',
+          AdminRole: [],
+          _count: { Project: 0, Thumbnail: 1 },
+        },
       ];
       mockPrisma.user.count.mockResolvedValue(2);
       mockPrisma.user.findMany.mockResolvedValue(mockUsers);
@@ -289,7 +310,10 @@ describe('UserManagementService', () => {
     });
 
     it('throws when email already exists', async () => {
-      mockPrisma.user.findUnique.mockResolvedValue({ id: 'existing', email: 'taken@test.com' });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'existing',
+        email: 'taken@test.com',
+      });
 
       await expect(
         service.createUser(
@@ -309,7 +333,10 @@ describe('UserManagementService', () => {
         isActive: true,
       });
 
-      await service.createUser({ email: 'a@b.com', password: 'pass' }, 'admin-1');
+      await service.createUser(
+        { email: 'a@b.com', password: 'pass' },
+        'admin-1'
+      );
 
       expect(mockPrisma.user.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
@@ -334,9 +361,16 @@ describe('UserManagementService', () => {
 
     it('updates user fields and logs changes', async () => {
       mockPrisma.user.findUnique.mockResolvedValue(existingUser);
-      mockPrisma.user.update.mockResolvedValue({ ...existingUser, name: 'New Name' });
+      mockPrisma.user.update.mockResolvedValue({
+        ...existingUser,
+        name: 'New Name',
+      });
 
-      const result = await service.updateUser('u1', { name: 'New Name' }, 'admin-1');
+      const result = await service.updateUser(
+        'u1',
+        { name: 'New Name' },
+        'admin-1'
+      );
 
       expect(result).toBe(true);
       expect(mockPrisma.user.update).toHaveBeenCalledWith({
@@ -370,7 +404,11 @@ describe('UserManagementService', () => {
         .mockResolvedValueOnce(null); // Email not taken
       mockPrisma.user.update.mockResolvedValue({});
 
-      const result = await service.updateUser('u1', { email: 'new@test.com' }, 'admin-1');
+      const result = await service.updateUser(
+        'u1',
+        { email: 'new@test.com' },
+        'admin-1'
+      );
 
       expect(result).toBe(true);
       expect(mockPrisma.user.update).toHaveBeenCalledWith({
@@ -412,16 +450,20 @@ describe('UserManagementService', () => {
       expect(result).toBe(true);
       expect(mockPrisma.$transaction).toHaveBeenCalled();
       // Verify cascade deletion order
-      expect(mockPrisma.auditLog.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
-      expect(mockPrisma.project.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u1' } });
+      expect(mockPrisma.auditLog.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u1' },
+      });
+      expect(mockPrisma.project.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u1' },
+      });
     });
 
     it('throws when user not found', async () => {
       mockPrisma.user.findUnique.mockResolvedValue(null);
 
-      await expect(service.deleteUser('nonexistent', 'admin-1')).rejects.toThrow(
-        'User not found'
-      );
+      await expect(
+        service.deleteUser('nonexistent', 'admin-1')
+      ).rejects.toThrow('User not found');
     });
 
     it('prevents deletion of user with active admin roles', async () => {
@@ -444,7 +486,11 @@ describe('UserManagementService', () => {
     it('hashes new password and updates user', async () => {
       mockPrisma.user.update.mockResolvedValue({});
 
-      const result = await service.resetUserPassword('u1', 'NewSecurePass!', 'admin-1');
+      const result = await service.resetUserPassword(
+        'u1',
+        'NewSecurePass!',
+        'admin-1'
+      );
 
       expect(result).toBe(true);
       expect(bcrypt.hash).toHaveBeenCalledWith('NewSecurePass!', 12);
@@ -462,7 +508,10 @@ describe('UserManagementService', () => {
   // ═════════════════════════════════════════════════════════════
   describe('assignAdminRole', () => {
     it('assigns role via adminAuthService and logs action', async () => {
-      mockPrisma.user.findUnique.mockResolvedValue({ id: 'u1', email: 'user@test.com' });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'u1',
+        email: 'user@test.com',
+      });
       mockPrisma.adminRole.create.mockResolvedValue({});
 
       const result = await service.assignAdminRole(
@@ -493,7 +542,10 @@ describe('UserManagementService', () => {
 
   describe('removeAdminRole', () => {
     it('removes role via adminAuthService and logs action', async () => {
-      mockPrisma.user.findUnique.mockResolvedValue({ id: 'u1', email: 'user@test.com' });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'u1',
+        email: 'user@test.com',
+      });
       mockPrisma.adminRole.updateMany.mockResolvedValue({ count: 1 });
 
       const result = await service.removeAdminRole(
@@ -525,11 +577,11 @@ describe('UserManagementService', () => {
     it('returns aggregated user statistics', async () => {
       mockPrisma.user.count
         .mockResolvedValueOnce(1000) // total
-        .mockResolvedValueOnce(950)  // active
-        .mockResolvedValueOnce(800)  // verified
-        .mockResolvedValueOnce(5)    // admins
-        .mockResolvedValueOnce(50)   // newThisMonth
-        .mockResolvedValueOnce(12);  // newThisWeek
+        .mockResolvedValueOnce(950) // active
+        .mockResolvedValueOnce(800) // verified
+        .mockResolvedValueOnce(5) // admins
+        .mockResolvedValueOnce(50) // newThisMonth
+        .mockResolvedValueOnce(12); // newThisWeek
 
       const stats = await service.getUserStats();
 

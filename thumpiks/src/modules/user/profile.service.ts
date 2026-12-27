@@ -298,10 +298,25 @@ export async function changePassword(
  */
 export async function deleteUserAccount(userId: string): Promise<void> {
   try {
-    // Soft delete user account
-    await prisma.user.update({
-      where: { id: userId },
-      data: { isActive: false },
+    const now = new Date();
+    await prisma.$transaction(async tx => {
+      // Soft delete user account
+      await tx.user.update({
+        where: { id: userId },
+        data: { isActive: false },
+      });
+
+      // Invalidate all active sessions
+      await tx.userSession.updateMany({
+        where: { userId, isActive: true },
+        data: { isActive: false, logoutAt: now },
+      });
+
+      // Revoke all active personal API keys so reactivation cannot resurrect them
+      await tx.apiKey.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: now, revokedReason: 'account_deleted' },
+      });
     });
 
     logger.info('User account deleted (soft delete)', { userId });

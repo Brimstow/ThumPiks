@@ -16,6 +16,13 @@ import { isDevelopmentEnv } from '../utils/env';
 export { parseCorsOrigins };
 import { AuthRequest } from '../types/auth';
 import { EnhancedJWTService } from '../services/jwt.enhanced.service';
+import {
+  isSyntacticallyValidApiKey,
+  looksLikeApiKey,
+} from '../modules/api-keys/api-keys.crypto';
+import { getApiKeyService } from '../modules/api-keys/api-keys.service';
+import type { VerifiedApiKeyResult } from '../modules/api-keys/types';
+import { redactApiKeys } from '../utils/logger';
 
 const HSTS_MAX_AGE_SECONDS = 31_536_000; // 1 year
 const RATE_LIMIT_REDIS_TIMEOUT_MS = 3000;
@@ -134,13 +141,22 @@ export function resolveLayeredApiRateLimitConfig(
 }
 
 function hasValidAccessTokenSignature(req: Request): boolean {
+  const authHeader = req.headers['authorization'];
+  const bearerToken =
+    typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader)
+      ? authHeader.replace(/^bearer\s+/i, '').trim()
+      : undefined;
+
+  // Fail-closed: never defer Bearer tpk_... past Stage 1 anonCheck because
+  // offline CRC32 checksums are unauthenticated and forgeable on public/404 routes.
+  if (looksLikeApiKey(bearerToken)) {
+    return false;
+  }
+
   let token = (req as Request & { cookies?: Record<string, string> }).cookies
     ?.token;
   if (!token) {
-    const authHeader = req.headers['authorization'];
-    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7).trim();
-    }
+    token = bearerToken;
   }
   if (!token) return false;
 
@@ -250,9 +266,7 @@ interface LimiterConfig {
   failOpen?: boolean; // true = allow on error (default), false = block on error (auth/credit)
 }
 
-function createLimiterChecker(
-  config: LimiterConfig
-): (req: Request, res: Response) => Promise<boolean> {
+function createLimiterInstance(config: LimiterConfig) {
   const memoryFallback = new RateLimiterMemory({
     points: config.points,
     duration: config.duration,
@@ -260,7 +274,7 @@ function createLimiterChecker(
   });
 
   const redis = getRateLimitRedis();
-  const limiter = redis
+  return redis
     ? new RateLimiterRedis({
         storeClient: redis,
         points: config.points,
@@ -272,6 +286,13 @@ function createLimiterChecker(
         insuranceLimiter: memoryFallback,
       })
     : memoryFallback;
+}
+
+function createLimiterChecker(
+  config: LimiterConfig,
+  sharedLimiter?: RateLimiterRedis | RateLimiterMemory
+): (req: Request, res: Response) => Promise<boolean> {
+  const limiter = sharedLimiter ?? createLimiterInstance(config);
 
   return async (req: Request, res: Response): Promise<boolean> => {
     const key = config.keyGenerator(req);
@@ -467,7 +488,18 @@ export interface LayeredRateLimitHooks {
 export type LayeredRateLimitedRequest = Request & {
   __layeredRateLimit?: LayeredRateLimitHooks;
   __rlUserId?: string;
+  __apiKeyPreChecked?: boolean;
+  __verifiedApiKey?: VerifiedApiKeyResult | null;
 };
+
+function extractBearerTokenForRateLimit(req: Request): string | undefined {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader !== 'string') {
+    return undefined;
+  }
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match?.[1]?.trim();
+}
 
 /**
  * Construct a two-stage layered general API rate limiter tailored for interactive SPAs:
@@ -560,21 +592,79 @@ export function createLayeredApiRateLimit(
       return;
     }
 
-    void ipCeilingCheck(req, res).then(ipAllowed => {
+    void ipCeilingCheck(req, res).then(async ipAllowed => {
       if (!ipAllowed) {
         return;
       }
 
-      if (!hasValidAccessTokenSignature(req)) {
-        void anonCheck(req, res).then(anonAllowed => {
-          if (anonAllowed) {
+      const layeredReq = req as LayeredRateLimitedRequest;
+      const bearerToken = extractBearerTokenForRateLimit(req);
+
+      // NAT-safe API key handling:
+      // 1) Invalid syntax/CRC32 -> immediate anonCheck (0 DB calls).
+      // 2) Valid syntax/CRC32 -> check invalid-key IP breaker (get() only, 0 DB calls),
+      //    verify once, memoize on req so authenticateWithScope skips a duplicate query.
+      // 3) Valid active key -> bill Stage 2 per-user quota (u:${userId}) immediately
+      //    (independent quotas behind shared NAT, even on public/404 routes).
+      // 4) Invalid/revoked/expired key -> consume invalidApiKeyRateLimit + anonCheck.
+      if (looksLikeApiKey(bearerToken)) {
+        if (!isSyntacticallyValidApiKey(bearerToken!)) {
+          if (await anonCheck(req, res)) {
             next();
           }
-        });
+          return;
+        }
+
+        if (await isInvalidApiKeyIpBlocked(req, res)) {
+          return;
+        }
+
+        let verified: VerifiedApiKeyResult | null = null;
+        try {
+          verified = await getApiKeyService().verifyApiKey(bearerToken!);
+        } catch (err) {
+          logger.warn('Stage 1 API key lookup failed; billing anonymous IP', {
+            category: 'rate-limit',
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (await anonCheck(req, res)) {
+            next();
+          }
+          return;
+        }
+
+        layeredReq.__apiKeyPreChecked = true;
+        layeredReq.__verifiedApiKey = verified;
+
+        if (verified) {
+          layeredReq.__rlUserId = verified.user.id;
+          const isRead = req.method === 'GET' || req.method === 'HEAD';
+          const allowed = isRead
+            ? await authReadCheck(req, res)
+            : await authWriteCheck(req, res);
+          if (allowed) {
+            next();
+          }
+          return;
+        }
+
+        const failAllowed = await invalidApiKeyRateLimit(req, res);
+        if (!failAllowed) {
+          return;
+        }
+        if (await anonCheck(req, res)) {
+          next();
+        }
         return;
       }
 
-      const layeredReq = req as LayeredRateLimitedRequest;
+      if (!hasValidAccessTokenSignature(req)) {
+        if (await anonCheck(req, res)) {
+          next();
+        }
+        return;
+      }
+
       let stage2Done = false;
       layeredReq.__layeredRateLimit = {
         enforceVerifiedUser: async (userId: string): Promise<boolean> => {
@@ -800,6 +890,68 @@ export const creditGenerationRateLimit = createLimiter({
   logLabel: 'Per-user credit generation',
   failOpen: false,
 });
+
+const INVALID_API_KEY_LIMITER_CONFIG: LimiterConfig = {
+  points: 15,
+  duration: 900, // 15 minutes
+  keyPrefix: 'rl:auth:apikey-fail:',
+  message: 'Too many invalid API key attempts, please try again later.',
+  keyGenerator: ipKey,
+  logLabel: 'Invalid API key',
+  failOpen: false,
+};
+
+const invalidApiKeyLimiterInstance = createLimiterInstance(
+  INVALID_API_KEY_LIMITER_CONFIG
+);
+
+/**
+ * Non-consuming pre-auth check against the invalid-API-key IP breaker.
+ * Returns true (and writes 429/503) if the caller IP is currently blocked.
+ */
+export async function isInvalidApiKeyIpBlocked(
+  req: Request,
+  res: Response
+): Promise<boolean> {
+  const key = ipKey(req);
+  try {
+    const rlRes = await invalidApiKeyLimiterInstance.get(key);
+    if (rlRes && rlRes.remainingPoints <= 0) {
+      const retryAfter = Math.max(1, Math.ceil(rlRes.msBeforeNext / 1000));
+      res.set('Retry-After', String(retryAfter));
+      res.set(
+        'X-RateLimit-Limit',
+        String(INVALID_API_KEY_LIMITER_CONFIG.points)
+      );
+      res.set('X-RateLimit-Remaining', '0');
+      res.status(429).json({
+        error: INVALID_API_KEY_LIMITER_CONFIG.message,
+        retryAfter: `${retryAfter} seconds`,
+      });
+      return true;
+    }
+    return false;
+  } catch (err) {
+    logger.error(
+      'Invalid API key breaker check failed, blocking request (fail-closed)',
+      err instanceof Error ? err : new Error(String(err)),
+      { category: 'rate-limit', limiter: 'Invalid API key' }
+    );
+    res.status(503).json({
+      error: 'Service temporarily unavailable. Please try again shortly.',
+    });
+    return true;
+  }
+}
+
+/**
+ * Fail-closed per-IP limiter consumed ONLY on invalid/revoked/expired `tpk_`
+ * API key attempts to prevent random Bearer floods from hammering Postgres.
+ */
+export const invalidApiKeyRateLimit = createLimiterChecker(
+  INVALID_API_KEY_LIMITER_CONFIG,
+  invalidApiKeyLimiterInstance
+);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') {
@@ -1098,6 +1250,9 @@ function sanitizeUrlForLog(rawUrl: string | undefined): string {
 function redactSensitiveValue(value: unknown, depth = 0): unknown {
   if (depth > MAX_SANITIZE_DEPTH || value === null || value === undefined) {
     return value;
+  }
+  if (typeof value === 'string') {
+    return redactApiKeys(value);
   }
   if (Array.isArray(value)) {
     return value.map(item => redactSensitiveValue(item, depth + 1));

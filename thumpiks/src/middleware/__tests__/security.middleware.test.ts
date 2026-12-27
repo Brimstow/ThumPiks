@@ -30,6 +30,7 @@ jest.mock('../../utils/logger', () => ({
     info: jest.fn(),
     error: jest.fn(),
   },
+  redactApiKeys: jest.fn((s: string) => s),
 }));
 
 describe('Security Middleware', () => {
