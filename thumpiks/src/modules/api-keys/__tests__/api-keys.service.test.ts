@@ -89,7 +89,10 @@ describe('ApiKeyService', () => {
       expect(mp().$transaction).toHaveBeenCalledTimes(1);
       expect(mockTx.$executeRaw).toHaveBeenCalledTimes(1);
       const rawSqlCall = mockTx.$executeRaw.mock.calls[0];
-      expect(JSON.stringify(rawSqlCall)).toContain('pg_advisory_xact_lock');
+      const serializedSql = JSON.stringify(rawSqlCall);
+      expect(serializedSql).toContain('pg_advisory_xact_lock');
+      expect(serializedSql).toContain('CAST(');
+      expect(serializedSql).toContain('AS integer');
 
       expect(mockTx.apiKey.count).toHaveBeenCalledWith(
         expect.objectContaining({
