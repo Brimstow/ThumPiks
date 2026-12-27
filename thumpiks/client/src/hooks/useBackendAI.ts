@@ -11,6 +11,14 @@
 
 import { useState, useCallback, useRef } from 'react';
 import { authPost, createAIToolAbortController } from '../utils/api';
+import {
+  recordBreadcrumb,
+  recordToolStart,
+  recordToolSuccess,
+  reportToolError,
+} from '../utils/editorTelemetry';
+
+const NON_FAULT_HTTP_STATUSES = new Set([400, 401, 402, 422]);
 
 export type BackendAIOperation =
   | 'generate'
@@ -79,7 +87,7 @@ export function useBackendAI(): UseBackendAIReturn {
       setIsAborted(false);
 
       // JJ: Per-tool AbortController with timeout
-      const { controller, timeoutId } = createAIToolAbortController(operation);
+      const { controller, timeoutId, didTimeout } = createAIToolAbortController(operation);
       abortRef.current = controller;
       timeoutRef.current = timeoutId;
 
@@ -88,10 +96,17 @@ export function useBackendAI(): UseBackendAIReturn {
         setProgress(prev => Math.min(prev + 10, 90));
       }, 500);
 
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let lastHttpStatus: number | undefined;
+      let lastRequestId: string | undefined;
+      recordToolStart(operation);
+
       try {
         const endpoint = `/api/thumbnails/ai/${operation}`;
 
         const response = await authPost(endpoint, request, { signal: controller.signal });
+        lastHttpStatus = response.status;
+        lastRequestId = response.headers?.get?.('x-request-id') ?? undefined;
 
         if (progressRef.current) {
           clearInterval(progressRef.current);
@@ -125,6 +140,11 @@ export function useBackendAI(): UseBackendAIReturn {
           throw new Error('No images returned from API');
         }
 
+        const elapsedMs = Math.max(
+          0,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+        );
+        recordToolSuccess(operation, elapsedMs);
         setResult(data.images);
         return data.images;
       } catch (err) {
@@ -132,13 +152,54 @@ export function useBackendAI(): UseBackendAIReturn {
           clearInterval(progressRef.current);
           progressRef.current = null;
         }
-        // JJ: Distinguish abort/timeout from real errors
-        if (err instanceof Error && err.name === 'AbortError') {
+        // JJ: Distinguish automatic timeout (fault) from user Cancel (expected abort)
+        const signalReason = (controller.signal as { reason?: { name?: string } }).reason;
+        const isTimeout =
+          didTimeout?.() === true ||
+          (err instanceof Error && err.name === 'TimeoutError') ||
+          signalReason?.name === 'TimeoutError';
+
+        const elapsedMs = Math.max(
+          0,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+        );
+
+        if (isTimeout) {
           setIsAborted(true);
           setError('Operation timed out or was cancelled. Please try again.');
+          reportToolError({
+            action: operation,
+            durationMs: elapsedMs,
+            message: `AI tool ${operation} timed out after ${elapsedMs}ms`,
+          });
+        } else if (err instanceof Error && err.name === 'AbortError') {
+          setIsAborted(true);
+          setError('Operation timed out or was cancelled. Please try again.');
+          recordBreadcrumb({
+            kind: 'tool_error',
+            action: `${operation}:cancelled`,
+            durationMs: elapsedMs,
+          });
         } else {
           const errorMessage =
             err instanceof Error ? err.message : 'Unknown error';
+          if (lastHttpStatus && NON_FAULT_HTTP_STATUSES.has(lastHttpStatus)) {
+            recordBreadcrumb({
+              kind: 'tool_error',
+              action: operation,
+              status: lastHttpStatus,
+              durationMs: elapsedMs,
+              meta: lastRequestId ? { requestId: lastRequestId } : undefined,
+            });
+          } else {
+            reportToolError({
+              action: operation,
+              httpStatus: lastHttpStatus,
+              requestId: lastRequestId,
+              durationMs: elapsedMs,
+              message: errorMessage,
+            });
+          }
           setError(errorMessage);
         }
         throw err;

@@ -1,0 +1,306 @@
+import http from 'http';
+import express from 'express';
+import request from 'supertest';
+
+const mockCreateMany = jest.fn().mockResolvedValue({ count: 1 });
+const mockFindMany = jest.fn().mockResolvedValue([]);
+const mockCount = jest.fn().mockResolvedValue(0);
+const mockDeleteMany = jest.fn().mockResolvedValue({ count: 0 });
+const mockQueryRaw = jest.fn();
+
+jest.mock('../../../utils/prisma-factory', () => ({
+  getPrisma: () => ({
+    $queryRaw: mockQueryRaw,
+    clientTelemetryEvent: {
+      createMany: mockCreateMany,
+      findMany: mockFindMany,
+      count: mockCount,
+      deleteMany: mockDeleteMany,
+    },
+  }),
+}));
+
+jest.mock('../../../middleware/auth.middleware', () => ({
+  optionalAuth: (
+    _req: express.Request,
+    _res: express.Response,
+    next: express.NextFunction
+  ) => next(),
+}));
+
+import {
+  createTelemetryIngestGuards,
+  createTelemetryRoutes,
+} from '../telemetry.routes';
+import { pruneExpiredTelemetryEvents } from '../telemetry.service';
+
+describe('telemetry.routes', () => {
+  const originalCanaryToken = process.env.CANARY_PROBE_TOKEN;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.CANARY_PROBE_TOKEN = 'test-canary-secret-token';
+  });
+
+  afterAll(() => {
+    process.env.CANARY_PROBE_TOKEN = originalCanaryToken;
+  });
+
+  function buildApp(rateLimitPoints = 30) {
+    const app = express();
+    app.use(
+      '/api/telemetry',
+      createTelemetryRoutes({
+        rateLimitPoints,
+        rateLimitDurationSec: 60,
+        keyPrefix: `test-telemetry-${Math.random().toString(36).slice(2)}`,
+      })
+    );
+    return app;
+  }
+
+  it('accepts valid client events, redacts secrets, and returns 202', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .send({
+        events: [
+          {
+            kind: 'tool_error',
+            severity: 'error',
+            action: 'remove-background',
+            httpStatus: 500,
+            message: 'Failed with Bearer super-secret-jwt-value',
+            sessionId: 'sess-1',
+          },
+        ],
+      });
+
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ success: true, accepted: 1 });
+    expect(mockCreateMany).toHaveBeenCalledTimes(1);
+    const saved = mockCreateMany.mock.calls[0][0].data[0];
+    expect(saved.message).not.toContain('super-secret-jwt-value');
+    expect(saved.userId).toBeNull();
+    expect(saved.fingerprint).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('rejects client-supplied userId and malformed schemas with 400', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .send({
+        events: [
+          {
+            kind: 'react_crash',
+            message: 'boom',
+            userId: 'spoofed-admin-id',
+          },
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects payloads over 32 KiB with 413', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/json')
+      .send(
+        JSON.stringify({
+          events: [{ kind: 'window_error', message: 'x'.repeat(40_000) }],
+        })
+      );
+
+    expect(res.status).toBe(413);
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('enforces per-IP rate limiting with 429', async () => {
+    const app = buildApp(1);
+    const payload = { events: [{ kind: 'window_error', message: 'err' }] };
+    const r1 = await request(app)
+      .post('/api/telemetry/client-events')
+      .send(payload);
+    const r2 = await request(app)
+      .post('/api/telemetry/client-events')
+      .send(payload);
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(429);
+  });
+
+  it('fails closed (401) on GET /summary without a valid X-Canary-Token', async () => {
+    const app = buildApp();
+    expect((await request(app).get('/api/telemetry/summary')).status).toBe(401);
+    expect(
+      (
+        await request(app)
+          .get('/api/telemetry/summary')
+          .set('X-Canary-Token', 'wrong')
+      ).status
+    ).toBe(401);
+    expect(
+      (
+        await request(app)
+          .get('/api/telemetry/summary')
+          .set('X-Canary-Token', 'test-canary-secret-token, extra')
+      ).status
+    ).toBe(401);
+  });
+
+  it('rejects chunked >32 KiB bodies before a downstream 10 MB global parser runs', async () => {
+    const app = express();
+    const globalParserSpy = jest.fn();
+    app.post(
+      '/api/telemetry/client-events',
+      ...createTelemetryIngestGuards({
+        rateLimitPoints: 30,
+        rateLimitDurationSec: 60,
+        keyPrefix: `test-preparser-${Math.random().toString(36).slice(2)}`,
+      })
+    );
+    app.use(
+      express.json({
+        limit: '10mb',
+        verify: () => {
+          globalParserSpy();
+        },
+      })
+    );
+    app.use(
+      '/api/telemetry',
+      createTelemetryRoutes({ includeIngestGuards: false })
+    );
+
+    // Send real chunked transfer WITHOUT Content-Length header
+    const status = await new Promise<number>((resolve, reject) => {
+      const server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/telemetry/client-events',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          res => {
+            res.resume();
+            res.on('end', () => {
+              server.close(() => resolve(res.statusCode ?? 0));
+            });
+          }
+        );
+        req.on('error', err => {
+          server.close(() => reject(err));
+        });
+        req.write('{"events":[{"kind":"window_error","message":"');
+        req.write('x'.repeat(20_000));
+        req.write('x'.repeat(20_000));
+        req.write('"}]}');
+        req.end();
+      });
+    });
+
+    expect(status).toBe(413);
+    expect(globalParserSpy).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('returns SQL-aggregated summary with isolated topCrashFingerprints when X-Canary-Token matches', async () => {
+    const now = new Date();
+    mockQueryRaw
+      .mockResolvedValueOnce([
+        {
+          reactCrashes: BigInt(1),
+          windowErrors: BigInt(0),
+          unhandledRejections: BigInt(0),
+          toolErrors: BigInt(1),
+          hydrationAnomalies: BigInt(0),
+          distinctSessions: BigInt(2),
+          distinctUsers: BigInt(2),
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          fingerprint: '1111222233334444',
+          kind: 'tool_error',
+          action: 'remove-background',
+          sampleMessage: 'Bad gateway',
+          count: BigInt(25),
+          affectedSessions: BigInt(5),
+          affectedUsers: BigInt(5),
+          firstSeenAt: now,
+          lastSeenAt: now,
+          latestBuildSha: 'cd92544',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          fingerprint: 'abcdef0123456789',
+          kind: 'react_crash',
+          action: 'boundary:studio',
+          sampleMessage: 'Crash for alice@example.com',
+          count: BigInt(3),
+          affectedSessions: BigInt(2),
+          affectedUsers: BigInt(2),
+          firstSeenAt: now,
+          lastSeenAt: now,
+          latestBuildSha: 'cd92544',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          action: 'remove-background',
+          errorCount: BigInt(1),
+          distinctSessions: BigInt(1),
+          sampleHttpStatuses: [502],
+        },
+      ]);
+
+    const app = buildApp();
+    const res = await request(app)
+      .get('/api/telemetry/summary?windowHours=24')
+      .set('X-Canary-Token', 'test-canary-secret-token');
+
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('private, no-store');
+    expect(res.body.totals.reactCrashes).toBe(1);
+    expect(res.body.totals.toolErrors).toBe(1);
+    expect(res.body.totals.distinctSessions).toBe(2);
+    expect(res.body.topCrashFingerprints).toHaveLength(1);
+    expect(res.body.topCrashFingerprints[0].fingerprint).toBe(
+      'abcdef0123456789'
+    );
+    expect(res.body.topCrashFingerprints[0].sampleMessage).not.toContain(
+      'alice@example.com'
+    );
+    expect(res.body.toolErrorRates).toEqual([
+      {
+        action: 'remove-background',
+        errorCount: 1,
+        distinctSessions: 1,
+        sampleHttpStatuses: [502],
+      },
+    ]);
+  });
+
+  it('pruneExpiredTelemetryEvents loops across bounded batches until exhausted', async () => {
+    mockFindMany
+      .mockResolvedValueOnce([{ id: '1' }, { id: '2' }])
+      .mockResolvedValueOnce([{ id: '3' }]);
+    mockDeleteMany
+      .mockResolvedValueOnce({ count: 2 })
+      .mockResolvedValueOnce({ count: 1 });
+
+    const deleted = await pruneExpiredTelemetryEvents(30, 2, 5);
+    expect(deleted).toBe(3);
+    expect(mockDeleteMany).toHaveBeenCalledTimes(2);
+  });
+});

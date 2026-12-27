@@ -63,6 +63,14 @@ import { cleanupExpiredOriginalsHandler } from './modules/thumbnail/thumbnail.co
 import { authenticateAdmin } from './modules/admin/admin-auth.middleware';
 import projectRoutes from './modules/project/project.routes';
 import analyticsRoutes from './modules/analytics/analytics.routes';
+import {
+  defaultTelemetryIngestGuards,
+  telemetryRoutesWithPreParser,
+} from './modules/telemetry/telemetry.routes';
+import {
+  startTelemetryRetentionScheduler,
+  stopTelemetryRetentionScheduler,
+} from './modules/telemetry/telemetry.service';
 import templateRoutes from './modules/templates/template.routes';
 import collaborationRoutes from './modules/collaboration/collaboration.routes';
 import performanceRoutes from './routes/performance.routes';
@@ -142,6 +150,7 @@ export interface GracefulShutdownDeps {
   shutdownSse: () => void;
   stopMonitoring: () => void;
   stopDigest: () => void;
+  stopTelemetryRetention?: () => void;
   abortBackfill: () => void;
   shutdownReplicateQueue: () => Promise<void>;
   shutdownAiQueue: () => Promise<void>;
@@ -250,6 +259,11 @@ export async function executeGracefulShutdown(
     }
     try {
       deps.stopDigest();
+    } catch {
+      // ignore
+    }
+    try {
+      deps.stopTelemetryRetention?.();
     } catch {
       // ignore
     }
@@ -459,6 +473,11 @@ app.use(passport.initialize());
 OAuthService.initializePassport();
 logger.info('Passport OAuth initialized');
 
+// Enforce strict 32 KiB limit & rate limit on public telemetry BEFORE global 10 MB parser.
+// Express 5 body-parser@2.2.2 skips already-finished bodies via onFinished.isFinished(req),
+// while downstream securityLogger + sanitizeInput still execute normally.
+app.post('/api/telemetry/client-events', ...defaultTelemetryIngestGuards);
+
 // Enhanced JSON parsing with security limits
 app.use(
   express.json({
@@ -519,6 +538,7 @@ app.post(
 app.use('/api/thumbnails', thumbnailRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/analytics', analyticsRoutes);
+app.use('/api/telemetry', telemetryRoutesWithPreParser);
 app.use('/api/templates', templateRoutes);
 app.use('/api/composition-layouts', compositionLayoutRoutes);
 app.use('/api/collaboration', collaborationRoutes);
@@ -774,6 +794,8 @@ async function initializeServer() {
 
       // Start digest scheduler
       startDigestScheduler();
+      // Start client telemetry retention scheduler (30-day TTL)
+      startTelemetryRetentionScheduler();
 
       // Run idempotent, advisory-locked thumbnail displayImageUrl backfill non-blocking
       if (process.env.NODE_ENV !== 'test' && process.env.DATABASE_URL) {
@@ -838,6 +860,7 @@ if (require.main === module) {
         }
       },
       stopDigest: () => stopDigestScheduler(),
+      stopTelemetryRetention: () => stopTelemetryRetentionScheduler(),
       abortBackfill: () => backfillAbortController?.abort(),
       shutdownReplicateQueue: async () => {
         const replicateQueue = getReplicateQueue();

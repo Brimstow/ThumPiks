@@ -1,9 +1,13 @@
 import React, { Component, ReactNode } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
+import { reportReactCrash } from '../utils/editorTelemetry';
+
+const reportedErrors = new WeakSet<object>();
 
 interface Props {
   children: ReactNode;
   fallback?: ReactNode;
+  scope?: string;
 }
 
 interface State {
@@ -26,8 +30,25 @@ class ErrorBoundary extends Component<Props, State> {
     return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+  componentDidCatch(error: unknown, errorInfo: React.ErrorInfo) {
     console.error('ErrorBoundary caught an error:', error, errorInfo);
+    const isObjectError =
+      (typeof error === 'object' && error !== null) ||
+      typeof error === 'function';
+    if (!isObjectError || !reportedErrors.has(error as object)) {
+      if (isObjectError) {
+        reportedErrors.add(error as object);
+      }
+      const normalized =
+        error instanceof Error
+          ? error
+          : new Error(
+              typeof error === 'string' && error.trim().length > 0
+                ? error
+                : `Non-Error thrown: ${String(error)}`
+            );
+      reportReactCrash(normalized, errorInfo?.componentStack, this.props.scope);
+    }
     this.setState({ errorInfo });
   }
 

@@ -1,7 +1,5 @@
-import {
-  ThumbnailCreatedEvent,
-  AnalyticsTrackingEvent,
-} from './event-types';
+import type { Prisma } from '@prisma/client';
+import { ThumbnailCreatedEvent, AnalyticsTrackingEvent } from './event-types';
 import { CacheService } from '../services/cache.service';
 import { getPrisma } from '../utils/prisma-factory';
 import { logger } from '../utils/logger';
@@ -31,7 +29,9 @@ export class AnalyticsEventHandlers {
   }
 
   private isTestEnvironment(): boolean {
-    return process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
+    return (
+      process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID)
+    );
   }
 
   /**
@@ -50,9 +50,15 @@ export class AnalyticsEventHandlers {
       // Update real-time cache for instant dashboard updates
       await this.updateRealTimeCache(event);
 
-      logger.info('Analytics event queued', { action: event.data.action, resource: event.data.resource });
+      logger.info('Analytics event queued', {
+        action: event.data.action,
+        resource: event.data.resource,
+      });
     } catch (error) {
-      logger.error('Error handling analytics event', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error handling analytics event',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -91,9 +97,14 @@ export class AnalyticsEventHandlers {
         );
       }
 
-      logger.info('Thumbnail creation analytics processed', { thumbnailId: event.data.thumbnailId });
+      logger.info('Thumbnail creation analytics processed', {
+        thumbnailId: event.data.thumbnailId,
+      });
     } catch (error) {
-      logger.error('Error processing thumbnail creation analytics', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error processing thumbnail creation analytics',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -109,15 +120,18 @@ export class AnalyticsEventHandlers {
     metadata: Record<string, unknown>;
   }): Promise<void> {
     try {
-      // For now, we'll store analytics data as JSON in a simple table
-      // In production, you might want a dedicated analytics database
-      await prisma.$executeRaw`
-        INSERT INTO analytics_events (user_id, action, resource, resource_id, timestamp, metadata)
-        VALUES (${data.userId}, ${data.action}, ${data.resource}, ${data.resourceId}, ${data.timestamp}, ${JSON.stringify(data.metadata)})
-        ON CONFLICT DO NOTHING
-      `;
+      await prisma.analyticsEvent.create({
+        data: {
+          userId: data.userId,
+          action: data.action,
+          resource: data.resource,
+          resourceId: data.resourceId,
+          timestamp: data.timestamp,
+          metadata: (data.metadata ?? {}) as Prisma.InputJsonValue,
+        },
+      });
     } catch (error) {
-      // If analytics table doesn't exist, log structured data
+      // If analytics table is unavailable in legacy test mocks, log structured data
       logger.debug('Analytics record (table unavailable)', {
         userId: data.userId,
         action: data.action,
@@ -131,17 +145,28 @@ export class AnalyticsEventHandlers {
   /**
    * Update real-time cache for instant dashboard updates
    */
-  private async updateRealTimeCache(event: AnalyticsTrackingEvent): Promise<void> {
+  private async updateRealTimeCache(
+    event: AnalyticsTrackingEvent
+  ): Promise<void> {
     const cacheKey = `analytics:realtime:${event.userId}`;
 
     try {
-      interface RecentAction { action: string; resource: string; timestamp: Date; properties?: Record<string, unknown> }
+      interface RecentAction {
+        action: string;
+        resource: string;
+        timestamp: Date;
+        properties?: Record<string, unknown>;
+      }
       // Get current real-time data
       const currentData: {
         lastActivity: Date;
         recentActions: RecentAction[];
         counters: Record<string, number>;
-      } = (await cache.get(cacheKey) as { lastActivity: Date; recentActions: RecentAction[]; counters: Record<string, number> }) || {
+      } = ((await cache.get(cacheKey)) as {
+        lastActivity: Date;
+        recentActions: RecentAction[];
+        counters: Record<string, number>;
+      }) || {
         lastActivity: new Date(),
         recentActions: [],
         counters: {},
@@ -153,7 +178,9 @@ export class AnalyticsEventHandlers {
           action: event.data.action,
           resource: event.data.resource,
           timestamp: event.timestamp,
-          ...(event.data.properties && { properties: event.data.properties as Record<string, unknown> }),
+          ...(event.data.properties && {
+            properties: event.data.properties as Record<string, unknown>,
+          }),
         },
         ...currentData.recentActions.slice(0, 9),
       ];
@@ -167,7 +194,10 @@ export class AnalyticsEventHandlers {
       // Store back in cache for 1 hour
       await cache.set(cacheKey, currentData, 3600);
     } catch (error) {
-      logger.error('Error updating real-time cache', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating real-time cache',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -184,13 +214,16 @@ export class AnalyticsEventHandlers {
     try {
       const currentStats: Record<string, unknown> =
         (await cache.get(cacheKey)) || {};
-      currentStats[stat] = (currentStats[stat] as number || 0) + increment;
+      currentStats[stat] = ((currentStats[stat] as number) || 0) + increment;
       currentStats.lastUpdated = new Date();
 
       // Cache for 30 minutes
       await cache.set(cacheKey, currentStats, 1800);
     } catch (error) {
-      logger.error('Error updating user stats cache', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating user stats cache',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -207,13 +240,16 @@ export class AnalyticsEventHandlers {
     try {
       const currentStats: Record<string, unknown> =
         (await cache.get(cacheKey)) || {};
-      currentStats[stat] = (currentStats[stat] as number || 0) + increment;
+      currentStats[stat] = ((currentStats[stat] as number) || 0) + increment;
       currentStats.lastUpdated = new Date();
 
       // Cache for 30 minutes
       await cache.set(cacheKey, currentStats, 1800);
     } catch (error) {
-      logger.error('Error updating project stats cache', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error updating project stats cache',
+        error instanceof Error ? error : undefined
+      );
     }
   }
 
@@ -251,9 +287,14 @@ export class AnalyticsEventHandlers {
         });
       }
 
-      logger.info('Batch processed analytics events', { count: eventsToProcess.length });
+      logger.info('Batch processed analytics events', {
+        count: eventsToProcess.length,
+      });
     } catch (error) {
-      logger.error('Error flushing analytics event queue', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error flushing analytics event queue',
+        error instanceof Error ? error : undefined
+      );
 
       // Put events back in queue for retry
       this.eventQueue.unshift(...eventsToProcess);
@@ -279,7 +320,10 @@ export class AnalyticsEventHandlers {
         timestamp: new Date(),
       };
     } catch (error) {
-      logger.error('Error getting real-time analytics', error instanceof Error ? error : undefined);
+      logger.error(
+        'Error getting real-time analytics',
+        error instanceof Error ? error : undefined
+      );
       return {
         realTime: { recentActions: [], counters: {} },
         userStats: {},

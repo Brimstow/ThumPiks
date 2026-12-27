@@ -10,6 +10,8 @@ import crypto from 'node:crypto';
 export const DEFAULT_MAX_TEXT_LENGTH = 280;
 export const INCIDENT_LABEL_STAGING = 'aiops-canary';
 export const INCIDENT_LABEL_TEST = 'aiops-test';
+export const INCIDENT_LABEL_CLIENT_CRASH = 'aiops-client-crash';
+export const INCIDENT_LABEL_PROBE_HEALTH = 'aiops-probe-health';
 
 const META_RE = /<!-- aiops-meta:(\{.*?\}) -->/s;
 
@@ -270,6 +272,9 @@ export async function reconcileCanaryIncident({
   targetEnv = 'staging',
   forceFailure = false,
   resolveTestIncident = false,
+  incidentLabel,
+  markerKey,
+  titlePrefix,
   dryRun = false,
   nowIso = new Date().toISOString(),
 }) {
@@ -278,12 +283,24 @@ export async function reconcileCanaryIncident({
     Boolean(resolveTestIncident) ||
     String(targetEnv || '').toLowerCase() === 'test';
   const safeEnv = isTest ? 'test' : String(targetEnv || 'staging').toLowerCase();
-  const marker = `<!-- aiops-canary:${safeEnv} -->`;
-  const label = isTest ? INCIDENT_LABEL_TEST : INCIDENT_LABEL_STAGING;
-  const labelColor = isTest ? 'cfd3d7' : 'd73a4a';
+  const resolvedMarkerKey = markerKey || safeEnv;
+  const marker = `<!-- aiops-canary:${resolvedMarkerKey} -->`;
+  const label =
+    incidentLabel || (isTest ? INCIDENT_LABEL_TEST : INCIDENT_LABEL_STAGING);
+  const labelColor = isTest
+    ? 'cfd3d7'
+    : label === INCIDENT_LABEL_CLIENT_CRASH
+      ? 'e99695'
+      : label === INCIDENT_LABEL_PROBE_HEALTH
+        ? 'fbca04'
+        : 'd73a4a';
   const labelDesc = isTest
     ? 'Synthetic AIOps canary test incidents'
-    : 'Automated staging smoke canary incidents';
+    : label === INCIDENT_LABEL_CLIENT_CRASH
+      ? 'Automated client crash & tool telemetry incidents'
+      : label === INCIDENT_LABEL_PROBE_HEALTH
+        ? 'Automated AIOps probe & telemetry pipeline health alerts'
+        : 'Automated staging smoke canary incidents';
 
   const openIssues = [];
   const perPage = 100;
@@ -405,7 +422,9 @@ export async function reconcileCanaryIncident({
   if (!existing) {
     const title = isTest
       ? '[AIOps Test] Synthetic staging canary failure probe'
-      : `[Canary] ${safeEnv} smoke canary failing (${signature})`;
+      : titlePrefix
+        ? `${titlePrefix} ${safeEnv} telemetry threshold exceeded (${signature})`
+        : `[Canary] ${safeEnv} smoke canary failing (${signature})`;
 
     const body = renderIncidentBody({
       marker,

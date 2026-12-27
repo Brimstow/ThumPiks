@@ -33,6 +33,7 @@ import { getSrgbContext } from './canvas/scratchCanvasPool';
 import { useCommandExecutor } from './hooks/useCommandExecutor';
 import { useBackendAI } from '../../hooks/useBackendAI';
 import { useAIToolsStore } from '../../stores/aiToolsStore';
+import { setStudioSnapshotProvider } from '../../utils/editorTelemetry';
 import {
   useLayouts,
   TemplatePicker,
@@ -142,6 +143,39 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   // Editor mode (Simple/Pro toggle)
   const { isSimpleMode } = useEditorMode();
+
+  // Register lightweight structural snapshot provider for crash/tool telemetry (zero extra re-renders)
+  const telemetrySnapshotRef = useRef<{
+    thumbnailId?: string;
+    state: typeof state;
+    isSimpleMode: boolean;
+  }>({ thumbnailId, state, isSimpleMode });
+  telemetrySnapshotRef.current = { thumbnailId, state, isSimpleMode };
+
+  useEffect(() => {
+    setStudioSnapshotProvider(() => {
+      const snap = telemetrySnapshotRef.current;
+      const layerTypes: Record<string, number> = {};
+      for (const layer of snap.state.layers) {
+        layerTypes[layer.type] = (layerTypes[layer.type] ?? 0) + 1;
+      }
+      return {
+        documentId: snap.thumbnailId ?? null,
+        layerCount: snap.state.layers.length,
+        layerTypes,
+        selectedCount: snap.state.selection.layerIds.length,
+        zoom: Number(snap.state.canvas.zoom.toFixed(3)),
+        canvasWidth: snap.state.canvas.width,
+        canvasHeight: snap.state.canvas.height,
+        isModified: snap.state.isModified,
+        activeTool: snap.state.activeTool,
+        editorMode: snap.isSimpleMode ? 'simple' : 'pro',
+        viewportW: typeof window !== 'undefined' ? window.innerWidth : undefined,
+        viewportH: typeof window !== 'undefined' ? window.innerHeight : undefined,
+      };
+    });
+    return () => setStudioSnapshotProvider(null);
+  }, []);
 
   // Subscription state for watermark enforcement
   const { shouldWatermark, watermarkFreeRemaining, refreshSubscription } = useSubscription();
