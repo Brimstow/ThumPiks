@@ -42,6 +42,7 @@ export interface CreateApiKeyRecordInput {
   expiresAt?: Date | null;
   source?: ApiKeySource;
   deviceInfo?: ApiKeyDeviceInfo | null;
+  deviceAuthId?: string;
 }
 
 const SAFE_METADATA_SELECT = {
@@ -170,6 +171,7 @@ export class ApiKeyRepository {
           name: created.name,
           scopes: created.scopes,
           source,
+          ...(input.deviceAuthId ? { deviceAuthId: input.deviceAuthId } : {}),
           expiresAt: created.expiresAt ? created.expiresAt.toISOString() : null,
         },
         severity: 'info',
@@ -296,6 +298,18 @@ export class ApiKeyRepository {
         revokedReason: reason,
       },
     });
+    if (
+      client.cliDeviceAuth &&
+      typeof client.cliDeviceAuth.updateMany === 'function'
+    ) {
+      await client.cliDeviceAuth.updateMany({
+        where: {
+          userId,
+          status: { in: ['pending', 'approved'] },
+        },
+        data: { status: 'denied' },
+      });
+    }
     return result.count;
   }
 

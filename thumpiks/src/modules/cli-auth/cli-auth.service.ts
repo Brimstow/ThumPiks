@@ -248,35 +248,35 @@ export class CliAuthService {
     }
 
     const now = new Date();
-    const updated = await this.prisma.cliDeviceAuth.updateMany({
-      where: {
-        userCodeNormalized: normalized,
-        status: 'pending',
-        expiresAt: { gt: now },
-      },
-      data: {
-        status: 'approved',
-        userId,
-        approvedAt: now,
-      },
-    });
+    return this.prisma.$transaction(async tx => {
+      const updated = await tx.cliDeviceAuth.updateMany({
+        where: {
+          userCodeNormalized: normalized,
+          status: 'pending',
+          expiresAt: { gt: now },
+        },
+        data: {
+          status: 'approved',
+          userId,
+          approvedAt: now,
+        },
+      });
 
-    if (updated.count !== 1) {
-      return { status: 'invalid_or_expired' };
-    }
+      if (updated.count !== 1) {
+        return { status: 'invalid_or_expired' as const };
+      }
 
-    const row = await this.prisma.cliDeviceAuth.findUnique({
-      where: { userCodeNormalized: normalized },
-      select: { id: true, deviceName: true, scopes: true },
-    });
+      const row = await tx.cliDeviceAuth.findUnique({
+        where: { userCodeNormalized: normalized },
+        select: { id: true, deviceName: true, scopes: true },
+      });
 
-    try {
-      await this.prisma.auditLog.create({
+      await tx.auditLog.create({
         data: {
           id: uuidv4(),
           userId,
           action: 'CLI_DEVICE_AUTH_APPROVED',
-          resource: 'API_KEY',
+          resource: 'CLI_DEVICE_AUTH',
           ...(row?.id ? { resourceId: row.id } : {}),
           details: {
             userCodePrefix: normalized.slice(0, 4),
@@ -286,18 +286,13 @@ export class CliAuthService {
           severity: 'info',
         },
       });
-    } catch (err) {
-      logger.warn('Failed to audit CLI device approval (non-fatal)', {
-        userId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
 
-    return {
-      status: 'approved',
-      deviceName: row?.deviceName ?? 'ThumPiks CLI',
-      scopes: row?.scopes ?? [...DEFAULT_CLI_SCOPES],
-    };
+      return {
+        status: 'approved' as const,
+        deviceName: row?.deviceName ?? 'ThumPiks CLI',
+        scopes: row?.scopes ?? [...DEFAULT_CLI_SCOPES],
+      };
+    });
   }
 
   async denyUserCode(
@@ -310,33 +305,33 @@ export class CliAuthService {
     }
 
     const now = new Date();
-    const updated = await this.prisma.cliDeviceAuth.updateMany({
-      where: {
-        userCodeNormalized: normalized,
-        status: 'pending',
-        expiresAt: { gt: now },
-      },
-      data: {
-        status: 'denied',
-      },
-    });
+    return this.prisma.$transaction(async tx => {
+      const updated = await tx.cliDeviceAuth.updateMany({
+        where: {
+          userCodeNormalized: normalized,
+          status: 'pending',
+          expiresAt: { gt: now },
+        },
+        data: {
+          status: 'denied',
+        },
+      });
 
-    if (updated.count !== 1) {
-      return { status: 'invalid_or_expired' };
-    }
+      if (updated.count !== 1) {
+        return { status: 'invalid_or_expired' as const };
+      }
 
-    const row = await this.prisma.cliDeviceAuth.findUnique({
-      where: { userCodeNormalized: normalized },
-      select: { id: true, deviceName: true },
-    });
+      const row = await tx.cliDeviceAuth.findUnique({
+        where: { userCodeNormalized: normalized },
+        select: { id: true, deviceName: true },
+      });
 
-    try {
-      await this.prisma.auditLog.create({
+      await tx.auditLog.create({
         data: {
           id: uuidv4(),
           userId,
           action: 'CLI_DEVICE_AUTH_DENIED',
-          resource: 'API_KEY',
+          resource: 'CLI_DEVICE_AUTH',
           ...(row?.id ? { resourceId: row.id } : {}),
           details: {
             userCodePrefix: normalized.slice(0, 4),
@@ -345,14 +340,9 @@ export class CliAuthService {
           severity: 'info',
         },
       });
-    } catch (err) {
-      logger.warn('Failed to audit CLI device denial (non-fatal)', {
-        userId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
 
-    return { status: 'denied' };
+      return { status: 'denied' as const };
+    });
   }
 
   async pollDeviceToken(
@@ -430,16 +420,6 @@ export class CliAuthService {
       };
     }
 
-    if (row.status === 'failed') {
-      return {
-        statusCode: 400,
-        body: {
-          error: 'key_limit_exceeded',
-          error_description: `Maximum of ${MAX_ACTIVE_API_KEYS} active API keys reached. Revoke an unused key in Account Settings and retry.`,
-        },
-      };
-    }
-
     // RFC 8628 §3.5 slow_down enforcement using atomic DB increments so
     // concurrent rapid polls cannot overwrite each other's violation counters.
     if (
@@ -500,21 +480,39 @@ export class CliAuthService {
 
       try {
         const exchange = await this.prisma.$transaction(async tx => {
+          const txNow = new Date();
+          if (row.expiresAt.getTime() <= txNow.getTime()) {
+            return { kind: 'expired' as const };
+          }
+
+          const owner = await tx.user.findUnique({
+            where: { id: approvedUserId },
+            select: { id: true, email: true, name: true, isActive: true },
+          });
+
+          if (!owner || owner.isActive === false) {
+            await tx.cliDeviceAuth.updateMany({
+              where: { id: row.id, status: { in: ['pending', 'approved'] } },
+              data: { status: 'denied', lastPolledAt: txNow },
+            });
+            return { kind: 'inactive_account' as const };
+          }
+
           const consumed = await tx.cliDeviceAuth.updateMany({
             where: {
               id: row.id,
               status: 'approved',
-              expiresAt: { gt: now },
+              expiresAt: { gt: txNow },
             },
             data: {
               status: 'consumed',
-              consumedAt: now,
-              lastPolledAt: now,
+              consumedAt: txNow,
+              lastPolledAt: txNow,
             },
           });
 
           if (consumed.count !== 1) {
-            return null;
+            return { kind: 'already_used' as const };
           }
 
           const created = await this.apiKeyService.createApiKeyInTx(
@@ -526,6 +524,7 @@ export class CliAuthService {
               expiresAt: null,
               source: 'cli_device',
               deviceInfo: parsedDeviceInfo,
+              deviceAuthId: row.id,
             }
           );
 
@@ -534,15 +533,30 @@ export class CliAuthService {
             data: { apiKeyId: created.id },
           });
 
-          const owner = await tx.user.findUnique({
-            where: { id: approvedUserId },
-            select: { id: true, email: true, name: true },
-          });
-
-          return { created, owner };
+          return { kind: 'ok' as const, created, owner };
         });
 
-        if (!exchange) {
+        if (exchange.kind === 'expired') {
+          return {
+            statusCode: 400,
+            body: {
+              error: 'expired_token',
+              error_description: 'Device authorization code has expired',
+            },
+          };
+        }
+
+        if (exchange.kind === 'inactive_account') {
+          return {
+            statusCode: 400,
+            body: {
+              error: 'access_denied',
+              error_description: 'Account is inactive',
+            },
+          };
+        }
+
+        if (exchange.kind === 'already_used') {
           return {
             statusCode: 400,
             body: {
@@ -568,13 +582,11 @@ export class CliAuthService {
               expiresAt: created.expiresAt,
               createdAt: created.createdAt,
             },
-            user: owner
-              ? {
-                  id: owner.id,
-                  email: owner.email,
-                  ...(owner.name !== null ? { name: owner.name } : {}),
-                }
-              : { id: approvedUserId },
+            user: {
+              id: owner.id,
+              email: owner.email,
+              ...(owner.name !== null ? { name: owner.name } : {}),
+            },
           },
         };
       } catch (err) {

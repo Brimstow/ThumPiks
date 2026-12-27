@@ -128,7 +128,22 @@ export const ApiKeysSection: React.FC = () => {
         scopes: selectedScopes,
         ...(expiresInDays !== undefined ? { expiresInDays } : {}),
       });
-      setKeys(prev => [created, ...prev]);
+      // Strip plaintext before storing metadata in the list state so closing
+      // the show-once modal leaves zero copies of the secret in React memory.
+      const safeMetadata: ApiKeyMetadata = {
+        id: created.id,
+        userId: created.userId,
+        name: created.name,
+        keyPrefix: created.keyPrefix,
+        scopes: created.scopes,
+        source: created.source,
+        deviceInfo: created.deviceInfo,
+        lastUsedAt: created.lastUsedAt,
+        expiresAt: created.expiresAt,
+        revokedAt: created.revokedAt,
+        createdAt: created.createdAt,
+      };
+      setKeys(prev => [safeMetadata, ...prev]);
       setCreatedKey(created);
       setKeyName('');
       setShowCreateForm(false);

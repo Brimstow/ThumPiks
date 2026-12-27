@@ -163,5 +163,12 @@ describe('ApiKeysSection', () => {
     expect(
       screen.queryByTestId('api-key-plaintext')
     ).not.toBeInTheDocument();
+    expect(screen.getByText('CI Runner')).toBeInTheDocument();
+    expect(
+      screen.getByText(/tpk_test_ci12345/)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/tpk_test_demo_modal_placeholder_value/)
+    ).not.toBeInTheDocument();
   });
 });

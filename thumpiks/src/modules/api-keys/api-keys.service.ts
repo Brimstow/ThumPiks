@@ -65,6 +65,7 @@ export class ApiKeyService {
     expiresAt: Date | null;
     source: 'manual' | 'cli_device';
     deviceInfo: ApiKeyMetadata['deviceInfo'];
+    deviceAuthId?: string;
     plaintext: string;
     keyPrefix: string;
     keyHash: string;
@@ -102,6 +103,7 @@ export class ApiKeyService {
       expiresAt: input.expiresAt ?? null,
       source: input.source === 'cli_device' ? 'cli_device' : 'manual',
       deviceInfo: input.deviceInfo ?? null,
+      ...(input.deviceAuthId ? { deviceAuthId: input.deviceAuthId } : {}),
       plaintext,
       keyPrefix,
       keyHash,
@@ -123,6 +125,9 @@ export class ApiKeyService {
         expiresAt: prepared.expiresAt,
         source: prepared.source,
         deviceInfo: prepared.deviceInfo,
+        ...(prepared.deviceAuthId
+          ? { deviceAuthId: prepared.deviceAuthId }
+          : {}),
       },
       MAX_ACTIVE_API_KEYS
     );
@@ -150,6 +155,9 @@ export class ApiKeyService {
         expiresAt: prepared.expiresAt,
         source: prepared.source,
         deviceInfo: prepared.deviceInfo,
+        ...(prepared.deviceAuthId
+          ? { deviceAuthId: prepared.deviceAuthId }
+          : {}),
       },
       MAX_ACTIVE_API_KEYS
     );

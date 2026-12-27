@@ -82,6 +82,7 @@ describe('CliAuthService', () => {
           id: 'user-1',
           email: 'creator@example.com',
           name: 'Creator',
+          isActive: true,
         }),
       },
       auditLog: {
@@ -166,10 +167,12 @@ describe('CliAuthService', () => {
         data: expect.objectContaining({
           userId: 'user-1',
           action: 'CLI_DEVICE_AUTH_APPROVED',
+          resource: 'CLI_DEVICE_AUTH',
           resourceId: 'dev-auth-1',
         }),
       })
     );
+    expect(mockPrisma.$transaction).toHaveBeenCalled();
   });
 
   it('pollDeviceToken returns authorization_pending, enforces RFC 8628 slow_down (+5s), denied, and expired_token', async () => {
@@ -282,6 +285,7 @@ describe('CliAuthService', () => {
       expect.objectContaining({
         source: 'cli_device',
         expiresAt: null,
+        deviceAuthId: 'row-ok',
       })
     );
 
@@ -325,5 +329,56 @@ describe('CliAuthService', () => {
         }),
       })
     );
+  });
+
+  it('denies exchange and never mints a key when the approving account has been deactivated', async () => {
+    const rawCode = 'z'.repeat(43);
+    mockPrisma.cliDeviceAuth.findUnique.mockResolvedValueOnce({
+      id: 'row-deactivated',
+      status: 'approved',
+      userId: 'user-deactivated',
+      scopes: ['thumbnails:generate'],
+      deviceName: 'ThumPiks CLI',
+      deviceInfo: null,
+      intervalSeconds: 5,
+      lastPolledAt: new Date(Date.now() - 10_000),
+      slowDownCount: 0,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    mockPrisma.user.findUnique.mockResolvedValueOnce({
+      id: 'user-deactivated',
+      email: 'gone@example.com',
+      name: 'Gone',
+      isActive: false,
+    });
+
+    const res = await service.pollDeviceToken(rawCode);
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toBe('access_denied');
+    expect(mockApiKeyService.createApiKeyInTx).not.toHaveBeenCalled();
+    expect(mockPrisma.cliDeviceAuth.updateMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: {
+          id: 'row-deactivated',
+          status: { in: ['pending', 'approved'] },
+        },
+        data: expect.objectContaining({ status: 'denied' }),
+      })
+    );
+  });
+
+  it('rolls back approveUserCode when atomic auditLog.create fails', async () => {
+    mockPrisma.cliDeviceAuth.findUnique.mockResolvedValueOnce({
+      id: 'dev-auth-1',
+      deviceName: 'ThumPiks CLI',
+      scopes: ['thumbnails:read'],
+    });
+    mockPrisma.auditLog.create.mockRejectedValueOnce(
+      new Error('audit db down')
+    );
+
+    await expect(
+      service.approveUserCode('user-1', 'BCDF-GHJK')
+    ).rejects.toThrow('audit db down');
   });
 });

@@ -290,6 +290,9 @@ describe('ApiKeyService', () => {
         apiKey: {
           updateMany: jest.fn().mockResolvedValue({ count: 3 }),
         },
+        cliDeviceAuth: {
+          updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+        },
       };
 
       const count = await service.revokeAllUserApiKeys(
@@ -311,6 +314,13 @@ describe('ApiKeyService', () => {
           }),
         })
       );
+      expect(txClient.cliDeviceAuth.updateMany).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-1',
+          status: { in: ['pending', 'approved'] },
+        },
+        data: { status: 'denied' },
+      });
     });
   });
 

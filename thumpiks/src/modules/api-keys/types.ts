@@ -28,6 +28,7 @@ export interface CreateApiKeyInput {
   expiresAt?: Date | null;
   source?: ApiKeySource;
   deviceInfo?: ApiKeyDeviceInfo | null;
+  deviceAuthId?: string;
 }
 
 export interface CreatedApiKeyResult extends ApiKeyMetadata {
