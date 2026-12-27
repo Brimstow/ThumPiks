@@ -10,6 +10,10 @@ const AI_TOOL_TIMEOUT_MS: Record<string, number> = {
   'face-swap': 55_000,
   upscale:    70_000,
   expand:     55_000,
+  segment:    120_000,
+  decompose:  120_000,
+  'magic-grab': 120_000,
+  'grab-text': 120_000,
   default:    55_000,
 };
 

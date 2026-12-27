@@ -66,8 +66,11 @@ const PresetEditor: React.FC<PresetEditorProps> = ({ preset, onClose, onOpenFull
     dispatch,
     addImageLayer,
     addTextLayer,
+    addStyledTextLayer,
     addShapeLayer,
     addDrawingLayer,
+    startBatch,
+    endBatch,
     selectLayer,
     clearSelection,
     selectedLayers,
@@ -646,7 +649,10 @@ const PresetEditor: React.FC<PresetEditorProps> = ({ preset, onClose, onOpenFull
                 selectedLayers={selectedLayers}
                 onAddImageLayer={addImageLayer}
                 onAddTextLayer={addTextLayer}
+                onAddStyledTextLayer={addStyledTextLayer}
                 onUpdateLayer={handleLayerUpdate}
+                onStartBatch={startBatch}
+                onEndBatch={endBatch}
               />
             )}
             {sideTab === 'layers' && (

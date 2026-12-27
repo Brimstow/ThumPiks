@@ -54,5 +54,7 @@ export {
   aiEnhance,
   aiSegment,
   aiDecompose,
+  aiMagicGrab,
+  aiGrabText,
   aiExpand,
 } from './thumbnail-ai-edit.controller';

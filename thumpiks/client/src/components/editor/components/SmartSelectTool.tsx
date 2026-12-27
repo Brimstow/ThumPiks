@@ -34,6 +34,11 @@ interface SmartSelectToolProps {
     image: string;
     points: { x: number; y: number; label: 'foreground' | 'background' }[];
   }) => Promise<{ mask: string; bounds: { x: number; y: number; width: number; height: number } } | null>;
+  // Tier 2 Magic Grab action directly from click selection
+  onMagicGrab?: (request: {
+    points: { x: number; y: number; label: 'foreground' | 'background' }[];
+    eraseFromSource: boolean;
+  }) => Promise<void>;
 }
 
 interface SelectionPoint {
@@ -64,8 +69,10 @@ const SmartSelectTool: React.FC<SmartSelectToolProps> = ({
   onClearSelection,
   getCanvasImage,
   onSegment,
+  onMagicGrab,
 }) => {
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isGrabbing, setIsGrabbing] = useState(false);
   const [clickPoints, setClickPoints] = useState<SelectionPoint[]>([]);
   const [marchingAntOffset, setMarchingAntOffset] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -90,12 +97,17 @@ const SmartSelectTool: React.FC<SmartSelectToolProps> = ({
   ) => {
     if (!enabled || isProcessing || !onSegment) return;
 
-    // Convert client coordinates to canvas coordinates
-    const canvasRect = document.querySelector('.canvas-container')?.getBoundingClientRect();
-    if (!canvasRect) return;
+    // Measure the actual rendered <canvas> rect directly — getBoundingClientRect()
+    // already incorporates CSS centering margins, pan, and zoom (MDN spec).
+    const canvasEl =
+      document.querySelector('.canvas-wrapper canvas') ??
+      document.querySelector('.canvas-container canvas');
+    if (!canvasEl) return;
+    const canvasRect = canvasEl.getBoundingClientRect();
+    if (!canvasRect || canvasRect.width === 0 || canvasRect.height === 0) return;
 
-    const canvasX = (clientX - canvasRect.left - canvasPan.x) / canvasZoom;
-    const canvasY = (clientY - canvasRect.top - canvasPan.y) / canvasZoom;
+    const canvasX = ((clientX - canvasRect.left) / canvasRect.width) * canvasWidth;
+    const canvasY = ((clientY - canvasRect.top) / canvasRect.height) * canvasHeight;
 
     // Determine selection mode based on modifiers
     let mode: SmartSelectionState['mode'] = 'replace';
@@ -326,6 +338,105 @@ const SmartSelectTool: React.FC<SmartSelectToolProps> = ({
         <div className="smart-select-error">
           <span>{error}</span>
           <button onClick={() => setError(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {/* Floating Magic Grab Action Bar when points are selected */}
+      {onMagicGrab && clickPoints.length > 0 && !isProcessing && (
+        <div
+          className="smart-select-actions"
+          style={{
+            position: 'absolute',
+            bottom: 16,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 105,
+            display: 'flex',
+            gap: 8,
+            padding: '8px 12px',
+            background: 'rgba(15, 23, 42, 0.94)',
+            border: '1px solid rgba(255,255,255,0.16)',
+            borderRadius: 10,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+          }}
+        >
+          <button
+            type="button"
+            disabled={isGrabbing}
+            onClick={async () => {
+              setIsGrabbing(true);
+              setError(null);
+              try {
+                await onMagicGrab({ points: clickPoints, eraseFromSource: true });
+                setClickPoints([]);
+                onClearSelection();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Magic Grab failed');
+              } finally {
+                setIsGrabbing(false);
+              }
+            }}
+            style={{
+              padding: '6px 12px',
+              background: '#6366f1',
+              color: '#fff',
+              border: 'none',
+              borderRadius: 6,
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: isGrabbing ? 'wait' : 'pointer',
+            }}
+          >
+            {isGrabbing ? 'Grabbing...' : 'Magic Grab (12 cr)'}
+          </button>
+          <button
+            type="button"
+            disabled={isGrabbing}
+            onClick={async () => {
+              setIsGrabbing(true);
+              setError(null);
+              try {
+                await onMagicGrab({ points: clickPoints, eraseFromSource: false });
+                setClickPoints([]);
+                onClearSelection();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Cutout failed');
+              } finally {
+                setIsGrabbing(false);
+              }
+            }}
+            style={{
+              padding: '6px 12px',
+              background: 'rgba(255,255,255,0.12)',
+              color: '#fff',
+              border: '1px solid rgba(255,255,255,0.2)',
+              borderRadius: 6,
+              fontSize: 12,
+              cursor: isGrabbing ? 'wait' : 'pointer',
+            }}
+          >
+            Cutout Only (3 cr)
+          </button>
+          <button
+            type="button"
+            disabled={isGrabbing}
+            onClick={() => {
+              setClickPoints([]);
+              onClearSelection();
+              setError(null);
+            }}
+            style={{
+              padding: '6px 10px',
+              background: 'transparent',
+              color: '#94a3b8',
+              border: 'none',
+              borderRadius: 6,
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+          >
+            Clear
+          </button>
         </div>
       )}
 

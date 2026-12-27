@@ -5,9 +5,14 @@ import { logger } from '../../utils/logger';
 import {
   openRouterService,
   replicateService,
+  falService,
   ensureBase64,
   ensureUrl,
 } from './thumbnail.shared';
+import {
+  smartDecomposeService,
+  ImageInputError,
+} from './smart-decompose.service';
 import { getFaceSwapService } from './replicate-face-swap.service';
 import {
   resolveModelFromTier,
@@ -19,6 +24,7 @@ import {
 import {
   deductCreditsWithReceipt,
   refundCredits,
+  refundPartialCredits,
 } from '../credit/credit.service';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
@@ -32,7 +38,7 @@ function respondAiError(
   error: unknown,
   fallbackMessage: string
 ): Response {
-  if (error instanceof SafeUrlError) {
+  if (error instanceof SafeUrlError || error instanceof ImageInputError) {
     return res.status(error.statusCode).json({ error: error.message });
   }
   return res.status(500).json({
@@ -677,9 +683,14 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
     }
 
     try {
+      const imageBase64 = await ensureBase64(image);
+
       if (mode === 'interactive') {
         // Interactive mode: click-to-select
-        const result = await replicateService.segmentInteractive(image, clicks);
+        const result = await replicateService.segmentInteractive(
+          imageBase64,
+          clicks
+        );
 
         // Emit analytics event
         emitAnalyticsEvent(
@@ -703,7 +714,7 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
         });
       } else {
         // Auto mode: grid-based detection of all objects
-        const result = await replicateService.segment(image, options);
+        const result = await replicateService.segment(imageBase64, options);
 
         // Emit analytics event
         emitAnalyticsEvent(user.id, 'ai-tool', 'segment', 'ai-segment-auto', {
@@ -731,23 +742,27 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
       'Error in AI segment',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI segment failed',
-    });
+    return respondAiError(res, error, 'AI segment failed');
   }
 };
 
 /**
- * Decompose an image into isolated semantic layers using SAM auto-segmentation.
- * Each detected object becomes a separate RGBA layer that can be independently
- * edited, moved, or styled in the Advanced Editor.
+ * Tier 1 / Tier 1+ Smart Decompose:
+ * - 'quick' (default): soft foreground matting + connected components + clean-plate erasure (14 cr; 16 cr w/ includeText)
+ * - 'multi-object': optional VLM-guided multi-object pass + soft matting + exclusive ownership + 1 shared clean-plate (16 cr; 18 cr w/ includeText)
+ * - 'legacy': original SAM 2 / hybrid pipeline for backward compatibility (14 cr)
  */
 export const aiDecompose = async (req: AuthRequest, res: Response) => {
   try {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { image, maxLayers = 14 } = req.body;
+    const {
+      image,
+      maxLayers = 8,
+      mode = 'quick',
+      includeText = false,
+    } = req.body;
 
     if (!image) {
       return res.status(400).json({
@@ -755,15 +770,51 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    if (!replicateService.isConfigured()) {
+    if (mode !== 'quick' && mode !== 'multi-object' && mode !== 'legacy') {
+      return res.status(400).json({
+        error: 'Invalid mode. Must be "quick", "multi-object", or "legacy"',
+      });
+    }
+
+    const useLegacy = mode === 'legacy';
+    if (useLegacy && !replicateService.isConfigured()) {
       return res.status(503).json({
         error:
           'Replicate AI service not configured. Please set REPLICATE_API_KEY.',
       });
     }
+    if (
+      !useLegacy &&
+      !falService.isConfigured() &&
+      !replicateService.isConfigured()
+    ) {
+      return res.status(503).json({
+        error:
+          'AI service not configured. Please set FAL_KEY or REPLICATE_API_KEY.',
+      });
+    }
+    if (
+      !useLegacy &&
+      (mode === 'multi-object' || Boolean(includeText)) &&
+      !openRouterService.isConfigured()
+    ) {
+      return res.status(503).json({
+        error:
+          'Multi-object decomposition and Grab Text require OPENROUTER_API_KEY.',
+      });
+    }
 
-    // Credit check & atomic deduction - flat credit cost from model-tiers.config
-    const creditCost = getFlatToolCreditCost('decompose');
+    const toolId = useLegacy
+      ? 'decompose'
+      : mode === 'multi-object'
+        ? includeText
+          ? 'decompose-full'
+          : 'decompose-multi'
+        : includeText
+          ? 'decompose-multi'
+          : 'decompose';
+
+    const creditCost = getFlatToolCreditCost(toolId);
     const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
@@ -777,24 +828,73 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
     }
 
     try {
-      const result = await replicateService.decompose(
-        image,
-        maxLayers,
-        openRouterService
-      );
+      const imageBase64 = await ensureBase64(image);
 
-      // Emit analytics event
+      if (useLegacy) {
+        const result = await replicateService.decompose(
+          imageBase64,
+          maxLayers,
+          openRouterService
+        );
+
+        emitAnalyticsEvent(user.id, 'ai-tool', 'decompose', 'ai-decompose', {
+          layerCount: result.layers.length,
+          maxLayers,
+          pipeline: result.pipeline,
+        });
+
+        return res.status(200).json({
+          success: true,
+          mode: 'legacy',
+          layers: result.layers,
+          predictionId: result.predictionId,
+          pipeline: result.pipeline,
+        });
+      }
+
+      const safeMaxObjects = Math.min(8, Math.max(1, Number(maxLayers) || 8));
+      const result = await smartDecomposeService.quickDecompose(imageBase64, {
+        mode,
+        maxObjects: safeMaxObjects,
+        includeText: Boolean(includeText),
+        userId: user.id,
+      });
+
+      const eraseSucceeded = result.background.cleanPlateStatus === 'clean';
+      const multiSucceeded = result.mode === 'multi-object';
+      const textSucceeded =
+        Boolean(includeText) && result.textStatus !== 'failed';
+      let actualCost = eraseSucceeded
+        ? getFlatToolCreditCost('decompose')
+        : getFlatToolCreditCost('remove-bg');
+      if (multiSucceeded) actualCost += 2;
+      if (textSucceeded) actualCost += 2;
+      actualCost = Math.min(creditCost, actualCost);
+      const creditsRefunded = creditCost - actualCost;
+      if (creditsRefunded > 0) {
+        await refundPartialCredits(
+          user.id,
+          creditsRefunded,
+          'AI decompose partial degradation refund',
+          receipt
+        );
+      }
+
       emitAnalyticsEvent(user.id, 'ai-tool', 'decompose', 'ai-decompose', {
+        mode: result.mode,
+        provider: result.provider,
         layerCount: result.layers.length,
-        maxLayers,
+        includeText: Boolean(includeText),
+        cleanPlateStatus: result.background.cleanPlateStatus,
+        creditsRefunded,
         pipeline: result.pipeline,
       });
 
       return res.status(200).json({
         success: true,
-        layers: result.layers,
-        predictionId: result.predictionId,
-        pipeline: result.pipeline,
+        ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
       });
     } catch (apiError) {
       // Refund credits on API failure
@@ -806,9 +906,228 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       'Error in AI decompose',
       error instanceof Error ? error : new Error(String(error))
     );
-    return res.status(500).json({
-      error: error instanceof Error ? error.message : 'AI decompose failed',
-    });
+    return respondAiError(res, error, 'AI decompose failed');
+  }
+};
+
+/**
+ * Tier 2: Magic Grab — Targeted / Recursive Sub-Grab from full image or cutout layer.
+ * Accepts clicks, box, or text prompt; optionally erases grabbed object from source layer.
+ */
+export const aiMagicGrab = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const { image, clicks, box, prompt, eraseFromSource = true } = req.body;
+
+    if (!image) {
+      return res.status(400).json({ error: 'Image is required' });
+    }
+
+    const hasClicks = Array.isArray(clicks) && clicks.length > 0;
+    const hasBox =
+      box &&
+      typeof box === 'object' &&
+      Number(box.width) > 0 &&
+      Number(box.height) > 0;
+    const cleanPrompt =
+      typeof prompt === 'string' ? prompt.trim().slice(0, 200) : '';
+
+    if (!hasClicks && !hasBox && !cleanPrompt) {
+      return res.status(400).json({
+        error: 'Provide at least one click point, bounding box, or text prompt',
+      });
+    }
+
+    if (!falService.isConfigured() && !replicateService.isConfigured()) {
+      return res.status(503).json({
+        error:
+          'AI service not configured. Please set FAL_KEY or REPLICATE_API_KEY.',
+      });
+    }
+
+    const shouldErase = eraseFromSource !== false;
+    const creditCost = getFlatToolCreditCost(
+      shouldErase ? 'magic-grab' : 'magic-grab-cutout'
+    );
+    const receipt = await deductCreditsWithReceipt(
+      user.id,
+      creditCost,
+      shouldErase ? 'AI magic-grab (with erase)' : 'AI magic-grab (cutout only)'
+    );
+    if (!receipt) {
+      return res.status(402).json({
+        error: 'Insufficient credits',
+        required: creditCost,
+      });
+    }
+
+    try {
+      const imageBase64 = await ensureBase64(image);
+      const safeClicks = hasClicks
+        ? clicks
+            .slice(0, 20)
+            .map((c: { x: unknown; y: unknown; label: unknown }) => ({
+              x: Number(c.x) || 0,
+              y: Number(c.y) || 0,
+              label: (Number(c.label) === 0 ? 0 : 1) as 0 | 1,
+            }))
+        : undefined;
+      const safeBox = hasBox
+        ? {
+            x: Math.max(0, Number(box.x) || 0),
+            y: Math.max(0, Number(box.y) || 0),
+            width: Math.max(1, Number(box.width) || 1),
+            height: Math.max(1, Number(box.height) || 1),
+          }
+        : undefined;
+
+      const result = await smartDecomposeService.magicGrab(imageBase64, {
+        ...(safeClicks ? { clicks: safeClicks } : {}),
+        ...(safeBox ? { box: safeBox } : {}),
+        ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
+        eraseFromSource: shouldErase,
+        userId: user.id,
+      });
+
+      let creditsRefunded = 0;
+      if (shouldErase && result.cleanPlateStatus !== 'clean') {
+        const cutoutCost = getFlatToolCreditCost('magic-grab-cutout');
+        creditsRefunded = Math.max(0, creditCost - cutoutCost);
+        if (creditsRefunded > 0) {
+          await refundPartialCredits(
+            user.id,
+            creditsRefunded,
+            'AI magic-grab erase fallback refund',
+            receipt
+          );
+        }
+      }
+
+      emitAnalyticsEvent(user.id, 'ai-tool', 'magic-grab', 'ai-magic-grab', {
+        provider: result.provider,
+        eraseFromSource: shouldErase,
+        cleanPlateStatus: result.cleanPlateStatus,
+        creditsRefunded,
+        hasPrompt: Boolean(cleanPrompt),
+      });
+
+      return res.status(200).json({
+        success: true,
+        ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
+      });
+    } catch (apiError) {
+      await refundCredits(user.id, creditCost, 'AI magic-grab failed', receipt);
+      throw apiError;
+    }
+  } catch (error) {
+    logger.error(
+      'Error in AI magic-grab',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return respondAiError(res, error, 'AI magic-grab failed');
+  }
+};
+
+/**
+ * Tier 3: Grab Text — Structured OCR + deterministic pixel color/stroke sampling
+ * -> editable Canvas 2D TextLayer + optional clean-plate text erasure.
+ */
+export const aiGrabText = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const { image, eraseFromSource = true, maxBlocks = 12 } = req.body;
+
+    if (!image) {
+      return res.status(400).json({ error: 'Image is required' });
+    }
+
+    if (!openRouterService.isConfigured()) {
+      return res.status(503).json({
+        error:
+          'Vision OCR service not configured. Please set OPENROUTER_API_KEY.',
+      });
+    }
+
+    const shouldErase = eraseFromSource !== false;
+    if (
+      shouldErase &&
+      !falService.isConfigured() &&
+      !replicateService.isConfigured()
+    ) {
+      return res.status(503).json({
+        error:
+          'Text erasure requires FAL_KEY or REPLICATE_API_KEY. Set eraseFromSource=false for OCR only.',
+      });
+    }
+
+    const creditCost = getFlatToolCreditCost(
+      shouldErase ? 'grab-text' : 'grab-text-ocr'
+    );
+    const receipt = await deductCreditsWithReceipt(
+      user.id,
+      creditCost,
+      shouldErase ? 'AI grab-text (with erase)' : 'AI grab-text (OCR only)'
+    );
+    if (!receipt) {
+      return res.status(402).json({
+        error: 'Insufficient credits',
+        required: creditCost,
+      });
+    }
+
+    try {
+      const imageBase64 = await ensureBase64(image);
+      const safeMaxBlocks = Math.min(20, Math.max(1, Number(maxBlocks) || 12));
+      const result = await smartDecomposeService.grabText(imageBase64, {
+        eraseFromSource: shouldErase,
+        maxBlocks: safeMaxBlocks,
+        userId: user.id,
+      });
+
+      let creditsRefunded = 0;
+      if (shouldErase && result.cleanPlateStatus !== 'clean') {
+        const ocrCost = getFlatToolCreditCost('grab-text-ocr');
+        creditsRefunded = Math.max(0, creditCost - ocrCost);
+        if (creditsRefunded > 0) {
+          await refundPartialCredits(
+            user.id,
+            creditsRefunded,
+            'AI grab-text erase skipped/fallback refund',
+            receipt
+          );
+        }
+      }
+
+      emitAnalyticsEvent(user.id, 'ai-tool', 'grab-text', 'ai-grab-text', {
+        provider: result.provider,
+        blockCount: result.textBlocks.length,
+        eraseFromSource: shouldErase,
+        cleanPlateStatus: result.cleanPlateStatus,
+        creditsRefunded,
+      });
+
+      return res.status(200).json({
+        success: true,
+        ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
+      });
+    } catch (apiError) {
+      await refundCredits(user.id, creditCost, 'AI grab-text failed', receipt);
+      throw apiError;
+    }
+  } catch (error) {
+    logger.error(
+      'Error in AI grab-text',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return respondAiError(res, error, 'AI grab-text failed');
   }
 };
 

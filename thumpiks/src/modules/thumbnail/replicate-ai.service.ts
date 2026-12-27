@@ -143,7 +143,10 @@ export class ReplicateAIService {
     segment: 'REPLICATE_MODEL_SEGMENT',
     segmentInteractive: 'REPLICATE_MODEL_SEGMENT_INTERACTIVE',
     sam3: 'REPLICATE_MODEL_SAM3',
+    groundedSam: 'REPLICATE_MODEL_GROUNDED_SAM',
     removeBg: 'REPLICATE_MODEL_REMOVE_BG',
+    birefnet: 'REPLICATE_MODEL_BIREFNET',
+    eraser: 'REPLICATE_MODEL_ERASER',
     upscale: 'REPLICATE_MODEL_UPSCALE',
     expand: 'REPLICATE_MODEL_EXPAND',
   } as const;
@@ -182,6 +185,14 @@ export class ReplicateAIService {
 
     const model = process.env[envVar];
     if (!model) {
+      // Official always-on fallback for Bria Eraser so staging works without extra env setup.
+      if (toolType === 'eraser') {
+        return 'bria/eraser';
+      }
+      // BiRefNet falls back to configured RMBG 2.0 (which is BiRefNet-backed).
+      if (toolType === 'birefnet' && process.env.REPLICATE_MODEL_REMOVE_BG) {
+        return process.env.REPLICATE_MODEL_REMOVE_BG;
+      }
       throw new Error(
         `Replicate model not configured. Set ${envVar} environment variable.`
       );
@@ -418,7 +429,10 @@ export class ReplicateAIService {
     }
 
     const model = this.getModelForTool('sam3');
-    const imageUrl = this.ensureDataUrl(imageBase64);
+    const imageUrl =
+      imageBase64.startsWith('http://') || imageBase64.startsWith('https://')
+        ? imageBase64
+        : this.ensureDataUrl(imageBase64);
 
     const input: Record<string, unknown> = {
       image: imageUrl,
@@ -1632,6 +1646,108 @@ export class ReplicateAIService {
       ? (base64.split(',')[1] ?? base64)
       : base64;
     return Buffer.from(data, 'base64');
+  }
+
+  // ===========================================================================
+  // ERASE REGION (Bria Eraser - white=255 erase, black=0 keep)
+  // ===========================================================================
+
+  /**
+   * Erase masked region from an image using `bria/eraser` (official model).
+   * Mask polarity: WHITE (255) = erase, BLACK (0) = keep.
+   * Accepts HTTPS URLs (preferred for >256KB inputs) or base64 data URLs.
+   */
+  async eraseRegion(
+    imageInput: string,
+    maskInput: string,
+    options?: { preserveAlpha?: boolean }
+  ): Promise<string> {
+    if (!this.apiKey) {
+      throw new Error('Replicate API key not configured');
+    }
+
+    const model = this.getModelForTool('eraser');
+    const image =
+      imageInput.startsWith('http://') || imageInput.startsWith('https://')
+        ? imageInput
+        : this.ensureDataUrl(imageInput);
+    const mask =
+      maskInput.startsWith('http://') || maskInput.startsWith('https://')
+        ? maskInput
+        : this.ensureDataUrl(maskInput);
+
+    const prediction = await this.runPrediction(model, {
+      image,
+      mask,
+      preserve_alpha: options?.preserveAlpha ?? true,
+    });
+
+    const rawOutput = prediction.output;
+    const output = Array.isArray(rawOutput)
+      ? (rawOutput as string[])[0]
+      : rawOutput;
+
+    if (!output || typeof output !== 'string') {
+      throw new Error('No output image from eraser model');
+    }
+
+    return output;
+  }
+
+  /**
+   * Optional text-prompted segmentation via Grounded-SAM (`REPLICATE_MODEL_GROUNDED_SAM`)
+   * or SAM 3 (`REPLICATE_MODEL_SAM3`).
+   */
+  async segmentWithGroundedSam(
+    imageInput: string,
+    prompt: string
+  ): Promise<{ maskUrl: string; predictionId: string }> {
+    if (!this.apiKey) {
+      throw new Error('Replicate API key not configured');
+    }
+
+    if (process.env.REPLICATE_MODEL_SAM3) {
+      return this.segmentWithText(imageInput, prompt);
+    }
+
+    const model = this.getModelForTool('groundedSam');
+    const image =
+      imageInput.startsWith('http://') || imageInput.startsWith('https://')
+        ? imageInput
+        : this.ensureDataUrl(imageInput);
+
+    const prediction = await this.runPrediction(model, {
+      image,
+      mask_prompt: prompt,
+      adjustment_factor: 0,
+    });
+
+    const output = prediction.output;
+    let maskUrl: string | undefined;
+    if (typeof output === 'string') {
+      maskUrl = output;
+    } else if (Array.isArray(output)) {
+      // Grounded-SAM typically returns [annotatedImage, maskImage, ...] or [maskImage]
+      const candidate = output.length >= 2 ? output[1] : output[0];
+      if (typeof candidate === 'string') maskUrl = candidate;
+    } else if (
+      output &&
+      typeof output === 'object' &&
+      typeof (output as ReplicateSamOutput).mask === 'string'
+    ) {
+      maskUrl = (output as ReplicateSamOutput).mask;
+    }
+
+    if (!maskUrl) {
+      throw new Error(
+        `Grounded-SAM returned unexpected output format for prompt "${prompt}"`
+      );
+    }
+
+    return {
+      maskUrl,
+      predictionId: String(prediction.id),
+    };
   }
 
   // ===========================================================================

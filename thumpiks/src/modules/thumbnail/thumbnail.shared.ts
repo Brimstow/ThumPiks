@@ -4,6 +4,7 @@ import { ThumbnailService } from './thumbnail.service';
 import { ImageProcessingService } from './image-processing.service';
 import { OpenRouterAIService } from './openrouter-ai.service';
 import { ReplicateAIService } from './replicate-ai.service';
+import { FalAIService } from './fal-ai.service';
 import { CometAIService } from './comet-ai.service';
 import { ZenmuxAIService } from './zenmux-ai.service';
 import { PrismaClient } from '@prisma/client';
@@ -91,6 +92,7 @@ export const getImageProcessingService = () => {
 // Initialize AI service instances (singletons)
 export const openRouterService = new OpenRouterAIService();
 export const replicateService = new ReplicateAIService();
+export const falService = new FalAIService();
 export const cometService = new CometAIService();
 export const zenmuxService = new ZenmuxAIService();
 

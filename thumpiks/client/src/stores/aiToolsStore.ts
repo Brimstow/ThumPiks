@@ -11,6 +11,8 @@ import type { VisionAnalysisResult, BingImageResult } from '../types/vision.type
 // TYPES
 // ============================================
 
+export type DecomposeSubMode = 'quick' | 'magic-grab' | 'grab-text';
+
 type AIToolTab = 'generate' | 'ai-text' | 'inpaint' | 'remove-bg' | 'face-swap' | 'upscale' | 'enhance' | 'expand' | 'decompose' | 'analyze' | 'vision' | 'vision-search';
 type EnhanceType = 'auto' | 'sharpen' | 'denoise' | 'color';
 type UpscaleModel = 'general' | 'face' | 'anime';
@@ -51,6 +53,7 @@ interface AITextSuggestion {
 interface AIToolsState {
   // Active tab
   activeTab: AIToolTab;
+  decomposeSubMode: DecomposeSubMode;
   
   // AI Text generation
   textPrompt: string;
@@ -101,6 +104,7 @@ interface AIToolsState {
 interface AIToolsActions {
   // Tab
   setActiveTab: (tab: AIToolTab) => void;
+  setDecomposeSubMode: (mode: DecomposeSubMode) => void;
   
   // Generation settings
   setPrompt: (prompt: string) => void;
@@ -164,6 +168,7 @@ type AIToolsStore = AIToolsState & AIToolsActions;
 
 const initialState: AIToolsState = {
   activeTab: 'generate',
+  decomposeSubMode: 'quick',
   textPrompt: '',
   textContext: '',
   textTone: 'clickbait',
@@ -204,6 +209,7 @@ export const useAIToolsStore = create<AIToolsStore>()(
 
       // Tab
       setActiveTab: (tab) => set({ activeTab: tab }),
+      setDecomposeSubMode: (mode) => set({ decomposeSubMode: mode }),
 
       // Generation settings
       setPrompt: (prompt) => set({ prompt }),
@@ -287,6 +293,7 @@ export const useAIToolsStore = create<AIToolsStore>()(
       partialize: (state) => ({
         // Persist settings and results
         activeTab: state.activeTab,
+        decomposeSubMode: state.decomposeSubMode,
         prompt: state.prompt,
         negativePrompt: state.negativePrompt,
         style: state.style,

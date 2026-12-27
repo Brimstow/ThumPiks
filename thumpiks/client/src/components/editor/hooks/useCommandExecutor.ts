@@ -578,8 +578,8 @@ export function useCommandExecutor(
           if (!targetLayer) throw new Error(`Could not find target layer "${action.target}". Try selecting an image layer first.`);
           if (targetLayer.type !== 'image') throw new Error(`Target "${targetLayer.name}" is not an image layer. Decompose only works on images.`);
           const maxLayers = typeof action.params.maxLayers === 'number' ? action.params.maxLayers : 8;
-          // JJ: Per-tool AbortController with timeout
-          const { controller: decompCtrl, timeoutId: decompTimeout } = createAIToolAbortController('generate');
+          // Per-tool AbortController with full 120s decompose timeout
+          const { controller: decompCtrl, timeoutId: decompTimeout } = createAIToolAbortController('decompose');
           try {
             const decomposeResp = await authPost('/api/thumbnails/ai/decompose', {
               image: (targetLayer as ImageLayer).src,
@@ -588,9 +588,12 @@ export function useCommandExecutor(
             clearTimeout(decompTimeout);
             if (decomposeResp.ok) {
               const decomposeData = await decomposeResp.json();
-              if (decomposeData.success && decomposeData.layers) {
-                decomposeData.layers.forEach((layer: { imageBase64: string }, idx: number) => {
-                  callbacks.addImageLayer(layer.imageBase64, `Decomposed ${idx + 1}`);
+              if (decomposeData.success && Array.isArray(decomposeData.layers)) {
+                decomposeData.layers.forEach((layer: { name?: string; imageUrl?: string; imageBase64?: string }, idx: number) => {
+                  const src = layer.imageUrl || layer.imageBase64;
+                  if (src) {
+                    callbacks.addImageLayer(src, layer.name || `Decomposed ${idx + 1}`);
+                  }
                 });
               }
             }

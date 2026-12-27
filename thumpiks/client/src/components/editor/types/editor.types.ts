@@ -816,7 +816,9 @@ export type QuickActionType =
   | 'restyle'
   | 'animate'
   | 'effects'
-  | 'decompose';
+  | 'decompose'
+  | 'magic-grab'
+  | 'grab-text';
 
 export interface QuickAction {
   id: QuickActionType;

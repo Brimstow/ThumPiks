@@ -30,6 +30,8 @@ import {
   aiEnhance,
   aiSegment,
   aiDecompose,
+  aiMagicGrab,
+  aiGrabText,
   aiExpand,
   getAIToolModels,
   // Trash / Restore endpoints
@@ -384,8 +386,8 @@ router.post(
   (req, res) => aiSegment(req as AuthRequest, res)
 );
 
-// Decompose - Auto-decompose image into isolated layers using SAM (invalidates thumbnail cache)
-// Body: { image: base64, maxLayers?: number }
+// Decompose - 3-Tier Smart Decompose (quick, multi-object, legacy)
+// Body: { image: base64|url, mode?: 'quick' | 'multi-object' | 'legacy', maxLayers?: number, includeText?: boolean }
 router.post(
   '/ai/decompose',
   creditGenerationRateLimit,
@@ -396,6 +398,34 @@ router.post(
     `thumbnail:*`,
   ]),
   (req, res) => aiDecompose(req as AuthRequest, res)
+);
+
+// Magic Grab - Tier 2 targeted / recursive sub-grab
+// Body: { image: base64|url, clicks?: Array<{x,y,label:0|1}>, box?: {x,y,width,height}, prompt?: string, eraseFromSource?: boolean }
+router.post(
+  '/ai/magic-grab',
+  creditGenerationRateLimit,
+  userAiRateLimit,
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
+  (req, res) => aiMagicGrab(req as AuthRequest, res)
+);
+
+// Grab Text - Tier 3 OCR -> editable Canvas 2D TextLayer + optional text erasure
+// Body: { image: base64|url, eraseFromSource?: boolean, maxBlocks?: number }
+router.post(
+  '/ai/grab-text',
+  creditGenerationRateLimit,
+  userAiRateLimit,
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+  ]),
+  (req, res) => aiGrabText(req as AuthRequest, res)
 );
 
 // Expand - Outpaint/extend canvas in any direction (invalidates thumbnail cache)
