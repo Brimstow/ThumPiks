@@ -9,7 +9,10 @@ import {
   ensureBase64,
   ensureUrl,
 } from './thumbnail.shared';
-import { smartDecomposeService } from './smart-decompose.service';
+import {
+  smartDecomposeService,
+  ImageInputError,
+} from './smart-decompose.service';
 import { getFaceSwapService } from './replicate-face-swap.service';
 import {
   resolveModelFromTier,
@@ -21,6 +24,7 @@ import {
 import {
   deductCreditsWithReceipt,
   refundCredits,
+  refundPartialCredits,
 } from '../credit/credit.service';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
@@ -34,7 +38,7 @@ function respondAiError(
   error: unknown,
   fallbackMessage: string
 ): Response {
-  if (error instanceof SafeUrlError) {
+  if (error instanceof SafeUrlError || error instanceof ImageInputError) {
     return res.status(error.statusCode).json({ error: error.message });
   }
   return res.status(500).json({
@@ -789,6 +793,16 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
           'AI service not configured. Please set FAL_KEY or REPLICATE_API_KEY.',
       });
     }
+    if (
+      !useLegacy &&
+      (mode === 'multi-object' || Boolean(includeText)) &&
+      !openRouterService.isConfigured()
+    ) {
+      return res.status(503).json({
+        error:
+          'Multi-object decomposition and Grab Text require OPENROUTER_API_KEY.',
+      });
+    }
 
     const toolId = useLegacy
       ? 'decompose'
@@ -846,18 +860,41 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
         userId: user.id,
       });
 
+      const eraseSucceeded = result.background.cleanPlateStatus === 'clean';
+      const multiSucceeded = result.mode === 'multi-object';
+      const textSucceeded =
+        Boolean(includeText) && result.textStatus !== 'failed';
+      let actualCost = eraseSucceeded
+        ? getFlatToolCreditCost('decompose')
+        : getFlatToolCreditCost('remove-bg');
+      if (multiSucceeded) actualCost += 2;
+      if (textSucceeded) actualCost += 2;
+      actualCost = Math.min(creditCost, actualCost);
+      const creditsRefunded = creditCost - actualCost;
+      if (creditsRefunded > 0) {
+        await refundPartialCredits(
+          user.id,
+          creditsRefunded,
+          'AI decompose partial degradation refund',
+          receipt
+        );
+      }
+
       emitAnalyticsEvent(user.id, 'ai-tool', 'decompose', 'ai-decompose', {
         mode: result.mode,
         provider: result.provider,
         layerCount: result.layers.length,
         includeText: Boolean(includeText),
         cleanPlateStatus: result.background.cleanPlateStatus,
+        creditsRefunded,
         pipeline: result.pipeline,
       });
 
       return res.status(200).json({
         success: true,
         ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
       });
     } catch (apiError) {
       // Refund credits on API failure
@@ -954,16 +991,33 @@ export const aiMagicGrab = async (req: AuthRequest, res: Response) => {
         userId: user.id,
       });
 
+      let creditsRefunded = 0;
+      if (shouldErase && result.cleanPlateStatus !== 'clean') {
+        const cutoutCost = getFlatToolCreditCost('magic-grab-cutout');
+        creditsRefunded = Math.max(0, creditCost - cutoutCost);
+        if (creditsRefunded > 0) {
+          await refundPartialCredits(
+            user.id,
+            creditsRefunded,
+            'AI magic-grab erase fallback refund',
+            receipt
+          );
+        }
+      }
+
       emitAnalyticsEvent(user.id, 'ai-tool', 'magic-grab', 'ai-magic-grab', {
         provider: result.provider,
         eraseFromSource: shouldErase,
         cleanPlateStatus: result.cleanPlateStatus,
+        creditsRefunded,
         hasPrompt: Boolean(cleanPrompt),
       });
 
       return res.status(200).json({
         success: true,
         ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
       });
     } catch (apiError) {
       await refundCredits(user.id, creditCost, 'AI magic-grab failed', receipt);
@@ -1036,16 +1090,33 @@ export const aiGrabText = async (req: AuthRequest, res: Response) => {
         userId: user.id,
       });
 
+      let creditsRefunded = 0;
+      if (shouldErase && result.cleanPlateStatus !== 'clean') {
+        const ocrCost = getFlatToolCreditCost('grab-text-ocr');
+        creditsRefunded = Math.max(0, creditCost - ocrCost);
+        if (creditsRefunded > 0) {
+          await refundPartialCredits(
+            user.id,
+            creditsRefunded,
+            'AI grab-text erase skipped/fallback refund',
+            receipt
+          );
+        }
+      }
+
       emitAnalyticsEvent(user.id, 'ai-tool', 'grab-text', 'ai-grab-text', {
         provider: result.provider,
         blockCount: result.textBlocks.length,
         eraseFromSource: shouldErase,
         cleanPlateStatus: result.cleanPlateStatus,
+        creditsRefunded,
       });
 
       return res.status(200).json({
         success: true,
         ...result,
+        creditsCharged: creditCost - creditsRefunded,
+        creditsRefunded,
       });
     } catch (apiError) {
       await refundCredits(user.id, creditCost, 'AI grab-text failed', receipt);

@@ -97,12 +97,17 @@ const SmartSelectTool: React.FC<SmartSelectToolProps> = ({
   ) => {
     if (!enabled || isProcessing || !onSegment) return;
 
-    // Convert client coordinates to canvas coordinates
-    const canvasRect = document.querySelector('.canvas-container')?.getBoundingClientRect();
-    if (!canvasRect) return;
+    // Measure the actual rendered <canvas> rect directly — getBoundingClientRect()
+    // already incorporates CSS centering margins, pan, and zoom (MDN spec).
+    const canvasEl =
+      document.querySelector('.canvas-wrapper canvas') ??
+      document.querySelector('.canvas-container canvas');
+    if (!canvasEl) return;
+    const canvasRect = canvasEl.getBoundingClientRect();
+    if (!canvasRect || canvasRect.width === 0 || canvasRect.height === 0) return;
 
-    const canvasX = (clientX - canvasRect.left - canvasPan.x) / canvasZoom;
-    const canvasY = (clientY - canvasRect.top - canvasPan.y) / canvasZoom;
+    const canvasX = ((clientX - canvasRect.left) / canvasRect.width) * canvasWidth;
+    const canvasY = ((clientY - canvasRect.top) / canvasRect.height) * canvasHeight;
 
     // Determine selection mode based on modifiers
     let mode: SmartSelectionState['mode'] = 'replace';

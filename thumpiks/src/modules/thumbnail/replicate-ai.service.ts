@@ -429,7 +429,10 @@ export class ReplicateAIService {
     }
 
     const model = this.getModelForTool('sam3');
-    const imageUrl = this.ensureDataUrl(imageBase64);
+    const imageUrl =
+      imageBase64.startsWith('http://') || imageBase64.startsWith('https://')
+        ? imageBase64
+        : this.ensureDataUrl(imageBase64);
 
     const input: Record<string, unknown> = {
       image: imageUrl,

@@ -216,6 +216,8 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
   const {
     activeTab,
     setActiveTab,
+    decomposeSubMode,
+    setDecomposeSubMode,
     prompt,
     setPrompt,
     negativePrompt,
@@ -280,12 +282,15 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
   const [isDecomposing, setIsDecomposing] = useState(false);
   const [decomposeError, setDecomposeError] = useState<string | null>(null);
   const [decomposeWarning, setDecomposeWarning] = useState<string | null>(null);
-  const [decomposeSubMode, setDecomposeSubMode] = useState<DecomposeSubMode>('quick');
   const [useMultiObject, setUseMultiObject] = useState(false);
   const [includeTextInDecompose, setIncludeTextInDecompose] = useState(false);
   const [magicGrabPrompt, setMagicGrabPrompt] = useState('');
   const [eraseFromSource, setEraseFromSource] = useState(true);
   const [decomposedLayers, setDecomposedLayers] = useState<DecomposedCutoutItem[]>([]);
+  const [decomposedSourceMeta, setDecomposedSourceMeta] = useState<{
+    sourceSize: { width: number; height: number };
+    layerTransform: LayerTransform;
+  } | null>(null);
   const [grabbedTextBlocks, setGrabbedTextBlocks] = useState<GrabbedTextBlockInput[]>([]);
   const [selectedTextBlockIdx, setSelectedTextBlockIdx] = useState<Set<number>>(new Set());
   const [grabbedTextMeta, setGrabbedTextMeta] = useState<{
@@ -587,8 +592,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       };
 
       setDecomposedLayers(resultLayers);
-      if (data.background?.warning) {
-        setDecomposeWarning(data.background.warning);
+      setDecomposedSourceMeta({ sourceSize, layerTransform: sourceTransform });
+      if (data.background?.warning || data.textWarning) {
+        setDecomposeWarning(
+          [data.background?.warning, data.textWarning].filter(Boolean).join(' ')
+        );
       }
 
       onStartBatch?.('Smart Decompose');
@@ -724,6 +732,12 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
 
   const handleGrabText = useCallback(async () => {
     if (!selectedImageLayer) return;
+    if (!onAddStyledTextLayer && !onAddTextLayer) {
+      setDecomposeError(
+        'Grab Text is unavailable in this view because text-layer insertion is not wired.'
+      );
+      return;
+    }
     setIsDecomposing(true);
     setDecomposeError(null);
     setDecomposeWarning(null);
@@ -751,7 +765,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
       const data = await response.json();
       const blocks: GrabbedTextBlockInput[] = Array.isArray(data.textBlocks) ? data.textBlocks : [];
       if (blocks.length === 0) {
-        setDecomposeWarning('No readable text overlays were detected in this image.');
+        setDecomposeWarning(
+          data.creditsRefunded
+            ? `No readable text overlays were detected. ${data.creditsRefunded} erase credits refunded.`
+            : 'No readable text overlays were detected in this image.'
+        );
         return;
       }
 
@@ -778,6 +796,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
           blocks.forEach(block => {
             onAddStyledTextLayer(solveGrabbedTextLayer(block, sourceTransform, sourceSize));
           });
+        } else if (onAddTextLayer) {
+          blocks.forEach(block => {
+            const solved = solveGrabbedTextLayer(block, sourceTransform, sourceSize);
+            onAddTextLayer(solved.content, solved.transform.x, solved.transform.y);
+          });
         }
       } finally {
         onEndBatch?.();
@@ -795,6 +818,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
     onEndBatch,
     onUpdateLayer,
     onAddStyledTextLayer,
+    onAddTextLayer,
   ]);
 
   const handleApplySelectedTextBlocks = useCallback(() => {
@@ -1672,19 +1696,26 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                       <button
                         key={idx}
                         className="ai-decompose-item"
-                        onClick={() =>
-                          imgSrc &&
+                        onClick={() => {
+                          if (!imgSrc) return;
+                          const mappedTransform = decomposedSourceMeta
+                            ? localBboxToCanvasTransform(
+                                layer.bounds,
+                                decomposedSourceMeta.layerTransform,
+                                decomposedSourceMeta.sourceSize
+                              )
+                            : {
+                                x: layer.bounds.x,
+                                y: layer.bounds.y,
+                                width: layer.bounds.width,
+                                height: layer.bounds.height,
+                              };
                           onAddImageLayer(imgSrc, layer.name || `Cutout ${idx + 1}`, false, {
-                            transform: {
-                              x: layer.bounds.x,
-                              y: layer.bounds.y,
-                              width: layer.bounds.width,
-                              height: layer.bounds.height,
-                            },
+                            transform: mappedTransform,
                             originalWidth: layer.bounds.width,
                             originalHeight: layer.bounds.height,
-                          })
-                        }
+                          });
+                        }}
                         title={`Coverage: ${(layer.score * 100).toFixed(0)}% • ${layer.bounds.width}×${layer.bounds.height}`}
                       >
                         <img src={imgSrc} alt={layer.name} />

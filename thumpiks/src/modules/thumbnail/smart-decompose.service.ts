@@ -69,6 +69,19 @@ export interface GrabbedTextBlock {
   confidence: number;
 }
 
+export const MAX_DECOMPOSE_INPUT_PIXELS = 16_777_216; // 4096x4096 (covers 4K UHD/DCI safely)
+export const MAX_DECOMPOSE_BASE64_BYTES = 15 * 1024 * 1024; // 15 MB decoded bytes
+
+export class ImageInputError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'ImageInputError';
+    this.statusCode = statusCode;
+  }
+}
+
 export interface QuickDecomposeResult {
   mode: 'quick' | 'multi-object';
   provider: 'fal' | 'replicate';
@@ -82,6 +95,8 @@ export interface QuickDecomposeResult {
   };
   layers: DecomposedLayerResult[];
   textBlocks?: GrabbedTextBlock[];
+  textStatus?: 'ok' | 'failed' | 'skipped';
+  textWarning?: string;
   pipeline: string;
 }
 
@@ -116,10 +131,31 @@ export interface SmartDecomposeDeps {
   uploadEphemeralUrl: (base64OrUrl: string) => Promise<string>;
 }
 
+function wrapSharpInputError(err: unknown): never {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/exceeds pixel limit/i.test(msg)) {
+    throw new ImageInputError(
+      'Image dimensions exceed the maximum supported size (16 megapixels / 4K).',
+      400
+    );
+  }
+  if (/unsupported image format|corrupt|invalid/i.test(msg)) {
+    throw new ImageInputError('Unsupported or corrupt image format.', 400);
+  }
+  throw err instanceof Error ? err : new Error(msg);
+}
+
 function base64ToBuffer(input: string): Buffer {
   const payload = input.startsWith('data:')
     ? (input.split(',')[1] ?? input)
     : input;
+  const approxBytes = Math.ceil((payload.length * 3) / 4);
+  if (approxBytes > MAX_DECOMPOSE_BASE64_BYTES) {
+    throw new ImageInputError(
+      'Image exceeds maximum allowed size (15 MB).',
+      413
+    );
+  }
   return Buffer.from(payload, 'base64');
 }
 
@@ -132,15 +168,23 @@ async function decodeImageRgba(buffer: Buffer): Promise<{
   width: number;
   height: number;
 }> {
-  const { data, info } = await sharp(buffer)
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  return {
-    rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-    width: info.width,
-    height: info.height,
-  };
+  try {
+    const { data, info } = await sharp(buffer, {
+      limitInputPixels: MAX_DECOMPOSE_INPUT_PIXELS,
+      failOn: 'warning',
+      unlimited: false,
+    })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    return {
+      rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      width: info.width,
+      height: info.height,
+    };
+  } catch (err) {
+    wrapSharpInputError(err);
+  }
 }
 
 async function decodeMaskGrayscale(
@@ -148,11 +192,20 @@ async function decodeMaskGrayscale(
   targetWidth: number,
   targetHeight: number
 ): Promise<Uint8Array> {
-  const raw = await sharp(buffer)
-    .resize(targetWidth, targetHeight, { fit: 'fill' })
-    .ensureAlpha()
-    .raw()
-    .toBuffer();
+  let raw: Buffer;
+  try {
+    raw = await sharp(buffer, {
+      limitInputPixels: MAX_DECOMPOSE_INPUT_PIXELS,
+      failOn: 'warning',
+      unlimited: false,
+    })
+      .resize(targetWidth, targetHeight, { fit: 'fill' })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+  } catch (err) {
+    wrapSharpInputError(err);
+  }
 
   // Some providers (SAM 3 / BiRefNet) return black/white RGB masks (alpha=255),
   // others return transparent cutouts where alpha encodes the mask.
@@ -344,10 +397,15 @@ export class SmartDecomposeService {
     providerImageUrl: string,
     imageBase64: string,
     maskPngBuffer: Buffer,
+    origWidth: number,
+    origHeight: number,
     options: { preserveAlpha: boolean }
   ): Promise<{ rgba: Uint8Array; model: string }> {
     const maskDataUrl = bufferToDataUrl(maskPngBuffer, 'image/png');
     const maskInput = await this.deps.uploadEphemeralUrl(maskDataUrl);
+
+    let buf: Buffer;
+    let model: string;
 
     if (provider === 'fal') {
       const res = await this.deps.falService.eraseRegion(
@@ -355,22 +413,74 @@ export class SmartDecomposeService {
         maskInput,
         { preserveAlpha: options.preserveAlpha, composite: false }
       );
-      const buf = await this.deps.fetchImageBuffer(res.imageUrl);
-      const decoded = await decodeImageRgba(buf);
-      return { rgba: decoded.rgba, model: res.model };
+      buf = await this.deps.fetchImageBuffer(res.imageUrl);
+      model = res.model;
+    } else {
+      const outUrl = await this.deps.replicateService.eraseRegion(
+        providerImageUrl.startsWith('http') ? providerImageUrl : imageBase64,
+        maskInput,
+        { preserveAlpha: options.preserveAlpha }
+      );
+      buf = await this.deps.fetchImageBuffer(outUrl);
+      model = this.deps.replicateService.getModelForTool('eraser');
     }
 
-    const outUrl = await this.deps.replicateService.eraseRegion(
-      providerImageUrl.startsWith('http') ? providerImageUrl : imageBase64,
-      maskInput,
-      { preserveAlpha: options.preserveAlpha }
-    );
-    const buf = await this.deps.fetchImageBuffer(outUrl);
-    const decoded = await decodeImageRgba(buf);
+    const { data, info } = await sharp(buf, {
+      limitInputPixels: MAX_DECOMPOSE_INPUT_PIXELS,
+      failOn: 'warning',
+      unlimited: false,
+    })
+      .resize(origWidth, origHeight, { fit: 'fill', kernel: 'lanczos3' })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    if (info.width !== origWidth || info.height !== origHeight) {
+      throw new Error(
+        `Eraser output dimensions (${info.width}x${info.height}) did not match source (${origWidth}x${origHeight})`
+      );
+    }
+
     return {
-      rgba: decoded.rgba,
-      model: this.deps.replicateService.getModelForTool('eraser'),
+      rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      model,
     };
+  }
+
+  private async enrichTextBlocksSafe(
+    imageBase64: string,
+    origRgba: Uint8Array,
+    origWidth: number,
+    origHeight: number,
+    maxBlocks = 12
+  ): Promise<{
+    blocks: GrabbedTextBlock[];
+    textStatus: 'ok' | 'failed';
+    textWarning?: string;
+  }> {
+    try {
+      const blocks = await this.enrichTextBlocks(
+        imageBase64,
+        origRgba,
+        origWidth,
+        origHeight,
+        maxBlocks
+      );
+      return { blocks, textStatus: 'ok' };
+    } catch (err) {
+      logger.warn(
+        '[SmartDecompose] Text extraction failed; continuing without text blocks',
+        {
+          error: err instanceof Error ? err.message : String(err),
+        }
+      );
+      return {
+        blocks: [],
+        textStatus: 'failed',
+        textWarning:
+          'Text extraction failed temporarily; image cutouts completed and text surcharge was refunded.',
+      };
+    }
   }
 
   private async enrichTextBlocks(
@@ -486,7 +596,7 @@ export class SmartDecomposeService {
     }
 
     // Standard Tier 1 Quick Decompose: matting (+ parallel OCR if includeText)
-    const [mattingResult, textBlocks] = await Promise.all([
+    const [mattingResult, textOutcome] = await Promise.all([
       this.runMatting(
         provider,
         providerImageUrl,
@@ -495,14 +605,19 @@ export class SmartDecomposeService {
         origHeight
       ),
       options.includeText
-        ? this.enrichTextBlocks(
+        ? this.enrichTextBlocksSafe(
             imageBase64,
             originalRgba,
             origWidth,
             origHeight
           )
-        : Promise.resolve([] as GrabbedTextBlock[]),
+        : Promise.resolve({
+            blocks: [] as GrabbedTextBlock[],
+            textStatus: 'skipped' as const,
+            textWarning: undefined,
+          }),
     ]);
+    const textBlocks = textOutcome.blocks;
 
     const components = extractConnectedComponents(
       mattingResult.rgba,
@@ -588,7 +703,15 @@ export class SmartDecomposeService {
         ...(warning ? { warning } : {}),
       },
       layers,
-      ...(options.includeText ? { textBlocks } : {}),
+      ...(options.includeText
+        ? {
+            textBlocks,
+            textStatus: textOutcome.textStatus,
+            ...(textOutcome.textWarning
+              ? { textWarning: textOutcome.textWarning }
+              : {}),
+          }
+        : {}),
       pipeline: `${provider}:${mattingResult.model}+connected-components+${cleanPlateStatus}`,
     };
   }
@@ -610,20 +733,25 @@ export class SmartDecomposeService {
     }
 
     const totalPixels = origWidth * origHeight;
-    const [detectedSubjects, textBlocks] = await Promise.all([
+    const [detectedSubjects, textOutcome] = await Promise.all([
       this.deps.openRouterService.detectForegroundSubjects(
         imageBase64,
         maxObjects
       ),
       includeText
-        ? this.enrichTextBlocks(
+        ? this.enrichTextBlocksSafe(
             imageBase64,
             originalRgba,
             origWidth,
             origHeight
           )
-        : Promise.resolve([] as GrabbedTextBlock[]),
+        : Promise.resolve({
+            blocks: [] as GrabbedTextBlock[],
+            textStatus: 'skipped' as const,
+            textWarning: undefined,
+          }),
     ]);
+    const textBlocks = textOutcome.blocks;
 
     if (detectedSubjects.length === 0) {
       return null;
@@ -853,7 +981,15 @@ export class SmartDecomposeService {
         ...(warning ? { warning } : {}),
       },
       layers,
-      ...(includeText ? { textBlocks } : {}),
+      ...(includeText
+        ? {
+            textBlocks,
+            textStatus: textOutcome.textStatus,
+            ...(textOutcome.textWarning
+              ? { textWarning: textOutcome.textWarning }
+              : {}),
+          }
+        : {}),
       pipeline: `${provider}:vlm-multi-object+${mattingRes.model}+${cleanPlateStatus}`,
     };
   }
@@ -1035,6 +1171,8 @@ export class SmartDecomposeService {
         providerImageUrl,
         imageBase64,
         maskPng,
+        origWidth,
+        origHeight,
         { preserveAlpha: false }
       );
       const jpegBuf = await encodeOpaqueJpegBuffer(
@@ -1262,6 +1400,8 @@ export class SmartDecomposeService {
           fullProviderUrl,
           imageBase64,
           maskPng,
+          origWidth,
+          origHeight,
           { preserveAlpha: sourceHasAlpha }
         );
 
@@ -1469,6 +1609,8 @@ export class SmartDecomposeService {
         providerImageUrl,
         imageBase64,
         maskPng,
+        origWidth,
+        origHeight,
         { preserveAlpha: sourceHasAlpha }
       );
 

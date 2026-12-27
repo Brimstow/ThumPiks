@@ -513,4 +513,24 @@ describe('ReplicateAIService', () => {
       expect(callBody.input.click_frames).toBe('0,0');
     });
   });
+
+  describe('segmentWithText', () => {
+    it('forwards https URLs directly without data:image/png;base64 prefix', async () => {
+      process.env.REPLICATE_MODEL_SAM3 = 'meta/sam-3';
+      mockFetch.mockResolvedValue(
+        makeMockFetchResponse({
+          id: 'pred-sam3',
+          status: 'succeeded',
+          output: 'https://cdn.replicate.com/mask.png',
+        })
+      );
+
+      const url = 'https://res.cloudinary.com/demo/image/upload/sample.png';
+      await service.segmentWithText(url, 'microphone');
+
+      const callBody = JSON.parse((mockFetch.mock.calls[0]![1] as any).body);
+      expect(callBody.input.image).toBe(url);
+      delete process.env.REPLICATE_MODEL_SAM3;
+    });
+  });
 });

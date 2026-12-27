@@ -1,6 +1,10 @@
 jest.unmock('sharp');
 import sharp from 'sharp';
-import { SmartDecomposeService } from '../smart-decompose.service';
+import {
+  SmartDecomposeService,
+  ImageInputError,
+  MAX_DECOMPOSE_BASE64_BYTES,
+} from '../smart-decompose.service';
 import type { FalAIService } from '../fal-ai.service';
 import type { ReplicateAIService } from '../replicate-ai.service';
 import type { OpenRouterAIService } from '../openrouter-ai.service';
@@ -346,5 +350,109 @@ describe('SmartDecomposeService', () => {
     expect(result.textBlocks[0]!.fill).toBe('#ffe600');
     expect(result.textBlocks[0]!.stroke).toBe('#050505');
     expect(mocks.falService.eraseRegion).not.toHaveBeenCalled();
+  });
+
+  it('rejects oversized base64 payloads with 413 ImageInputError before decoding', async () => {
+    const mocks = makeMocks();
+    const svc = new SmartDecomposeService(mocks);
+    const hugeBase64 = `data:image/png;base64,${'A'.repeat(Math.ceil((MAX_DECOMPOSE_BASE64_BYTES * 4) / 3) + 100)}`;
+
+    await expect(
+      svc.quickDecompose(hugeBase64, { mode: 'quick', userId: 'u6' })
+    ).rejects.toMatchObject({ name: 'ImageInputError', statusCode: 413 });
+  });
+
+  it('rejects decompression-bomb PNG exceeding 16MP limit with 400 ImageInputError', async () => {
+    const mocks = makeMocks();
+    // Tiny solid-color 4200x4200 PNG (> 16,777,216 pixels)
+    const bombBuf = await sharp({
+      create: {
+        width: 4200,
+        height: 4200,
+        channels: 3,
+        background: { r: 0, g: 0, b: 0 },
+      },
+    })
+      .png({ compressionLevel: 9 })
+      .toBuffer();
+    const bombUrl = `data:image/png;base64,${bombBuf.toString('base64')}`;
+
+    const svc = new SmartDecomposeService(mocks);
+    await expect(
+      svc.quickDecompose(bombUrl, { mode: 'quick', userId: 'u7' })
+    ).rejects.toBeInstanceOf(ImageInputError);
+  });
+
+  it('safely resizes downscaled eraser output back to source dimensions', async () => {
+    const mocks = makeMocks();
+    const source = await makeTestPng(100, 100);
+    const matted = await makeTestPng(100, 100, rgba => {
+      fillRect(rgba, 100, 20, 20, 50, 50, [255, 0, 0, 255]);
+    });
+    // Provider returns 50x50 instead of 100x100
+    const resizedClean = await makeTestPng(50, 50);
+
+    mocks.falService.removeBackground.mockResolvedValue({
+      imageUrl: 'https://fal.media/matted.png',
+      model: 'fal-ai/birefnet/v2',
+    });
+    mocks.falService.eraseRegion.mockResolvedValue({
+      imageUrl: 'https://fal.media/clean-50.png',
+      model: 'bria/fibo-edit-1.5/eraser',
+    });
+    mocks.fetchImageBuffer.mockImplementation(async url =>
+      url.includes('matted') ? matted.buffer : resizedClean.buffer
+    );
+
+    const svc = new SmartDecomposeService(mocks);
+    const result = await svc.quickDecompose(source.dataUrl, {
+      mode: 'quick',
+      userId: 'u8',
+    });
+
+    expect(result.background.cleanPlateStatus).toBe('clean');
+    const bgUpload = mocks.uploadBuffer.mock.calls.find(c =>
+      c[1].startsWith('bg_')
+    );
+    expect(bgUpload).toBeDefined();
+    const meta = await sharp(bgUpload![0]).metadata();
+    expect(meta.width).toBe(100);
+    expect(meta.height).toBe(100);
+  });
+
+  it('isolates transient OCR failures during includeText so matting still succeeds', async () => {
+    const mocks = makeMocks();
+    const source = await makeTestPng(100, 100);
+    const matted = await makeTestPng(100, 100, rgba => {
+      fillRect(rgba, 100, 20, 20, 50, 50, [255, 0, 0, 255]);
+    });
+    const cleanBg = await makeTestPng(100, 100);
+
+    mocks.falService.removeBackground.mockResolvedValue({
+      imageUrl: 'https://fal.media/matted.png',
+      model: 'fal-ai/birefnet/v2',
+    });
+    mocks.falService.eraseRegion.mockResolvedValue({
+      imageUrl: 'https://fal.media/clean.png',
+      model: 'bria/fibo-edit-1.5/eraser',
+    });
+    mocks.openRouterService.extractTextBlocks.mockRejectedValue(
+      new Error('OpenRouter 504')
+    );
+    mocks.fetchImageBuffer.mockImplementation(async url =>
+      url.includes('matted') ? matted.buffer : cleanBg.buffer
+    );
+
+    const svc = new SmartDecomposeService(mocks);
+    const result = await svc.quickDecompose(source.dataUrl, {
+      mode: 'quick',
+      includeText: true,
+      userId: 'u9',
+    });
+
+    expect(result.layers).toHaveLength(1);
+    expect(result.textStatus).toBe('failed');
+    expect(result.textBlocks).toEqual([]);
+    expect(result.textWarning).toBeDefined();
   });
 });

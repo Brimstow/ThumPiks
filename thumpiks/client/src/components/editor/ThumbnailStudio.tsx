@@ -926,8 +926,13 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         'grab-text': 'decompose',
       };
 
-      if (action === 'magic-grab') {
+      if (action === 'decompose') {
+        useAIToolsStore.getState().setDecomposeSubMode('quick');
+      } else if (action === 'magic-grab') {
+        useAIToolsStore.getState().setDecomposeSubMode('magic-grab');
         dispatch({ type: 'SET_TOOL', tool: 'smart-select' });
+      } else if (action === 'grab-text') {
+        useAIToolsStore.getState().setDecomposeSubMode('grab-text');
       }
       
       const aiTab = actionToTabMap[action];
