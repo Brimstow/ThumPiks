@@ -721,5 +721,18 @@ describe('useEditorState', () => {
       expect(result.current.state).toBeDefined();
       expect(result.current.state.canvas.width).toBe(1280);
     });
+
+    it('centers addTextLayer around centerAt using fitted box dimensions', () => {
+      const { result } = renderHook(() => useEditorState(1280, 720));
+
+      let id = '';
+      act(() => {
+        id = result.current.addTextLayer('Centered', 0, 0, { centerAt: { x: 640, y: 360 } });
+      });
+
+      const layer = result.current.state.layers.find(l => l.id === id)!;
+      expect(Math.round(layer.transform.x + layer.transform.width / 2)).toBe(640);
+      expect(Math.round(layer.transform.y + layer.transform.height / 2)).toBe(360);
+    });
   });
 });

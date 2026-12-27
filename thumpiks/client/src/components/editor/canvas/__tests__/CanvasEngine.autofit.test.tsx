@@ -189,4 +189,40 @@ describe('CanvasEngine auto-fit zoom', () => {
     // (700 - 48) / 1920 = 0.33958 -> 0.3396
     expect(onZoomChange).toHaveBeenCalledWith(0.3396);
   });
+
+  it('fits very large canvases below 10% zoom without cropping', () => {
+    const onZoomChange = jest.fn();
+
+    render(
+      <CanvasEngine
+        state={createState(20000, 12000, 0.5)}
+        documentKey="huge-doc"
+        onZoomChange={onZoomChange}
+        onPanChange={jest.fn()}
+        onLayerSelect={jest.fn()}
+      />
+    );
+
+    // (1000 - 48) / 20000 = 0.0476
+    expect(onZoomChange).toHaveBeenCalledWith(0.0476);
+  });
+
+  it('clamps padding safely on very narrow viewports without inverting scale', () => {
+    viewportW = 40;
+    viewportH = 40;
+    const onZoomChange = jest.fn();
+
+    render(
+      <CanvasEngine
+        state={createState(400, 400, 0.5)}
+        documentKey="tiny-vp"
+        onZoomChange={onZoomChange}
+        onPanChange={jest.fn()}
+        onLayerSelect={jest.fn()}
+      />
+    );
+
+    // pad = min(48, floor(40 * 0.2)) = 8 -> (40 - 8) / 400 = 0.08
+    expect(onZoomChange).toHaveBeenCalledWith(0.08);
+  });
 });

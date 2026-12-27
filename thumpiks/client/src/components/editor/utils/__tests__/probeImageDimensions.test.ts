@@ -1,6 +1,9 @@
 import {
   DEFAULT_CANVAS_HEIGHT,
   DEFAULT_CANVAS_WIDTH,
+  MAX_CANVAS_AREA,
+  MAX_CANVAS_EDGE,
+  clampCanvasDimensions,
   createBackgroundImageLayer,
   probeImageDimensions,
 } from '../probeImageDimensions';
@@ -83,6 +86,27 @@ describe('probeImageDimensions', () => {
 
   it('returns null for empty src', async () => {
     expect(await probeImageDimensions('')).toBeNull();
+  });
+});
+
+describe('clampCanvasDimensions', () => {
+  it('preserves 4K UHD and 4K DCI dimensions losslessly', () => {
+    expect(clampCanvasDimensions(3840, 2160)).toEqual({ width: 3840, height: 2160 });
+    expect(clampCanvasDimensions(4096, 2160)).toEqual({ width: 4096, height: 2160 });
+  });
+
+  it('clamps huge images proportionally within MAX_CANVAS_EDGE and MAX_CANVAS_AREA', () => {
+    const result = clampCanvasDimensions(20000, 12000);
+    expect(result.width).toBe(4096);
+    expect(result.height).toBe(2458);
+    expect(result.width).toBeLessThanOrEqual(MAX_CANVAS_EDGE);
+    expect(result.height).toBeLessThanOrEqual(MAX_CANVAS_EDGE);
+    expect(result.width * result.height).toBeLessThanOrEqual(MAX_CANVAS_AREA);
+  });
+
+  it('falls back to default dimensions for invalid inputs', () => {
+    expect(clampCanvasDimensions(0, 100)).toEqual({ width: 1280, height: 720 });
+    expect(clampCanvasDimensions(Number.NaN, 720)).toEqual({ width: 1280, height: 720 });
   });
 });
 

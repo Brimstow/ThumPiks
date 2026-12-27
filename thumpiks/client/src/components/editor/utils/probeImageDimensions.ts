@@ -2,10 +2,37 @@ import type { ImageLayer } from '../types/editor.types';
 
 export const DEFAULT_CANVAS_WIDTH = 1280;
 export const DEFAULT_CANVAS_HEIGHT = 720;
+export const MAX_CANVAS_EDGE = 4096;
+export const MAX_CANVAS_AREA = 16_777_216;
 
 export interface ImageDimensions {
   width: number;
   height: number;
+}
+
+/**
+ * Clamp canvas dimensions proportionally to stay within cross-browser
+ * `<canvas>` limits (e.g. iOS Safari 4096x4096 / 16.7M px) while keeping
+ * 4K UHD (3840x2160) and 4K DCI (4096x2160) lossless.
+ */
+export function clampCanvasDimensions(
+  width: number,
+  height: number,
+  maxEdge = MAX_CANVAS_EDGE,
+  maxArea = MAX_CANVAS_AREA
+): ImageDimensions {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { width: DEFAULT_CANVAS_WIDTH, height: DEFAULT_CANVAS_HEIGHT };
+  }
+  const scale = Math.min(
+    1,
+    maxEdge / Math.max(width, height),
+    Math.sqrt(maxArea / (width * height))
+  );
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
 }
 
 /**

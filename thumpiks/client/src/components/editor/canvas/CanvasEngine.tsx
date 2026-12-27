@@ -36,6 +36,8 @@ import {
   type HandleId,
 } from './transformHandles';
 
+const MIN_ZOOM = 0.02;
+
 const isCurvedOrWarpedText = (layer: TextLayer): boolean =>
   (layer.curve ?? 0) !== 0 || (layer.warpType ?? 'none') !== 'none';
 
@@ -1082,7 +1084,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       hasUserZoomedRef.current = true;
       // Click to zoom in, Alt+Click to zoom out
       if (e.altKey) {
-        onZoomChange(Math.max(canvas.zoom / 1.25, 0.1));
+        onZoomChange(Math.max(canvas.zoom / 1.25, MIN_ZOOM));
       } else {
         onZoomChange(Math.min(canvas.zoom * 1.25, 5));
       }
@@ -1397,7 +1399,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const delta = e.deltaY > 0 ? 0.9 : 1.1;
-      const newZoom = Math.min(Math.max(canvas.zoom * delta, 0.1), 5);
+      const newZoom = Math.min(Math.max(canvas.zoom * delta, MIN_ZOOM), 5);
       onZoomChange(newZoom);
     } else {
       onPanChange(canvas.panX - e.deltaX, canvas.panY - e.deltaY);
@@ -1445,9 +1447,11 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     const availH = el.clientHeight;
     if (availW <= 0 || availH <= 0 || canvas.width <= 0 || canvas.height <= 0) return;
     const FIT_PADDING = 48;
-    const scaleX = Math.max(0.1, (availW - FIT_PADDING) / canvas.width);
-    const scaleY = Math.max(0.1, (availH - FIT_PADDING) / canvas.height);
-    const fitZoom = Math.round(Math.min(scaleX, scaleY, 1) * 10000) / 10000;
+    const padX = Math.min(FIT_PADDING, Math.floor(availW * 0.2));
+    const padY = Math.min(FIT_PADDING, Math.floor(availH * 0.2));
+    const scaleX = (availW - padX) / canvas.width;
+    const scaleY = (availH - padY) / canvas.height;
+    const fitZoom = Math.round(Math.max(MIN_ZOOM, Math.min(scaleX, scaleY, 1)) * 10000) / 10000;
     if (Math.abs(fitZoom - latestZoomRef.current) >= 0.001) {
       onZoomChangeRef.current(fitZoom);
     }
@@ -1482,7 +1486,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   };
   const zoomOut = () => {
     hasUserZoomedRef.current = true;
-    onZoomChange(Math.max(canvas.zoom / 1.25, 0.1));
+    onZoomChange(Math.max(canvas.zoom / 1.25, MIN_ZOOM));
   };
   const zoomFit = () => {
     hasUserZoomedRef.current = false;

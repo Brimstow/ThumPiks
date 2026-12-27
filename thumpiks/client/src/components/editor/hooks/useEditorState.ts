@@ -994,7 +994,12 @@ export function useEditorState(
     dispatch({ type: 'BATCH_END' });
   }, []);
 
-  const addTextLayer = useCallback((content = 'Text', x = 100, y = 100) => {
+  const addTextLayer = useCallback((
+    content = 'Text',
+    x = 100,
+    y = 100,
+    options?: { centerAt?: { x: number; y: number } }
+  ) => {
     const layer: TextLayer = {
       id: generateId(),
       name: content.slice(0, 20),
@@ -1033,7 +1038,13 @@ export function useEditorState(
       autoWidth: true,
     };
     const fitted = fitTextLayerTransform(layer);
-    layer.transform = { ...fitted, x, y };
+    const finalX = options?.centerAt
+      ? Math.max(0, Math.round(options.centerAt.x - fitted.width / 2))
+      : x;
+    const finalY = options?.centerAt
+      ? Math.max(0, Math.round(options.centerAt.y - fitted.height / 2))
+      : y;
+    layer.transform = { ...fitted, x: finalX, y: finalY };
     dispatch({ type: 'ADD_LAYER', layer });
     return layer.id;
   }, [state.toolSettings.text]);
