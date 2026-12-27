@@ -18,6 +18,46 @@ import type {
   SmartSelectionState,
 } from '../types/editor.types';
 import { DEFAULT_ADJUSTMENTS, DEFAULT_SMART_SELECTION } from '../types/editor.types';
+import { fitTextLayerTransform } from '../canvas/textRenderEngine';
+
+const TEXT_REFIT_KEYS = [
+  'content',
+  'fontFamily',
+  'fontSize',
+  'fontWeight',
+  'fontStyle',
+  'letterSpacing',
+  'lineHeight',
+  'strokeWidth',
+  'textTransform',
+  'curve',
+  'warpType',
+  'warpIntensity',
+  'styleRuns',
+  'backgroundColor',
+  'backgroundPadding',
+  'autoWidth',
+] as const;
+
+function shouldRefitTextBounds(updates: Partial<Layer>): boolean {
+  const rec = updates as Record<string, unknown>;
+  return TEXT_REFIT_KEYS.some((k) => k in rec);
+}
+
+function applyTextLayerUpdate(layer: Layer, updates: Partial<Layer>): Layer {
+  const merged = { ...layer, ...updates } as Layer;
+  if (merged.type !== 'text') return merged;
+  const tl = merged as TextLayer;
+  const hasTransformUpdate = 'transform' in updates && updates.transform !== undefined;
+  const switchingToAreaText = (updates as Partial<TextLayer>).autoWidth === false && hasTransformUpdate;
+  if (switchingToAreaText || (shouldRefitTextBounds(updates) && !hasTransformUpdate)) {
+    return {
+      ...tl,
+      transform: fitTextLayerTransform(tl),
+    };
+  }
+  return tl;
+}
 
 // Type for any Zustand store hook created by our factory
 type EditorStoreHook = typeof useEditorStore;
@@ -293,7 +333,7 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
     case 'UPDATE_LAYER': {
       const newLayers = state.layers.map(layer =>
         layer.id === action.layerId
-          ? { ...layer, ...action.updates } as Layer
+          ? applyTextLayerUpdate(layer, action.updates)
           : layer
       );
       const hist = pushHistory(state, 'Update layer', newLayers, state.layerOrder, state.selection, state.adjustments);
@@ -310,7 +350,7 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
       // Same as UPDATE_LAYER but NO history push — used for real-time typing
       const newLayers = state.layers.map(layer =>
         layer.id === action.layerId
-          ? { ...layer, ...action.updates } as Layer
+          ? applyTextLayerUpdate(layer, action.updates)
           : layer
       );
       return { ...state, layers: newLayers };
@@ -700,6 +740,35 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
         smartSelection: { ...DEFAULT_SMART_SELECTION },
       };
 
+    case 'HYDRATE_DOCUMENT': {
+      const nextCanvas = action.canvas ? { ...state.canvas, ...action.canvas } : state.canvas;
+      const nextAdjustments: AdjustmentState = action.adjustments
+        ? { ...DEFAULT_ADJUSTMENTS, ...action.adjustments }
+        : state.adjustments;
+      const nextSelection: Selection = { layerIds: [] };
+      const nextLayers: Layer[] = JSON.parse(JSON.stringify(action.layers));
+      const nextLayerOrder =
+        action.layerOrder.length > 0 ? [...action.layerOrder] : nextLayers.map(l => l.id);
+      const baseline = createHistoryEntry(
+        'Loaded document',
+        nextLayers,
+        nextLayerOrder,
+        nextSelection,
+        nextAdjustments
+      );
+      return {
+        ...state,
+        layers: nextLayers,
+        layerOrder: nextLayerOrder,
+        selection: nextSelection,
+        canvas: nextCanvas,
+        adjustments: nextAdjustments,
+        history: [baseline],
+        historyIndex: 0,
+        isModified: false,
+      };
+    }
+
     case 'CLEAR_CANVAS': {
       // Preserve canvas dimensions/settings and tool settings, clear everything else
       const emptyLayers: Layer[] = [];
@@ -877,7 +946,7 @@ export function useEditorState(
       fontWeight: state.toolSettings.text.fontWeight,
       fontStyle: 'normal',
       textAlign: 'center',
-      verticalAlign: 'top',
+      verticalAlign: 'middle',
       fill: state.toolSettings.text.color,
       letterSpacing: 0,
       lineHeight: 1.4,
@@ -886,7 +955,10 @@ export function useEditorState(
       textShadow: '',
       backgroundColor: '',
       backgroundPadding: 8,
+      autoWidth: true,
     };
+    const fitted = fitTextLayerTransform(layer);
+    layer.transform = { ...fitted, x, y };
     dispatch({ type: 'ADD_LAYER', layer });
     return layer.id;
   }, [state.toolSettings.text]);
@@ -1017,6 +1089,22 @@ export function useEditorState(
     dispatch({ type: 'SET_SMART_SELECTION', selection: { mode } });
   }, []);
 
+  // Hydrate full layered document (replaces layers/order, resets history baseline)
+  const hydrateDocument = useCallback((doc: {
+    layers: Layer[];
+    layerOrder: string[];
+    canvas?: Partial<EditorState['canvas']>;
+    adjustments?: Partial<AdjustmentState>;
+  }) => {
+    dispatch({
+      type: 'HYDRATE_DOCUMENT',
+      layers: doc.layers,
+      layerOrder: doc.layerOrder,
+      canvas: doc.canvas,
+      adjustments: doc.adjustments,
+    });
+  }, []);
+
   // Mark as saved (reset isModified flag)
   const markSaved = useCallback(() => {
     dispatch({ type: 'MARK_SAVED' });
@@ -1065,6 +1153,7 @@ export function useEditorState(
     updateSelectionMode,
     smartSelection: state.smartSelection,
     // Save state
+    hydrateDocument,
     markSaved,
     isModified: state.isModified,
     // Clear canvas

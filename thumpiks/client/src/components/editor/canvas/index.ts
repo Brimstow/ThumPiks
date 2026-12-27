@@ -11,4 +11,13 @@
  */
 
 export * from './canvasDrawingHelpers';
+export * from './scratchCanvasPool';
+export * from './imageIngest';
+export * from './textRenderEngine';
+export * from './scrimContrast';
+export * from './cutoutCompositor';
+export * from './feedCollision';
+export * from './transformHandles';
+export * from './layerEffects';
+export * from './canvasExport';
 export { default as CanvasEngine } from './CanvasEngine';

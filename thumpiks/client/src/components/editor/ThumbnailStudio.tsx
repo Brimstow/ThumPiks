@@ -15,6 +15,17 @@ import SmartGuides from './components/SmartGuides';
 import SmartSelectTool from './components/SmartSelectTool';
 import AICommandBar from './components/AICommandBar';
 import Tooltip from '../ui/Tooltip';
+import YouTubeFeedMockModal from './components/YouTubeFeedMockModal';
+import {
+  BUILTIN_LOGOS,
+  extractClipboardImageFiles,
+  ingestImageBlob,
+} from './canvas/imageIngest';
+import {
+  sampleRegionPercentileRgb,
+  solveScrimOpacityForContrast,
+} from './canvas/scrimContrast';
+import { getSrgbContext } from './canvas/scratchCanvasPool';
 import { useCommandExecutor } from './hooks/useCommandExecutor';
 import { useBackendAI } from '../../hooks/useBackendAI';
 import { useAIToolsStore } from '../../stores/aiToolsStore';
@@ -41,6 +52,9 @@ import type {
   LayerType, 
   Layer,
   ImageLayer,
+  ShapeLayer,
+  TextLayer,
+  CalloutStyle,
   DrawingLayer,
   PlatformPreview,
   PlatformPreviewConfig,
@@ -98,6 +112,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     canUndo,
     canRedo,
     updateAdjustments,
+    hydrateDocument,
     markSaved,
     // Smart Selection
     setSmartSelection,
@@ -118,6 +133,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [isPanelCollapsed, setIsPanelCollapsed] = useState(false);
   const [isFullCanvas, setIsFullCanvas] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [showFeedMock, setShowFeedMock] = useState(false);
+  const [feedMockPreview, setFeedMockPreview] = useState<string | null>(null);
 
   // Drag-off-canvas removal overlay state
   const [templateDragOutsideInfo, setTemplateDragOutsideInfo] = useState<{ groupId: string; layerCount: number } | null>(null);
@@ -168,28 +185,57 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     return () => window.removeEventListener('beforeunload', handler);
   }, [state.isModified]);
 
-  // Handler to update layer properties (used by FloatingLayerToolbar for AI results)
+  // Handler to update layer properties (commits undo history entry)
   const handleUpdateLayer = useCallback((layerId: string, updates: Partial<Layer>) => {
     dispatch({ type: 'UPDATE_LAYER', layerId, updates });
   }, [dispatch]);
 
-  // Load initial image or thumbnail data if provided
+  // Silent handler used during continuous drag/resize/rotate pointer moves
+  const handleUpdateLayerSilent = useCallback((layerId: string, updates: Partial<Layer>) => {
+    dispatch({ type: 'UPDATE_LAYER_SILENT', layerId, updates });
+  }, [dispatch]);
+
+  // Monotonic edit revision counter so in-flight saves never clear newer edits
+  const editVersionRef = useRef(0);
   useEffect(() => {
-    if (thumbnailData?.imageUrl) {
-      // Load thumbnail as locked base layer (locked=true prevents accidental edits)
-      addImageLayer(thumbnailData.imageUrl, 'Background', true);
-      
-      // Set canvas to standard thumbnail size
-      dispatch({ type: 'SET_CANVAS', canvas: { width: 1280, height: 720 } });
-      
-      // Merge existing edits into adjustments if present
-      if (thumbnailData.parameters?.edits) {
-        updateAdjustments(thumbnailData.parameters.edits);
+    editVersionRef.current += 1;
+  }, [state.layers, state.layerOrder, state.adjustments, state.canvas]);
+
+  // Load initial image or thumbnail data if provided (hydrating saved layers when present, including empty cleared canvases)
+  const hydratedThumbnailIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (thumbnailData) {
+      if (hydratedThumbnailIdRef.current === thumbnailData.id) return;
+      hydratedThumbnailIdRef.current = thumbnailData.id;
+
+      const doc = thumbnailData.parameters?.canvasDocument;
+      if (doc && Array.isArray(doc.layers)) {
+        hydrateDocument({
+          layers: doc.layers,
+          layerOrder: doc.layerOrder,
+          canvas: doc.canvas
+            ? {
+                width: doc.canvas.width,
+                height: doc.canvas.height,
+                backgroundColor: doc.canvas.backgroundColor,
+              }
+            : { width: 1280, height: 720 },
+          adjustments: thumbnailData.parameters?.edits,
+        });
+        return;
+      }
+
+      if (thumbnailData.imageUrl) {
+        addImageLayer(thumbnailData.imageUrl, 'Background', true);
+        dispatch({ type: 'SET_CANVAS', canvas: { width: 1280, height: 720 } });
+        if (thumbnailData.parameters?.edits) {
+          updateAdjustments(thumbnailData.parameters.edits);
+        }
       }
     } else if (initialImage) {
       addImageLayer(initialImage, 'Background');
     }
-  }, [thumbnailData, initialImage, addImageLayer, dispatch, updateAdjustments]);
+  }, [thumbnailData, initialImage, addImageLayer, dispatch, updateAdjustments, hydrateDocument]);
 
   // Keyboard shortcuts are registered via useEditorKeyboardShortcuts below (after handleSave/handleExport are defined)
 
@@ -371,7 +417,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     dispatch({ type: 'SET_TOOL', tool: tool as ToolType });
   }, [dispatch]);
 
-  // Layer move handler (move tool drag)
+  // Layer move handler (commits single undo entry on drag end)
   const handleLayerMove = useCallback((layerId: string, x: number, y: number) => {
     const layer = state.layers.find(l => l.id === layerId);
     if (!layer) return;
@@ -381,6 +427,17 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       updates: { transform: { ...layer.transform, x, y } },
     });
   }, [state.layers, dispatch]);
+
+  // Silent layer move handler (used during active drag without pushing history per frame)
+  const handleLayerMoveSilent = useCallback((layerId: string, x: number, y: number) => {
+    const layer = layersRef.current.find(l => l.id === layerId);
+    if (!layer) return;
+    dispatch({
+      type: 'UPDATE_LAYER_SILENT',
+      layerId,
+      updates: { transform: { ...layer.transform, x, y } },
+    });
+  }, [dispatch]);
 
   // Group move handler — moves all template-group layers as one unit (no history push during drag)
   const handleGroupMove = useCallback((moves: Array<{ layerId: string; x: number; y: number }>) => {
@@ -558,42 +615,208 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     img.src = imageLayer.src;
   }, [dispatch]);
 
-  const handleSave = useCallback(async () => {
-    // Export canvas as image
-    const canvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement;
-    if (!canvas) return;
-
-    const preview = safeCanvasToDataURL(canvas, 'image/png');
-    
-    // If editing an existing thumbnail, save adjustments to API
-    if (thumbnailId && state.adjustments) {
-      try {
-        const response = await authPost(`/api/thumbnails/${thumbnailId}/edit`, { edits: state.adjustments });
-        
-        if (!response.ok) {
-          throw new Error('Failed to save adjustments');
-        }
-        
-        console.log('Adjustments saved successfully');
-        markSaved(); // Reset dirty state after successful API save
-      } catch (error) {
-        console.error('Error saving adjustments:', error);
-        alert('Failed to save adjustments. Please try again.');
-        return; // Don't mark as saved if API call failed
-      }
-    } else {
-      // No API call needed, but still mark as saved
-      markSaved();
+  // Ingest pasted or dropped image/SVG into a bounded sRGB ImageLayer
+  const handleIngestBlobAsLayer = useCallback(async (blob: Blob, label = 'Pasted Image') => {
+    try {
+      const ingested = await ingestImageBlob(blob, 2560);
+      const maxW = Math.round(state.canvas.width * 0.6);
+      const maxH = Math.round(state.canvas.height * 0.6);
+      const scale = Math.min(1, maxW / Math.max(1, ingested.width), maxH / Math.max(1, ingested.height));
+      const w = Math.max(48, Math.round(ingested.width * scale));
+      const h = Math.max(48, Math.round(ingested.height * scale));
+      const layer: ImageLayer = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        name: label,
+        type: 'image',
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blendMode: 'normal',
+        transform: {
+          x: Math.round((state.canvas.width - w) / 2),
+          y: Math.round((state.canvas.height - h) / 2),
+          width: w,
+          height: h,
+          rotation: 0,
+          scaleX: 1,
+          scaleY: 1,
+          skewX: 0,
+          skewY: 0,
+        },
+        effects: [],
+        src: ingested.dataUrl,
+        originalWidth: ingested.width,
+        originalHeight: ingested.height,
+        filters: {
+          brightness: 100,
+          contrast: 100,
+          saturation: 100,
+          hue: 0,
+          blur: 0,
+          sharpen: 0,
+          noise: 0,
+          sepia: 0,
+          grayscale: 0,
+          invert: 0,
+        },
+      };
+      dispatch({ type: 'ADD_LAYER', layer });
+      setActiveTab('properties');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to load image');
     }
-    
-    onSave?.({
-      layers: state.layers,
-      preview,
-    });
-  }, [state.layers, state.adjustments, thumbnailId, onSave, markSaved]);
+  }, [state.canvas.width, state.canvas.height, dispatch]);
 
-  // Export state (extracted to hook)
+  // Global Ctrl+V clipboard paste (Safari-safe synchronous File extraction)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = document.activeElement as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      const files = extractClipboardImageFiles(e);
+      if (files.length === 0) return;
+      e.preventDefault();
+      files.forEach((f) => void handleIngestBlobAsLayer(f, f.name || 'Pasted Image'));
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [handleIngestBlobAsLayer]);
+
+  const handleAddCallout = useCallback((style: CalloutStyle) => {
+    const w = style === 'strikethrough' ? 260 : style === 'marker-box' ? 320 : 220;
+    const h = style === 'circle-highlight' ? 180 : style === 'marker-box' ? 96 : 120;
+    const layer: ShapeLayer = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      name: style === 'arrow-bold' ? 'Arrow Callout' : style === 'circle-highlight' ? 'Circle Highlight' : style === 'strikethrough' ? 'Strike-Through' : 'Marker Box',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: {
+        x: Math.round((state.canvas.width - w) / 2),
+        y: Math.round((state.canvas.height - h) / 2),
+        width: w,
+        height: h,
+        rotation: style === 'marker-box' ? -3 : 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      effects: [],
+      shapeType: style === 'circle-highlight' ? 'ellipse' : style === 'arrow-bold' ? 'arrow' : 'rectangle',
+      fill: style === 'marker-box' ? '#FFD600' : '#FF2E2E',
+      stroke: '#FFFFFF',
+      strokeWidth: style === 'marker-box' ? 0 : 6,
+      calloutStyle: style,
+    };
+    dispatch({ type: 'ADD_LAYER', layer });
+    setActiveTab('properties');
+  }, [state.canvas.width, state.canvas.height, dispatch]);
+
+  const handleAddBuiltinLogo = useCallback((logoId: string) => {
+    const logo = BUILTIN_LOGOS.find((l) => l.id === logoId);
+    if (!logo) return;
+    const svgBlob = new Blob([logo.svg], { type: 'image/svg+xml;charset=utf-8' });
+    void handleIngestBlobAsLayer(svgBlob, `${logo.label} Logo`);
+  }, [handleIngestBlobAsLayer]);
+
+  const handleAddScrim = useCallback((targetText?: TextLayer) => {
+    const canvasEl = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
+    const ctx = canvasEl ? getSrgbContext(canvasEl) : null;
+    const direction =
+      targetText && targetText.transform.x + targetText.transform.width / 2 > state.canvas.width / 2
+        ? 'right'
+        : 'left';
+    const textHex = targetText?.fill || '#FFFFFF';
+    let solvedOpacity = 0.72;
+    if (ctx) {
+      const rx = targetText ? targetText.transform.x : direction === 'left' ? 0 : state.canvas.width * 0.45;
+      const ry = targetText ? targetText.transform.y : 0;
+      const rw = targetText ? targetText.transform.width : state.canvas.width * 0.55;
+      const rh = targetText ? targetText.transform.height : state.canvas.height;
+      const bgSample = sampleRegionPercentileRgb(ctx, rx, ry, rw, rh, true);
+      solvedOpacity = Math.max(0.25, solveScrimOpacityForContrast(bgSample, textHex, '#000000', 7.0));
+    }
+    const scrimLayer: ShapeLayer = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      name: '7:1 Contrast Scrim',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: {
+        x: 0,
+        y: 0,
+        width: state.canvas.width,
+        height: state.canvas.height,
+        rotation: 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      effects: [],
+      shapeType: 'rectangle',
+      fill: '#000000',
+      stroke: '',
+      strokeWidth: 0,
+      scrimConfig: {
+        direction,
+        color: '#000000',
+        opacity: solvedOpacity,
+        coverage: 0.6,
+        targetContrast: 7.0,
+      },
+    };
+    dispatch({ type: 'ADD_LAYER', layer: scrimLayer });
+    if (targetText) {
+      const orderWithout = state.layerOrder.filter((id) => id !== scrimLayer.id);
+      const targetIdx = orderWithout.indexOf(targetText.id);
+      if (targetIdx >= 0) {
+        orderWithout.splice(targetIdx, 0, scrimLayer.id);
+        dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
+      }
+    }
+    setActiveTab('properties');
+  }, [state.canvas.width, state.canvas.height, state.layerOrder, dispatch]);
+
+  const handleOpenFeedMock = useCallback(() => {
+    const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
+    if (domCanvas) {
+      setFeedMockPreview(safeCanvasToDataURL(domCanvas, 'image/png'));
+    }
+    setShowFeedMock(true);
+  }, []);
+
+  // Keep Feed Preview thumbnail live-updated if layers change while the modal is open (e.g. Ctrl+V paste)
+  useEffect(() => {
+    if (!showFeedMock) return;
+    let rafId = 0;
+    rafId = window.requestAnimationFrame(() => {
+      const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
+      if (domCanvas) {
+        setFeedMockPreview(safeCanvasToDataURL(domCanvas, 'image/png'));
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [showFeedMock, state.layers, state.layerOrder, state.canvas, state.adjustments]);
+
+  // Export & single-flight Save state (extracted to hook)
   const isYouTubeMode = platformPreview.platform === 'youtube' || platformPreview.platform === 'youtube-shorts';
+  const getScene = useCallback(() => ({
+    layers: state.layers,
+    layerOrder: state.layerOrder,
+    canvas: state.canvas,
+    adjustments: state.adjustments,
+  }), [state.layers, state.layerOrder, state.canvas, state.adjustments]);
+
   const {
     exportFormat,
     setExportFormat,
@@ -602,13 +825,33 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     isExporting,
     exportError,
     setExportError,
+    lastExportSizeBytes,
     handleExport,
+    handleSave: hookHandleSave,
   } = useEditorExport({
     isYouTubeMode,
     shouldWatermark,
     watermarkFreeRemaining,
     refreshSubscription,
+    getScene,
   });
+
+  const handleSave = useCallback(async () => {
+    await hookHandleSave({
+      thumbnailId,
+      adjustments: state.adjustments,
+      layers: state.layers,
+      layerOrder: state.layerOrder,
+      canvas: {
+        width: state.canvas.width,
+        height: state.canvas.height,
+        backgroundColor: state.canvas.backgroundColor,
+      },
+      getEditVersion: () => editVersionRef.current,
+      markSaved,
+      onSave,
+    });
+  }, [hookHandleSave, thumbnailId, state.adjustments, state.layers, state.layerOrder, state.canvas, markSaved, onSave]);
 
   // Keyboard shortcuts (extracted to hook)
   useEditorKeyboardShortcuts({
@@ -984,6 +1227,16 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         </div>
 
         <div className="editor-toolbar__center">
+          {/* Feed Preview — visible in BOTH Simple and Pro modes */}
+          <button
+            className={`editor-btn ${showFeedMock ? 'editor-btn--accent' : ''}`}
+            onClick={handleOpenFeedMock}
+            title="Live YouTube Feed Preview (168x94 & 320x180, Dark/Light, collision audit)"
+          >
+            <Icons.YouTube />
+            Feed Preview
+          </button>
+
           {/* View Controls — hidden in Simple mode */}
           {!isSimpleMode && (
             <>
@@ -1064,8 +1317,19 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           >
             <option value="png">PNG</option>
             <option value="jpg">{isYouTubeMode ? 'JPG (YouTube)' : 'JPG'}</option>
-            <option value="webp">WebP</option>
+            {!isYouTubeMode && <option value="webp">WebP</option>}
           </select>
+          {lastExportSizeBytes !== null && (
+            <span
+              title="Last export size"
+              style={{
+                fontSize: '11px',
+                color: lastExportSizeBytes > 2 * 1024 * 1024 && isYouTubeMode ? '#f87171' : '#94a3b8',
+              }}
+            >
+              {(lastExportSizeBytes / 1024).toFixed(0)} KB
+            </span>
+          )}
           {(exportFormat === 'jpg' || exportFormat === 'webp') && (
             <div className="editor-toolbar__quality">
               <span className="editor-toolbar__quality-label">{exportQuality}%</span>
@@ -1158,7 +1422,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             onCrop={handleCrop}
             onToolChange={handleToolChange}
             onLayerMove={handleLayerMove}
+            onLayerMoveSilent={handleLayerMoveSilent}
             onGroupMove={handleGroupMove}
+            onLayerTransformChange={handleUpdateLayer}
+            onLayerTransformSilent={handleUpdateLayerSilent}
+            onImageDrop={(file) => void handleIngestBlobAsLayer(file, file.name || 'Dropped Image')}
             onGradientApply={handleGradientApply}
             editingTextLayerId={editingTextLayerId}
             onTextEditStart={handleTextEditStart}
@@ -1528,6 +1796,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                       <PropertiesPanel
                         selectedLayers={selectedLayers}
                         onUpdateLayer={handleUpdateLayer}
+                        onAddScrim={handleAddScrim}
+                        onAddCallout={handleAddCallout}
+                        onAddBuiltinLogo={handleAddBuiltinLogo}
+                        onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}
                       />
                     </div>
                   )}
@@ -1584,6 +1856,18 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           </aside>
         )}
       </div>
+
+      {/* Live YouTube Feed Preview Modal */}
+      <YouTubeFeedMockModal
+        isOpen={showFeedMock}
+        onClose={() => setShowFeedMock(false)}
+        previewDataUrl={feedMockPreview}
+        layers={state.layers}
+        canvasWidth={state.canvas.width}
+        canvasHeight={state.canvas.height}
+        initialTitle={thumbnailData?.title || platformPreview.titleText || 'Your Video Title'}
+        durationText={platformPreview.durationText || '12:34'}
+      />
 
       {/* AI Command Bar Modal */}
       <AICommandBar

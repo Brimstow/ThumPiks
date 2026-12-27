@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { EditorRouter } from '../components/editor/EditorRouter';
 import { authGet, authPost } from '../utils/api';
-import type { AdjustmentState, Layer } from '../components/editor/types/editor.types';
+import type { AdjustmentState, CanvasDocument, Layer } from '../components/editor/types/editor.types';
 
 interface ThumbnailData {
   id: string;
@@ -10,6 +10,7 @@ interface ThumbnailData {
   imageUrl: string;
   parameters?: {
     edits?: Partial<AdjustmentState>;
+    canvasDocument?: CanvasDocument;
     [key: string]: unknown;
   };
 }
@@ -108,10 +109,18 @@ const ThumbnailStudioPage: React.FC = () => {
     fetchThumbnail();
   }, [fetchThumbnail]);
 
-  const handleSave = async (data: { layers: Layer[]; preview: string }) => {
+  const handleSave = async (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => {
+    // Avoid duplicate POST when ThumbnailStudio's single-flight save already committed
+    if (data.savedOnServer) return;
+    if (!id) return;
     try {
       const response = await authPost(`/api/thumbnails/${id}/edit`, {
-        layers: data.layers,
+        canvasDocument: {
+          schemaVersion: 1,
+          layers: data.layers,
+          layerOrder: data.layers.map((l) => l.id),
+          updatedAt: new Date().toISOString(),
+        },
         previewImage: data.preview,
       });
       if (!response.ok) {

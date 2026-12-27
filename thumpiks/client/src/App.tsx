@@ -44,7 +44,6 @@ import ABTestingPage from './components/dashboard/ABTestingPage';
 import QuickEditView from './components/dashboard/QuickEditView';
 import ErrorBoundary from './components/ErrorBoundary';
 import BatchEditor from './components/BatchEditor';
-import CanvasEditorPage from './pages/CanvasEditorPage';
 import PresetEditorPage from './pages/PresetEditorPage';
 import ThumbnailStudioPage from './pages/ThumbnailStudioPage';
 import UserAnalyticsDashboard from './components/AnalyticsDashboard';
@@ -353,12 +352,12 @@ function App() {
               </Route>
 
 
-              {/* Canvas Editor Routes */}
+              {/* Legacy Canvas Editor Routes - Redirect to Unified Studio Editor */}
               <Route
                 path="/canvas-editor"
                 element={
                   <ProtectedRoute>
-                    <CanvasEditorPage />
+                    <Navigate to="/dashboard/editor" replace />
                   </ProtectedRoute>
                 }
               />
@@ -366,7 +365,7 @@ function App() {
                 path="/canvas-editor/:id"
                 element={
                   <ProtectedRoute>
-                    <CanvasEditorPage />
+                    <RedirectToEditor />
                   </ProtectedRoute>
                 }
               />

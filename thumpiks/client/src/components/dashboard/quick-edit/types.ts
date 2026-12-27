@@ -20,6 +20,12 @@ export interface TextOverlay {
   letterSpacing: string;
   backgroundColor: string;
   maxWidth: number;
+  curve?: number;
+  warpType?: 'none' | 'arch' | 'wave' | 'bulge' | 'perspective';
+  warpIntensity?: number;
+  liftShadow?: boolean;
+  hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
+  outerStroke?: boolean;
 }
 
 export interface QuickEditViewProps {

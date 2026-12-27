@@ -23,6 +23,7 @@ import {
   parseAndValidateInlineImage,
 } from './thumbnail-image.util';
 import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
+import { CanvasDocumentSchema, stripNulBytes } from './types';
 
 // Apply edits to thumbnail endpoint
 export const applyEdits = async (req: AuthRequest, res: Response) => {
@@ -31,10 +32,33 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
     if (!user) return;
 
     const id = req.params.id as string;
-    const { edits, watermarkFree } = req.body;
+    const { edits, canvasDocument, watermarkFree } = req.body as {
+      edits?: Record<string, unknown>;
+      canvasDocument?: unknown;
+      watermarkFree?: boolean;
+    };
 
     if (!id) {
       return res.status(400).json({ error: 'Thumbnail ID is required' });
+    }
+
+    let validatedCanvasDoc:
+      | ReturnType<
+          typeof stripNulBytes<ReturnType<typeof CanvasDocumentSchema.parse>>
+        >
+      | undefined;
+    if (canvasDocument !== undefined) {
+      const parsed = CanvasDocumentSchema.safeParse(canvasDocument);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Invalid canvasDocument payload',
+          details: parsed.error.issues.map(i => ({
+            path: i.path.join('.'),
+            message: i.message,
+          })),
+        });
+      }
+      validatedCanvasDoc = stripNulBytes(parsed.data);
     }
 
     const thumbnail = await getThumbnailService().getThumbnailById(id);
@@ -117,12 +141,20 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Store the edits in the parameters field
-    const updatedParameters = {
-      ...(typeof thumbnail.parameters === 'object' ? thumbnail.parameters : {}),
-      edits: edits || {},
+    // Store the edits and optional layered canvasDocument in the parameters field
+    const existingParams =
+      thumbnail.parameters && typeof thumbnail.parameters === 'object'
+        ? (thumbnail.parameters as Record<string, unknown>)
+        : {};
+
+    const updatedParameters: Record<string, unknown> = {
+      ...existingParams,
+      edits: edits !== undefined ? edits : (existingParams.edits ?? {}),
       processedImageUrl, // Store the processed image URL
     };
+    if (validatedCanvasDoc !== undefined) {
+      updatedParameters.canvasDocument = validatedCanvasDoc;
+    }
 
     const updatedThumbnail = await getThumbnailService().updateThumbnail(id, {
       parameters: updatedParameters,

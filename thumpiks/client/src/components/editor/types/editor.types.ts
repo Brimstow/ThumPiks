@@ -94,6 +94,104 @@ export interface BaseLayer {
   groupId?: string;
 }
 
+export interface CutoutOutline {
+  enabled: boolean;
+  color: string;
+  width: number; // px (0..30)
+}
+
+export interface CutoutGlow {
+  enabled: boolean;
+  color: string;
+  blur: number;
+  opacity: number; // 0..100
+}
+
+export interface RimLightConfig {
+  enabled: boolean;
+  color: string;
+  angle: number; // degrees 0..360
+  intensity: number; // 0..100
+  blur: number;
+}
+
+export interface ContactShadowConfig {
+  enabled: boolean;
+  opacity: number; // 0..100
+  blur: number;
+  offsetY: number;
+}
+
+export interface ColorCastConfig {
+  enabled: boolean;
+  color: string;
+  intensity: number; // 0..100
+}
+
+export interface CardFrameConfig {
+  enabled: boolean;
+  cornerRadius: number;
+  borderColor: string;
+  borderWidth: number;
+  shadow: boolean;
+}
+
+export interface ZoomCalloutConfig {
+  enabled: boolean;
+  /** Normalized source center 0..1 */
+  srcX: number;
+  srcY: number;
+  /** Zoom magnification factor (e.g. 2.0 - 4.0) */
+  zoom: number;
+  /** Loupe radius in canvas px */
+  radius: number;
+  /** Destination center relative to layer top-left (px) */
+  destX: number;
+  destY: number;
+  borderColor: string;
+  borderWidth: number;
+}
+
+export interface ScrimConfig {
+  direction: 'left' | 'right' | 'top' | 'bottom' | 'radial';
+  color: string;
+  opacity: number; // 0..1
+  coverage: number; // 0.2..1.0 fraction of frame
+  targetContrast?: number; // e.g. 7.0
+}
+
+export type CalloutStyle = 'arrow-bold' | 'circle-highlight' | 'strikethrough' | 'marker-box';
+
+export type TextWarpType = 'none' | 'arch' | 'wave' | 'bulge' | 'perspective';
+
+export interface TextStyleRun {
+  /** UTF-16 code unit start index (inclusive) in transformed content */
+  start: number;
+  /** UTF-16 code unit end index (exclusive) */
+  end: number;
+  fill?: string;
+  strokeColor?: string;
+  highlightBg?: string;
+  highlightPadX?: number;
+  highlightPadY?: number;
+  highlightRadius?: number;
+  fontWeight?: number;
+  fontStyle?: 'normal' | 'italic';
+  fontScale?: number;
+}
+
+export interface CanvasDocument {
+  schemaVersion: number;
+  canvas?: {
+    width: number;
+    height: number;
+    backgroundColor: string;
+  };
+  layers: Layer[];
+  layerOrder: string[];
+  updatedAt?: string;
+}
+
 export interface ImageLayer extends BaseLayer {
   type: 'image';
   src: string;
@@ -102,6 +200,16 @@ export interface ImageLayer extends BaseLayer {
   filters: ImageFilters;
   /** Present when this image was placed into a composition slot upload zone */
   slotMetadata?: SlotMetadata;
+  /** Cutout & real-asset compositing upgrades */
+  cutoutOutline?: CutoutOutline;
+  cutoutGlow?: CutoutGlow;
+  rimLight?: RimLightConfig;
+  contactShadow?: ContactShadowConfig;
+  colorCast?: ColorCastConfig;
+  cardFrame?: CardFrameConfig;
+  zoomCallout?: ZoomCalloutConfig;
+  vignette?: { enabled: boolean; intensity: number };
+  darkModeEdgeLift?: boolean;
 }
 
 export interface ShapeLayer extends BaseLayer {
@@ -115,6 +223,10 @@ export interface ShapeLayer extends BaseLayer {
   sides?: number; // For polygons
   /** Present when this shape is a composition slot upload zone placeholder */
   slotMetadata?: SlotMetadata;
+  /** Optional adaptive directional contrast scrim metadata */
+  scrimConfig?: ScrimConfig;
+  /** Optional bold YouTube callout styling */
+  calloutStyle?: CalloutStyle;
 }
 
 export interface TextLayer extends BaseLayer {
@@ -136,6 +248,24 @@ export interface TextLayer extends BaseLayer {
   textShadow?: string;
   backgroundColor?: string;
   backgroundPadding?: number;
+  /** Canva-style arc curve slider (-100..+100) */
+  curve?: number;
+  /** Non-arc warp preset */
+  warpType?: TextWarpType;
+  /** Warp intensity (-100..+100) */
+  warpIntensity?: number;
+  /** Canva-style soft dark ambient Lift glow */
+  liftShadow?: boolean;
+  /** Hard sticker drop shadow */
+  hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
+  /** Render stroke strictly outside glyphs (default true) */
+  outerStroke?: boolean;
+  /** Per-word rich styling runs inside one TextLayer */
+  styleRuns?: TextStyleRun[];
+  /** Optional explicit BiDi direction */
+  textDirection?: 'ltr' | 'rtl';
+  /** Point text auto-grows width/height (default true). False = Area text fixed-width word-wrap. */
+  autoWidth?: boolean;
 }
 
 export interface GroupLayer extends BaseLayer {
@@ -424,6 +554,7 @@ export type EditorAction =
   | { type: 'REDO' }
   | { type: 'BATCH_START'; label: string }
   | { type: 'BATCH_END' }
+  | { type: 'HYDRATE_DOCUMENT'; layers: Layer[]; layerOrder: string[]; canvas?: Partial<CanvasState>; adjustments?: Partial<AdjustmentState> }
   | { type: 'MARK_SAVED' }
   | { type: 'CLEAR_CANVAS' }
   | { type: 'RESET' };
@@ -440,6 +571,7 @@ export interface ThumbnailStudioProps {
     imageUrl: string;
     parameters?: {
       edits?: Partial<AdjustmentState>;
+      canvasDocument?: CanvasDocument;
       [key: string]: unknown;
     };
   };
@@ -449,7 +581,7 @@ export interface ThumbnailStudioProps {
     height: number;
     name: string;
   };
-  onSave?: (data: { layers: Layer[]; preview: string }) => void;
+  onSave?: (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => void;
   onClose?: () => void;
 }
 
