@@ -807,11 +807,12 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
 export function useEditorState(
   initialWidth?: number,
   initialHeight?: number,
-  options?: { store?: EditorStoreHook }
+  options?: { store?: EditorStoreHook; documentId?: string | null }
 ) {
   // Get persisted state from Zustand store (if any)
   const storeHook = options?.store ?? useEditorStore;
   const store = storeHook();
+  const documentId = options?.documentId;
   const persistedState = useMemo(() => ({
     layers: store.layers,
     layerOrder: store.layerOrder,
@@ -821,7 +822,11 @@ export function useEditorState(
     canvas: store.canvas,
     adjustments: store.adjustments,
     smartSelection: store.smartSelection,
+    projectId: store.projectId,
   }), []); // Only read once on mount
+
+  const matchesDocument =
+    documentId === undefined ? true : persistedState.projectId === documentId;
   
   // Track if we've initialized from persisted state
   const hasInitializedRef = useRef(false);
@@ -830,14 +835,27 @@ export function useEditorState(
     editorReducer,
     undefined,
     () => {
-      // Check if there's meaningful persisted state (has layers)
-      if (persistedState.layers && persistedState.layers.length > 0 && !hasInitializedRef.current) {
+      // Check if there's meaningful persisted state matching the current documentId
+      if (
+        matchesDocument &&
+        persistedState.layers &&
+        persistedState.layers.length > 0 &&
+        !hasInitializedRef.current
+      ) {
         hasInitializedRef.current = true;
         return createInitialState(initialWidth, initialHeight, persistedState);
       }
       return createInitialState(initialWidth, initialHeight);
     }
   );
+
+  // Immediately tag the store with the new documentId so stale layers from another
+  // document are never reused on subsequent mounts before hydration finishes.
+  useEffect(() => {
+    if (documentId !== undefined && persistedState.projectId !== documentId) {
+      store.setProjectId?.(documentId);
+    }
+  }, [documentId, persistedState.projectId, store]);
 
   // Sync state changes back to Zustand store for persistence
   // Debounce to avoid excessive writes on rapid changes
@@ -866,6 +884,7 @@ export function useEditorState(
         adjustments: state.adjustments,
         smartSelection: state.smartSelection,
         isModified: state.isModified,
+        ...(documentId !== undefined ? { projectId: documentId } : {}),
       });
     }, 300); // 300ms debounce
     

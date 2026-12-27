@@ -838,6 +838,10 @@ export function createEditorStore(storageKey: string) {
           adjustments: reducerState.adjustments ?? currentState.adjustments,
           smartSelection: reducerState.smartSelection ?? currentState.smartSelection,
           isModified: reducerState.isModified ?? currentState.isModified,
+          projectId:
+            reducerState.projectId !== undefined
+              ? reducerState.projectId
+              : currentState.projectId,
           // Don't sync history - let reducer manage its own history
           // Store just needs enough to restore state on remount
         });

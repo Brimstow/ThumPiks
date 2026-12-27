@@ -734,5 +734,50 @@ describe('useEditorState', () => {
       expect(Math.round(layer.transform.x + layer.transform.width / 2)).toBe(640);
       expect(Math.round(layer.transform.y + layer.transform.height / 2)).toBe(360);
     });
+
+    it('ignores persisted layers from another documentId and restores matching documentId', () => {
+      const mockSetProjectId = jest.fn();
+      const staleLayer = {
+        id: 'stale-1',
+        name: 'Stale Background',
+        type: 'image',
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blendMode: 'normal',
+        transform: { x: 0, y: 0, width: 1280, height: 720, rotation: 0, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0 },
+        effects: [],
+        src: 'https://example.com/old.png',
+        originalWidth: 1280,
+        originalHeight: 720,
+        filters: { brightness: 100, contrast: 100, saturation: 100, hue: 0, blur: 0, sharpen: 0, noise: 0, sepia: 0, grayscale: 0, invert: 0 },
+      };
+
+      const mockStoreHook = jest.fn(() => ({
+        layers: [staleLayer],
+        layerOrder: ['stale-1'],
+        selection: { layerIds: [] },
+        activeTool: 'select',
+        toolSettings: undefined,
+        canvas: undefined,
+        adjustments: DEFAULT_ADJUSTMENTS,
+        smartSelection: { mode: 'auto', points: [], masks: [], selectedMaskIds: [], isProcessing: false },
+        projectId: 'doc-A',
+        syncFromReducer: jest.fn(),
+        setProjectId: mockSetProjectId,
+      })) as any;
+
+      const mismatch = renderHook(() =>
+        useEditorState(1280, 720, { store: mockStoreHook, documentId: 'doc-B' })
+      );
+      expect(mismatch.result.current.state.layers).toEqual([]);
+      expect(mockSetProjectId).toHaveBeenCalledWith('doc-B');
+
+      const match = renderHook(() =>
+        useEditorState(1280, 720, { store: mockStoreHook, documentId: 'doc-A' })
+      );
+      expect(match.result.current.state.layers).toHaveLength(1);
+      expect(match.result.current.state.layers[0].id).toBe('stale-1');
+    });
   });
 });

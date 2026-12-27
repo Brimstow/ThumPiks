@@ -250,6 +250,7 @@ const ThumbnailStudioPage: React.FC = () => {
       flexDirection: 'column',
     }}>
       <EditorRouter
+        key={id || 'new'}
         thumbnailId={id}
         thumbnailData={thumbnailData || undefined}
         initialImage={initialImageUrl}

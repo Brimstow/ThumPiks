@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import FloatingLayerToolbar from '../FloatingLayerToolbar';
 import type { ImageLayer } from '../types/editor.types';
@@ -69,6 +69,7 @@ const imageLayer: ImageLayer = {
 describe('FloatingLayerToolbar server-driven credits', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    window.localStorage.clear();
   });
 
   it('displays credit costs from useModelTiers', () => {
@@ -127,5 +128,60 @@ describe('FloatingLayerToolbar server-driven credits', () => {
       el.getAttribute('data-tooltip')
     );
     expect(tooltips).toEqual(['Remove BG', 'Enhance', 'Upscale']);
+  });
+
+  it('supports dragging with localStorage persistence and reset snap-back', () => {
+    const originalPE = (global as any).PointerEvent;
+    class MockPointerEvent extends MouseEvent {
+      pointerId: number;
+      isPrimary: boolean;
+      constructor(type: string, props: PointerEventInit = {}) {
+        super(type, props);
+        this.pointerId = props.pointerId ?? 1;
+        this.isPrimary = props.isPrimary ?? true;
+      }
+    }
+    (global as any).PointerEvent = MockPointerEvent;
+
+    try {
+      mockGetFlatConfig.mockReturnValue(null);
+      mockGetDefault.mockReturnValue(null);
+
+      const containerEl = document.createElement('div');
+      Object.defineProperty(containerEl, 'clientWidth', { value: 1120, configurable: true });
+      Object.defineProperty(containerEl, 'clientHeight', { value: 860, configurable: true });
+      containerEl.getBoundingClientRect = () => ({
+        left: 0,
+        top: 0,
+        right: 1120,
+        bottom: 860,
+        width: 1120,
+        height: 860,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const ref = { current: containerEl };
+
+      render(
+        <FloatingLayerToolbar
+          selectedLayers={[imageLayer]}
+          onUpdateLayer={jest.fn()}
+          canvasContainerRef={ref}
+        />
+      );
+
+      const handle = screen.getByRole('button', { name: /Drag floating toolbar/i });
+      fireEvent(handle, new MockPointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 1, clientX: 800, clientY: 12 }));
+      fireEvent(handle, new MockPointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 1, clientX: 400, clientY: 120 }));
+      fireEvent(handle, new MockPointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 1, clientX: 400, clientY: 120 }));
+
+      expect(window.localStorage.getItem('thumpiks_floating_layer_toolbar_pos')).not.toBeNull();
+      const resetBtn = screen.getByRole('button', { name: 'Reset floating toolbar position' });
+      fireEvent.click(resetBtn);
+      expect(window.localStorage.getItem('thumpiks_floating_layer_toolbar_pos')).toBeNull();
+    } finally {
+      (global as any).PointerEvent = originalPE;
+    }
   });
 });

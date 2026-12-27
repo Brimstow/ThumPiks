@@ -136,7 +136,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     clearCanvas,
   } = useEditorState(
     platformPreset?.width ?? DEFAULT_CANVAS_WIDTH,
-    platformPreset?.height ?? DEFAULT_CANVAS_HEIGHT
+    platformPreset?.height ?? DEFAULT_CANVAS_HEIGHT,
+    { documentId: thumbnailId ?? null }
   );
 
   // Editor mode (Simple/Pro toggle)
@@ -1615,6 +1616,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               canvasPan={{ x: state.canvas.panX, y: state.canvas.panY }}
               onAction={handleContextualAction}
               loadingActions={contextualActionLoading}
+              containerRef={canvasContainerRef}
             />
           )}
           
@@ -1624,6 +1626,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               selectedLayers={selectedLayers}
               onUpdateLayer={handleUpdateLayer}
               canvasContainerRef={canvasContainerRef}
+              canvasZoom={state.canvas.zoom}
+              canvasPan={{ x: state.canvas.panX, y: state.canvas.panY }}
             />
           )}
           

@@ -5,9 +5,10 @@
  * quick AI actions (Remove BG, Enhance, Upscale, etc.)
  */
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { useBackendAI, BackendAIOperation } from '../../hooks/useBackendAI';
 import { useModelTiers } from '../../features/ai-tools';
+import { useDraggableFloatingBar } from './hooks/useDraggableFloatingBar';
 import type { Layer, ImageLayer } from './types/editor.types';
 import Tooltip from '../ui/Tooltip';
 
@@ -19,6 +20,8 @@ interface FloatingLayerToolbarProps {
   selectedLayers: Layer[];
   onUpdateLayer: (layerId: string, updates: Partial<Layer>) => void;
   canvasContainerRef: React.RefObject<HTMLDivElement | null>;
+  canvasZoom?: number;
+  canvasPan?: { x: number; y: number };
 }
 
 interface AIAction {
@@ -69,6 +72,22 @@ const Icons = {
       <path d="M21 12a9 9 0 1 1-6.219-8.56" />
     </svg>
   ),
+  Grip: () => (
+    <svg viewBox="0 0 16 16" fill="currentColor" width="12" height="14" aria-hidden="true">
+      <circle cx="5" cy="3.5" r="1.25" />
+      <circle cx="11" cy="3.5" r="1.25" />
+      <circle cx="5" cy="8" r="1.25" />
+      <circle cx="11" cy="8" r="1.25" />
+      <circle cx="5" cy="12.5" r="1.25" />
+      <circle cx="11" cy="12.5" r="1.25" />
+    </svg>
+  ),
+  ResetPos: () => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="13" height="13" aria-hidden="true">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+    </svg>
+  ),
 };
 
 // ============================================
@@ -104,11 +123,14 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
   selectedLayers,
   onUpdateLayer,
   canvasContainerRef,
+  canvasZoom = 1,
+  canvasPan,
 }) => {
   const { callBackendAI, isLoading, progress } = useBackendAI();
   const { getFlatConfig, getDefault } = useModelTiers();
   const [activeOperation, setActiveOperation] = useState<BackendAIOperation | null>(null);
   const [hoveredAction, setHoveredAction] = useState<string | null>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
 
   const getActionCreditCost = useCallback((actionId: BackendAIOperation): number | null => {
     switch (actionId) {
@@ -128,51 +150,20 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
     return selectedLayers.find((layer): layer is ImageLayer => layer.type === 'image');
   }, [selectedLayers]);
 
-  // Calculate toolbar position based on layer bounds
-  // Positioned ABOVE the layer to avoid overlapping with ContextualToolbar (which appears below)
-  const toolbarPosition = useMemo(() => {
-    if (!selectedImageLayer || !canvasContainerRef.current) {
-      return null;
-    }
-
-    const container = canvasContainerRef.current;
-    const containerRect = container.getBoundingClientRect();
-    
-    // Get layer transform for positioning
-    const { transform } = selectedImageLayer;
-    
-    // Calculate position relative to canvas container
-    const layerCenterX = transform.x + transform.width / 2;
-
-    // Toolbar dimensions (approximate)
-    const toolbarWidth = 280;
-    const toolbarHeight = 50;
-
-    // Calculate initial position - ABOVE the layer (avoids ContextualToolbar below)
-    let left = layerCenterX - toolbarWidth / 2;
-    let top = transform.y - toolbarHeight - 12;
-
-    // Viewport clamping - keep toolbar within container bounds
-    const padding = 10;
-    
-    // Clamp horizontal
-    if (left < padding) {
-      left = padding;
-    } else if (left + toolbarWidth > containerRect.width - padding) {
-      left = containerRect.width - toolbarWidth - padding;
-    }
-
-    // If no room above, fall back to further below the layer (below ContextualToolbar)
-    if (top < padding) {
-      const contextualToolbarHeight = 48; // approximate height of ContextualToolbar
-      top = transform.y + transform.height + contextualToolbarHeight + 24;
-    }
-
-    // Final safety clamp
-    top = Math.max(padding, Math.min(top, containerRect.height - toolbarHeight - padding));
-
-    return { left, top };
-  }, [selectedImageLayer, canvasContainerRef]);
+  const {
+    pos: dragPos,
+    isPinned,
+    isDragging,
+    handleProps,
+    resetPosition,
+  } = useDraggableFloatingBar({
+    storageKey: 'thumpiks_floating_layer_toolbar_pos',
+    containerRef: canvasContainerRef,
+    toolbarRef,
+    defaultAnchor: 'above-canvas',
+    recomputeDeps: [canvasZoom, canvasPan?.x ?? 0, canvasPan?.y ?? 0, selectedImageLayer?.id],
+    enabled: Boolean(selectedImageLayer),
+  });
 
   // Handle AI operation
   const handleAIAction = useCallback(async (action: AIAction) => {
@@ -206,21 +197,35 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
     }
   }, [selectedImageLayer, isLoading, callBackendAI, onUpdateLayer]);
 
-  // Don't render if no image layer selected or position can't be calculated
-  if (!selectedImageLayer || !toolbarPosition) {
+  // Don't render if no image layer selected or no container
+  if (!selectedImageLayer || !canvasContainerRef.current) {
     return null;
   }
 
+  const resolvedPos = dragPos ?? { x: 12, y: 12 };
+
   return (
     <div
-      className="floating-toolbar"
+      ref={toolbarRef}
+      className={`floating-toolbar floating-toolbar--positioned${isDragging ? ' floating-toolbar--dragging' : ''}`}
       style={{
         position: 'absolute',
-        left: toolbarPosition.left,
-        top: toolbarPosition.top,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${resolvedPos.x}px, ${resolvedPos.y}px, 0)`,
         zIndex: 200,
       }}
     >
+      <div
+        className="floating-toolbar__drag-handle"
+        role="button"
+        tabIndex={0}
+        aria-label="Drag floating toolbar (double-click or press Home to reset position)"
+        title="Drag to move • Double-click to reset"
+        {...handleProps}
+      >
+        <Icons.Grip />
+      </div>
       {AI_ACTIONS.map((action) => {
         const isActive = activeOperation === action.id;
         const isDisabled = isLoading || !action.requiresImage;
@@ -235,6 +240,7 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
             <Tooltip content={tooltipLabel} side="top">
             <button
               className={`floating-toolbar__btn ${isActive ? 'floating-toolbar__btn--active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => handleAIAction(action)}
               onMouseEnter={() => setHoveredAction(action.id)}
               onMouseLeave={() => setHoveredAction(null)}
@@ -247,6 +253,18 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
           </div>
         );
       })}
+      {isPinned && (
+        <button
+          type="button"
+          className="floating-toolbar__reset"
+          aria-label="Reset floating toolbar position"
+          title="Reset position"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={resetPosition}
+        >
+          <Icons.ResetPos />
+        </button>
+      )}
 
       {/* Progress indicator */}
       {isLoading && (
