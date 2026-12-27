@@ -10,6 +10,7 @@ import type {
   GroupLayer,
   ImageLayer,
   Layer,
+  LayerEffect,
   ShapeLayer,
   TextLayer,
 } from '../types/editor.types';
@@ -17,6 +18,12 @@ import { getSrgbContext, acquireScratchCanvas, releaseScratchCanvas } from './sc
 import { ensureFontsLoaded, renderEnhancedTextLayer } from './textRenderEngine';
 import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
+import {
+  applyParentTransformChain,
+  applyPostDrawEffects,
+  applyPreDrawEffects,
+  resetEffectState,
+} from './layerEffects';
 
 function loadImageCors(src: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -53,8 +60,8 @@ function drawShapeFallback(ctx: CanvasRenderingContext2D, layer: ShapeLayer): vo
     case 'line':
     case 'arrow':
       ctx.beginPath();
-      ctx.moveTo(0, height / 2);
-      ctx.lineTo(width, height / 2);
+      ctx.moveTo(0, 0);
+      ctx.lineTo(width, height);
       ctx.stroke();
       break;
     default:
@@ -95,15 +102,12 @@ export async function renderSceneToSrgbCanvas(opts: {
   // Await actual caption text fonts before painting
   await ensureFontsLoaded(layers);
 
-  // Preload all unique image sources in parallel (CORS-safe, graceful failure)
+  // Preload all unique visible image sources in parallel (CORS-safe, report failures)
   const imageMap = new Map<string, HTMLImageElement>();
-  const srcs = Array.from(
-    new Set(
-      layers
-        .filter((l): l is ImageLayer => l.type === 'image' && l.visible && !!l.src)
-        .map((l) => l.src)
-    )
+  const visibleImages = layers.filter(
+    (l): l is ImageLayer => l.type === 'image' && l.visible && !!l.src
   );
+  const srcs = Array.from(new Set(visibleImages.map((l) => l.src)));
   await Promise.allSettled(
     srcs.map(async (src) => {
       const loaded = await loadImageCors(src);
@@ -111,29 +115,54 @@ export async function renderSceneToSrgbCanvas(opts: {
     })
   );
 
-  // Cap supersampled backing store to stay well under WebKit 16.7 MP cap
-  const effectiveScale = Math.min(
+  const failedLayers = visibleImages
+    .filter((l) => !imageMap.has(l.src))
+    .map((l) => l.name?.trim() || l.id);
+  if (failedLayers.length > 0) {
+    throw new Error(
+      `Cannot export: failed to load image layer(s): ${failedLayers.join(', ')}`
+    );
+  }
+
+  // Clamp supersampled backing store to both WebKit 4096px dim limit and 16.7 MP area cap
+  const MAX_DIM = 4096;
+  const MAX_AREA = 16_777_216;
+  const targetW = Math.max(1, Math.round(width));
+  const targetH = Math.max(1, Math.round(height));
+  const rawScale = Math.min(
     supersample,
-    2560 / Math.max(1, width),
-    2560 / Math.max(1, height),
-    2
+    MAX_DIM / Math.max(targetW, targetH),
+    Math.sqrt(MAX_AREA / (targetW * targetH))
   );
-  const scale = Math.max(1, effectiveScale);
-  const hiCanvas = acquireScratchCanvas(Math.round(width * scale), Math.round(height * scale));
+  const backingW = Math.max(1, Math.min(MAX_DIM, Math.round(targetW * rawScale)));
+  const backingH = Math.max(1, Math.min(MAX_DIM, Math.round(targetH * rawScale)));
+  const scaleX = backingW / targetW;
+  const scaleY = backingH / targetH;
+  const scale = Math.min(scaleX, scaleY);
+
+  const hiCanvas = acquireScratchCanvas(backingW, backingH);
   const finalCanvas = document.createElement('canvas');
-  finalCanvas.width = Math.max(1, Math.round(width));
-  finalCanvas.height = Math.max(1, Math.round(height));
+  finalCanvas.width = targetW;
+  finalCanvas.height = targetH;
 
   try {
     const hiCtx = getSrgbContext(hiCanvas);
     if (!hiCtx) return finalCanvas;
 
     hiCtx.save();
-    hiCtx.scale(scale, scale);
+    hiCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
     hiCtx.fillStyle = backgroundColor || '#1a1a2e';
-    hiCtx.fillRect(0, 0, width, height);
+    hiCtx.fillRect(0, 0, targetW, targetH);
 
-    const drawSingle = (ctx: CanvasRenderingContext2D, layer: Layer) => {
+    const drawSingleWithEffects = (ctx: CanvasRenderingContext2D, layer: Layer) => {
+      const layerEffects: LayerEffect[] = layer.effects || [];
+      const enabledPreEffects = layerEffects.filter((e) => e.enabled && e.type !== 'stroke');
+      const enabledPostEffects = layerEffects.filter((e) => e.enabled && e.type === 'stroke');
+
+      if (enabledPreEffects.length > 0) {
+        applyPreDrawEffects(ctx, enabledPreEffects, scale);
+      }
+
       switch (layer.type) {
         case 'image': {
           const img = imageMap.get((layer as ImageLayer).src);
@@ -153,6 +182,14 @@ export async function renderSceneToSrgbCanvas(opts: {
         case 'drawing':
           drawDrawingFallback(ctx, layer as DrawingLayer);
           break;
+      }
+
+      if (enabledPostEffects.length > 0) {
+        resetEffectState(ctx);
+        applyPostDrawEffects(ctx, layer, enabledPostEffects);
+      }
+      if (enabledPreEffects.length > 0) {
+        resetEffectState(ctx);
       }
     };
 
@@ -178,7 +215,7 @@ export async function renderSceneToSrgbCanvas(opts: {
           hiCtx.rotate((child.transform.rotation * Math.PI) / 180);
           hiCtx.scale(child.transform.scaleX, child.transform.scaleY);
           hiCtx.translate(-child.transform.width / 2, -child.transform.height / 2);
-          drawSingle(hiCtx, child);
+          drawSingleWithEffects(hiCtx, child);
           hiCtx.restore();
         }
         hiCtx.restore();
@@ -188,11 +225,14 @@ export async function renderSceneToSrgbCanvas(opts: {
       hiCtx.save();
       hiCtx.globalAlpha = layer.opacity / 100;
       hiCtx.globalCompositeOperation = layer.blendMode as GlobalCompositeOperation;
+      if (layer.parentId) {
+        applyParentTransformChain(hiCtx, layer, layers);
+      }
       hiCtx.translate(layer.transform.x + layer.transform.width / 2, layer.transform.y + layer.transform.height / 2);
       hiCtx.rotate((layer.transform.rotation * Math.PI) / 180);
       hiCtx.scale(layer.transform.scaleX, layer.transform.scaleY);
       hiCtx.translate(-layer.transform.width / 2, -layer.transform.height / 2);
-      drawSingle(hiCtx, layer);
+      drawSingleWithEffects(hiCtx, layer);
       hiCtx.restore();
     }
 

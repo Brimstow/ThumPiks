@@ -33,9 +33,9 @@ export function getYouTubeDangerZonesScaled(
   durationText = '12:34'
 ): DangerZoneRect[] {
   const isHourPlus = durationText.split(':').length >= 3 || durationText.length >= 7;
-  // Fixed badge at 168x94: ~38-46px wide + 6px margin, ~18px tall + 6px margin
-  const badgeFracW = isHourPlus ? 0.18 : 0.152;
-  const badgeFracH = 0.16;
+  // Fixed badge at 168x94: ~38px (12:34) or ~46px (1:23:45) wide + 6px margin, ~18px tall + 6px margin
+  const badgeFracW = isHourPlus ? 52 / 168 : 44 / 168;
+  const badgeFracH = 24 / 94;
 
   const badgeW = Math.round(canvasWidth * badgeFracW);
   const badgeH = Math.round(canvasHeight * badgeFracH);
@@ -63,19 +63,30 @@ export function getYouTubeDangerZonesScaled(
 }
 
 function getLayerAabb(layer: Layer): { x: number; y: number; width: number; height: number } {
-  const { x, y, width, height, scaleX = 1, scaleY = 1 } = layer.transform;
-  const scaledW = Math.abs(width * scaleX);
-  const scaledH = Math.abs(height * scaleY);
+  const { x, y, width, height, scaleX = 1, scaleY = 1, rotation = 0 } = layer.transform;
+  const cx = x + width / 2;
+  const cy = y + height / 2;
   let pad = 0;
   if (layer.type === 'text') {
     const tl = layer as TextLayer;
-    pad = (tl.strokeWidth ?? 0) + (tl.hardShadow ? Math.max(Math.abs(tl.hardShadow.offsetX), Math.abs(tl.hardShadow.offsetY)) : 0);
+    pad =
+      (tl.strokeWidth ?? 0) +
+      (tl.hardShadow
+        ? Math.max(Math.abs(tl.hardShadow.offsetX), Math.abs(tl.hardShadow.offsetY))
+        : 0);
   }
+  const ex = Math.abs(width * scaleX) / 2 + pad;
+  const ey = Math.abs(height * scaleY) / 2 + pad;
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const hx = ex * cos + ey * sin;
+  const hy = ex * sin + ey * cos;
   return {
-    x: x - pad,
-    y: y - pad,
-    width: scaledW + pad * 2,
-    height: scaledH + pad * 2,
+    x: cx - hx,
+    y: cy - hy,
+    width: hx * 2,
+    height: hy * 2,
   };
 }
 

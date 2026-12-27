@@ -234,4 +234,68 @@ describe('textRenderEngine', () => {
     const fillCalls = calls.filter((c) => c.startsWith('fillText:'));
     expect(fillCalls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('expands measured bounds when a later styled run uses larger fontScale', () => {
+    const { ctx } = createMockCtx();
+    const base = makeTextLayer({ content: 'BIG WORD', fontSize: 48, styleRuns: undefined });
+    const boosted = makeTextLayer({
+      content: 'BIG WORD',
+      fontSize: 48,
+      styleRuns: [{ start: 4, end: 8, fontScale: 1.8 }],
+    });
+    const baseBounds = measureTextLayerBounds(ctx, base);
+    const boostedBounds = measureTextLayerBounds(ctx, boosted);
+    expect(boostedBounds.height).toBeGreaterThan(baseBounds.height);
+  });
+
+  it('respects verticalAlign top, middle, and bottom in flat text rendering', () => {
+    const captureFirstY = (verticalAlign: 'top' | 'middle' | 'bottom') => {
+      const ys: number[] = [];
+      const { ctx } = createMockCtx();
+      (ctx as unknown as { fillText: jest.Mock }).fillText = jest.fn((_t: string, _x: number, y: number) => {
+        ys.push(y);
+      });
+      renderEnhancedTextLayer(
+        ctx,
+        makeTextLayer({
+          content: 'HI',
+          verticalAlign,
+          strokeWidth: 0,
+          transform: { x: 0, y: 0, width: 300, height: 300, rotation: 0, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0 },
+        })
+      );
+      return ys[0];
+    };
+
+    const yTop = captureFirstY('top');
+    const yMid = captureFirstY('middle');
+    const yBot = captureFirstY('bottom');
+    expect(yTop).toBeLessThan(yMid);
+    expect(yMid).toBeLessThan(yBot);
+  });
+
+  it('distributes extra spacing on non-final justified lines and skips final line', () => {
+    const placements: Array<{ text: string; x: number; y: number }> = [];
+    const { ctx } = createMockCtx();
+    (ctx as unknown as { fillText: jest.Mock }).fillText = jest.fn((t: string, x: number, y: number) => {
+      placements.push({ text: t, x, y });
+    });
+    renderEnhancedTextLayer(
+      ctx,
+      makeTextLayer({
+        content: 'ONE TWO THREE FOUR',
+        autoWidth: false,
+        textAlign: 'justify',
+        strokeWidth: 0,
+        fontSize: 48,
+        transform: { x: 0, y: 0, width: 280, height: 220, rotation: 0, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0 },
+      })
+    );
+    const firstLineY = placements[0]?.y;
+    const firstLine = placements.filter((p) => p.y === firstLineY && p.text.trim().length > 0);
+    expect(firstLine.length).toBeGreaterThanOrEqual(2);
+    // Justified line spreads the last word past its natural un-justified width
+    const lastWord = firstLine[firstLine.length - 1];
+    expect(lastWord.x).toBeGreaterThan(16);
+  });
 });

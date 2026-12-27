@@ -73,4 +73,40 @@ describe('feedCollision', () => {
     expect(evaluateTitleTruncation('A'.repeat(58)).level).toBe('sidebar-warning');
     expect(evaluateTitleTruncation('A'.repeat(75)).level).toBe('desktop-truncated');
   });
+
+  it('uses accurate 168x94 badge ratios and catches rotated layer overlap', () => {
+    const zones = getYouTubeDangerZonesScaled(1280, 720, '12:34');
+    expect(zones[0].width).toBe(Math.round(1280 * (44 / 168)));
+    expect(zones[0].height).toBe(Math.round(720 * (24 / 94)));
+
+    const hourZones = getYouTubeDangerZonesScaled(1280, 720, '1:23:45');
+    expect(hourZones[0].width).toBe(Math.round(1280 * (52 / 168)));
+
+    // Center placed above badge vertically, but 90deg rotation makes tall arm reach down into badge
+    const rotatedLayer: TextLayer = {
+      id: 'rot',
+      name: 'Rotated Arm',
+      type: 'text',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: { x: 850, y: 460, width: 420, height: 80, rotation: 90, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0 },
+      effects: [],
+      content: 'LONG',
+      fontFamily: 'Anton',
+      fontSize: 48,
+      fontWeight: 900,
+      fontStyle: 'normal',
+      textAlign: 'center',
+      verticalAlign: 'middle',
+      fill: '#FFFFFF',
+      letterSpacing: 0,
+      lineHeight: 1,
+      textDecoration: 'none',
+      textTransform: 'uppercase',
+    };
+    const warnings = detectFeedCollisions([rotatedLayer], 1280, 720, '12:34');
+    expect(warnings.some((w) => w.layerId === 'rot')).toBe(true);
+  });
 });

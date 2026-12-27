@@ -560,6 +560,7 @@ export interface WrappedTextLine {
   text: string;
   startOffset: number;
   width: number;
+  isParagraphEnd?: boolean;
 }
 
 function measureTextAdvance(
@@ -585,8 +586,16 @@ export function layoutFlatTextLines(
 ): WrappedTextLine[] {
   const transformed = applyTextTransform(layer.content || '', layer.textTransform);
   const spacing = isRtlText(transformed) ? 0 : layer.letterSpacing || 0;
+  const hasRuns = !!(layer.styleRuns && layer.styleRuns.length > 0);
   ctx.font = buildFontString(layer, getStyleAtIndex(layer, 0));
   setLetterSpacing(ctx, spacing);
+
+  const measureCandidateWidth = (text: string, startOffset: number): number => {
+    if (!text) return 0;
+    if (!hasRuns) return measureTextAdvance(ctx, text, spacing);
+    const segs = splitLineIntoSegments(ctx, text, startOffset, layer);
+    return segs.reduce((sum, s) => sum + s.width, 0);
+  };
 
   const hardLines = transformed.split('\n');
   const out: WrappedTextLine[] = [];
@@ -600,7 +609,8 @@ export function layoutFlatTextLines(
       out.push({
         text: rawLine,
         startOffset: lineStartOffset,
-        width: measureTextAdvance(ctx, rawLine, spacing),
+        width: measureCandidateWidth(rawLine, lineStartOffset),
+        isParagraphEnd: true,
       });
       lineStartOffset += rawLine.length + 1;
       continue;
@@ -611,18 +621,20 @@ export function layoutFlatTextLines(
     let currentStart = lineStartOffset;
     let cursor = lineStartOffset;
 
-    const flush = () => {
+    const flush = (isParagraphEnd: boolean) => {
       out.push({
         text: currentText,
         startOffset: currentStart,
-        width: measureTextAdvance(ctx, currentText, spacing),
+        width: measureCandidateWidth(currentText, currentStart),
+        isParagraphEnd,
       });
       currentText = '';
     };
 
     for (const token of tokens) {
       const candidate = currentText + token;
-      const candW = measureTextAdvance(ctx, candidate, spacing);
+      const candStart = currentText.length === 0 ? cursor : currentStart;
+      const candW = measureCandidateWidth(candidate, candStart);
       if (candW <= maxInnerWidth) {
         if (currentText.length === 0) currentStart = cursor;
         currentText = candidate;
@@ -631,7 +643,7 @@ export function layoutFlatTextLines(
       }
 
       if (currentText.length > 0) {
-        flush();
+        flush(false);
         if (/^\s+$/.test(token)) {
           cursor += token.length;
           currentStart = cursor;
@@ -640,7 +652,7 @@ export function layoutFlatTextLines(
       }
 
       // Single token exceeds maxInnerWidth: wrap at grapheme boundaries
-      const tokenW = measureTextAdvance(ctx, token, spacing);
+      const tokenW = measureCandidateWidth(token, cursor);
       if (tokenW <= maxInnerWidth || /^\s+$/.test(token)) {
         currentStart = cursor;
         currentText = token;
@@ -654,8 +666,9 @@ export function layoutFlatTextLines(
       currentText = '';
       for (const seg of graphemes) {
         const gCand = currentText + seg;
-        if (currentText.length > 0 && measureTextAdvance(ctx, gCand, spacing) > maxInnerWidth) {
-          flush();
+        const gStart = currentText.length === 0 ? gOffset : currentStart;
+        if (currentText.length > 0 && measureCandidateWidth(gCand, gStart) > maxInnerWidth) {
+          flush(false);
           currentStart = gOffset;
           currentText = seg;
         } else {
@@ -668,7 +681,9 @@ export function layoutFlatTextLines(
     }
 
     if (currentText.length > 0 || tokens.length === 0) {
-      flush();
+      flush(true);
+    } else if (out.length > 0) {
+      out[out.length - 1].isParagraphEnd = true;
     }
 
     lineStartOffset += rawLine.length + 1;
@@ -756,44 +771,67 @@ function measureFlatBaseBounds(
   ctx.font = buildFontString(layer, getStyleAtIndex(layer, 0));
   setLetterSpacing(ctx, spacing);
 
+  const hasRuns = !!(layer.styleRuns && layer.styleRuns.length > 0);
   let maxLineInkW = 0;
   let maxAscent = 0;
   let maxDescent = 0;
+  let maxLineFontSize = layer.fontSize;
 
   for (const line of lines) {
     if (!line.text) continue;
-    const m = ctx.measureText(line.text);
-    const bboxW =
-      typeof m.actualBoundingBoxLeft === 'number' && typeof m.actualBoundingBoxRight === 'number'
-        ? Math.max(0, m.actualBoundingBoxLeft) + Math.max(0, m.actualBoundingBoxRight)
-        : 0;
-    const inkW = Math.max(line.width, m.width, bboxW);
-    if (inkW > maxLineInkW) maxLineInkW = inkW;
-    if (typeof m.actualBoundingBoxAscent === 'number' && m.actualBoundingBoxAscent > maxAscent) {
-      maxAscent = m.actualBoundingBoxAscent;
-    }
-    if (typeof m.actualBoundingBoxDescent === 'number' && m.actualBoundingBoxDescent > maxDescent) {
-      maxDescent = m.actualBoundingBoxDescent;
+    if (hasRuns) {
+      const segs = splitLineIntoSegments(ctx, line.text, line.startOffset, layer);
+      let segSumW = 0;
+      for (const seg of segs) {
+        ctx.font = buildFontString(layer, seg.style);
+        const m = ctx.measureText(seg.text);
+        const segSize = Math.max(8, layer.fontSize * seg.style.fontScale);
+        if (segSize > maxLineFontSize) maxLineFontSize = segSize;
+        segSumW += seg.width;
+        if (typeof m.actualBoundingBoxAscent === 'number' && m.actualBoundingBoxAscent > maxAscent) {
+          maxAscent = m.actualBoundingBoxAscent;
+        }
+        if (typeof m.actualBoundingBoxDescent === 'number' && m.actualBoundingBoxDescent > maxDescent) {
+          maxDescent = m.actualBoundingBoxDescent;
+        }
+      }
+      const inkW = Math.max(line.width, segSumW);
+      if (inkW > maxLineInkW) maxLineInkW = inkW;
+    } else {
+      const m = ctx.measureText(line.text);
+      const bboxW =
+        typeof m.actualBoundingBoxLeft === 'number' && typeof m.actualBoundingBoxRight === 'number'
+          ? Math.max(0, m.actualBoundingBoxLeft) + Math.max(0, m.actualBoundingBoxRight)
+          : 0;
+      const inkW = Math.max(line.width, m.width, bboxW);
+      if (inkW > maxLineInkW) maxLineInkW = inkW;
+      if (typeof m.actualBoundingBoxAscent === 'number' && m.actualBoundingBoxAscent > maxAscent) {
+        maxAscent = m.actualBoundingBoxAscent;
+      }
+      if (typeof m.actualBoundingBoxDescent === 'number' && m.actualBoundingBoxDescent > maxDescent) {
+        maxDescent = m.actualBoundingBoxDescent;
+      }
     }
   }
 
   if (layer.fontStyle === 'italic' && maxLineInkW > 0) {
-    maxLineInkW += Math.ceil(layer.fontSize * 0.12);
+    maxLineInkW += Math.ceil(maxLineFontSize * 0.12);
   }
 
   // Add horizontal DOM-vs-Canvas kerning safety margin for Point Text
   const isFixedWidth = typeof maxInnerWidth === 'number' && Number.isFinite(maxInnerWidth);
   if (!isFixedWidth && maxLineInkW > 0) {
-    maxLineInkW += Math.ceil(layer.fontSize * 0.14);
+    maxLineInkW += Math.ceil(maxLineFontSize * 0.14);
   }
 
-  const singleLineInkH = Math.max(layer.fontSize, lineHeightPx, maxAscent + maxDescent);
+  const effectiveLineHeightPx = Math.max(lineHeightPx, maxLineFontSize * (layer.lineHeight || 1.15));
+  const singleLineInkH = Math.max(maxLineFontSize, effectiveLineHeightPx, maxAscent + maxDescent);
   const stackH =
     lines.length <= 1
       ? singleLineInkH
       : Math.max(
-          lines.length * lineHeightPx,
-          singleLineInkH + (lines.length - 1) * lineHeightPx
+          lines.length * effectiveLineHeightPx,
+          singleLineInkH + (lines.length - 1) * effectiveLineHeightPx
         );
 
   const minW = Math.max(96, Math.ceil(layer.fontSize * 1.2) + extraPadX * 2);
@@ -922,16 +960,25 @@ export function fitTextLayerTransform(
   };
 }
 
+export interface TextRenderOptions {
+  /** Override horizontal padding inside the layer box (e.g. Quick Edit DOM parity). */
+  padX?: number;
+  /** Override vertical padding inside the layer box (e.g. Quick Edit DOM parity). */
+  padY?: number;
+}
+
 function renderFlatTextInternal(
   ctx: CanvasRenderingContext2D,
   layer: TextLayer,
   boxWidth: number,
-  boxHeight: number
+  boxHeight: number,
+  renderOpts?: TextRenderOptions
 ): void {
   const transformed = applyTextTransform(layer.content || '', layer.textTransform);
   const strokePad = layer.strokeWidth || 0;
   const bgPad = layer.backgroundColor ? (layer.backgroundPadding ?? 10) : 0;
-  const padX = TEXT_BOX_PAD_X + strokePad + bgPad;
+  const padX = renderOpts?.padX ?? (TEXT_BOX_PAD_X + strokePad + bgPad);
+  const padY = renderOpts?.padY ?? (TEXT_BOX_PAD_Y + strokePad + bgPad);
   const isFlat = (layer.warpType ?? 'none') === 'none' && (layer.curve ?? 0) === 0;
   const availInnerW = isFlat ? Math.max(24, boxWidth - padX * 2) : undefined;
   let wrappedLines = layoutFlatTextLines(
@@ -953,7 +1000,15 @@ function renderFlatTextInternal(
     wrappedLines.length <= 1
       ? layer.fontSize
       : layer.fontSize + (wrappedLines.length - 1) * lineHeightPx;
-  const vertOffset = Math.max(0, (boxHeight - totalTextHeight) / 2);
+
+  let vertOffset: number;
+  if (layer.verticalAlign === 'top') {
+    vertOffset = Math.max(0, padY);
+  } else if (layer.verticalAlign === 'bottom') {
+    vertOffset = Math.max(padY, boxHeight - padY - totalTextHeight);
+  } else {
+    vertOffset = Math.max(0, (boxHeight - totalTextHeight) / 2);
+  }
 
   ctx.save();
   ctx.lineJoin = 'round';
@@ -964,27 +1019,76 @@ function renderFlatTextInternal(
   if (layer.textDirection) {
     ctx.direction = layer.textDirection;
   }
-  const spacing = isRtlText(transformed) ? 0 : layer.letterSpacing || 0;
+  const isRtl = isRtlText(transformed) || layer.textDirection === 'rtl';
+  const spacing = isRtl ? 0 : layer.letterSpacing || 0;
   setLetterSpacing(ctx, spacing);
 
   const lineLayouts: Array<{
     y: number;
     startX: number;
     totalW: number;
-    segments: FlatRunSegment[];
+    placed: Array<{ seg: FlatRunSegment; x: number }>;
   }> = [];
 
   for (let i = 0; i < wrappedLines.length; i++) {
     const wl = wrappedLines[i];
-    const segments = splitLineIntoSegments(ctx, wl.text, wl.startOffset, layer);
-    const totalW = segments.reduce((sum, s) => sum + s.width, 0);
+    let segments = splitLineIntoSegments(ctx, wl.text, wl.startOffset, layer);
+    let totalW = segments.reduce((sum, s) => sum + s.width, 0);
+
+    // For justified multi-word non-final lines, split on whitespace runs so gaps expand cleanly
+    const shouldTryJustify =
+      layer.textAlign === 'justify' &&
+      !wl.isParagraphEnd &&
+      availInnerW !== undefined &&
+      availInnerW > totalW &&
+      /\s+/.test(wl.text.trim());
+
+    let extraPerGap = 0;
+    if (shouldTryJustify) {
+      const tokenSegs: FlatRunSegment[] = [];
+      const pieces = wl.text.match(/(\s+|\S+)/g) ?? [];
+      let localOffset = wl.startOffset;
+      for (const piece of pieces) {
+        tokenSegs.push(...splitLineIntoSegments(ctx, piece, localOffset, layer));
+        localOffset += piece.length;
+      }
+      const gapCount = tokenSegs.filter((s, idx) => idx > 0 && idx < tokenSegs.length - 1 && /^\s+$/.test(s.text)).length;
+      totalW = tokenSegs.reduce((sum, s) => sum + s.width, 0);
+      if (gapCount > 0) {
+        const candidateGap = (availInnerW - totalW) / gapCount;
+        if (candidateGap > 0 && candidateGap <= layer.fontSize * 1.5) {
+          segments = tokenSegs;
+          extraPerGap = candidateGap;
+        }
+      }
+    }
+
     const startX =
       layer.textAlign === 'center'
         ? (boxWidth - totalW) / 2
-        : layer.textAlign === 'right'
+        : layer.textAlign === 'right' || (layer.textAlign === 'justify' && isRtl && extraPerGap === 0)
           ? boxWidth - padX - totalW
           : padX;
-    lineLayouts.push({ y: vertOffset + i * lineHeightPx, startX, totalW, segments });
+
+    let cursorX = startX;
+    const placed: Array<{ seg: FlatRunSegment; x: number }> = [];
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const seg = segments[sIdx];
+      placed.push({ seg, x: cursorX });
+      const isInnerGap =
+        extraPerGap > 0 &&
+        sIdx > 0 &&
+        sIdx < segments.length - 1 &&
+        /^\s+$/.test(seg.text);
+      cursorX += seg.width + (isInnerGap ? extraPerGap : 0);
+    }
+
+    lineLayouts.push({
+      y: vertOffset + i * lineHeightPx,
+      startX,
+      totalW: Math.max(totalW, cursorX - startX),
+      placed,
+    });
   }
 
   const useOuterStroke = layer.outerStroke !== false;
@@ -1012,8 +1116,7 @@ function renderFlatTextInternal(
 
   // Pass 1B: Per-word highlight pills (StyledRun.highlightBg)
   for (const ll of lineLayouts) {
-    let x = ll.startX;
-    for (const seg of ll.segments) {
+    for (const { seg, x } of ll.placed) {
       if (seg.style.highlightBg) {
         const px = seg.style.highlightPadX;
         const py = seg.style.highlightPadY;
@@ -1024,7 +1127,6 @@ function renderFlatTextInternal(
         ctx.fill();
         ctx.restore();
       }
-      x += seg.width;
     }
   }
 
@@ -1036,12 +1138,10 @@ function renderFlatTextInternal(
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = Math.round(layer.fontSize * 0.05);
     for (const ll of lineLayouts) {
-      let x = ll.startX;
-      for (const seg of ll.segments) {
+      for (const { seg, x } of ll.placed) {
         ctx.font = buildFontString(layer, seg.style);
         ctx.fillStyle = seg.style.fill;
         ctx.fillText(seg.text, x, ll.y);
-        x += seg.width;
       }
     }
     ctx.restore();
@@ -1055,8 +1155,7 @@ function renderFlatTextInternal(
     ctx.shadowOffsetX = layer.hardShadow.offsetX;
     ctx.shadowOffsetY = layer.hardShadow.offsetY;
     for (const ll of lineLayouts) {
-      let x = ll.startX;
-      for (const seg of ll.segments) {
+      for (const { seg, x } of ll.placed) {
         ctx.font = buildFontString(layer, seg.style);
         const sColor = seg.style.stroke || layer.stroke;
         if (sColor && strokeDrawWidth > 0 && !seg.isEmoji) {
@@ -1067,7 +1166,6 @@ function renderFlatTextInternal(
           ctx.fillStyle = layer.hardShadow.color || '#000000';
           ctx.fillText(seg.text, x, ll.y);
         }
-        x += seg.width;
       }
     }
     ctx.restore();
@@ -1092,8 +1190,7 @@ function renderFlatTextInternal(
   // Pass 2D: ALL outer strokes across ALL segments (never overlaps neighbor fills!)
   if (strokeDrawWidth > 0) {
     for (const ll of lineLayouts) {
-      let x = ll.startX;
-      for (const seg of ll.segments) {
+      for (const { seg, x } of ll.placed) {
         const sColor = seg.style.stroke || layer.stroke;
         if (sColor && !seg.isEmoji) {
           ctx.font = buildFontString(layer, seg.style);
@@ -1101,7 +1198,6 @@ function renderFlatTextInternal(
           ctx.lineWidth = strokeDrawWidth;
           ctx.strokeText(seg.text, x, ll.y);
         }
-        x += seg.width;
       }
     }
   }
@@ -1111,12 +1207,10 @@ function renderFlatTextInternal(
     resetShadow(ctx);
   }
   for (const ll of lineLayouts) {
-    let x = ll.startX;
-    for (const seg of ll.segments) {
+    for (const { seg, x } of ll.placed) {
       ctx.font = buildFontString(layer, seg.style);
       ctx.fillStyle = seg.style.fill;
       ctx.fillText(seg.text, x, ll.y);
-      x += seg.width;
     }
   }
   resetShadow(ctx);
@@ -1352,7 +1446,8 @@ function renderSliceWarpedText(
  */
 export function renderEnhancedTextLayer(
   ctx: CanvasRenderingContext2D,
-  layer: TextLayer
+  layer: TextLayer,
+  renderOpts?: TextRenderOptions
 ): void {
   const { width: boxWidth, height: boxHeight } = layer.transform;
   const warpType = layer.warpType ?? 'none';
@@ -1374,7 +1469,7 @@ export function renderEnhancedTextLayer(
         renderCurvedTextInternal(target, layer, boxWidth, boxHeight);
       }
     } else {
-      renderFlatTextInternal(target, layer, boxWidth, boxHeight);
+      renderFlatTextInternal(target, layer, boxWidth, boxHeight, renderOpts);
     }
   };
 

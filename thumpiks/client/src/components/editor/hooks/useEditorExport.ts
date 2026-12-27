@@ -36,6 +36,7 @@ interface UseEditorExportReturn {
     layers: Layer[];
     layerOrder?: string[];
     canvas?: { width: number; height: number; backgroundColor: string };
+    getEditVersion?: () => number;
     markSaved: () => void;
     onSave?: (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => void;
   }) => Promise<void>;
@@ -43,6 +44,7 @@ interface UseEditorExportReturn {
 
 const YOUTUBE_MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
 const YOUTUBE_TARGET_BUDGET = 1_950_000;
+const MAX_SAVE_PAYLOAD_BYTES = Math.floor(9.5 * 1024 * 1024); // Guard under Express 10MB JSON limit
 
 export function useEditorExport({
   isYouTubeMode,
@@ -57,6 +59,8 @@ export function useEditorExport({
   const [exportError, setExportError] = useState<string | null>(null);
   const [lastExportSizeBytes, setLastExportSizeBytes] = useState<number | null>(null);
   const inFlightSaveRef = useRef(false);
+  const pendingSaveRef = useRef(false);
+  const latestSaveOptsRef = useRef<Parameters<UseEditorExportReturn['handleSave']>[0] | null>(null);
 
   // YouTube rejects WebP; auto-switch to JPG when YouTube mode is activated
   useEffect(() => {
@@ -241,12 +245,20 @@ export function useEditorExport({
     layers: Layer[];
     layerOrder?: string[];
     canvas?: { width: number; height: number; backgroundColor: string };
+    getEditVersion?: () => number;
     markSaved: () => void;
     onSave?: (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => void;
   }) => {
-    if (inFlightSaveRef.current) return;
+    // Coalesce concurrent saves into one trailing request so edits made during save are never dropped
+    latestSaveOptsRef.current = opts;
+    if (inFlightSaveRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+
     inFlightSaveRef.current = true;
     try {
+      const startedVersion = opts.getEditVersion?.();
       const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
       const preview = domCanvas ? safeCanvasToDataURL(domCanvas, 'image/png') : '';
       const canvasDocument: CanvasDocument = {
@@ -259,22 +271,43 @@ export function useEditorExport({
 
       let savedOnServer = false;
       if (opts.thumbnailId) {
-        const response = await authPost(`/api/thumbnails/${opts.thumbnailId}/edit`, {
+        // Strip unused previewImage PNG data URL from server JSON body and guard against 10MB Express limit
+        const saveBody = {
           edits: opts.adjustments,
           canvasDocument,
-          previewImage: preview || undefined,
-        });
+        };
+        const serialized = JSON.stringify(saveBody);
+        const byteLength =
+          typeof TextEncoder !== 'undefined'
+            ? new TextEncoder().encode(serialized).byteLength
+            : serialized.length;
+        if (byteLength > MAX_SAVE_PAYLOAD_BYTES) {
+          throw new Error(
+            `Save payload is too large (${(byteLength / (1024 * 1024)).toFixed(1)} MB / 9.5 MB max). Remove or resize large pasted image layers before saving.`
+          );
+        }
+
+        const response = await authPost(`/api/thumbnails/${opts.thumbnailId}/edit`, saveBody);
         if (!response.ok) throw new Error('Failed to save thumbnail');
         savedOnServer = true;
       }
 
-      opts.markSaved();
+      // Only clear dirty state if no newer edits landed while this save was in flight
+      const currentVersion = opts.getEditVersion?.();
+      if (startedVersion === undefined || currentVersion === startedVersion) {
+        opts.markSaved();
+      }
       opts.onSave?.({ layers: opts.layers, preview, savedOnServer });
     } catch (error) {
       console.error('Error saving thumbnail:', error);
       setExportError(error instanceof Error ? error.message : 'Failed to save thumbnail');
     } finally {
       inFlightSaveRef.current = false;
+      if (pendingSaveRef.current && latestSaveOptsRef.current) {
+        pendingSaveRef.current = false;
+        const queued = latestSaveOptsRef.current;
+        void handleSave(queued);
+      }
     }
   }, []);
 

@@ -91,7 +91,8 @@ export function normalizeSvgMarkup(
   if (!Number.isFinite(baseW) || baseW <= 0) baseW = 512;
   if (!Number.isFinite(baseH) || baseH <= 0) baseH = 512;
 
-  const scale = Math.max(1, targetMaxEdge / Math.max(baseW, baseH));
+  const maxDim = Math.max(baseW, baseH);
+  const scale = targetMaxEdge / maxDim;
   const outW = Math.round(baseW * scale);
   const outH = Math.round(baseH * scale);
 

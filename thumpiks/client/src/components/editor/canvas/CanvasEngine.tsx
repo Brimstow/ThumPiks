@@ -11,8 +11,15 @@ import {
   renderEnhancedTextLayer,
   computeCenteredCurvedLayout,
   hitTestCurvedText,
+  isRtlText,
   TEXT_BOX_PAD_X,
+  TEXT_BOX_PAD_Y,
 } from './textRenderEngine';
+import {
+  applyPostDrawEffects,
+  applyPreDrawEffects,
+  resetEffectState,
+} from './layerEffects';
 import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
@@ -45,6 +52,8 @@ interface CanvasEngineProps {
   onCrop?: (x: number, y: number, width: number, height: number) => void;
   onToolChange?: (tool: string) => void;
   onLayerMove?: (layerId: string, x: number, y: number) => void;
+  /** Silent layer move during drag (no undo history push until mouseup) */
+  onLayerMoveSilent?: (layerId: string, x: number, y: number) => void;
   onGradientApply?: (startX: number, startY: number, endX: number, endY: number) => void;
   editingTextLayerId?: string | null;
   onTextEditStart?: (layerId: string) => void;
@@ -64,8 +73,10 @@ interface CanvasEngineProps {
   onTemplateDragReturn?: () => void;
   /** Move all layers in a template group at once (batch move, no history push) */
   onGroupMove?: (moves: Array<{ layerId: string; x: number; y: number }>) => void;
-  /** Update layer transform / fontSize during direct-manipulation resize or rotate */
+  /** Commit final layer transform / fontSize after direct-manipulation resize or rotate */
   onLayerTransformChange?: (layerId: string, updates: Partial<Layer>) => void;
+  /** Silent layer transform update during pointer move (no undo history push until mouseup) */
+  onLayerTransformSilent?: (layerId: string, updates: Partial<Layer>) => void;
   /** Called when a user drops a local image or SVG file directly onto the canvas */
   onImageDrop?: (file: File) => void;
 }
@@ -83,6 +94,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   onCrop,
   onToolChange,
   onLayerMove,
+  onLayerMoveSilent,
   onGradientApply,
   editingTextLayerId,
   onTextEditStart,
@@ -96,6 +108,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   onTemplateDragReturn,
   onGroupMove,
   onLayerTransformChange,
+  onLayerTransformSilent,
   onImageDrop,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -143,14 +156,16 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   const [imagesLoaded, setImagesLoaded] = useState(0); // Trigger re-render when images load
   const [fontsLoadedTick, setFontsLoadedTick] = useState(0);
 
-  // Interactive handle drag state (8 resize + 1 rotate)
+  // Interactive handle drag state (8 resize + 1 rotate) — batched into 1 history entry on release
   const [activeHandle, setActiveHandle] = useState<HandleId | null>(null);
   const handleDragRef = useRef<{
     layerId: string;
     handle: HandleId;
     startTransform: LayerTransform;
     startFontSize?: number;
+    latestUpdates?: Partial<Layer>;
   } | null>(null);
+  const dragLatestPosRef = useRef<{ layerId: string; x: number; y: number } | null>(null);
   const [hoverCursor, setHoverCursor] = useState<string | null>(null);
 
   const { canvas, layers, layerOrder, selection, activeTool, toolSettings, adjustments } = state;
@@ -251,88 +266,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     return () => { cancelled = true; };
   }, [layers]);
 
-  // --- Effect rendering helpers ---
-
-  /** Convert hex color + opacity (0-100) to rgba string */
-  const hexToRgba = (hex: string, opacity: number): string => {
-    const h = hex.replace('#', '');
-    const r = parseInt(h.substring(0, 2), 16);
-    const g = parseInt(h.substring(2, 4), 16);
-    const b = parseInt(h.substring(4, 6), 16);
-    return `rgba(${r}, ${g}, ${b}, ${opacity / 100})`;
-  };
-
-  /** Apply pre-draw effects (shadow, glow, blur, bevel) to context before content render */
-  const applyPreDrawEffects = (ctx: CanvasRenderingContext2D, effects: LayerEffect[]) => {
-    for (const effect of effects) {
-      if (!effect.enabled) continue;
-      const s = effect.settings;
-
-      switch (effect.type) {
-        case 'shadow': {
-          const color = (s.color as string) || '#000000';
-          const opacity = (s.opacity as number) ?? 80;
-          ctx.shadowColor = hexToRgba(color, opacity);
-          ctx.shadowOffsetX = (s.offsetX as number) ?? 4;
-          ctx.shadowOffsetY = (s.offsetY as number) ?? 4;
-          ctx.shadowBlur = (s.blur as number) ?? 8;
-          break;
-        }
-        case 'glow': {
-          const color = (s.color as string) || '#FFFF00';
-          const opacity = (s.opacity as number) ?? 90;
-          ctx.shadowColor = hexToRgba(color, opacity);
-          ctx.shadowOffsetX = (s.offsetX as number) ?? 0;
-          ctx.shadowOffsetY = (s.offsetY as number) ?? 0;
-          ctx.shadowBlur = (s.blur as number) ?? 15;
-          break;
-        }
-        case 'blur': {
-          const radius = (s.radius as number) ?? 4;
-          ctx.filter = `blur(${radius}px)`;
-          break;
-        }
-        case 'bevel': {
-          // Bevel approximation: render a light shadow offset in one direction
-          const lightColor = (s.lightColor as string) || '#FFFFFF';
-          const opacity = (s.opacity as number) ?? 70;
-          const depth = (s.depth as number) ?? 3;
-          const angle = (s.angle as number) ?? 135;
-          const rad = (angle * Math.PI) / 180;
-          ctx.shadowColor = hexToRgba(lightColor, opacity);
-          ctx.shadowOffsetX = Math.cos(rad) * depth;
-          ctx.shadowOffsetY = Math.sin(rad) * depth;
-          ctx.shadowBlur = depth;
-          break;
-        }
-      }
-    }
-  };
-
-  /** Apply post-draw effects (stroke) after content render */
-  const applyPostDrawEffects = (ctx: CanvasRenderingContext2D, layer: Layer, effects: LayerEffect[]) => {
-    for (const effect of effects) {
-      if (!effect.enabled || effect.type !== 'stroke') continue;
-      const s = effect.settings;
-      const color = (s.color as string) || '#000000';
-      const opacity = (s.opacity as number) ?? 100;
-      const width = (s.width as number) ?? 3;
-      const { width: lw, height: lh } = layer.transform;
-
-      ctx.strokeStyle = hexToRgba(color, opacity);
-      ctx.lineWidth = width;
-      ctx.strokeRect(0, 0, lw, lh);
-    }
-  };
-
-  /** Reset all effect-related ctx state */
-  const resetEffectState = (ctx: CanvasRenderingContext2D) => {
-    ctx.shadowColor = 'transparent';
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.shadowBlur = 0;
-    ctx.filter = 'none';
-  };
+  // Effect rendering helpers imported from ./layerEffects (shared with canvasExport.ts)
 
   // Render all layers to canvas
   const renderLayers = useCallback(() => {
@@ -1010,7 +944,13 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
         if (!layer || !layer.visible) return false;
         if (layer.type === 'text') {
           const tl = layer as TextLayer;
-          if ((tl.curve ?? 0) !== 0 && (tl.warpType ?? 'none') === 'none' && ctx) {
+          if (
+            (tl.curve ?? 0) !== 0 &&
+            (tl.warpType ?? 'none') === 'none' &&
+            !isRtlText(tl.content || '') &&
+            tl.textDirection !== 'rtl' &&
+            ctx
+          ) {
             const cx = tl.transform.x + tl.transform.width / 2;
             const cy = tl.transform.y + tl.transform.height / 2;
             const local = canvasToLocal(cx, cy, px, py, tl.transform.rotation || 0);
@@ -1161,17 +1101,20 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       return;
     }
 
-    // Direct manipulation: active resize / rotate handle drag
+    // Direct manipulation: active resize / rotate handle drag (silent during move, 1 commit on release)
     if (activeHandle && handleDragRef.current) {
       const coords = getCanvasCoords(e);
       const { layerId, handle, startTransform, startFontSize } = handleDragRef.current;
       const targetLayer = layers.find(l => l.id === layerId);
       if (targetLayer) {
+        const previewUpdate = onLayerTransformSilent ?? onLayerTransformChange;
         if (handle === 'rotate') {
           const nextRotation = computeRotatedAngle(startTransform, coords.x, coords.y, e.shiftKey);
-          onLayerTransformChange?.(layerId, {
+          const updates: Partial<Layer> = {
             transform: { ...startTransform, rotation: nextRotation },
-          });
+          };
+          handleDragRef.current.latestUpdates = updates;
+          previewUpdate?.(layerId, updates);
         } else {
           const updates = computeResizedLayerUpdates(
             targetLayer,
@@ -1182,7 +1125,8 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
             coords.y,
             e.shiftKey
           );
-          onLayerTransformChange?.(layerId, updates);
+          handleDragRef.current.latestUpdates = updates;
+          previewUpdate?.(layerId, updates);
         }
       }
       return;
@@ -1222,7 +1166,10 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
         });
         onGroupMove(moves);
       } else {
-        onLayerMove?.(draggedLayerId, dragLayerStartTransform.x + dx, dragLayerStartTransform.y + dy);
+        const nextX = dragLayerStartTransform.x + dx;
+        const nextY = dragLayerStartTransform.y + dy;
+        dragLatestPosRef.current = { layerId: draggedLayerId, x: nextX, y: nextY };
+        (onLayerMoveSilent ?? onLayerMove)?.(draggedLayerId, nextX, nextY);
       }
       return;
     }
@@ -1264,13 +1211,22 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
 
     if (activeHandle) {
+      const drag = handleDragRef.current;
+      if (drag && drag.latestUpdates && onLayerTransformSilent) {
+        onLayerTransformChange?.(drag.layerId, drag.latestUpdates);
+      }
       setActiveHandle(null);
       handleDragRef.current = null;
       return;
     }
 
-    // Move tool: end layer drag
+    // Move tool: end layer drag (commit single history entry if silent preview was used)
     if (isDraggingLayer) {
+      const latestPos = dragLatestPosRef.current;
+      if (latestPos && onLayerMoveSilent) {
+        onLayerMove?.(latestPos.layerId, latestPos.x, latestPos.y);
+      }
+      dragLatestPosRef.current = null;
       setIsDraggingLayer(false);
       setDraggedLayerId(null);
       groupDragStartTransformsRef.current = new Map();
@@ -1686,7 +1642,13 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
               const lineCount = Math.max(1, (editLayer.content || '').split('\n').length);
               const lineH = Math.ceil(editLayer.fontSize * (editLayer.lineHeight || 1.15));
               const textareaContentHeight = lineCount * lineH;
-              const vertPad = Math.max(0, Math.floor((t.height - textareaContentHeight) / 2));
+              const padY = TEXT_BOX_PAD_Y + strokePad + bgPad;
+              const vertPad =
+                editLayer.verticalAlign === 'top'
+                  ? Math.max(0, padY)
+                  : editLayer.verticalAlign === 'bottom'
+                    ? Math.max(padY, t.height - padY - textareaContentHeight)
+                    : Math.max(0, Math.floor((t.height - textareaContentHeight) / 2));
               return (
                 <div
                   style={{

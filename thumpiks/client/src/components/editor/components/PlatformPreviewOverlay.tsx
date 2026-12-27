@@ -156,7 +156,7 @@ const PlatformPreviewOverlay: React.FC<PlatformPreviewOverlayProps> = ({
       default:
         return [];
     }
-  }, [config.platform, canvasWidth, canvasHeight]);
+  }, [config.platform, config.durationText, canvasWidth, canvasHeight]);
   
   // Scale factor for mobile preview
   const scaleFactor = config.device === 'mobile' ? 0.6 : 1;

@@ -185,12 +185,23 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     return () => window.removeEventListener('beforeunload', handler);
   }, [state.isModified]);
 
-  // Handler to update layer properties (used by FloatingLayerToolbar for AI results)
+  // Handler to update layer properties (commits undo history entry)
   const handleUpdateLayer = useCallback((layerId: string, updates: Partial<Layer>) => {
     dispatch({ type: 'UPDATE_LAYER', layerId, updates });
   }, [dispatch]);
 
-  // Load initial image or thumbnail data if provided (hydrating saved layers when present)
+  // Silent handler used during continuous drag/resize/rotate pointer moves
+  const handleUpdateLayerSilent = useCallback((layerId: string, updates: Partial<Layer>) => {
+    dispatch({ type: 'UPDATE_LAYER_SILENT', layerId, updates });
+  }, [dispatch]);
+
+  // Monotonic edit revision counter so in-flight saves never clear newer edits
+  const editVersionRef = useRef(0);
+  useEffect(() => {
+    editVersionRef.current += 1;
+  }, [state.layers, state.layerOrder, state.adjustments, state.canvas]);
+
+  // Load initial image or thumbnail data if provided (hydrating saved layers when present, including empty cleared canvases)
   const hydratedThumbnailIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (thumbnailData) {
@@ -198,7 +209,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       hydratedThumbnailIdRef.current = thumbnailData.id;
 
       const doc = thumbnailData.parameters?.canvasDocument;
-      if (doc && Array.isArray(doc.layers) && doc.layers.length > 0) {
+      if (doc && Array.isArray(doc.layers)) {
         hydrateDocument({
           layers: doc.layers,
           layerOrder: doc.layerOrder,
@@ -406,7 +417,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     dispatch({ type: 'SET_TOOL', tool: tool as ToolType });
   }, [dispatch]);
 
-  // Layer move handler (move tool drag)
+  // Layer move handler (commits single undo entry on drag end)
   const handleLayerMove = useCallback((layerId: string, x: number, y: number) => {
     const layer = state.layers.find(l => l.id === layerId);
     if (!layer) return;
@@ -416,6 +427,17 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       updates: { transform: { ...layer.transform, x, y } },
     });
   }, [state.layers, dispatch]);
+
+  // Silent layer move handler (used during active drag without pushing history per frame)
+  const handleLayerMoveSilent = useCallback((layerId: string, x: number, y: number) => {
+    const layer = layersRef.current.find(l => l.id === layerId);
+    if (!layer) return;
+    dispatch({
+      type: 'UPDATE_LAYER_SILENT',
+      layerId,
+      updates: { transform: { ...layer.transform, x, y } },
+    });
+  }, [dispatch]);
 
   // Group move handler — moves all template-group layers as one unit (no history push during drag)
   const handleGroupMove = useCallback((moves: Array<{ layerId: string; x: number; y: number }>) => {
@@ -773,6 +795,19 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     setShowFeedMock(true);
   }, []);
 
+  // Keep Feed Preview thumbnail live-updated if layers change while the modal is open (e.g. Ctrl+V paste)
+  useEffect(() => {
+    if (!showFeedMock) return;
+    let rafId = 0;
+    rafId = window.requestAnimationFrame(() => {
+      const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
+      if (domCanvas) {
+        setFeedMockPreview(safeCanvasToDataURL(domCanvas, 'image/png'));
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [showFeedMock, state.layers, state.layerOrder, state.canvas, state.adjustments]);
+
   // Export & single-flight Save state (extracted to hook)
   const isYouTubeMode = platformPreview.platform === 'youtube' || platformPreview.platform === 'youtube-shorts';
   const getScene = useCallback(() => ({
@@ -812,6 +847,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         height: state.canvas.height,
         backgroundColor: state.canvas.backgroundColor,
       },
+      getEditVersion: () => editVersionRef.current,
       markSaved,
       onSave,
     });
@@ -1386,8 +1422,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             onCrop={handleCrop}
             onToolChange={handleToolChange}
             onLayerMove={handleLayerMove}
+            onLayerMoveSilent={handleLayerMoveSilent}
             onGroupMove={handleGroupMove}
             onLayerTransformChange={handleUpdateLayer}
+            onLayerTransformSilent={handleUpdateLayerSilent}
             onImageDrop={(file) => void handleIngestBlobAsLayer(file, file.name || 'Dropped Image')}
             onGradientApply={handleGradientApply}
             editingTextLayerId={editingTextLayerId}

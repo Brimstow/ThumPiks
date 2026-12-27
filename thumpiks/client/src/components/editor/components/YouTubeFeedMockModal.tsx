@@ -6,7 +6,7 @@
  * squint test, and AABB duration-badge collision warnings.
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, AlertTriangle, CheckCircle2, Eye, Sun, Moon } from 'lucide-react';
 import type { Layer } from '../types/editor.types';
 import { detectFeedCollisions, evaluateTitleTruncation } from '../canvas/feedCollision';
@@ -42,17 +42,64 @@ export const YouTubeFeedMockModal: React.FC<YouTubeFeedMockModalProps> = ({
   const [title, setTitle] = useState(initialTitle);
   const [duration, setDuration] = useState(durationText);
   const [squintTest, setSquintTest] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const container = dialogRef.current;
+
+    const getFocusable = (): HTMLElement[] => {
+      if (!container) return [];
+      const selectors =
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(container.querySelectorAll<HTMLElement>(selectors)).filter(
+        (el) => el.offsetParent !== null
+      );
+    };
+
+    const initialItems = getFocusable();
+    if (initialItems.length > 0) {
+      initialItems[0].focus();
+    } else {
+      container?.focus();
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const items = getFocusable();
+        if (items.length === 0) {
+          e.preventDefault();
+          container?.focus();
+          return;
+        }
+        const first = items[0];
+        const last = items[items.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!container?.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (prevFocus && prevFocus.isConnected) {
+        prevFocus.focus();
+      }
+    };
   }, [isOpen, onClose]);
 
   const collisions = useMemo(
@@ -90,6 +137,7 @@ export const YouTubeFeedMockModal: React.FC<YouTubeFeedMockModalProps> = ({
     >
       <button
         type="button"
+        tabIndex={-1}
         aria-label="Close feed preview backdrop"
         onClick={onClose}
         style={{
@@ -102,6 +150,8 @@ export const YouTubeFeedMockModal: React.FC<YouTubeFeedMockModalProps> = ({
         }}
       />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         style={{
           position: 'relative',
           zIndex: 1,

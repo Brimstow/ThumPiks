@@ -37,6 +37,23 @@ import { ensureFontsLoaded, renderEnhancedTextLayer } from '../../editor/canvas/
 import { getSrgbContext } from '../../editor/canvas/scratchCanvasPool';
 import type { TextLayer } from '../../editor/types/editor.types';
 
+function buildQuickEditCssTextShadow(overlay: TextOverlay, scaledFontSize: number): string {
+  const shadows: string[] = [];
+  if (overlay.liftShadow) {
+    const blur = Math.max(14, Math.round(scaledFontSize * 0.28));
+    const oy = Math.round(scaledFontSize * 0.05);
+    shadows.push(`0 ${oy}px ${blur}px rgba(0,0,0,0.88)`);
+  }
+  if (overlay.hardShadow) {
+    const scale = scaledFontSize / 48;
+    const ox = Math.round(overlay.hardShadow.offsetX * scale);
+    const oy = Math.round(overlay.hardShadow.offsetY * scale);
+    shadows.push(`${ox}px ${oy}px 0px ${overlay.hardShadow.color || '#000000'}`);
+  }
+  if (shadows.length > 0) return shadows.join(', ');
+  return overlay.textShadow || '2px 2px 4px rgba(0,0,0,0.7)';
+}
+
 function overlayToTextLayer(
   overlay: TextOverlay,
   canvasWidth: number,
@@ -80,7 +97,7 @@ function overlayToTextLayer(
     stroke,
     strokeWidth,
     letterSpacing,
-    lineHeight: 0.96,
+    lineHeight: 1.15,
     textDecoration: 'none',
     textTransform: 'uppercase',
     textShadow: overlay.textShadow,
@@ -120,13 +137,18 @@ const QuickEditWarpedTextCanvas: React.FC<{
     layer.transform.width = w;
     layer.transform.height = h;
     layer.textAlign = 'center';
+    let cancelled = false;
     void ensureFontsLoaded([layer]).then(() => {
+      if (cancelled) return;
       ctx.clearRect(0, 0, c.width, c.height);
       ctx.save();
       ctx.translate(pad, pad);
       renderEnhancedTextLayer(ctx, layer);
       ctx.restore();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [overlay, scaledFontSize, maxPixelWidth]);
 
   return (
@@ -538,7 +560,11 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     for (const layer of textLayers) {
       ctx.save();
       ctx.translate(layer.transform.x, layer.transform.y);
-      renderEnhancedTextLayer(ctx, layer);
+      const isFlat = (layer.curve ?? 0) === 0 && (layer.warpType ?? 'none') === 'none';
+      const padOpts = isFlat
+        ? { padX: layer.backgroundColor ? 12 : 0, padY: layer.backgroundColor ? 4 : 0 }
+        : undefined;
+      renderEnhancedTextLayer(ctx, layer, padOpts);
       ctx.restore();
     }
 
@@ -701,7 +727,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                     color: overlay.color,
                     fontWeight: overlay.fontWeight,
                     fontFamily: overlay.fontFamily || 'Impact, sans-serif',
-                    textShadow: overlay.textShadow || '2px 2px 4px rgba(0,0,0,0.7)',
+                    textShadow: buildQuickEditCssTextShadow(overlay, scaledFontSize),
                     WebkitTextStroke: overlay.textStroke || undefined,
                     letterSpacing: overlay.letterSpacing || undefined,
                     backgroundColor: hasBg ? overlay.backgroundColor : undefined,

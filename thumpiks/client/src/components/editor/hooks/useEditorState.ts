@@ -946,7 +946,7 @@ export function useEditorState(
       fontWeight: state.toolSettings.text.fontWeight,
       fontStyle: 'normal',
       textAlign: 'center',
-      verticalAlign: 'top',
+      verticalAlign: 'middle',
       fill: state.toolSettings.text.color,
       letterSpacing: 0,
       lineHeight: 1.4,
