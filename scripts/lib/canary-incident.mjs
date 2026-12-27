@@ -11,6 +11,7 @@ export const DEFAULT_MAX_TEXT_LENGTH = 280;
 export const INCIDENT_LABEL_STAGING = 'aiops-canary';
 export const INCIDENT_LABEL_TEST = 'aiops-test';
 export const INCIDENT_LABEL_CLIENT_CRASH = 'aiops-client-crash';
+export const INCIDENT_LABEL_PROBE_HEALTH = 'aiops-probe-health';
 
 const META_RE = /<!-- aiops-meta:(\{.*?\}) -->/s;
 
@@ -290,12 +291,16 @@ export async function reconcileCanaryIncident({
     ? 'cfd3d7'
     : label === INCIDENT_LABEL_CLIENT_CRASH
       ? 'e99695'
-      : 'd73a4a';
+      : label === INCIDENT_LABEL_PROBE_HEALTH
+        ? 'fbca04'
+        : 'd73a4a';
   const labelDesc = isTest
     ? 'Synthetic AIOps canary test incidents'
     : label === INCIDENT_LABEL_CLIENT_CRASH
       ? 'Automated client crash & tool telemetry incidents'
-      : 'Automated staging smoke canary incidents';
+      : label === INCIDENT_LABEL_PROBE_HEALTH
+        ? 'Automated AIOps probe & telemetry pipeline health alerts'
+        : 'Automated staging smoke canary incidents';
 
   const openIssues = [];
   const perPage = 100;

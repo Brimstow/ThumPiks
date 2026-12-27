@@ -47,12 +47,13 @@ function handleJsonSizeError(
   next(err);
 }
 
-export function createTelemetryRoutes(options?: {
+export interface TelemetryGuardOptions {
   rateLimitPoints?: number;
   rateLimitDurationSec?: number;
   keyPrefix?: string;
-}): Router {
-  const router = Router();
+}
+
+export function createTelemetryIngestGuards(options?: TelemetryGuardOptions) {
   const telemetryRateLimit = createLimiter({
     points: options?.rateLimitPoints ?? 30,
     duration: options?.rateLimitDurationSec ?? 60,
@@ -71,12 +72,26 @@ export function createTelemetryRoutes(options?: {
     },
   });
 
-  router.post(
-    '/client-events',
+  return [
     enforceTelemetryContentLength,
+    telemetryRateLimit,
     json32kb,
     handleJsonSizeError,
-    telemetryRateLimit,
+  ] as const;
+}
+
+export const defaultTelemetryIngestGuards = createTelemetryIngestGuards();
+
+export function createTelemetryRoutes(
+  options?: TelemetryGuardOptions & { includeIngestGuards?: boolean }
+): Router {
+  const router = Router();
+  const includeGuards = options?.includeIngestGuards ?? true;
+  const guards = includeGuards ? createTelemetryIngestGuards(options) : [];
+
+  router.post(
+    '/client-events',
+    ...guards,
     optionalAuth,
     (req: Request, res: Response) => {
       void telemetryController.ingestEvents(req, res);
@@ -89,6 +104,10 @@ export function createTelemetryRoutes(options?: {
 
   return router;
 }
+
+export const telemetryRoutesWithPreParser = createTelemetryRoutes({
+  includeIngestGuards: false,
+});
 
 const telemetryRoutes = createTelemetryRoutes();
 export default telemetryRoutes;

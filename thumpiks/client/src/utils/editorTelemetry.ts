@@ -72,7 +72,13 @@ const MAX_BREADCRUMBS = 25;
 const MAX_QUEUE_SIZE = 10;
 const MAX_SESSION_EVENTS = 25;
 const MAX_PAYLOAD_BYTES = 32_768;
+const MAX_SEND_RETRIES = 2;
 const MAX_STRING_LEN = 200;
+
+interface QueuedTelemetryItem {
+  payload: ClientTelemetryEventPayload;
+  retries: number;
+}
 const MAX_MESSAGE_LEN = 2000;
 const MAX_STACK_LEN = 8000;
 
@@ -94,7 +100,7 @@ function createSessionId(): string {
 
 let sessionId = createSessionId();
 let breadcrumbs: TelemetryBreadcrumb[] = [];
-let eventQueue: ClientTelemetryEventPayload[] = [];
+let eventQueue: QueuedTelemetryItem[] = [];
 let fingerprintCounts = new Map<string, number>();
 let sessionEmittedCount = 0;
 let snapshotProvider: (() => StudioStateSnapshot | null) | null = null;
@@ -215,10 +221,35 @@ export function recordToolSuccess(action: string, durationMs?: number): void {
   recordBreadcrumb({ kind: 'tool_success', action, status: 200, durationMs });
 }
 
+function trySendBeacon(body: string): boolean {
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.sendBeacon === 'function' &&
+      utf8ByteLength(body) <= MAX_PAYLOAD_BYTES
+    ) {
+      const blob = new Blob([body], { type: 'application/json' });
+      return navigator.sendBeacon(TELEMETRY_ENDPOINT, blob);
+    }
+  } catch {
+    // Ignore sendBeacon errors
+  }
+  return false;
+}
+
+function requeueItems(items: QueuedTelemetryItem[]): void {
+  const retryable = items
+    .filter(item => item.retries < MAX_SEND_RETRIES)
+    .map(item => ({ payload: item.payload, retries: item.retries + 1 }));
+  if (retryable.length === 0) return;
+  eventQueue = [...retryable, ...eventQueue].slice(0, MAX_QUEUE_SIZE);
+}
+
 export function flushTelemetry(): void {
   if (eventQueue.length === 0) return;
 
-  const batch = eventQueue.splice(0, MAX_QUEUE_SIZE);
+  const batchItems = eventQueue.splice(0, MAX_QUEUE_SIZE);
+  const batch = batchItems.map(item => item.payload);
   let body: string;
   try {
     body = JSON.stringify({ events: batch });
@@ -248,25 +279,20 @@ export function flushTelemetry(): void {
         headers: { 'Content-Type': 'application/json' },
         body,
       }).catch(() => {
-        // Fallback silently on network failure during unload/offline
+        // Transport rejection ONLY (never HTTP 4xx/5xx): fall back to sendBeacon,
+        // otherwise re-queue with bounded retry count.
+        if (!trySendBeacon(body)) {
+          requeueItems(batchItems);
+        }
       });
       return;
     }
   } catch {
-    // Fall through to sendBeacon
+    // Fall through to sendBeacon / bounded retry
   }
 
-  try {
-    if (
-      typeof navigator !== 'undefined' &&
-      typeof navigator.sendBeacon === 'function' &&
-      utf8ByteLength(body) <= MAX_PAYLOAD_BYTES
-    ) {
-      const blob = new Blob([body], { type: 'application/json' });
-      navigator.sendBeacon(TELEMETRY_ENDPOINT, blob);
-    }
-  } catch {
-    // Never throw from telemetry
+  if (!trySendBeacon(body)) {
+    requeueItems(batchItems);
   }
 }
 
@@ -307,7 +333,7 @@ export function reportClientEvent(input: {
       ...(route ? { route } : {}),
     };
 
-    eventQueue.push(event);
+    eventQueue.push({ payload: event, retries: 0 });
     if (eventQueue.length >= MAX_QUEUE_SIZE || input.immediate !== false) {
       flushTelemetry();
     }

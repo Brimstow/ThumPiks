@@ -33,6 +33,24 @@ describe('telemetry-redactor.util', () => {
     expect(out).toContain('[REDACTED_EMAIL]');
   });
 
+  it('redacts quoted JSON, escaped JSON, and single-quoted secrets without mangling prose', () => {
+    const input = [
+      '{"cookie":"sid=SECRET_COOKIE","password":"SECRET_PASSWORD"}',
+      '{\\"token\\":\\"SECRET_TOKEN\\"}',
+      "{'secret':'SECRET_SINGLE'}",
+      'authorization: "Bearer SECRET_AUTH_HDR"',
+      'missing Bearer token in request',
+    ].join(' | ');
+
+    const out = redactTelemetryString(input, 2000);
+    expect(out).not.toContain('SECRET_COOKIE');
+    expect(out).not.toContain('SECRET_PASSWORD');
+    expect(out).not.toContain('SECRET_TOKEN');
+    expect(out).not.toContain('SECRET_SINGLE');
+    expect(out).not.toContain('SECRET_AUTH_HDR');
+    expect(out).toContain('missing Bearer token in request');
+  });
+
   it('truncates oversized input BEFORE regex scrubbing (ReDoS protection)', () => {
     const huge = `Bearer ${'a'.repeat(50_000)}`;
     const start = Date.now();

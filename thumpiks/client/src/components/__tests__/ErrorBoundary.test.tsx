@@ -46,4 +46,29 @@ describe('ErrorBoundary telemetry dedupe', () => {
       'studio'
     );
   });
+
+  it('handles primitive and null throws without crashing the ErrorBoundary', () => {
+    function ThrowString(): React.ReactElement {
+      throw 'raw string crash';
+    }
+    function ThrowNull(): React.ReactElement {
+      throw null;
+    }
+
+    render(
+      <ErrorBoundary scope="string-test">
+        <ThrowString />
+      </ErrorBoundary>
+    );
+    render(
+      <ErrorBoundary scope="null-test">
+        <ThrowNull />
+      </ErrorBoundary>
+    );
+
+    expect(mockReportReactCrash).toHaveBeenCalledTimes(2);
+    expect(mockReportReactCrash.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect(mockReportReactCrash.mock.calls[0][0].message).toBe('raw string crash');
+    expect(mockReportReactCrash.mock.calls[1][0].message).toContain('null');
+  });
 });

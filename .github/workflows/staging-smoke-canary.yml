@@ -277,9 +277,14 @@ jobs:
             const { pathToFileURL } = await import('node:url');
             const path = await import('node:path');
             const modUrl = pathToFileURL(path.resolve('scripts/lib/canary-incident.mjs')).href;
-            const { reconcileCanaryIncident, INCIDENT_LABEL_CLIENT_CRASH } = await import(modUrl);
+            const {
+              reconcileCanaryIncident,
+              INCIDENT_LABEL_CLIENT_CRASH,
+              INCIDENT_LABEL_PROBE_HEALTH,
+            } = await import(modUrl);
 
             const reportPath = process.env.CRASH_REPORT_PATH || 'client-crash-report.json';
+            const probeOutcome = process.env.CRASH_PROBE_OUTCOME || 'unknown';
             const dryRun = process.env.DRY_RUN === 'true';
             const runUrl = process.env.RUN_URL || '';
 
@@ -295,7 +300,48 @@ jobs:
             }
 
             if (!report) {
-              core.warning(`Client crash report missing or unreadable (outcome=${process.env.CRASH_PROBE_OUTCOME || 'unknown'}); skipping issue reconciliation.`);
+              const runnerCrashCheck = {
+                name: 'telemetry_probe_runner_crash',
+                ok: false,
+                status: null,
+                error: `Client crash probe ended without a valid report (outcome=${probeOutcome})`,
+              };
+              report = {
+                ok: false,
+                probeFailed: true,
+                shaVerification: 'runner_crash',
+                durationMs: 0,
+                checks: [runnerCrashCheck],
+                failedChecks: [runnerCrashCheck],
+              };
+            }
+
+            const probeFailed = Boolean(report.probeFailed);
+            const probeHealthReport = probeFailed
+              ? report
+              : {
+                  ...report,
+                  ok: true,
+                  failedChecks: [],
+                };
+
+            const probeResult = await reconcileCanaryIncident({
+              octokit: github,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              report: probeHealthReport,
+              runUrl,
+              targetEnv: 'staging',
+              incidentLabel: INCIDENT_LABEL_PROBE_HEALTH,
+              markerKey: 'staging-telemetry-probe',
+              titlePrefix: '[Telemetry Probe]',
+              dryRun,
+            });
+            core.info(`Telemetry probe health reconciliation: ${JSON.stringify(probeResult)}`);
+
+            // Never reconcile or auto-close client crash issues when the telemetry probe itself failed
+            if (probeFailed) {
+              core.warning('Telemetry summary probe failed; skipping client-crash reconciliation to avoid false closes.');
               return;
             }
 

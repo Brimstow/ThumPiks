@@ -23,19 +23,45 @@ export const DEFAULT_THRESHOLDS = {
 };
 
 export function evaluateClientTelemetrySummary(summary, thresholds = DEFAULT_THRESHOLDS) {
+  // Strictly validate summary shape so malformed HTTP 200 payloads (e.g. {})
+  // NEVER appear healthy and falsely close open crash incidents.
+  if (
+    !summary ||
+    typeof summary !== 'object' ||
+    !summary.totals ||
+    typeof summary.totals !== 'object' ||
+    !Array.isArray(summary.topFingerprints) ||
+    !Array.isArray(summary.toolErrorRates)
+  ) {
+    const check = {
+      name: 'telemetry_summary_invalid_schema',
+      ok: false,
+      status: 'invalid_schema',
+      error:
+        'GET /api/telemetry/summary returned missing totals, topFingerprints, or toolErrorRates',
+    };
+    return {
+      ok: false,
+      probeFailed: true,
+      crashAlerts: 0,
+      toolAlerts: 0,
+      checks: [check],
+      failedChecks: [check],
+    };
+  }
+
   const cfg = { ...DEFAULT_THRESHOLDS, ...thresholds };
   const checks = [];
   const failedChecks = [];
 
-  const topFingerprints = Array.isArray(summary?.topFingerprints)
-    ? summary.topFingerprints
-    : [];
-  const toolErrorRates = Array.isArray(summary?.toolErrorRates)
-    ? summary.toolErrorRates
-    : [];
+  // Prefer isolated topCrashFingerprints so noisy non-crash events can never hide react_crash alerts
+  const crashSource = Array.isArray(summary.topCrashFingerprints)
+    ? summary.topCrashFingerprints
+    : summary.topFingerprints;
+  const toolErrorRates = summary.toolErrorRates;
 
   let crashAlerts = 0;
-  for (const fp of topFingerprints) {
+  for (const fp of crashSource) {
     if (fp?.kind !== 'react_crash') continue;
     const count = Number(fp.count) || 0;
     const sessions = Number(fp.affectedSessions) || 0;
@@ -97,6 +123,7 @@ export function evaluateClientTelemetrySummary(summary, thresholds = DEFAULT_THR
 
   return {
     ok: failedChecks.length === 0,
+    probeFailed: false,
     crashAlerts,
     toolAlerts,
     checks,
@@ -145,6 +172,7 @@ export async function runClientCrashCheck({
       };
       return {
         ok: false,
+        probeFailed: true,
         windowHours,
         shaVerification: `telemetry_window_${windowHours}h`,
         durationMs: Date.now() - startedAt,
@@ -162,6 +190,7 @@ export async function runClientCrashCheck({
       };
       return {
         ok: false,
+        probeFailed: true,
         windowHours,
         shaVerification: `telemetry_window_${windowHours}h`,
         durationMs: Date.now() - startedAt,
@@ -175,10 +204,14 @@ export async function runClientCrashCheck({
 
     return {
       ok: evaluation.ok,
+      probeFailed: Boolean(evaluation.probeFailed),
       windowHours,
       shaVerification: `telemetry_window_${windowHours}h`,
       durationMs: Date.now() - startedAt,
-      totals: summary?.totals ?? null,
+      totals:
+        summary?.totals && typeof summary.totals === 'object'
+          ? summary.totals
+          : null,
       checks: evaluation.checks,
       failedChecks: evaluation.failedChecks,
     };
@@ -191,6 +224,7 @@ export async function runClientCrashCheck({
     };
     return {
       ok: false,
+      probeFailed: true,
       windowHours,
       shaVerification: `telemetry_window_${windowHours}h`,
       durationMs: Date.now() - startedAt,

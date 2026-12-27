@@ -71,18 +71,47 @@ export function redactTelemetryString(
     '$1[REDACTED]@'
   );
 
-  // Sensitive HTTP header values
+  // Escaped JSON secrets (e.g. {\"cookie\":\"sid=SECRET\"}, {\"password\":\"SECRET\"})
+  text = text.replace(
+    /(\\"[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)\\"\s*:\s*\\")(?!\[REDACTED\])(?:[^"\\\r\n]|\\[^"])*(\\")/gi,
+    '$1[REDACTED]$2'
+  );
+
+  // Double-quoted JSON secrets (e.g. {"cookie":"sid=SECRET"}, {"password":"SECRET"})
+  text = text.replace(
+    /("[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)"\s*:\s*")(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)*(")/gi,
+    '$1[REDACTED]$2'
+  );
+
+  // Single-quoted JS object secrets (e.g. {'password':'SECRET'})
+  text = text.replace(
+    /('[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)'\s*:\s*')(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)*(')/gi,
+    '$1[REDACTED]$2'
+  );
+
+  // Sensitive HTTP header values (quoted or unquoted)
+  text = text.replace(
+    /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*"(?:[^"\\\r\n]|\\.)*"/gi,
+    '$1: "[REDACTED]"'
+  );
   text = text.replace(
     /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*[^|;,\n]+/gi,
     '$1: [REDACTED]'
+  );
+  text = text.replace(
+    /\b(set-cookie|cookie)\s*:\s*"(?:[^"\\\r\n]|\\.)*"/gi,
+    '$1: "[REDACTED]"'
   );
   text = text.replace(
     /\b(set-cookie|cookie)\s*:\s*[^|\n]+/gi,
     '$1: [REDACTED]'
   );
 
-  // Bearer tokens
-  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  // Bearer tokens (require >=8 chars so prose like "missing Bearer token" is preserved)
+  text = text.replace(
+    /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+    'Bearer [REDACTED]'
+  );
 
   // JWTs (header.payload.signature)
   text = text.replace(

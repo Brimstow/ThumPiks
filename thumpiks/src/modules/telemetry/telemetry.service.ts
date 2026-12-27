@@ -16,10 +16,11 @@ import type {
 } from './telemetry.schema';
 
 const DEFAULT_RETENTION_DAYS = 30;
-const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const SUMMARY_SCAN_LIMIT = 5000;
+const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const RETENTION_STARTUP_DELAY_MS = 60 * 1000;
 
 let retentionTimer: NodeJS.Timeout | null = null;
+let retentionStartupTimer: NodeJS.Timeout | null = null;
 
 export interface TopFingerprintSummary {
   fingerprint: string;
@@ -54,6 +55,7 @@ export interface TelemetrySummaryResponse {
     distinctUsers: number;
   };
   topFingerprints: TopFingerprintSummary[];
+  topCrashFingerprints: TopFingerprintSummary[];
   toolErrorRates: ToolErrorRateSummary[];
 }
 
@@ -168,175 +170,151 @@ export async function ingestClientEvents(
   return { accepted: rows.length };
 }
 
+interface TotalsRow {
+  reactCrashes: number | bigint;
+  windowErrors: number | bigint;
+  unhandledRejections: number | bigint;
+  toolErrors: number | bigint;
+  hydrationAnomalies: number | bigint;
+  distinctSessions: number | bigint;
+  distinctUsers: number | bigint;
+}
+
+interface FingerprintRow {
+  fingerprint: string;
+  kind: string;
+  action: string | null;
+  sampleMessage: string;
+  count: number | bigint;
+  affectedSessions: number | bigint;
+  affectedUsers: number | bigint;
+  firstSeenAt: Date | string;
+  lastSeenAt: Date | string;
+  latestBuildSha: string | null;
+}
+
+interface ToolErrorRow {
+  action: string;
+  errorCount: number | bigint;
+  distinctSessions: number | bigint;
+  sampleHttpStatuses: number[] | null;
+}
+
+function mapFingerprintRow(row: FingerprintRow): TopFingerprintSummary {
+  return {
+    fingerprint: row.fingerprint,
+    kind: row.kind,
+    action: row.action,
+    sampleMessage: redactTelemetryString(row.sampleMessage, 240),
+    count: Number(row.count),
+    affectedSessions: Number(row.affectedSessions),
+    affectedUsers: Number(row.affectedUsers),
+    firstSeenAt:
+      row.firstSeenAt instanceof Date
+        ? row.firstSeenAt.toISOString()
+        : String(row.firstSeenAt),
+    lastSeenAt:
+      row.lastSeenAt instanceof Date
+        ? row.lastSeenAt.toISOString()
+        : String(row.lastSeenAt),
+    latestBuildSha: row.latestBuildSha,
+  };
+}
+
 export async function getTelemetrySummary(
   query: TelemetrySummaryQuery
 ): Promise<TelemetrySummaryResponse> {
   const prisma = getPrisma();
   const since = new Date(Date.now() - query.windowHours * 3_600_000);
+  const crashLimit = Math.max(query.limit, 50);
 
-  const rows = await prisma.clientTelemetryEvent.findMany({
-    where: { createdAt: { gte: since } },
-    select: {
-      fingerprint: true,
-      kind: true,
-      action: true,
-      httpStatus: true,
-      message: true,
-      sessionId: true,
-      userId: true,
-      buildSha: true,
-      createdAt: true,
-    },
-    orderBy: { createdAt: 'desc' },
-    take: SUMMARY_SCAN_LIMIT,
-  });
+  const [totalsRows, topFpRows, crashFpRows, toolRows] = await Promise.all([
+    prisma.$queryRaw<TotalsRow[]>`
+      SELECT
+        COUNT(*) FILTER (WHERE "kind" = 'react_crash')::int AS "reactCrashes",
+        COUNT(*) FILTER (WHERE "kind" = 'window_error')::int AS "windowErrors",
+        COUNT(*) FILTER (WHERE "kind" = 'unhandled_rejection')::int AS "unhandledRejections",
+        COUNT(*) FILTER (WHERE "kind" = 'tool_error')::int AS "toolErrors",
+        COUNT(*) FILTER (WHERE "kind" = 'hydration_anomaly')::int AS "hydrationAnomalies",
+        COUNT(DISTINCT "sessionId")::int AS "distinctSessions",
+        COUNT(DISTINCT "userId")::int AS "distinctUsers"
+      FROM "ClientTelemetryEvent"
+      WHERE "createdAt" >= ${since}
+    `,
+    prisma.$queryRaw<FingerprintRow[]>`
+      SELECT
+        "fingerprint",
+        (ARRAY_AGG("kind" ORDER BY "createdAt" DESC))[1] AS "kind",
+        (ARRAY_AGG("action" ORDER BY "createdAt" DESC))[1] AS "action",
+        (ARRAY_AGG("message" ORDER BY "createdAt" DESC))[1] AS "sampleMessage",
+        COUNT(*)::int AS "count",
+        COUNT(DISTINCT "sessionId")::int AS "affectedSessions",
+        COUNT(DISTINCT "userId")::int AS "affectedUsers",
+        MIN("createdAt") AS "firstSeenAt",
+        MAX("createdAt") AS "lastSeenAt",
+        (ARRAY_AGG("buildSha" ORDER BY "createdAt" DESC))[1] AS "latestBuildSha"
+      FROM "ClientTelemetryEvent"
+      WHERE "createdAt" >= ${since}
+      GROUP BY "fingerprint"
+      ORDER BY COUNT(*) DESC, MAX("createdAt") DESC
+      LIMIT ${query.limit}
+    `,
+    prisma.$queryRaw<FingerprintRow[]>`
+      SELECT
+        "fingerprint",
+        (ARRAY_AGG("kind" ORDER BY "createdAt" DESC))[1] AS "kind",
+        (ARRAY_AGG("action" ORDER BY "createdAt" DESC))[1] AS "action",
+        (ARRAY_AGG("message" ORDER BY "createdAt" DESC))[1] AS "sampleMessage",
+        COUNT(*)::int AS "count",
+        COUNT(DISTINCT "sessionId")::int AS "affectedSessions",
+        COUNT(DISTINCT "userId")::int AS "affectedUsers",
+        MIN("createdAt") AS "firstSeenAt",
+        MAX("createdAt") AS "lastSeenAt",
+        (ARRAY_AGG("buildSha" ORDER BY "createdAt" DESC))[1] AS "latestBuildSha"
+      FROM "ClientTelemetryEvent"
+      WHERE "createdAt" >= ${since} AND "kind" = 'react_crash'
+      GROUP BY "fingerprint"
+      ORDER BY COUNT(*) DESC, MAX("createdAt") DESC
+      LIMIT ${crashLimit}
+    `,
+    prisma.$queryRaw<ToolErrorRow[]>`
+      SELECT
+        COALESCE("action", 'unknown') AS "action",
+        COUNT(*)::int AS "errorCount",
+        COUNT(DISTINCT "sessionId")::int AS "distinctSessions",
+        (ARRAY_AGG(DISTINCT "httpStatus" ORDER BY "httpStatus") FILTER (WHERE "httpStatus" IS NOT NULL))[1:8] AS "sampleHttpStatuses"
+      FROM "ClientTelemetryEvent"
+      WHERE "createdAt" >= ${since}
+        AND "kind" = 'tool_error'
+        AND ("httpStatus" IS NULL OR "httpStatus" NOT IN (400, 401, 402, 422))
+      GROUP BY COALESCE("action", 'unknown')
+      ORDER BY COUNT(*) DESC
+    `,
+  ]);
 
-  const totals = {
-    reactCrashes: 0,
-    windowErrors: 0,
-    unhandledRejections: 0,
-    toolErrors: 0,
-    hydrationAnomalies: 0,
-    distinctSessions: 0,
-    distinctUsers: 0,
-  };
-  const globalSessions = new Set<string>();
-  const globalUsers = new Set<string>();
-
-  const fpMap = new Map<
-    string,
-    {
-      fingerprint: string;
-      kind: string;
-      action: string | null;
-      sampleMessage: string;
-      count: number;
-      sessions: Set<string>;
-      users: Set<string>;
-      firstSeenAt: Date;
-      lastSeenAt: Date;
-      latestBuildSha: string | null;
-    }
-  >();
-
-  const toolMap = new Map<
-    string,
-    {
-      action: string;
-      errorCount: number;
-      sessions: Set<string>;
-      statuses: Set<number>;
-    }
-  >();
-
-  for (const row of rows) {
-    switch (row.kind) {
-      case 'react_crash':
-        totals.reactCrashes += 1;
-        break;
-      case 'window_error':
-        totals.windowErrors += 1;
-        break;
-      case 'unhandled_rejection':
-        totals.unhandledRejections += 1;
-        break;
-      case 'tool_error':
-        totals.toolErrors += 1;
-        break;
-      case 'hydration_anomaly':
-        totals.hydrationAnomalies += 1;
-        break;
-    }
-
-    if (row.sessionId) globalSessions.add(row.sessionId);
-    if (row.userId) globalUsers.add(row.userId);
-
-    const existingFp = fpMap.get(row.fingerprint);
-    if (!existingFp) {
-      fpMap.set(row.fingerprint, {
-        fingerprint: row.fingerprint,
-        kind: row.kind,
-        action: row.action,
-        sampleMessage: redactTelemetryString(row.message, 240),
-        count: 1,
-        sessions: new Set(row.sessionId ? [row.sessionId] : []),
-        users: new Set(row.userId ? [row.userId] : []),
-        firstSeenAt: row.createdAt,
-        lastSeenAt: row.createdAt,
-        latestBuildSha: row.buildSha,
-      });
-    } else {
-      existingFp.count += 1;
-      if (row.sessionId) existingFp.sessions.add(row.sessionId);
-      if (row.userId) existingFp.users.add(row.userId);
-      if (row.createdAt < existingFp.firstSeenAt)
-        existingFp.firstSeenAt = row.createdAt;
-      if (row.createdAt > existingFp.lastSeenAt) {
-        existingFp.lastSeenAt = row.createdAt;
-        existingFp.latestBuildSha = row.buildSha;
-      }
-    }
-
-    if (row.kind === 'tool_error') {
-      const actionKey = row.action || 'unknown';
-      const existingTool = toolMap.get(actionKey);
-      if (!existingTool) {
-        toolMap.set(actionKey, {
-          action: actionKey,
-          errorCount: 1,
-          sessions: new Set(row.sessionId ? [row.sessionId] : []),
-          statuses: new Set(
-            typeof row.httpStatus === 'number' ? [row.httpStatus] : []
-          ),
-        });
-      } else {
-        existingTool.errorCount += 1;
-        if (row.sessionId) existingTool.sessions.add(row.sessionId);
-        if (typeof row.httpStatus === 'number')
-          existingTool.statuses.add(row.httpStatus);
-      }
-    }
-  }
-
-  totals.distinctSessions = globalSessions.size;
-  totals.distinctUsers = globalUsers.size;
-
-  const topFingerprints: TopFingerprintSummary[] = Array.from(fpMap.values())
-    .sort(
-      (a, b) =>
-        b.count - a.count || b.lastSeenAt.getTime() - a.lastSeenAt.getTime()
-    )
-    .slice(0, query.limit)
-    .map(item => ({
-      fingerprint: item.fingerprint,
-      kind: item.kind,
-      action: item.action,
-      sampleMessage: item.sampleMessage,
-      count: item.count,
-      affectedSessions: item.sessions.size,
-      affectedUsers: item.users.size,
-      firstSeenAt: item.firstSeenAt.toISOString(),
-      lastSeenAt: item.lastSeenAt.toISOString(),
-      latestBuildSha: item.latestBuildSha,
-    }));
-
-  const toolErrorRates: ToolErrorRateSummary[] = Array.from(toolMap.values())
-    .sort((a, b) => b.errorCount - a.errorCount)
-    .map(item => ({
-      action: item.action,
-      errorCount: item.errorCount,
-      distinctSessions: item.sessions.size,
-      sampleHttpStatuses: Array.from(item.statuses)
-        .sort((a, b) => a - b)
-        .slice(0, 8),
-    }));
-
+  const rawTotals = totalsRows[0];
   return {
     windowHours: query.windowHours,
     generatedAt: new Date().toISOString(),
-    totals,
-    topFingerprints,
-    toolErrorRates,
+    totals: {
+      reactCrashes: Number(rawTotals?.reactCrashes ?? 0),
+      windowErrors: Number(rawTotals?.windowErrors ?? 0),
+      unhandledRejections: Number(rawTotals?.unhandledRejections ?? 0),
+      toolErrors: Number(rawTotals?.toolErrors ?? 0),
+      hydrationAnomalies: Number(rawTotals?.hydrationAnomalies ?? 0),
+      distinctSessions: Number(rawTotals?.distinctSessions ?? 0),
+      distinctUsers: Number(rawTotals?.distinctUsers ?? 0),
+    },
+    topFingerprints: topFpRows.map(mapFingerprintRow),
+    topCrashFingerprints: crashFpRows.map(mapFingerprintRow),
+    toolErrorRates: toolRows.map(row => ({
+      action: row.action,
+      errorCount: Number(row.errorCount),
+      distinctSessions: Number(row.distinctSessions),
+      sampleHttpStatuses: Array.isArray(row.sampleHttpStatuses)
+        ? row.sampleHttpStatuses.map(Number).slice(0, 8)
+        : [],
+    })),
   };
 }
 
@@ -376,27 +354,36 @@ export async function getAdminClientTelemetry(query: AdminTelemetryQuery) {
 
 export async function pruneExpiredTelemetryEvents(
   retentionDays: number = DEFAULT_RETENTION_DAYS,
-  batchSize: number = 1000
+  batchSize: number = 1000,
+  maxBatches: number = 20
 ): Promise<number> {
   const prisma = getPrisma();
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+  let totalDeleted = 0;
 
-  const expired = await prisma.clientTelemetryEvent.findMany({
-    where: { createdAt: { lt: cutoff } },
-    select: { id: true },
-    take: batchSize,
-    orderBy: { createdAt: 'asc' },
-  });
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const expired = await prisma.clientTelemetryEvent.findMany({
+      where: { createdAt: { lt: cutoff } },
+      select: { id: true },
+      take: batchSize,
+      orderBy: { createdAt: 'asc' },
+    });
 
-  if (expired.length === 0) {
-    return 0;
+    if (expired.length === 0) {
+      break;
+    }
+
+    const result = await prisma.clientTelemetryEvent.deleteMany({
+      where: { id: { in: expired.map(row => row.id) } },
+    });
+    totalDeleted += result.count;
+
+    if (expired.length < batchSize) {
+      break;
+    }
   }
 
-  const result = await prisma.clientTelemetryEvent.deleteMany({
-    where: { id: { in: expired.map(row => row.id) } },
-  });
-
-  return result.count;
+  return totalDeleted;
 }
 
 export function startTelemetryRetentionScheduler(): void {
@@ -408,18 +395,28 @@ export function startTelemetryRetentionScheduler(): void {
     return;
   }
 
-  retentionTimer = setInterval(() => {
+  const runPrune = () => {
     void pruneExpiredTelemetryEvents().catch(err => {
       logger.warn('Client telemetry retention prune failed', {
         category: 'client-telemetry',
         error: err instanceof Error ? err.message : String(err),
       });
     });
-  }, RETENTION_INTERVAL_MS);
+  };
+
+  // Run shortly after startup so frequently redeployed services still prune
+  retentionStartupTimer = setTimeout(runPrune, RETENTION_STARTUP_DELAY_MS);
+  retentionStartupTimer.unref?.();
+
+  retentionTimer = setInterval(runPrune, RETENTION_INTERVAL_MS);
   retentionTimer.unref?.();
 }
 
 export function stopTelemetryRetentionScheduler(): void {
+  if (retentionStartupTimer) {
+    clearTimeout(retentionStartupTimer);
+    retentionStartupTimer = null;
+  }
   if (retentionTimer) {
     clearInterval(retentionTimer);
     retentionTimer = null;

@@ -99,4 +99,42 @@ describe('editorTelemetry', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     addWindowSpy.mockRestore();
   });
+
+  it('falls back to sendBeacon on fetch rejection and re-queues up to max retries when beacon fails', async () => {
+    const sendBeaconMock = jest.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: sendBeaconMock,
+      configurable: true,
+    });
+    const fetchMock = jest.fn().mockRejectedValue(new TypeError('offline'));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    reportClientEvent({
+      kind: 'react_crash',
+      message: 'offline crash 1',
+      immediate: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sendBeaconMock).toHaveBeenCalledTimes(1);
+
+    reportClientEvent({
+      kind: 'react_crash',
+      message: 'offline crash 2',
+      immediate: true,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sendBeaconMock).toHaveBeenCalledTimes(2);
+
+    // Next flush retries the re-queued event
+    fetchMock.mockResolvedValueOnce({ ok: true });
+    window.dispatchEvent(new Event('pagehide'));
+    reportClientEvent({
+      kind: 'window_error',
+      message: 'triggers queued flush',
+      immediate: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });

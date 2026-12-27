@@ -1,3 +1,4 @@
+import http from 'http';
 import express from 'express';
 import request from 'supertest';
 
@@ -5,9 +6,11 @@ const mockCreateMany = jest.fn().mockResolvedValue({ count: 1 });
 const mockFindMany = jest.fn().mockResolvedValue([]);
 const mockCount = jest.fn().mockResolvedValue(0);
 const mockDeleteMany = jest.fn().mockResolvedValue({ count: 0 });
+const mockQueryRaw = jest.fn();
 
 jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: () => ({
+    $queryRaw: mockQueryRaw,
     clientTelemetryEvent: {
       createMany: mockCreateMany,
       findMany: mockFindMany,
@@ -25,7 +28,11 @@ jest.mock('../../../middleware/auth.middleware', () => ({
   ) => next(),
 }));
 
-import { createTelemetryRoutes } from '../telemetry.routes';
+import {
+  createTelemetryIngestGuards,
+  createTelemetryRoutes,
+} from '../telemetry.routes';
+import { pruneExpiredTelemetryEvents } from '../telemetry.service';
 
 describe('telemetry.routes', () => {
   const originalCanaryToken = process.env.CANARY_PROBE_TOKEN;
@@ -143,32 +150,119 @@ describe('telemetry.routes', () => {
     ).toBe(401);
   });
 
-  it('returns aggregated redacted summary when X-Canary-Token matches', async () => {
+  it('rejects chunked >32 KiB bodies before a downstream 10 MB global parser runs', async () => {
+    const app = express();
+    const globalParserSpy = jest.fn();
+    app.post(
+      '/api/telemetry/client-events',
+      ...createTelemetryIngestGuards({
+        rateLimitPoints: 30,
+        rateLimitDurationSec: 60,
+        keyPrefix: `test-preparser-${Math.random().toString(36).slice(2)}`,
+      })
+    );
+    app.use(
+      express.json({
+        limit: '10mb',
+        verify: () => {
+          globalParserSpy();
+        },
+      })
+    );
+    app.use(
+      '/api/telemetry',
+      createTelemetryRoutes({ includeIngestGuards: false })
+    );
+
+    // Send real chunked transfer WITHOUT Content-Length header
+    const status = await new Promise<number>((resolve, reject) => {
+      const server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/telemetry/client-events',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          res => {
+            res.resume();
+            res.on('end', () => {
+              server.close(() => resolve(res.statusCode ?? 0));
+            });
+          }
+        );
+        req.on('error', err => {
+          server.close(() => reject(err));
+        });
+        req.write('{"events":[{"kind":"window_error","message":"');
+        req.write('x'.repeat(20_000));
+        req.write('x'.repeat(20_000));
+        req.write('"}]}');
+        req.end();
+      });
+    });
+
+    expect(status).toBe(413);
+    expect(globalParserSpy).not.toHaveBeenCalled();
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('returns SQL-aggregated summary with isolated topCrashFingerprints when X-Canary-Token matches', async () => {
     const now = new Date();
-    mockFindMany.mockResolvedValueOnce([
-      {
-        fingerprint: 'abcdef0123456789',
-        kind: 'react_crash',
-        action: 'boundary:studio',
-        httpStatus: null,
-        message: 'Crash for alice@example.com',
-        sessionId: 's1',
-        userId: 'u1',
-        buildSha: 'cd92544',
-        createdAt: now,
-      },
-      {
-        fingerprint: '1111222233334444',
-        kind: 'tool_error',
-        action: 'remove-background',
-        httpStatus: 502,
-        message: 'Bad gateway',
-        sessionId: 's2',
-        userId: 'u2',
-        buildSha: 'cd92544',
-        createdAt: now,
-      },
-    ]);
+    mockQueryRaw
+      .mockResolvedValueOnce([
+        {
+          reactCrashes: BigInt(1),
+          windowErrors: BigInt(0),
+          unhandledRejections: BigInt(0),
+          toolErrors: BigInt(1),
+          hydrationAnomalies: BigInt(0),
+          distinctSessions: BigInt(2),
+          distinctUsers: BigInt(2),
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          fingerprint: '1111222233334444',
+          kind: 'tool_error',
+          action: 'remove-background',
+          sampleMessage: 'Bad gateway',
+          count: BigInt(25),
+          affectedSessions: BigInt(5),
+          affectedUsers: BigInt(5),
+          firstSeenAt: now,
+          lastSeenAt: now,
+          latestBuildSha: 'cd92544',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          fingerprint: 'abcdef0123456789',
+          kind: 'react_crash',
+          action: 'boundary:studio',
+          sampleMessage: 'Crash for alice@example.com',
+          count: BigInt(3),
+          affectedSessions: BigInt(2),
+          affectedUsers: BigInt(2),
+          firstSeenAt: now,
+          lastSeenAt: now,
+          latestBuildSha: 'cd92544',
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          action: 'remove-background',
+          errorCount: BigInt(1),
+          distinctSessions: BigInt(1),
+          sampleHttpStatuses: [502],
+        },
+      ]);
 
     const app = buildApp();
     const res = await request(app)
@@ -180,7 +274,11 @@ describe('telemetry.routes', () => {
     expect(res.body.totals.reactCrashes).toBe(1);
     expect(res.body.totals.toolErrors).toBe(1);
     expect(res.body.totals.distinctSessions).toBe(2);
-    expect(res.body.topFingerprints[0].sampleMessage).not.toContain(
+    expect(res.body.topCrashFingerprints).toHaveLength(1);
+    expect(res.body.topCrashFingerprints[0].fingerprint).toBe(
+      'abcdef0123456789'
+    );
+    expect(res.body.topCrashFingerprints[0].sampleMessage).not.toContain(
       'alice@example.com'
     );
     expect(res.body.toolErrorRates).toEqual([
@@ -191,5 +289,18 @@ describe('telemetry.routes', () => {
         sampleHttpStatuses: [502],
       },
     ]);
+  });
+
+  it('pruneExpiredTelemetryEvents loops across bounded batches until exhausted', async () => {
+    mockFindMany
+      .mockResolvedValueOnce([{ id: '1' }, { id: '2' }])
+      .mockResolvedValueOnce([{ id: '3' }]);
+    mockDeleteMany
+      .mockResolvedValueOnce({ count: 2 })
+      .mockResolvedValueOnce({ count: 1 });
+
+    const deleted = await pruneExpiredTelemetryEvents(30, 2, 5);
+    expect(deleted).toBe(3);
+    expect(mockDeleteMany).toHaveBeenCalledTimes(2);
   });
 });

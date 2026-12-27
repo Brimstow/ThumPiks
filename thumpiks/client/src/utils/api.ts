@@ -23,11 +23,29 @@ export function getAIToolTimeout(toolType: string): number {
 }
 
 /** JJ: Create an AbortController that auto-aborts after the given AI tool timeout */
-export function createAIToolAbortController(toolType: string): { controller: AbortController; timeoutId: ReturnType<typeof setTimeout> } {
+export function createAIToolAbortController(toolType: string): {
+  controller: AbortController;
+  timeoutId: ReturnType<typeof setTimeout>;
+  didTimeout: () => boolean;
+} {
   const controller = new AbortController();
   const timeoutMs = getAIToolTimeout(toolType);
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  return { controller, timeoutId };
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    const reason =
+      typeof DOMException === 'function'
+        ? new DOMException(
+            `AI tool ${toolType} timed out after ${timeoutMs}ms`,
+            'TimeoutError'
+          )
+        : Object.assign(
+            new Error(`AI tool ${toolType} timed out after ${timeoutMs}ms`),
+            { name: 'TimeoutError' }
+          );
+    controller.abort(reason);
+  }, timeoutMs);
+  return { controller, timeoutId, didTimeout: () => timedOut };
 }
 
 /**
