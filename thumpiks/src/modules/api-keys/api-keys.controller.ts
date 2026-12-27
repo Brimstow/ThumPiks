@@ -144,6 +144,43 @@ export async function revokeApiKeyHandler(
   }
 }
 
+export async function revokeCurrentApiKeyHandler(
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> {
+  setNoStoreHeaders(res);
+  const user = requireUser(req, res);
+  if (!user) return;
+
+  if (req.authKind !== 'api_key' || !req.apiKey) {
+    return res.status(400).json({
+      error: 'This endpoint requires an API key bearer token',
+      code: 'API_KEY_REQUIRED',
+    });
+  }
+
+  try {
+    const revoked = await getApiKeyService().revokeCurrentApiKey(
+      req.apiKey.id,
+      user.id
+    );
+    if (!revoked) {
+      return res.status(404).json({
+        error: 'API key not found or already revoked',
+        code: 'API_KEY_NOT_FOUND',
+      });
+    }
+    return res.status(200).json({ success: true, id: req.apiKey.id });
+  } catch (error: unknown) {
+    logger.error(
+      'Failed to revoke current API key',
+      error instanceof Error ? error : new Error(String(error)),
+      { userId: user.id, apiKeyId: req.apiKey.id }
+    );
+    return res.status(500).json({ error: 'Failed to revoke API key' });
+  }
+}
+
 export async function whoAmIHandler(
   req: AuthRequest,
   res: Response

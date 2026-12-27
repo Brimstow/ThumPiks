@@ -77,7 +77,7 @@ const AccountPage: React.FC = () => {
       items: [
         { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" />, description: 'Manage your profile' },
         { id: 'billing', label: 'Billing & Subscription', icon: <CreditCard className="w-4 h-4" />, description: 'Plans & payments' },
-        { id: 'security', label: 'Security', icon: <Shield className="w-4 h-4" />, description: '2FA & sessions' },
+        { id: 'security', label: 'Security', icon: <Shield className="w-4 h-4" />, description: '2FA, CLI & sessions' },
         { id: 'team', label: 'Team', icon: <Users className="w-4 h-4" />, description: 'Manage members' },
       ],
     },

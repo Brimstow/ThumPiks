@@ -20,6 +20,7 @@ export type {
 } from './api-keys.crypto';
 
 export {
+  API_KEY_LOCK_NAMESPACE,
   ApiKeyLimitError,
   ApiKeyRepository,
   MAX_ACTIVE_API_KEYS,
@@ -31,8 +32,10 @@ export {
 } from './api-keys.service';
 export type {
   ApiKeyAuthContext,
+  ApiKeyDeviceInfo,
   ApiKeyMetadata,
   ApiKeyOwnerSummary,
+  ApiKeySource,
   CreateApiKeyInput,
   CreatedApiKeyResult,
   VerifiedApiKeyResult,

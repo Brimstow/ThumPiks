@@ -49,6 +49,7 @@ export function getPrisma(): PrismaClient {
       omit: {
         thumbnail: { originalPublicId: true },
         apiKey: { keyHash: true },
+        cliDeviceAuth: { deviceCodeHash: true },
       } as const,
       log:
         process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],

@@ -8,6 +8,7 @@ import {
   createApiKeyHandler,
   listApiKeysHandler,
   revokeApiKeyHandler,
+  revokeCurrentApiKeyHandler,
   whoAmIHandler,
 } from './api-keys.controller';
 
@@ -16,6 +17,11 @@ const router = Router();
 // Accepts session OR any valid personal API key (never returns raw key)
 router.get('/whoami', authenticateAnyScopeOrSession(), (req, res) =>
   whoAmIHandler(req as AuthRequest, res)
+);
+
+// Self-revoke for `thumpiks auth logout` (API key bearer only; verified in controller)
+router.post('/revoke-current', authenticateAnyScopeOrSession(), (req, res) =>
+  revokeCurrentApiKeyHandler(req as AuthRequest, res)
 );
 
 // Key management is strictly session-only (API keys cannot mint/list/revoke keys)

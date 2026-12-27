@@ -1,10 +1,15 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
-import type { ApiKeyMetadata, ApiKeyOwnerSummary } from './types';
+import type {
+  ApiKeyDeviceInfo,
+  ApiKeyMetadata,
+  ApiKeyOwnerSummary,
+  ApiKeySource,
+} from './types';
 
 export const MAX_ACTIVE_API_KEYS = 10;
-const API_KEY_LOCK_NAMESPACE = 748291;
+export const API_KEY_LOCK_NAMESPACE = 748291;
 
 export class ApiKeyLimitError extends Error {
   readonly code = 'API_KEY_LIMIT_REACHED' as const;
@@ -35,6 +40,9 @@ export interface CreateApiKeyRecordInput {
   keyHash: string;
   scopes: string[];
   expiresAt?: Date | null;
+  source?: ApiKeySource;
+  deviceInfo?: ApiKeyDeviceInfo | null;
+  deviceAuthId?: string;
 }
 
 const SAFE_METADATA_SELECT = {
@@ -43,11 +51,61 @@ const SAFE_METADATA_SELECT = {
   name: true,
   keyPrefix: true,
   scopes: true,
+  source: true,
+  deviceInfo: true,
   lastUsedAt: true,
   expiresAt: true,
   revokedAt: true,
   createdAt: true,
 } as const;
+
+function normalizeSource(value: string | undefined): ApiKeySource {
+  return value === 'cli_device' ? 'cli_device' : 'manual';
+}
+
+function normalizeDeviceInfo(value: unknown): ApiKeyDeviceInfo | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  const info: ApiKeyDeviceInfo = {};
+  if (typeof obj.os === 'string' && obj.os.length > 0) info.os = obj.os;
+  if (typeof obj.hostname === 'string' && obj.hostname.length > 0) {
+    info.hostname = obj.hostname;
+  }
+  if (typeof obj.cliVersion === 'string' && obj.cliVersion.length > 0) {
+    info.cliVersion = obj.cliVersion;
+  }
+  return Object.keys(info).length > 0 ? info : null;
+}
+
+function mapApiKeyRow(row: {
+  id: string;
+  userId: string;
+  name: string;
+  keyPrefix: string;
+  scopes: string[];
+  source?: string;
+  deviceInfo?: unknown;
+  lastUsedAt: Date | null;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+  createdAt: Date;
+}): ApiKeyMetadata {
+  return {
+    id: row.id,
+    userId: row.userId,
+    name: row.name,
+    keyPrefix: row.keyPrefix,
+    scopes: row.scopes,
+    source: normalizeSource(row.source),
+    deviceInfo: normalizeDeviceInfo(row.deviceInfo),
+    lastUsedAt: row.lastUsedAt,
+    expiresAt: row.expiresAt,
+    revokedAt: row.revokedAt,
+    createdAt: row.createdAt,
+  };
+}
 
 export class ApiKeyRepository {
   private readonly prisma: PrismaClient;
@@ -57,65 +115,93 @@ export class ApiKeyRepository {
   }
 
   /**
-   * Atomically enforce the active key cap per user inside a Postgres
+   * Atomically enforce the active key cap per user inside an existing Prisma
    * transaction serialized by a transaction-scoped advisory lock, create the
    * key row, and record the creation audit log.
    */
-  async createWithActiveCap(
+  async createWithActiveCapInTx(
+    tx: Prisma.TransactionClient,
     input: CreateApiKeyRecordInput,
     maxActive: number = MAX_ACTIVE_API_KEYS
   ): Promise<ApiKeyMetadata> {
     const now = new Date();
     const keyId = uuidv4();
+    const source: ApiKeySource = input.source ?? 'manual';
 
-    return this.prisma.$transaction(async tx => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${API_KEY_LOCK_NAMESPACE}, hashtext(${input.userId}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${API_KEY_LOCK_NAMESPACE}, hashtext(${input.userId}))`;
 
-      const activeCount = await tx.apiKey.count({
-        where: {
-          userId: input.userId,
-          revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    const activeCount = await tx.apiKey.count({
+      where: {
+        userId: input.userId,
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+    });
+
+    if (activeCount >= maxActive) {
+      throw new ApiKeyLimitError(maxActive);
+    }
+
+    const created = await tx.apiKey.create({
+      data: {
+        id: keyId,
+        userId: input.userId,
+        name: input.name,
+        keyPrefix: input.keyPrefix,
+        keyHash: input.keyHash,
+        scopes: input.scopes,
+        source,
+        deviceInfo: input.deviceInfo
+          ? (input.deviceInfo as Prisma.InputJsonValue)
+          : Prisma.JsonNull,
+        expiresAt: input.expiresAt ?? null,
+      },
+      select: SAFE_METADATA_SELECT,
+    });
+
+    await tx.auditLog.create({
+      data: {
+        id: uuidv4(),
+        userId: input.userId,
+        action: 'API_KEY_CREATED',
+        resource: 'API_KEY',
+        resourceId: created.id,
+        details: {
+          keyPrefix: created.keyPrefix,
+          name: created.name,
+          scopes: created.scopes,
+          source,
+          ...(input.deviceAuthId ? { deviceAuthId: input.deviceAuthId } : {}),
+          expiresAt: created.expiresAt ? created.expiresAt.toISOString() : null,
         },
-      });
+        severity: 'info',
+      },
+    });
 
-      if (activeCount >= maxActive) {
-        throw new ApiKeyLimitError(maxActive);
-      }
+    return mapApiKeyRow(created);
+  }
 
-      const created = await tx.apiKey.create({
-        data: {
-          id: keyId,
-          userId: input.userId,
-          name: input.name,
-          keyPrefix: input.keyPrefix,
-          keyHash: input.keyHash,
-          scopes: input.scopes,
-          expiresAt: input.expiresAt ?? null,
-        },
-        select: SAFE_METADATA_SELECT,
-      });
+  /**
+   * Atomically enforce the active key cap per user inside a new Postgres
+   * transaction serialized by a transaction-scoped advisory lock.
+   */
+  async createWithActiveCap(
+    input: CreateApiKeyRecordInput,
+    maxActive: number = MAX_ACTIVE_API_KEYS
+  ): Promise<ApiKeyMetadata> {
+    return this.prisma.$transaction(tx =>
+      this.createWithActiveCapInTx(tx, input, maxActive)
+    );
+  }
 
-      await tx.auditLog.create({
-        data: {
-          id: uuidv4(),
-          userId: input.userId,
-          action: 'API_KEY_CREATED',
-          resource: 'API_KEY',
-          resourceId: created.id,
-          details: {
-            keyPrefix: created.keyPrefix,
-            name: created.name,
-            scopes: created.scopes,
-            expiresAt: created.expiresAt
-              ? created.expiresAt.toISOString()
-              : null,
-          },
-          severity: 'info',
-        },
-      });
-
-      return created;
+  async countActiveByUser(userId: string): Promise<number> {
+    const now = new Date();
+    return this.prisma.apiKey.count({
+      where: {
+        userId,
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
     });
   }
 
@@ -152,11 +238,12 @@ export class ApiKeyRepository {
   }
 
   async listByUser(userId: string): Promise<ApiKeyMetadata[]> {
-    return this.prisma.apiKey.findMany({
+    const rows = await this.prisma.apiKey.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
       select: SAFE_METADATA_SELECT,
     });
+    return rows.map(mapApiKeyRow);
   }
 
   async revokeById(
@@ -211,6 +298,18 @@ export class ApiKeyRepository {
         revokedReason: reason,
       },
     });
+    if (
+      client.cliDeviceAuth &&
+      typeof client.cliDeviceAuth.updateMany === 'function'
+    ) {
+      await client.cliDeviceAuth.updateMany({
+        where: {
+          userId,
+          status: { in: ['pending', 'approved'] },
+        },
+        data: { status: 'denied' },
+      });
+    }
     return result.count;
   }
 

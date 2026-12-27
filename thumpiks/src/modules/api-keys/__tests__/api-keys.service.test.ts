@@ -44,6 +44,8 @@ describe('ApiKeyService', () => {
             keyPrefix: data.keyPrefix,
             keyHash: data.keyHash,
             scopes: data.scopes,
+            source: data.source ?? 'manual',
+            deviceInfo: data.deviceInfo ?? null,
             expiresAt: data.expiresAt ?? null,
             revokedAt: null,
             lastUsedAt: null,
@@ -288,6 +290,9 @@ describe('ApiKeyService', () => {
         apiKey: {
           updateMany: jest.fn().mockResolvedValue({ count: 3 }),
         },
+        cliDeviceAuth: {
+          updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+        },
       };
 
       const count = await service.revokeAllUserApiKeys(
@@ -306,6 +311,54 @@ describe('ApiKeyService', () => {
           data: expect.objectContaining({
             revokedAt: expect.any(Date),
             revokedReason: 'password_changed',
+          }),
+        })
+      );
+      expect(txClient.cliDeviceAuth.updateMany).toHaveBeenCalledWith({
+        where: {
+          userId: 'user-1',
+          status: { in: ['pending', 'approved'] },
+        },
+        data: { status: 'denied' },
+      });
+    });
+  });
+
+  describe('createApiKeyInTx & revokeCurrentApiKey (Track D2)', () => {
+    it('creates a cli_device key with deviceInfo inside supplied transaction client', async () => {
+      const created = await service.createApiKeyInTx(mockTx, 'user-1', {
+        name: 'ThumPiks CLI — Windows',
+        scopes: ['thumbnails:generate'],
+        expiresAt: null,
+        source: 'cli_device',
+        deviceInfo: { os: 'Windows', hostname: 'WELA-PC', cliVersion: '1.0.0' },
+      });
+
+      expect(created.source).toBe('cli_device');
+      expect(created.deviceInfo).toEqual({
+        os: 'Windows',
+        hostname: 'WELA-PC',
+        cliVersion: '1.0.0',
+      });
+      expect(mp().$transaction).not.toHaveBeenCalled();
+      expect(mockTx.apiKey.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            source: 'cli_device',
+          }),
+        })
+      );
+    });
+
+    it('revokeCurrentApiKey records cli_logout reason', async () => {
+      mockTx.apiKey.updateMany.mockResolvedValueOnce({ count: 1 });
+      const ok = await service.revokeCurrentApiKey('key-cli-1', 'user-1');
+
+      expect(ok).toBe(true);
+      expect(mockTx.apiKey.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            revokedReason: 'cli_logout',
           }),
         })
       );
