@@ -37,8 +37,19 @@ jest.mock('../thumbnail.shared', () => ({
     decompose: jest.fn(),
     expand: jest.fn(),
   },
+  falService: {
+    isConfigured: jest.fn(() => false),
+  },
   ensureBase64: jest.fn(async (input: string) => input),
   ensureUrl: jest.fn(async (input: string) => input),
+}));
+
+jest.mock('../smart-decompose.service', () => ({
+  smartDecomposeService: {
+    quickDecompose: jest.fn(),
+    magicGrab: jest.fn(),
+    grabText: jest.fn(),
+  },
 }));
 
 jest.mock('../replicate-face-swap.service', () => {
@@ -105,6 +116,8 @@ import {
   aiEnhance,
   aiSegment,
   aiDecompose,
+  aiMagicGrab,
+  aiGrabText,
   aiExpand,
 } from '../thumbnail-ai-edit.controller';
 import {
@@ -112,9 +125,11 @@ import {
   cometService,
   zenmuxService,
   replicateService,
+  falService,
   ensureBase64,
   ensureUrl,
 } from '../thumbnail.shared';
+import { smartDecomposeService } from '../smart-decompose.service';
 import { getFaceSwapService } from '../replicate-face-swap.service';
 import {
   deductCreditsWithReceipt,
@@ -1201,7 +1216,94 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
   // ── 8. aiDecompose ───────────────────────────────────────────────
 
   describe('aiDecompose', () => {
-    it('deducts 10 credits before calling Replicate decompose', async () => {
+    const mockSmart = smartDecomposeService as jest.Mocked<
+      typeof smartDecomposeService
+    >;
+    const mockFal = falService as jest.Mocked<typeof falService>;
+
+    beforeEach(() => {
+      mockFal.isConfigured.mockReturnValue(false);
+    });
+
+    it('deducts 14 credits for quick decompose (default)', async () => {
+      mockSmart.quickDecompose.mockResolvedValue({
+        mode: 'quick',
+        provider: 'replicate',
+        sourceSize: { width: 100, height: 100 },
+        background: {
+          name: 'Clean Plate Background',
+          imageUrl: SAMPLE_OUT_URL,
+          bounds: { x: 0, y: 0, width: 100, height: 100 },
+          cleanPlateStatus: 'clean',
+        },
+        layers: [
+          {
+            name: 'Foreground Subject',
+            imageUrl: SAMPLE_OUT_URL,
+            bounds: { x: 10, y: 10, width: 40, height: 40 },
+            score: 0.16,
+            zOrder: 1,
+          },
+        ],
+        pipeline: 'replicate:test',
+      });
+      const res = makeRes();
+
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(ensureBase64).toHaveBeenCalledWith(SAMPLE_IMAGE);
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        14,
+        'AI decompose (auto-layer extraction)'
+      );
+      expectDeductedBeforeProvider(mockDeductCredits, mockSmart.quickDecompose);
+      expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('deducts 16 credits for multi-object decompose and 18 credits with includeText', async () => {
+      mockSmart.quickDecompose.mockResolvedValue({
+        mode: 'multi-object',
+        provider: 'replicate',
+        sourceSize: { width: 100, height: 100 },
+        background: {
+          name: 'Clean Plate Background',
+          imageUrl: SAMPLE_OUT_URL,
+          bounds: { x: 0, y: 0, width: 100, height: 100 },
+          cleanPlateStatus: 'clean',
+        },
+        layers: [],
+        pipeline: 'replicate:multi',
+      });
+
+      const res1 = makeRes();
+      await aiDecompose(
+        makeReq({ image: SAMPLE_IMAGE, mode: 'multi-object' }),
+        res1
+      );
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        16,
+        'AI decompose (auto-layer extraction)'
+      );
+
+      const res2 = makeRes();
+      await aiDecompose(
+        makeReq({
+          image: SAMPLE_IMAGE,
+          mode: 'multi-object',
+          includeText: true,
+        }),
+        res2
+      );
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        18,
+        'AI decompose (auto-layer extraction)'
+      );
+    });
+
+    it('supports legacy mode routing to replicateService.decompose', async () => {
       mockReplicate.decompose.mockResolvedValue({
         layers: [
           {
@@ -1216,18 +1318,18 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       });
       const res = makeRes();
 
-      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE, mode: 'legacy' }), res);
 
       expect(mockDeductCredits).toHaveBeenCalledWith(
         USER_ID,
-        10,
+        14,
         'AI decompose (auto-layer extraction)'
       );
       expectDeductedBeforeProvider(mockDeductCredits, mockReplicate.decompose);
       expect(res.status).toHaveBeenCalledWith(200);
     });
 
-    it('returns 402 and does not call Replicate decompose when credits are insufficient', async () => {
+    it('returns 402 and does not call decompose when credits are insufficient', async () => {
       mockDeductCredits.mockResolvedValue(null);
       const res = makeRes();
 
@@ -1236,22 +1338,145 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(res.status).toHaveBeenCalledWith(402);
       expect(res.json).toHaveBeenCalledWith({
         error: 'Insufficient credits',
-        required: 10,
+        required: 14,
       });
-      expect(mockReplicate.decompose).not.toHaveBeenCalled();
+      expect(mockSmart.quickDecompose).not.toHaveBeenCalled();
       expect(mockRefundCredits).not.toHaveBeenCalled();
     });
 
-    it('refunds 10 credits when Replicate decompose fails', async () => {
-      mockReplicate.decompose.mockRejectedValue(new Error('Decompose failed'));
+    it('refunds 14 credits when quick decompose fails', async () => {
+      mockSmart.quickDecompose.mockRejectedValue(new Error('Decompose failed'));
       const res = makeRes();
 
       await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
 
       expect(mockRefundCredits).toHaveBeenCalledWith(
         USER_ID,
-        10,
+        14,
         'AI decompose failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 8b. aiMagicGrab ──────────────────────────────────────────────
+
+  describe('aiMagicGrab', () => {
+    const mockSmart = smartDecomposeService as jest.Mocked<
+      typeof smartDecomposeService
+    >;
+
+    it('rejects requests without clicks, box, or prompt (400)', async () => {
+      const res = makeRes();
+      await aiMagicGrab(makeReq({ image: SAMPLE_IMAGE }), res);
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(mockDeductCredits).not.toHaveBeenCalled();
+    });
+
+    it('deducts 12 credits with erase and 3 credits for cutout-only', async () => {
+      mockSmart.magicGrab.mockResolvedValue({
+        provider: 'replicate',
+        sourceSize: { width: 100, height: 100 },
+        grabbedLayer: {
+          name: 'Grabbed Object',
+          imageUrl: SAMPLE_OUT_URL,
+          bounds: { x: 10, y: 10, width: 20, height: 20 },
+          score: 0.04,
+          zOrder: 1,
+        },
+        cleanPlateStatus: 'clean',
+      });
+
+      const res1 = makeRes();
+      await aiMagicGrab(
+        makeReq({ image: SAMPLE_IMAGE, prompt: 'jersey emblem' }),
+        res1
+      );
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        12,
+        'AI magic-grab (with erase)'
+      );
+      expect(res1.status).toHaveBeenCalledWith(200);
+
+      const res2 = makeRes();
+      await aiMagicGrab(
+        makeReq({
+          image: SAMPLE_IMAGE,
+          clicks: [{ x: 20, y: 20, label: 1 }],
+          eraseFromSource: false,
+        }),
+        res2
+      );
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        3,
+        'AI magic-grab (cutout only)'
+      );
+      expect(res2.status).toHaveBeenCalledWith(200);
+    });
+
+    it('refunds 12 credits when magicGrab fails', async () => {
+      mockSmart.magicGrab.mockRejectedValue(new Error('Grab failed'));
+      const res = makeRes();
+      await aiMagicGrab(
+        makeReq({ image: SAMPLE_IMAGE, prompt: 'planet' }),
+        res
+      );
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        12,
+        'AI magic-grab failed',
+        expect.objectContaining({ transactionId: 'tx-receipt-1' })
+      );
+      expect(res.status).toHaveBeenCalledWith(500);
+    });
+  });
+
+  // ── 8c. aiGrabText ───────────────────────────────────────────────
+
+  describe('aiGrabText', () => {
+    const mockSmart = smartDecomposeService as jest.Mocked<
+      typeof smartDecomposeService
+    >;
+
+    it('deducts 10 credits with erase and 2 credits for OCR-only', async () => {
+      mockSmart.grabText.mockResolvedValue({
+        provider: 'openrouter',
+        sourceSize: { width: 100, height: 100 },
+        textBlocks: [],
+        cleanPlateStatus: 'skipped',
+      });
+
+      const res1 = makeRes();
+      await aiGrabText(makeReq({ image: SAMPLE_IMAGE }), res1);
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI grab-text (with erase)'
+      );
+
+      const res2 = makeRes();
+      await aiGrabText(
+        makeReq({ image: SAMPLE_IMAGE, eraseFromSource: false }),
+        res2
+      );
+      expect(mockDeductCredits).toHaveBeenCalledWith(
+        USER_ID,
+        2,
+        'AI grab-text (OCR only)'
+      );
+    });
+
+    it('refunds 10 credits when grabText fails', async () => {
+      mockSmart.grabText.mockRejectedValue(new Error('OCR failed'));
+      const res = makeRes();
+      await aiGrabText(makeReq({ image: SAMPLE_IMAGE }), res);
+      expect(mockRefundCredits).toHaveBeenCalledWith(
+        USER_ID,
+        10,
+        'AI grab-text failed',
         expect.objectContaining({ transactionId: 'tx-receipt-1' })
       );
       expect(res.status).toHaveBeenCalledWith(500);

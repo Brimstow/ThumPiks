@@ -14,7 +14,9 @@ import type {
   AIAnalysisResult,
   AIGenerateRequest,
 } from '../../../services/ai-providers';
-import type { Layer, ImageLayer, TextLayer } from '../types/editor.types';
+import type { Layer, ImageLayer, TextLayer, LayerTransform } from '../types/editor.types';
+import { localBboxToCanvasTransform, type PixelBounds } from '../canvas/layerCoordinateMap';
+import { solveGrabbedTextLayer, type GrabbedTextBlockInput } from '../canvas/textSizeSolver';
 import AITextGenerator, { type AITextGeneratorProps } from '../../ai-text/AITextGenerator';
 import type { CTRFactors } from '../../../types/vision.types';
 
@@ -125,11 +127,35 @@ const Icons = {
 
 type AIToolTab = 'generate' | 'ai-text' | 'inpaint' | 'remove-bg' | 'face-swap' | 'upscale' | 'enhance' | 'expand' | 'decompose' | 'analyze' | 'vision' | 'vision-search';
 
+type DecomposeSubMode = 'quick' | 'magic-grab' | 'grab-text';
+
+interface DecomposedCutoutItem {
+  name: string;
+  imageUrl?: string;
+  imageBase64?: string;
+  bounds: PixelBounds;
+  score: number;
+  zOrder?: number;
+}
+
 interface AIToolsPanelProps {
   selectedLayers: Layer[];
-  onAddImageLayer: (imageUrl: string, name?: string) => void;
+  onAddImageLayer: (
+    imageUrl: string,
+    name?: string,
+    locked?: boolean,
+    options?: {
+      transform?: Partial<LayerTransform>;
+      originalWidth?: number;
+      originalHeight?: number;
+    }
+  ) => void;
   onAddTextLayer?: (text: string, x: number, y: number) => void;
+  onAddStyledTextLayer?: (overrides: Partial<TextLayer> & { content: string }) => void;
   onUpdateLayer: (layerId: string, updates: Partial<Layer>) => void;
+  onStartBatch?: (label: string) => void;
+  onEndBatch?: () => void;
+  onActivateSmartSelect?: () => void;
   canvasRef?: React.RefObject<HTMLCanvasElement>;
 }
 
@@ -172,7 +198,11 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
   selectedLayers,
   onAddImageLayer,
   onAddTextLayer,
+  onAddStyledTextLayer,
   onUpdateLayer,
+  onStartBatch,
+  onEndBatch,
+  onActivateSmartSelect,
   canvasRef,
 }) => {
   // Backend AI hook for all paid operations
@@ -249,7 +279,19 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [isDecomposing, setIsDecomposing] = useState(false);
   const [decomposeError, setDecomposeError] = useState<string | null>(null);
-  const [decomposedLayers, setDecomposedLayers] = useState<Array<{ name: string; imageBase64: string; bounds: { x: number; y: number; width: number; height: number }; score: number }>>([]);
+  const [decomposeWarning, setDecomposeWarning] = useState<string | null>(null);
+  const [decomposeSubMode, setDecomposeSubMode] = useState<DecomposeSubMode>('quick');
+  const [useMultiObject, setUseMultiObject] = useState(false);
+  const [includeTextInDecompose, setIncludeTextInDecompose] = useState(false);
+  const [magicGrabPrompt, setMagicGrabPrompt] = useState('');
+  const [eraseFromSource, setEraseFromSource] = useState(true);
+  const [decomposedLayers, setDecomposedLayers] = useState<DecomposedCutoutItem[]>([]);
+  const [grabbedTextBlocks, setGrabbedTextBlocks] = useState<GrabbedTextBlockInput[]>([]);
+  const [selectedTextBlockIdx, setSelectedTextBlockIdx] = useState<Set<number>>(new Set());
+  const [grabbedTextMeta, setGrabbedTextMeta] = useState<{
+    sourceSize: { width: number; height: number };
+    layerTransform: LayerTransform;
+  } | null>(null);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
   
@@ -494,43 +536,282 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
     onAddImageLayer(imageUrl, title || 'Web Image');
   }, [onAddImageLayer]);
   
+  const activeDecomposeCreditCost = useMemo(() => {
+    if (decomposeSubMode === 'quick') {
+      if (useMultiObject && includeTextInDecompose) return 18;
+      if (useMultiObject || includeTextInDecompose) return 16;
+      return 14;
+    }
+    if (decomposeSubMode === 'magic-grab') {
+      return eraseFromSource ? 12 : 3;
+    }
+    return eraseFromSource ? 10 : 2;
+  }, [decomposeSubMode, useMultiObject, includeTextInDecompose, eraseFromSource]);
+
   const handleDecompose = useCallback(async () => {
     if (!selectedImageLayer) return;
     setIsDecomposing(true);
     setDecomposeError(null);
+    setDecomposeWarning(null);
     setDecomposedLayers([]);
-    
+
+    const sourceLayerId = selectedImageLayer.id;
+    const sourceTransform = { ...selectedImageLayer.transform };
+    const mode = useMultiObject ? 'multi-object' : 'quick';
+
     try {
       const response = await authPost('/api/thumbnails/ai/decompose', {
         image: selectedImageLayer.src,
-        maxLayers: 14,
+        mode,
+        includeText: includeTextInDecompose,
+        maxLayers: useMultiObject ? 5 : 8,
       });
-      
+
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 402) {
-          throw new Error('Insufficient credits. 10 credits required.');
+          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
         }
         throw new Error(data.error || `Decompose failed (${response.status})`);
       }
-      
+
       const data = await response.json();
-      if (!data.success || !data.layers || data.layers.length === 0) {
+      const resultLayers: DecomposedCutoutItem[] = Array.isArray(data.layers) ? data.layers : [];
+      if (!data.success || resultLayers.length === 0) {
         throw new Error('No layers returned from decomposition');
       }
-      
-      setDecomposedLayers(data.layers);
-      
-      // Auto-add all layers to the canvas
-      data.layers.forEach((layer: { name: string; imageBase64: string; bounds: { x: number; y: number; width: number; height: number }; score: number }, idx: number) => {
-        onAddImageLayer(layer.imageBase64, layer.name || `Decomposed ${idx + 1}`);
-      });
+
+      const sourceSize = data.sourceSize || {
+        width: selectedImageLayer.originalWidth || sourceTransform.width,
+        height: selectedImageLayer.originalHeight || sourceTransform.height,
+      };
+
+      setDecomposedLayers(resultLayers);
+      if (data.background?.warning) {
+        setDecomposeWarning(data.background.warning);
+      }
+
+      onStartBatch?.('Smart Decompose');
+      try {
+        // Update parent layer with clean plate when available
+        if (data.background?.imageUrl) {
+          onUpdateLayer(sourceLayerId, {
+            src: data.background.imageUrl,
+            name: data.background.name || 'Clean Plate Background',
+          } as Partial<ImageLayer>);
+        }
+
+        // Insert tight-cropped cutouts back-to-front at exact canvas coordinates
+        const sorted = [...resultLayers].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
+        sorted.forEach((layer, idx) => {
+          const url = layer.imageUrl || layer.imageBase64;
+          if (!url) return;
+          const mappedTransform = localBboxToCanvasTransform(
+            layer.bounds,
+            sourceTransform,
+            sourceSize
+          );
+          onAddImageLayer(url, layer.name || `Subject ${idx + 1}`, false, {
+            transform: mappedTransform,
+            originalWidth: layer.bounds.width,
+            originalHeight: layer.bounds.height,
+          });
+        });
+
+        // Optionally hydrate extracted text blocks into native PR #38 TextLayers
+        if (includeTextInDecompose && Array.isArray(data.textBlocks) && onAddStyledTextLayer) {
+          (data.textBlocks as GrabbedTextBlockInput[]).forEach(block => {
+            onAddStyledTextLayer(solveGrabbedTextLayer(block, sourceTransform, sourceSize));
+          });
+        }
+      } finally {
+        onEndBatch?.();
+      }
     } catch (err) {
       setDecomposeError(err instanceof Error ? err.message : 'Decompose failed');
     } finally {
       setIsDecomposing(false);
     }
-  }, [selectedImageLayer, onAddImageLayer]);
+  }, [
+    selectedImageLayer,
+    useMultiObject,
+    includeTextInDecompose,
+    activeDecomposeCreditCost,
+    onStartBatch,
+    onEndBatch,
+    onUpdateLayer,
+    onAddImageLayer,
+    onAddStyledTextLayer,
+  ]);
+
+  const handleMagicGrabPrompt = useCallback(async () => {
+    if (!selectedImageLayer || !magicGrabPrompt.trim()) return;
+    setIsDecomposing(true);
+    setDecomposeError(null);
+    setDecomposeWarning(null);
+
+    const sourceLayerId = selectedImageLayer.id;
+    const sourceTransform = { ...selectedImageLayer.transform };
+
+    try {
+      const response = await authPost('/api/thumbnails/ai/magic-grab', {
+        image: selectedImageLayer.src,
+        prompt: magicGrabPrompt.trim(),
+        eraseFromSource,
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 402) {
+          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
+        }
+        throw new Error(data.error || `Magic Grab failed (${response.status})`);
+      }
+
+      const data = await response.json();
+      if (!data.success || !data.grabbedLayer) {
+        throw new Error('Could not extract the targeted object');
+      }
+
+      const sourceSize = data.sourceSize || {
+        width: selectedImageLayer.originalWidth || sourceTransform.width,
+        height: selectedImageLayer.originalHeight || sourceTransform.height,
+      };
+      const grabbed: DecomposedCutoutItem = data.grabbedLayer;
+      const url = grabbed.imageUrl || grabbed.imageBase64;
+      if (!url) throw new Error('Magic Grab returned an empty image');
+
+      if (data.warning) {
+        setDecomposeWarning(data.warning);
+      }
+
+      onStartBatch?.('Magic Grab');
+      try {
+        if (data.updatedSourceImageUrl) {
+          onUpdateLayer(sourceLayerId, {
+            src: data.updatedSourceImageUrl,
+          } as Partial<ImageLayer>);
+        }
+        const mappedTransform = localBboxToCanvasTransform(
+          grabbed.bounds,
+          sourceTransform,
+          sourceSize
+        );
+        onAddImageLayer(url, grabbed.name || 'Grabbed Object', false, {
+          transform: mappedTransform,
+          originalWidth: grabbed.bounds.width,
+          originalHeight: grabbed.bounds.height,
+        });
+      } finally {
+        onEndBatch?.();
+      }
+      setMagicGrabPrompt('');
+    } catch (err) {
+      setDecomposeError(err instanceof Error ? err.message : 'Magic Grab failed');
+    } finally {
+      setIsDecomposing(false);
+    }
+  }, [
+    selectedImageLayer,
+    magicGrabPrompt,
+    eraseFromSource,
+    activeDecomposeCreditCost,
+    onStartBatch,
+    onEndBatch,
+    onUpdateLayer,
+    onAddImageLayer,
+  ]);
+
+  const handleGrabText = useCallback(async () => {
+    if (!selectedImageLayer) return;
+    setIsDecomposing(true);
+    setDecomposeError(null);
+    setDecomposeWarning(null);
+    setGrabbedTextBlocks([]);
+    setSelectedTextBlockIdx(new Set());
+
+    const sourceLayerId = selectedImageLayer.id;
+    const sourceTransform = { ...selectedImageLayer.transform };
+
+    try {
+      const response = await authPost('/api/thumbnails/ai/grab-text', {
+        image: selectedImageLayer.src,
+        eraseFromSource,
+        maxBlocks: 12,
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 402) {
+          throw new Error(`Insufficient credits. ${data.required ?? activeDecomposeCreditCost} credits required.`);
+        }
+        throw new Error(data.error || `Grab Text failed (${response.status})`);
+      }
+
+      const data = await response.json();
+      const blocks: GrabbedTextBlockInput[] = Array.isArray(data.textBlocks) ? data.textBlocks : [];
+      if (blocks.length === 0) {
+        setDecomposeWarning('No readable text overlays were detected in this image.');
+        return;
+      }
+
+      const sourceSize = data.sourceSize || {
+        width: selectedImageLayer.originalWidth || sourceTransform.width,
+        height: selectedImageLayer.originalHeight || sourceTransform.height,
+      };
+      setGrabbedTextBlocks(blocks);
+      setSelectedTextBlockIdx(new Set(blocks.map((_, i) => i)));
+      setGrabbedTextMeta({ sourceSize, layerTransform: sourceTransform });
+
+      if (data.warning) {
+        setDecomposeWarning(data.warning);
+      }
+
+      onStartBatch?.('Grab Text');
+      try {
+        if (data.updatedSourceImageUrl) {
+          onUpdateLayer(sourceLayerId, {
+            src: data.updatedSourceImageUrl,
+          } as Partial<ImageLayer>);
+        }
+        if (onAddStyledTextLayer) {
+          blocks.forEach(block => {
+            onAddStyledTextLayer(solveGrabbedTextLayer(block, sourceTransform, sourceSize));
+          });
+        }
+      } finally {
+        onEndBatch?.();
+      }
+    } catch (err) {
+      setDecomposeError(err instanceof Error ? err.message : 'Grab Text failed');
+    } finally {
+      setIsDecomposing(false);
+    }
+  }, [
+    selectedImageLayer,
+    eraseFromSource,
+    activeDecomposeCreditCost,
+    onStartBatch,
+    onEndBatch,
+    onUpdateLayer,
+    onAddStyledTextLayer,
+  ]);
+
+  const handleApplySelectedTextBlocks = useCallback(() => {
+    if (!grabbedTextMeta || !onAddStyledTextLayer) return;
+    onStartBatch?.('Add Grabbed Text');
+    try {
+      grabbedTextBlocks.forEach((block, idx) => {
+        if (selectedTextBlockIdx.has(idx)) {
+          onAddStyledTextLayer(
+            solveGrabbedTextLayer(block, grabbedTextMeta.layerTransform, grabbedTextMeta.sourceSize)
+          );
+        }
+      });
+    } finally {
+      onEndBatch?.();
+    }
+  }, [grabbedTextMeta, grabbedTextBlocks, selectedTextBlockIdx, onAddStyledTextLayer, onStartBatch, onEndBatch]);
   
   const handleCopyToClipboard = useCallback(async (text: string, field: string) => {
     const ok = await copyToClipboard(text);
@@ -1113,17 +1394,64 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
           </div>
         )}
         
-        {/* DECOMPOSE TAB */}
+        {/* DECOMPOSE TAB — 3-Tier Smart Decompose / Magic Grab / Grab Text */}
         {activeTab === 'decompose' && (
           <div className="ai-decompose-panel">
             <div className="ai-tool-info">
               <Icons.Layers />
               <div>
-                <h4>Auto-Decompose</h4>
-                <p>Split your image into separate layers for each detected object using AI segmentation.</p>
+                <h4>Smart Decompose</h4>
+                <p>Extract tight-cropped cutouts, grab sub-objects, or turn baked text into editable layers.</p>
               </div>
             </div>
-            
+
+            <div
+              className="ai-decompose-modes"
+              role="tablist"
+              aria-label="Smart Decompose tier"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, 1fr)',
+                gap: 4,
+                marginBottom: 12,
+                padding: 4,
+                borderRadius: 8,
+                background: 'rgba(255,255,255,0.06)',
+              }}
+            >
+              {(
+                [
+                  { id: 'quick', label: 'Decompose' },
+                  { id: 'magic-grab', label: 'Magic Grab' },
+                  { id: 'grab-text', label: 'Grab Text' },
+                ] as Array<{ id: DecomposeSubMode; label: string }>
+              ).map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={decomposeSubMode === item.id}
+                  onClick={() => {
+                    setDecomposeSubMode(item.id);
+                    setDecomposeError(null);
+                    setDecomposeWarning(null);
+                  }}
+                  style={{
+                    padding: '6px 4px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    borderRadius: 6,
+                    border: 'none',
+                    cursor: 'pointer',
+                    background: decomposeSubMode === item.id ? '#6366f1' : 'transparent',
+                    color: decomposeSubMode === item.id ? '#fff' : '#cbd5e1',
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
             {!selectedImageLayer ? (
               <div className="ai-notice">
                 <Icons.AlertCircle />
@@ -1134,50 +1462,242 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
                 <div className="ai-preview-box">
                   <img src={selectedImageLayer.src} alt="Selected" />
                 </div>
-                
-                <button
-                  className="ai-action-btn primary"
-                  onClick={handleDecompose}
-                  disabled={isDecomposing}
-                >
-                  {isDecomposing ? (
-                    <><Icons.Loader /> Decomposing...</>
-                  ) : (
-                    <><Icons.Layers /> Decompose into Layers</>
-                  )}
-                </button>
-                <p className="ai-hint">10 credits • Detects up to 14 elements</p>
-                
-                {decomposeError && (
-                  <div className="ai-tools-error">
-                    <Icons.AlertCircle />
-                    <span>{decomposeError}</span>
-                  </div>
+
+                {decomposeSubMode === 'quick' && (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 8, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={useMultiObject}
+                        onChange={e => setUseMultiObject(e.target.checked)}
+                      />
+                      <span>VLM Multi-Object pass (up to 5 subjects, +2 cr)</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 6, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={includeTextInDecompose}
+                        onChange={e => setIncludeTextInDecompose(e.target.checked)}
+                      />
+                      <span>Also Grab Text (shared clean plate, +2 cr)</span>
+                    </label>
+
+                    <button
+                      className="ai-action-btn primary"
+                      onClick={handleDecompose}
+                      disabled={isDecomposing}
+                      style={{ marginTop: 10 }}
+                    >
+                      {isDecomposing ? (
+                        <><Icons.Loader /> Decomposing...</>
+                      ) : (
+                        <><Icons.Layers /> Smart Decompose ({activeDecomposeCreditCost} cr)</>
+                      )}
+                    </button>
+                    <p className="ai-hint">
+                      {activeDecomposeCreditCost} credits • Tight-cropped cutouts + ghost-free clean plate
+                    </p>
+                  </>
                 )}
-                
-                {decomposedLayers.length > 0 && (
-                  <div className="ai-decompose-results">
-                    <h5>Extracted {decomposedLayers.length} Layers</h5>
-                    <div className="ai-decompose-grid">
-                      {decomposedLayers.map((layer, idx) => (
-                        <button
-                          key={idx}
-                          className="ai-decompose-item"
-                          onClick={() => onAddImageLayer(layer.imageBase64, `Decomposed ${idx + 1}`)}
-                          title={`Coverage: ${(layer.score * 100).toFixed(0)}% • ${layer.bounds.width}×${layer.bounds.height}`}
-                        >
-                          <img src={layer.imageBase64} alt={layer.name} />
-                          <div className="ai-decompose-overlay">
-                            <span>{layer.name}</span>
-                            <span className="ai-decompose-score">{(layer.score * 100).toFixed(0)}%</span>
-                          </div>
-                        </button>
-                      ))}
+
+                {decomposeSubMode === 'magic-grab' && (
+                  <>
+                    {onActivateSmartSelect && (
+                      <button
+                        type="button"
+                        className="ai-action-btn"
+                        onClick={onActivateSmartSelect}
+                        style={{ marginTop: 8, width: '100%' }}
+                      >
+                        <Icons.Wand /> Click Object on Canvas
+                      </button>
+                    )}
+
+                    <div className="ai-option-group" style={{ marginTop: 8 }}>
+                      <label htmlFor="magic-grab-prompt-input">Or describe object to grab</label>
+                      <input
+                        id="magic-grab-prompt-input"
+                        type="text"
+                        className="ai-search-input"
+                        placeholder='e.g. "jersey emblem", "red planet"'
+                        value={magicGrabPrompt}
+                        onChange={e => setMagicGrabPrompt(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') handleMagicGrabPrompt();
+                        }}
+                      />
                     </div>
-                    <p className="ai-hint">Click a layer to add it again</p>
-                  </div>
+
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 6, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={eraseFromSource}
+                        onChange={e => setEraseFromSource(e.target.checked)}
+                      />
+                      <span>Erase grabbed object from source layer</span>
+                    </label>
+
+                    <button
+                      className="ai-action-btn primary"
+                      onClick={handleMagicGrabPrompt}
+                      disabled={isDecomposing || !magicGrabPrompt.trim()}
+                      style={{ marginTop: 10 }}
+                    >
+                      {isDecomposing ? (
+                        <><Icons.Loader /> Grabbing...</>
+                      ) : (
+                        <><Icons.Sparkles /> Magic Grab ({activeDecomposeCreditCost} cr)</>
+                      )}
+                    </button>
+                    <p className="ai-hint">
+                      {activeDecomposeCreditCost} credits • Works on full images or rotated cutouts
+                    </p>
+                  </>
+                )}
+
+                {decomposeSubMode === 'grab-text' && (
+                  <>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 8, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={eraseFromSource}
+                        onChange={e => setEraseFromSource(e.target.checked)}
+                      />
+                      <span>Erase baked text behind editable layers</span>
+                    </label>
+
+                    <button
+                      className="ai-action-btn primary"
+                      onClick={handleGrabText}
+                      disabled={isDecomposing}
+                      style={{ marginTop: 10 }}
+                    >
+                      {isDecomposing ? (
+                        <><Icons.Loader /> Extracting text...</>
+                      ) : (
+                        <><Icons.Type /> Grab Text ({activeDecomposeCreditCost} cr)</>
+                      )}
+                    </button>
+                    <p className="ai-hint">
+                      {activeDecomposeCreditCost} credits • Samples real fill/stroke colors → editable TextLayer
+                    </p>
+                  </>
                 )}
               </>
+            )}
+
+            {decomposeSubMode === 'grab-text' && grabbedTextBlocks.length > 0 && (
+              <div style={{ marginTop: 10 }}>
+                <h5 style={{ fontSize: 12, marginBottom: 6 }}>
+                  Detected Text ({grabbedTextBlocks.length})
+                </h5>
+                {grabbedTextBlocks.map((block, idx) => (
+                  <label
+                    key={idx}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 11,
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      background: 'rgba(255,255,255,0.04)',
+                      marginBottom: 4,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedTextBlockIdx.has(idx)}
+                      onChange={e => {
+                        setSelectedTextBlockIdx(prev => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(idx);
+                          else next.delete(idx);
+                          return next;
+                        });
+                      }}
+                    />
+                    <span
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 2,
+                        background: block.fill,
+                        border: block.stroke ? `1px solid ${block.stroke}` : '1px solid rgba(255,255,255,0.3)',
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {block.text}
+                    </span>
+                  </label>
+                ))}
+                <button
+                  type="button"
+                  className="ai-action-btn"
+                  onClick={handleApplySelectedTextBlocks}
+                  disabled={selectedTextBlockIdx.size === 0}
+                  style={{ marginTop: 6, width: '100%' }}
+                >
+                  Re-add Selected Layers
+                </button>
+              </div>
+            )}
+
+            {decomposeWarning && (
+              <div
+                className="ai-notice"
+                style={{ marginTop: 8, borderColor: 'rgba(245, 158, 11, 0.4)' }}
+              >
+                <Icons.AlertCircle />
+                <span>{decomposeWarning}</span>
+              </div>
+            )}
+
+            {decomposeError && (
+              <div className="ai-tools-error">
+                <Icons.AlertCircle />
+                <span>{decomposeError}</span>
+              </div>
+            )}
+
+            {decomposeSubMode === 'quick' && decomposedLayers.length > 0 && (
+              <div className="ai-decompose-results">
+                <h5>Extracted {decomposedLayers.length} Cutouts</h5>
+                <div className="ai-decompose-grid">
+                  {decomposedLayers.map((layer, idx) => {
+                    const imgSrc = layer.imageUrl || layer.imageBase64 || '';
+                    return (
+                      <button
+                        key={idx}
+                        className="ai-decompose-item"
+                        onClick={() =>
+                          imgSrc &&
+                          onAddImageLayer(imgSrc, layer.name || `Cutout ${idx + 1}`, false, {
+                            transform: {
+                              x: layer.bounds.x,
+                              y: layer.bounds.y,
+                              width: layer.bounds.width,
+                              height: layer.bounds.height,
+                            },
+                            originalWidth: layer.bounds.width,
+                            originalHeight: layer.bounds.height,
+                          })
+                        }
+                        title={`Coverage: ${(layer.score * 100).toFixed(0)}% • ${layer.bounds.width}×${layer.bounds.height}`}
+                      >
+                        <img src={imgSrc} alt={layer.name} />
+                        <div className="ai-decompose-overlay">
+                          <span>{layer.name}</span>
+                          <span className="ai-decompose-score">{(layer.score * 100).toFixed(0)}%</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="ai-hint">Click a cutout to add it again</p>
+              </div>
             )}
           </div>
         )}
@@ -1554,7 +2074,7 @@ const AIToolsPanel: React.FC<AIToolsPanelProps> = ({
            activeTab === 'ai-text' ? '1–4 credits • AI text generation' :
            activeTab === 'remove-bg' || activeTab === 'enhance' ? '4 credits • AI powered' :
            activeTab === 'expand' ? '10 credits • AI outpaint' :
-           activeTab === 'decompose' ? '10 credits • SAM auto-decomposition' :
+           activeTab === 'decompose' ? `${activeDecomposeCreditCost} credits • Smart Decompose` :
            'Uses credits • Billed per operation'}
         </span>
       </div>

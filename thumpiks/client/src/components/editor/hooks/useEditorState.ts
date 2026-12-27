@@ -4,6 +4,7 @@ import type {
   EditorState,
   EditorAction,
   Layer,
+  LayerTransform,
   ToolType,
   ToolSettings,
   Selection,
@@ -878,7 +879,16 @@ export function useEditorState(
       state.isModified, store]);
 
   // Layer helpers
-  const addImageLayer = useCallback((src: string, name = 'Image', locked = false) => {
+  const addImageLayer = useCallback((
+    src: string,
+    name = 'Image',
+    locked = false,
+    options?: {
+      transform?: Partial<LayerTransform>;
+      originalWidth?: number;
+      originalHeight?: number;
+    }
+  ) => {
     const layer: ImageLayer = {
       id: generateId(),
       name,
@@ -897,11 +907,12 @@ export function useEditorState(
         scaleY: 1,
         skewX: 0,
         skewY: 0,
+        ...(options?.transform ?? {}),
       },
       effects: [],
       src,
-      originalWidth: state.canvas.width,
-      originalHeight: state.canvas.height,
+      originalWidth: options?.originalWidth ?? state.canvas.width,
+      originalHeight: options?.originalHeight ?? state.canvas.height,
       filters: {
         brightness: 100,
         contrast: 100,
@@ -918,6 +929,70 @@ export function useEditorState(
     dispatch({ type: 'ADD_LAYER', layer });
     return layer.id;
   }, [state.canvas.width, state.canvas.height]);
+
+  const addStyledTextLayer = useCallback((
+    overrides: Partial<TextLayer> & { content: string }
+  ) => {
+    const baseTransform: LayerTransform = {
+      x: 100,
+      y: 100,
+      width: 400,
+      height: 100,
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+      skewX: 0,
+      skewY: 0,
+      ...(overrides.transform ?? {}),
+    };
+    const layer: TextLayer = {
+      id: generateId(),
+      name: overrides.name ?? overrides.content.slice(0, 24),
+      type: 'text',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      effects: [],
+      fontFamily: state.toolSettings.text.fontFamily,
+      fontSize: state.toolSettings.text.fontSize,
+      fontWeight: state.toolSettings.text.fontWeight,
+      fontStyle: 'normal',
+      textAlign: 'center',
+      verticalAlign: 'middle',
+      fill: state.toolSettings.text.color,
+      letterSpacing: 0,
+      lineHeight: 1.0,
+      textDecoration: 'none',
+      textTransform: 'none',
+      textShadow: '',
+      backgroundColor: '',
+      backgroundPadding: 8,
+      outerStroke: true,
+      autoWidth: true,
+      ...overrides,
+      transform: baseTransform,
+    };
+    if (!overrides.transform?.width || !overrides.transform?.height) {
+      const fitted = fitTextLayerTransform(layer);
+      layer.transform = {
+        ...fitted,
+        x: baseTransform.x,
+        y: baseTransform.y,
+        rotation: baseTransform.rotation,
+      };
+    }
+    dispatch({ type: 'ADD_LAYER', layer });
+    return layer.id;
+  }, [state.toolSettings.text]);
+
+  const startBatch = useCallback((label: string) => {
+    dispatch({ type: 'BATCH_START', label });
+  }, []);
+
+  const endBatch = useCallback(() => {
+    dispatch({ type: 'BATCH_END' });
+  }, []);
 
   const addTextLayer = useCallback((content = 'Text', x = 100, y = 100) => {
     const layer: TextLayer = {
@@ -1135,8 +1210,11 @@ export function useEditorState(
     // Layer operations
     addImageLayer,
     addTextLayer,
+    addStyledTextLayer,
     addShapeLayer,
     addDrawingLayer,
+    startBatch,
+    endBatch,
     // Selection
     selectLayer,
     clearSelection,

@@ -17,6 +17,10 @@ import AICommandBar from './components/AICommandBar';
 import Tooltip from '../ui/Tooltip';
 import YouTubeFeedMockModal from './components/YouTubeFeedMockModal';
 import {
+  canvasPointToLayerLocal,
+  localBboxToCanvasTransform,
+} from './canvas/layerCoordinateMap';
+import {
   BUILTIN_LOGOS,
   extractClipboardImageFiles,
   ingestImageBlob,
@@ -103,8 +107,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     dispatch,
     addImageLayer,
     addTextLayer,
+    addStyledTextLayer,
     addShapeLayer,
     addDrawingLayer,
+    startBatch,
+    endBatch,
     selectLayer,
     clearSelection,
     selectedLayers,
@@ -915,7 +922,13 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         'animate': 'enhance',
         'effects': 'enhance',
         'decompose': 'decompose',
+        'magic-grab': 'decompose',
+        'grab-text': 'decompose',
       };
+
+      if (action === 'magic-grab') {
+        dispatch({ type: 'SET_TOOL', tool: 'smart-select' });
+      }
       
       const aiTab = actionToTabMap[action];
       if (aiTab) {
@@ -1548,11 +1561,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 };
 
                 if (hasClicks) {
-                  // Interactive mode: pass clicks with foreground label (1)
-                  requestBody.clicks = request.points.map((p: { x: number; y: number }) => ({
+                  // Interactive mode: preserve foreground (1) vs background/Alt+click (0)
+                  requestBody.clicks = request.points.map((p) => ({
                     x: p.x,
                     y: p.y,
-                    label: 1, // Foreground selection
+                    label: p.label === 'background' ? 0 : 1,
                   }));
                 }
 
@@ -1615,6 +1628,94 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               } catch (error) {
                 console.error('SAM segmentation error:', error);
                 return null;
+              }
+            }}
+            onMagicGrab={async ({ points, eraseFromSource }) => {
+              const targetLayer = selectedLayers.find(
+                (l): l is ImageLayer => l.type === 'image'
+              );
+              const sourceSize = targetLayer
+                ? {
+                    width: targetLayer.originalWidth || targetLayer.transform.width,
+                    height: targetLayer.originalHeight || targetLayer.transform.height,
+                  }
+                : { width: state.canvas.width, height: state.canvas.height };
+
+              const sourceTransform = targetLayer
+                ? { ...targetLayer.transform }
+                : {
+                    x: 0,
+                    y: 0,
+                    width: state.canvas.width,
+                    height: state.canvas.height,
+                    rotation: 0,
+                    scaleX: 1,
+                    scaleY: 1,
+                    skewX: 0,
+                    skewY: 0,
+                  };
+
+              const image = targetLayer
+                ? targetLayer.src
+                : (() => {
+                    const c = canvasContainerRef.current?.querySelector('canvas');
+                    return c ? safeCanvasToDataURL(c, 'image/png') : '';
+                  })();
+
+              if (!image) throw new Error('No image source available for Magic Grab');
+
+              const mappedClicks = points.map(p => {
+                const local = canvasPointToLayerLocal(
+                  { x: p.x, y: p.y },
+                  sourceTransform,
+                  sourceSize
+                );
+                return {
+                  x: Math.round(local.x),
+                  y: Math.round(local.y),
+                  label: p.label === 'background' ? 0 : 1,
+                };
+              });
+
+              const response = await authPost('/api/thumbnails/ai/magic-grab', {
+                image,
+                clicks: mappedClicks,
+                eraseFromSource,
+              });
+              if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error(errData.error || `Magic Grab failed (${response.status})`);
+              }
+              const data = await response.json();
+              if (!data.success || !data.grabbedLayer) {
+                throw new Error('Could not extract selected object');
+              }
+
+              const actualSourceSize = data.sourceSize || sourceSize;
+              const childTransform = localBboxToCanvasTransform(
+                data.grabbedLayer.bounds,
+                sourceTransform,
+                actualSourceSize
+              );
+              const childSrc =
+                data.grabbedLayer.imageUrl || data.grabbedLayer.imageBase64;
+              if (!childSrc) throw new Error('Magic Grab returned empty image');
+
+              startBatch('Magic Grab');
+              try {
+                if (targetLayer && data.updatedSourceImageUrl) {
+                  handleLayerUpdate(targetLayer.id, {
+                    src: data.updatedSourceImageUrl,
+                  } as Partial<ImageLayer>);
+                }
+                addImageLayer(childSrc, data.grabbedLayer.name || 'Grabbed Object', false, {
+                  transform: childTransform,
+                  originalWidth: data.grabbedLayer.bounds.width,
+                  originalHeight: data.grabbedLayer.bounds.height,
+                });
+                dispatch({ type: 'SET_TOOL', tool: 'select' });
+              } finally {
+                endBatch();
               }
             }}
           />
@@ -1729,7 +1830,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         selectedLayers={selectedLayers}
                         onAddImageLayer={addImageLayer}
                         onAddTextLayer={addTextLayer}
+                        onAddStyledTextLayer={addStyledTextLayer}
                         onUpdateLayer={handleLayerUpdate}
+                        onStartBatch={startBatch}
+                        onEndBatch={endBatch}
+                        onActivateSmartSelect={() => dispatch({ type: 'SET_TOOL', tool: 'smart-select' })}
                       />
                     </div>
                   )}

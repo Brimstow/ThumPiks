@@ -222,7 +222,13 @@ describe('model-tiers.config', () => {
       enhance: 4,
       expand: 10,
       segment: 3,
-      decompose: 10,
+      decompose: 14,
+      'decompose-multi': 16,
+      'decompose-full': 18,
+      'magic-grab': 12,
+      'magic-grab-cutout': 3,
+      'grab-text': 10,
+      'grab-text-ocr': 2,
       vision: 2,
     } as const;
 

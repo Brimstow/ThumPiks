@@ -35,6 +35,12 @@ export type FlatToolId =
   | 'expand'
   | 'segment'
   | 'decompose'
+  | 'decompose-multi'
+  | 'decompose-full'
+  | 'magic-grab'
+  | 'magic-grab-cutout'
+  | 'grab-text'
+  | 'grab-text-ocr'
   | 'vision';
 
 /**
@@ -530,9 +536,45 @@ export const FLAT_TOOL_CONFIG: Record<FlatToolId, FlatToolConfig> = {
   },
   decompose: {
     toolId: 'decompose',
-    credits: 10,
-    modelLabel: 'SAM 2 Auto-Layer',
+    credits: 14,
+    modelLabel: 'Smart Decompose (Matting + Clean Plate)',
     estimatedTime: '~12s',
+  },
+  'decompose-multi': {
+    toolId: 'decompose-multi',
+    credits: 16,
+    modelLabel: 'VLM Multi-Object Decompose',
+    estimatedTime: '~15s',
+  },
+  'decompose-full': {
+    toolId: 'decompose-full',
+    credits: 18,
+    modelLabel: 'Full Smart Decompose + Grab Text',
+    estimatedTime: '~16s',
+  },
+  'magic-grab': {
+    toolId: 'magic-grab',
+    credits: 12,
+    modelLabel: 'Magic Grab (Sub-Grab + Erase)',
+    estimatedTime: '~10s',
+  },
+  'magic-grab-cutout': {
+    toolId: 'magic-grab-cutout',
+    credits: 3,
+    modelLabel: 'Magic Grab (Cutout Only)',
+    estimatedTime: '~4s',
+  },
+  'grab-text': {
+    toolId: 'grab-text',
+    credits: 10,
+    modelLabel: 'Grab Text (OCR + Text Erase)',
+    estimatedTime: '~9s',
+  },
+  'grab-text-ocr': {
+    toolId: 'grab-text-ocr',
+    credits: 2,
+    modelLabel: 'Grab Text (OCR Only)',
+    estimatedTime: '~3s',
   },
   vision: {
     toolId: 'vision',

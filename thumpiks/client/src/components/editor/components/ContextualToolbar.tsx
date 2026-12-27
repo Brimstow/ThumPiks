@@ -80,6 +80,19 @@ const Icons = {
       <path d="M7 7h.01" />
     </svg>
   ),
+  MagicGrab: () => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="16" height="16">
+      <path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8L12 3Z" />
+      <rect x="3" y="3" width="18" height="18" rx="2" strokeDasharray="3 3" />
+    </svg>
+  ),
+  GrabText: () => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="16" height="16">
+      <polyline points="4 7 4 4 20 4 20 7" />
+      <line x1="9" y1="20" x2="15" y2="20" />
+      <line x1="12" y1="4" x2="12" y2="20" />
+    </svg>
+  ),
   Loader: () => (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="16" height="16" className="animate-spin">
       <path d="M21 12a9 9 0 1 1-6.219-8.56" />
@@ -110,7 +123,9 @@ const IMAGE_ACTIONS: QuickAction[] = [
   { id: 'enhance', label: 'Enhance', icon: 'Enhance', enabled: true, loading: false, tooltip: 'AI image enhancement' },
   { id: 'replace', label: 'Replace', icon: 'Replace', enabled: true, loading: false, tooltip: 'Replace object with AI' },
   { id: 'expand', label: 'Expand', icon: 'Expand', enabled: true, loading: false, tooltip: 'Generatively expand image' },
-  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Split image into layers (10 credits)' },
+  { id: 'decompose', label: 'Decompose', icon: 'Decompose', enabled: true, loading: false, tooltip: 'Smart Decompose into cutouts + clean plate (14-18 credits)' },
+  { id: 'magic-grab', label: 'Magic Grab', icon: 'MagicGrab', enabled: true, loading: false, tooltip: 'Grab an object or sub-element onto its own layer (3-12 credits)' },
+  { id: 'grab-text', label: 'Grab Text', icon: 'GrabText', enabled: true, loading: false, tooltip: 'Convert baked text into editable TextLayers (2-10 credits)' },
 ];
 
 const TEXT_ACTIONS: QuickAction[] = [

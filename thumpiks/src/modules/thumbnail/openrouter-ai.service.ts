@@ -1,6 +1,7 @@
 import fetch from 'node-fetch';
 import type { AbortSignal as NodeFetchAbortSignal } from 'node-fetch/externals';
 import dotenv from 'dotenv';
+import { z } from 'zod';
 import { logger } from '../../utils/logger';
 import { getFrontendUrl } from '../../utils/env';
 
@@ -2164,6 +2165,421 @@ Rules:
     }
 
     throw lastError || new Error('Multi-image request failed after retries');
+  }
+
+  /**
+   * Structured foreground subject detection for Tier 1+ VLM-guided multi-object decompose.
+   * Uses flat strict JSON schema + provider.require_parameters + Gemini native box_2d (0-1000).
+   */
+  async detectForegroundSubjects(
+    imageBase64: string,
+    maxObjects = 5
+  ): Promise<
+    Array<{
+      label: string;
+      confidence: number;
+      zOrder: number;
+      box2d: [number, number, number, number];
+    }>
+  > {
+    if (!this.apiKey) {
+      logger.warn(
+        '[detectForegroundSubjects] OpenRouter API key not configured'
+      );
+      return [];
+    }
+
+    const model =
+      process.env.OPENROUTER_MODEL_DETECT?.trim() ||
+      'google/gemini-3.1-flash-lite';
+    const imageUrl = imageBase64.startsWith('data:image')
+      ? imageBase64
+      : `data:image/png;base64,${imageBase64}`;
+
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['subjects'],
+      properties: {
+        subjects: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: [
+              'label',
+              'confidence',
+              'z_order',
+              'ymin',
+              'xmin',
+              'ymax',
+              'xmax',
+            ],
+            properties: {
+              label: { type: 'string' },
+              confidence: { type: 'number' },
+              z_order: { type: 'integer' },
+              ymin: { type: 'integer' },
+              xmin: { type: 'integer' },
+              ymax: { type: 'integer' },
+              xmax: { type: 'integer' },
+            },
+          },
+        },
+      },
+    };
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+
+    try {
+      const res = await fetch(`${this.apiUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+          'HTTP-Referer': getFrontendUrl(),
+          'X-Title': 'ThumPiks Smart Decompose',
+        },
+        body: JSON.stringify({
+          model,
+          provider: { require_parameters: true },
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'foreground_subjects',
+              strict: true,
+              schema,
+            },
+          },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Detect distinct foreground subjects (people, animals, vehicles, products, held props, logos) suitable for cutting out as separate layers. Exclude background sky/walls and exclude text overlays. Assign z_order starting at 1 for closest to camera. Coordinates ymin, xmin, ymax, xmax are integers 0..1000.',
+            },
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageUrl } },
+                {
+                  type: 'text',
+                  text: `List up to ${maxObjects} distinct foreground subjects ordered front-to-back.`,
+                },
+              ],
+            },
+          ],
+          stream: false,
+        }),
+        signal: controller.signal as unknown as NodeFetchAbortSignal,
+      });
+
+      clearTimeout(timeoutId);
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        logger.warn('[detectForegroundSubjects] API error', {
+          status: res.status,
+          model,
+          errorPreview: errText.slice(0, 300),
+        });
+        return [];
+      }
+
+      const data = (await res.json()) as OpenRouterChatResponse;
+      const rawContent =
+        typeof data.choices?.[0]?.message?.content === 'string'
+          ? data.choices[0].message.content
+          : '';
+      const cleaned = rawContent
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/, '');
+      const parsedJson: unknown = JSON.parse(cleaned);
+
+      const SubjectSchema = z.object({
+        subjects: z.array(
+          z.object({
+            label: z.string().min(1).max(60),
+            confidence: z.number().min(0).max(1),
+            z_order: z.number().int().min(1),
+            ymin: z.number().min(0).max(1000),
+            xmin: z.number().min(0).max(1000),
+            ymax: z.number().min(0).max(1000),
+            xmax: z.number().min(0).max(1000),
+          })
+        ),
+      });
+
+      const parsed = SubjectSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        logger.warn('[detectForegroundSubjects] Zod validation failed', {
+          issues: parsed.error.issues.slice(0, 3),
+        });
+        return [];
+      }
+
+      // Hallucination suppression gate
+      return parsed.data.subjects
+        .filter(s => {
+          if (s.confidence < 0.5) return false;
+          if (s.ymax <= s.ymin || s.xmax <= s.xmin) return false;
+          const areaRatio = ((s.ymax - s.ymin) * (s.xmax - s.xmin)) / 1_000_000;
+          return areaRatio >= 0.001 && areaRatio <= 0.95;
+        })
+        .sort((a, b) => a.z_order - b.z_order)
+        .slice(0, maxObjects)
+        .map(s => ({
+          label: s.label.trim(),
+          confidence: s.confidence,
+          zOrder: s.z_order,
+          box2d: [s.ymin, s.xmin, s.ymax, s.xmax] as [
+            number,
+            number,
+            number,
+            number,
+          ],
+        }));
+    } catch (err) {
+      clearTimeout(timeoutId);
+      logger.warn('[detectForegroundSubjects] Failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  }
+
+  /**
+   * Structured multimodal OCR for Tier 3 Grab Text -> native Canvas 2D TextLayer.
+   * Uses Gemini native box_2d (0-1000) and restricts font_family to ThumPiks YouTube Google Fonts.
+   */
+  async extractTextBlocks(
+    imageBase64: string,
+    maxBlocks = 12
+  ): Promise<
+    Array<{
+      text: string;
+      box2d: [number, number, number, number];
+      fontFamily:
+        | 'Anton'
+        | 'Bebas Neue'
+        | 'Oswald'
+        | 'Archivo Black'
+        | 'Montserrat'
+        | 'Inter'
+        | 'Bangers'
+        | 'Impact';
+      fontWeight: number;
+      fontStyle: 'normal' | 'italic';
+      textAlign: 'left' | 'center' | 'right';
+      isUppercase: boolean;
+      rotationDeg: number;
+      hasOutline: boolean;
+      hasShadow: boolean;
+      confidence: number;
+    }>
+  > {
+    if (!this.apiKey) {
+      logger.warn('[extractTextBlocks] OpenRouter API key not configured');
+      return [];
+    }
+
+    const ALLOWED_FONTS = [
+      'Anton',
+      'Bebas Neue',
+      'Oswald',
+      'Archivo Black',
+      'Montserrat',
+      'Inter',
+      'Bangers',
+      'Impact',
+    ] as const;
+
+    const model =
+      process.env.OPENROUTER_MODEL_DETECT?.trim() ||
+      'google/gemini-3.1-flash-lite';
+    const imageUrl = imageBase64.startsWith('data:image')
+      ? imageBase64
+      : `data:image/png;base64,${imageBase64}`;
+
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['blocks'],
+      properties: {
+        blocks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: [
+              'text',
+              'ymin',
+              'xmin',
+              'ymax',
+              'xmax',
+              'font_family',
+              'font_weight',
+              'font_style',
+              'text_align',
+              'is_uppercase',
+              'rotation_deg',
+              'has_outline',
+              'has_shadow',
+              'confidence',
+            ],
+            properties: {
+              text: { type: 'string' },
+              ymin: { type: 'integer' },
+              xmin: { type: 'integer' },
+              ymax: { type: 'integer' },
+              xmax: { type: 'integer' },
+              font_family: { type: 'string', enum: [...ALLOWED_FONTS] },
+              font_weight: { type: 'integer' },
+              font_style: { type: 'string', enum: ['normal', 'italic'] },
+              text_align: { type: 'string', enum: ['left', 'center', 'right'] },
+              is_uppercase: { type: 'boolean' },
+              rotation_deg: { type: 'number' },
+              has_outline: { type: 'boolean' },
+              has_shadow: { type: 'boolean' },
+              confidence: { type: 'number' },
+            },
+          },
+        },
+      },
+    };
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+
+    try {
+      const res = await fetch(`${this.apiUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+          'HTTP-Referer': getFrontendUrl(),
+          'X-Title': 'ThumPiks Grab Text',
+        },
+        body: JSON.stringify({
+          model,
+          provider: { require_parameters: true },
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'thumbnail_text_blocks',
+              strict: true,
+              schema,
+            },
+          },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Extract all readable overlay text blocks from this YouTube thumbnail. Group multi-line headlines that share style/alignment into one block separated by \\n. Use exact characters visible. Return tight ymin, xmin, ymax, xmax integers 0..1000. Choose the closest font_family strictly from: Anton, Bebas Neue, Oswald, Archivo Black, Montserrat, Inter, Bangers, Impact.',
+            },
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageUrl } },
+                {
+                  type: 'text',
+                  text: `Extract up to ${maxBlocks} stylized text blocks with tight bounding boxes and typography attributes.`,
+                },
+              ],
+            },
+          ],
+          stream: false,
+        }),
+        signal: controller.signal as unknown as NodeFetchAbortSignal,
+      });
+
+      clearTimeout(timeoutId);
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        logger.warn('[extractTextBlocks] API error', {
+          status: res.status,
+          model,
+          errorPreview: errText.slice(0, 300),
+        });
+        return [];
+      }
+
+      const data = (await res.json()) as OpenRouterChatResponse;
+      const rawContent =
+        typeof data.choices?.[0]?.message?.content === 'string'
+          ? data.choices[0].message.content
+          : '';
+      const cleaned = rawContent
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/, '');
+      const parsedJson: unknown = JSON.parse(cleaned);
+
+      const BlockSchema = z.object({
+        blocks: z.array(
+          z.object({
+            text: z.string().min(1).max(200),
+            ymin: z.number().min(0).max(1000),
+            xmin: z.number().min(0).max(1000),
+            ymax: z.number().min(0).max(1000),
+            xmax: z.number().min(0).max(1000),
+            font_family: z.enum(ALLOWED_FONTS),
+            font_weight: z.number().min(100).max(900),
+            font_style: z.enum(['normal', 'italic']),
+            text_align: z.enum(['left', 'center', 'right']),
+            is_uppercase: z.boolean(),
+            rotation_deg: z.number().min(-180).max(180),
+            has_outline: z.boolean(),
+            has_shadow: z.boolean(),
+            confidence: z.number().min(0).max(1),
+          })
+        ),
+      });
+
+      const parsed = BlockSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        logger.warn('[extractTextBlocks] Zod validation failed', {
+          issues: parsed.error.issues.slice(0, 3),
+        });
+        return [];
+      }
+
+      return parsed.data.blocks
+        .filter(
+          b =>
+            b.confidence >= 0.45 &&
+            b.ymax > b.ymin &&
+            b.xmax > b.xmin &&
+            b.text.trim().length > 0
+        )
+        .slice(0, maxBlocks)
+        .map(b => ({
+          text: b.text.trim(),
+          box2d: [b.ymin, b.xmin, b.ymax, b.xmax] as [
+            number,
+            number,
+            number,
+            number,
+          ],
+          fontFamily: b.font_family,
+          fontWeight: Math.round(b.font_weight / 100) * 100,
+          fontStyle: b.font_style,
+          textAlign: b.text_align,
+          isUppercase: b.is_uppercase,
+          rotationDeg: b.rotation_deg,
+          hasOutline: b.has_outline,
+          hasShadow: b.has_shadow,
+          confidence: b.confidence,
+        }));
+    } catch (err) {
+      clearTimeout(timeoutId);
+      logger.warn('[extractTextBlocks] Failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
   }
 
   /**
