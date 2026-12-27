@@ -2331,8 +2331,70 @@
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
   backdrop-filter: blur(12px);
   display: flex;
+  align-items: center;
   gap: var(--editor-space-xs);
   animation: floatIn 200ms ease;
+}
+
+.floating-toolbar--positioned {
+  animation: fadeIn 150ms ease;
+  will-change: transform;
+}
+
+.floating-toolbar--dragging,
+.contextual-toolbar--dragging {
+  user-select: none;
+  cursor: grabbing;
+}
+
+.floating-toolbar__drag-handle,
+.contextual-toolbar__drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 3px;
+  color: var(--editor-text-muted);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  border-radius: var(--editor-radius-sm);
+  transition: background var(--editor-transition-fast), color var(--editor-transition-fast);
+  flex-shrink: 0;
+}
+
+.floating-toolbar__drag-handle:hover,
+.contextual-toolbar__drag-handle:hover {
+  background: var(--editor-bg-light);
+  color: var(--editor-text-primary);
+}
+
+.floating-toolbar__drag-handle:active,
+.contextual-toolbar__drag-handle:active {
+  cursor: grabbing;
+}
+
+.floating-toolbar__reset,
+.contextual-toolbar__reset {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--editor-border-default);
+  border-radius: var(--editor-radius-sm);
+  color: var(--editor-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--editor-transition-fast), color var(--editor-transition-fast), border-color var(--editor-transition-fast);
+}
+
+.floating-toolbar__reset:hover,
+.contextual-toolbar__reset:hover {
+  background: var(--editor-bg-light);
+  border-color: var(--editor-accent);
+  color: var(--editor-text-primary);
 }
 
 .floating-toolbar__btn-wrapper {
@@ -3001,6 +3063,11 @@
 .contextual-toolbar {
   pointer-events: auto;
   animation: floatIn 200ms ease;
+}
+
+.contextual-toolbar--positioned {
+  animation: fadeIn 150ms ease;
+  will-change: transform;
 }
 
 .contextual-toolbar__inner {

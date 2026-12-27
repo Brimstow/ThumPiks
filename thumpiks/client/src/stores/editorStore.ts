@@ -149,6 +149,7 @@ interface EditorStoreActions {
   // Save state
   markSaved: () => void;
   setProjectId: (id: string | null) => void;
+  resetForDocument: (id: string | null) => void;
   
   // Reset
   reset: (width?: number, height?: number) => void;
@@ -581,6 +582,33 @@ export function createEditorStore(storageKey: string) {
 
       setProjectId: (id) => set({ projectId: id }),
 
+      resetForDocument: (id) => {
+        const emptyLayers: Layer[] = [];
+        const emptyLayerOrder: string[] = [];
+        const emptySelection: Selection = { layerIds: [] };
+        const freshAdjustments: AdjustmentState = { ...DEFAULT_ADJUSTMENTS };
+        const baseline = createHistoryEntry(
+          'Switch document',
+          emptyLayers,
+          emptyLayerOrder,
+          emptySelection,
+          freshAdjustments
+        );
+        set({
+          layers: emptyLayers,
+          layerOrder: emptyLayerOrder,
+          selection: emptySelection,
+          activeTool: 'select',
+          adjustments: freshAdjustments,
+          smartSelection: { ...DEFAULT_SMART_SELECTION },
+          history: [baseline],
+          historyIndex: 0,
+          isModified: false,
+          projectId: id,
+          lastSaved: null,
+        });
+      },
+
       // ============================================
       // RESET
       // ============================================
@@ -838,6 +866,10 @@ export function createEditorStore(storageKey: string) {
           adjustments: reducerState.adjustments ?? currentState.adjustments,
           smartSelection: reducerState.smartSelection ?? currentState.smartSelection,
           isModified: reducerState.isModified ?? currentState.isModified,
+          projectId:
+            reducerState.projectId !== undefined
+              ? reducerState.projectId
+              : currentState.projectId,
           // Don't sync history - let reducer manage its own history
           // Store just needs enough to restore state on remount
         });

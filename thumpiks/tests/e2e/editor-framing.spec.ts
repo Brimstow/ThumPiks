@@ -199,3 +199,74 @@ test('editor opens landscape and portrait thumbnails fully with full-height view
 
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-portrait-1080x1920.png') });
 });
+
+test('both floating toolbars sit clear of canvas/Ask AI, drag smoothly, and snap back on double-click', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 960 });
+  await setupRoutes(page);
+
+  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'networkidle' });
+  await expect(page.getByText('1280 × 720')).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText('Background')).toBeVisible();
+  await page.waitForTimeout(400);
+
+  // Select Background layer from Layers panel
+  await page.getByText('Background').first().click();
+  await expect(page.locator('.contextual-toolbar')).toBeVisible();
+  await expect(page.locator('.floating-toolbar')).toBeVisible();
+  await page.waitForTimeout(300);
+
+  const rects = await page.evaluate(() => {
+    const get = (sel: string) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    return {
+      canvas: get('.canvas-wrapper'),
+      ctx: get('.contextual-toolbar'),
+      flt: get('.floating-toolbar'),
+      askAi: get('.ai-command-trigger'),
+      controls: get('.canvas-controls'),
+    };
+  });
+
+  const overlaps = (a: { left: number; top: number; right: number; bottom: number }, b: { left: number; top: number; right: number; bottom: number }) =>
+    !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+
+  expect(rects.ctx).not.toBeNull();
+  expect(rects.flt).not.toBeNull();
+  expect(rects.canvas).not.toBeNull();
+  expect(rects.askAi).not.toBeNull();
+  expect(rects.controls).not.toBeNull();
+
+  // Neither toolbar should overlap each other, Ask AI, or the bottom controls bar
+  expect(overlaps(rects.ctx!, rects.flt!)).toBe(false);
+  expect(overlaps(rects.ctx!, rects.controls!)).toBe(false);
+  expect(overlaps(rects.flt!, rects.askAi!)).toBe(false);
+  // Contextual toolbar sits below the rendered canvas
+  expect(rects.ctx!.top).toBeGreaterThanOrEqual(rects.canvas!.bottom - 1);
+
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '03-both-toolbars-default.png') });
+
+  // Drag ContextualToolbar via its grip handle
+  const handle = page.getByRole('button', { name: /Drag contextual toolbar/i });
+  const hb = (await handle.boundingBox())!;
+  const beforeTop = rects.ctx!.top;
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(hb.x + hb.width / 2 - 140, hb.y + hb.height / 2 - 220, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+
+  const afterDragTop = (await page.locator('.contextual-toolbar').boundingBox())!.y;
+  expect(afterDragTop).toBeLessThan(beforeTop - 100);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, '04-toolbar-dragged.png') });
+
+  // Double-click grip handle to snap back below canvas
+  const handleAfter = (await handle.boundingBox())!;
+  await page.mouse.dblclick(handleAfter.x + handleAfter.width / 2, handleAfter.y + handleAfter.height / 2);
+  await page.waitForTimeout(200);
+  const resetTop = (await page.locator('.contextual-toolbar').boundingBox())!.y;
+  expect(Math.abs(resetTop - beforeTop)).toBeLessThan(4);
+});

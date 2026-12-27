@@ -807,31 +807,57 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
 export function useEditorState(
   initialWidth?: number,
   initialHeight?: number,
-  options?: { store?: EditorStoreHook }
+  options?: { store?: EditorStoreHook; documentId?: string | null }
 ) {
-  // Get persisted state from Zustand store (if any)
+  // Get persisted state from Zustand store without subscribing to all mutations
+  // (keeps compatibility with plain jest.fn() mocks that lack .getState()).
   const storeHook = options?.store ?? useEditorStore;
-  const store = storeHook();
-  const persistedState = useMemo(() => ({
-    layers: store.layers,
-    layerOrder: store.layerOrder,
-    selection: store.selection,
-    activeTool: store.activeTool,
-    toolSettings: store.toolSettings,
-    canvas: store.canvas,
-    adjustments: store.adjustments,
-    smartSelection: store.smartSelection,
-  }), []); // Only read once on mount
+  const initialStoreRef = useRef<EditorStore | null>(null);
+  if (initialStoreRef.current === null) {
+    const maybeBound = storeHook as EditorStoreHook & { getState?: () => EditorStore };
+    initialStoreRef.current =
+      typeof maybeBound.getState === 'function' ? maybeBound.getState() : storeHook();
+  }
+  const getStore = useCallback((): EditorStore => {
+    const maybeBound = storeHook as EditorStoreHook & { getState?: () => EditorStore };
+    return typeof maybeBound.getState === 'function'
+      ? maybeBound.getState()
+      : (initialStoreRef.current as EditorStore);
+  }, [storeHook]);
+  const documentId = options?.documentId;
+  const persistedState = useMemo(() => {
+    const initial = initialStoreRef.current as EditorStore;
+    return {
+      layers: initial.layers,
+      layerOrder: initial.layerOrder,
+      selection: initial.selection,
+      activeTool: initial.activeTool,
+      toolSettings: initial.toolSettings,
+      canvas: initial.canvas,
+      adjustments: initial.adjustments,
+      smartSelection: initial.smartSelection,
+      projectId: initial.projectId,
+    };
+  }, []); // Only read once on mount
+
+  const matchesDocument =
+    documentId === undefined ? true : persistedState.projectId === documentId;
   
   // Track if we've initialized from persisted state
   const hasInitializedRef = useRef(false);
+  const syncTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   
   const [state, dispatch] = useReducer(
     editorReducer,
     undefined,
     () => {
-      // Check if there's meaningful persisted state (has layers)
-      if (persistedState.layers && persistedState.layers.length > 0 && !hasInitializedRef.current) {
+      // Check if there's meaningful persisted state matching the current documentId
+      if (
+        matchesDocument &&
+        persistedState.layers &&
+        persistedState.layers.length > 0 &&
+        !hasInitializedRef.current
+      ) {
         hasInitializedRef.current = true;
         return createInitialState(initialWidth, initialHeight, persistedState);
       }
@@ -839,10 +865,36 @@ export function useEditorState(
     }
   );
 
+  // Atomically clear stale document state when switching documentId so layers from
+  // document A are never relabelled as document B or restored before hydration finishes.
+  useEffect(() => {
+    if (documentId === undefined) return;
+    const current = getStore();
+    if (current.projectId === documentId) return;
+
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
+
+    if (typeof current.resetForDocument === 'function') {
+      current.resetForDocument(documentId);
+    } else {
+      current.syncFromReducer?.({
+        layers: [],
+        layerOrder: [],
+        selection: { layerIds: [] },
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+        smartSelection: { ...DEFAULT_SMART_SELECTION },
+        isModified: false,
+        projectId: documentId,
+      });
+      current.setProjectId?.(documentId);
+    }
+  }, [documentId, getStore]);
+
   // Sync state changes back to Zustand store for persistence
   // Debounce to avoid excessive writes on rapid changes
-  const syncTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  
   useEffect(() => {
     // Skip initial sync to avoid overwriting persisted state
     if (!hasInitializedRef.current) {
@@ -856,7 +908,15 @@ export function useEditorState(
     }
     
     syncTimeoutRef.current = setTimeout(() => {
-      store.syncFromReducer({
+      const liveStore = getStore();
+      if (
+        documentId !== undefined &&
+        liveStore.projectId !== null &&
+        liveStore.projectId !== documentId
+      ) {
+        return;
+      }
+      liveStore.syncFromReducer({
         layers: state.layers,
         layerOrder: state.layerOrder,
         selection: state.selection,
@@ -866,6 +926,7 @@ export function useEditorState(
         adjustments: state.adjustments,
         smartSelection: state.smartSelection,
         isModified: state.isModified,
+        ...(documentId !== undefined ? { projectId: documentId } : {}),
       });
     }, 300); // 300ms debounce
     
@@ -876,7 +937,7 @@ export function useEditorState(
     };
   }, [state.layers, state.layerOrder, state.selection, state.activeTool, 
       state.toolSettings, state.canvas, state.adjustments, state.smartSelection,
-      state.isModified, store]);
+      state.isModified, documentId, getStore]);
 
   // Layer helpers
   const addImageLayer = useCallback((
@@ -1204,7 +1265,7 @@ export function useEditorState(
     // Flush the empty state to the persistent store RIGHT NOW.
     // Without this, the 300ms-debounced sync effect may not fire before unmount,
     // and the old layers (with the image base64) survive in sessionStorage.
-    store.syncFromReducer({
+    getStore().syncFromReducer({
       layers: [],
       layerOrder: [],
       selection: { layerIds: [] },
@@ -1213,7 +1274,7 @@ export function useEditorState(
       smartSelection: { ...DEFAULT_SMART_SELECTION },
       isModified: true,
     });
-  }, [store]);
+  }, [getStore]);
 
   return {
     state,

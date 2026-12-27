@@ -7,8 +7,9 @@
  * Inspired by Adobe Photoshop's Contextual Task Bar (2024-2025)
  */
 
-import React, { useMemo, useCallback, useState } from 'react';
+import React, { useMemo, useCallback, useRef } from 'react';
 import { useModelTiers } from '../../../features/ai-tools';
+import { useDraggableFloatingBar } from '../hooks/useDraggableFloatingBar';
 import type { Layer, ImageLayer, TextLayer, ShapeLayer, QuickAction, QuickActionType } from '../types/editor.types';
 
 // ============================================
@@ -99,6 +100,22 @@ const Icons = {
       <path d="M21 12a9 9 0 1 1-6.219-8.56" />
     </svg>
   ),
+  Grip: () => (
+    <svg viewBox="0 0 16 16" fill="currentColor" width="12" height="14" aria-hidden="true">
+      <circle cx="5" cy="3.5" r="1.25" />
+      <circle cx="11" cy="3.5" r="1.25" />
+      <circle cx="5" cy="8" r="1.25" />
+      <circle cx="11" cy="8" r="1.25" />
+      <circle cx="5" cy="12.5" r="1.25" />
+      <circle cx="11" cy="12.5" r="1.25" />
+    </svg>
+  ),
+  ResetPos: () => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="13" height="13" aria-hidden="true">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+    </svg>
+  ),
 };
 
 // ============================================
@@ -112,6 +129,7 @@ interface ContextualToolbarProps {
   canvasPan: { x: number; y: number };
   onAction: (action: QuickActionType, layerId: string) => void;
   loadingActions: Set<string>;  // Set of action IDs currently loading
+  containerRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 // ============================================
@@ -150,8 +168,10 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
   canvasPan,
   onAction,
   loadingActions,
+  containerRef,
 }) => {
   const { getFlatConfig } = useModelTiers();
+  const toolbarRef = useRef<HTMLDivElement>(null);
 
   // Format dynamic credit suffix from server config (empty when loading/unavailable)
   const formatRangeSuffix = useCallback((toolIds: string[]) => {
@@ -205,8 +225,32 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
     }
   }, [selectedLayers, formatRangeSuffix]);
 
-  // Calculate toolbar position (below layer bounds)
+  const {
+    pos: dragPos,
+    isPinned,
+    isDragging,
+    handleProps,
+    resetPosition,
+  } = useDraggableFloatingBar({
+    storageKey: 'thumpiks_contextual_toolbar_pos',
+    containerRef,
+    toolbarRef,
+    defaultAnchor: 'below-canvas',
+    recomputeDeps: [canvasZoom, canvasPan.x, canvasPan.y, actions.length, layerBounds],
+    enabled: selectedLayers.length > 0 && actions.length > 0,
+  });
+
+  // Fallback style when rendered standalone without containerRef (e.g. isolated unit tests)
   const toolbarStyle = useMemo(() => {
+    if (dragPos) {
+      return {
+        position: 'absolute' as const,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${dragPos.x}px, ${dragPos.y}px, 0)`,
+        zIndex: 1000,
+      };
+    }
     if (!layerBounds) {
       return null;
     }
@@ -220,7 +264,7 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
       transform: 'translateX(-50%)',
       zIndex: 1000,
     };
-  }, [layerBounds]);
+  }, [dragPos, layerBounds]);
 
   const handleAction = useCallback((actionId: QuickActionType) => {
     if (selectedLayers.length === 1) {
@@ -240,14 +284,29 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
   }
 
   return (
-    <div className="contextual-toolbar" style={toolbarStyle}>
+    <div
+      ref={toolbarRef}
+      className={`contextual-toolbar${dragPos ? ' contextual-toolbar--positioned' : ''}${isDragging ? ' contextual-toolbar--dragging' : ''}`}
+      style={toolbarStyle}
+    >
       <div className="contextual-toolbar__inner">
+        <div
+          className="contextual-toolbar__drag-handle"
+          role="button"
+          tabIndex={0}
+          aria-label="Drag contextual toolbar (double-click or press Home to reset position)"
+          title="Drag to move • Double-click to reset"
+          {...handleProps}
+        >
+          <Icons.Grip />
+        </div>
         {actions.map((action) => {
           const isLoading = loadingActions.has(action.id);
           return (
             <button
               key={action.id}
               className={`contextual-toolbar__action ${isLoading ? 'loading' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => handleAction(action.id)}
               disabled={!action.enabled || isLoading}
               title={action.tooltip}
@@ -257,6 +316,18 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
             </button>
           );
         })}
+        {isPinned && (
+          <button
+            type="button"
+            className="contextual-toolbar__reset"
+            aria-label="Reset contextual toolbar position"
+            title="Reset position"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={resetPosition}
+          >
+            <Icons.ResetPos />
+          </button>
+        )}
       </div>
     </div>
   );
