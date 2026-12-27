@@ -33,6 +33,114 @@ import {
   isColorDark,
 } from '../../../constants/text-styles';
 import { useInlineTextEdit, INLINE_EDIT_STYLES } from '../../../hooks/useInlineTextEdit';
+import { ensureFontsLoaded, renderEnhancedTextLayer } from '../../editor/canvas/textRenderEngine';
+import { getSrgbContext } from '../../editor/canvas/scratchCanvasPool';
+import type { TextLayer } from '../../editor/types/editor.types';
+
+function overlayToTextLayer(
+  overlay: TextOverlay,
+  canvasWidth: number,
+  canvasHeight: number
+): TextLayer {
+  const scaledFontSize = (overlay.fontSize / 720) * canvasHeight;
+  const strokeMatch = overlay.textStroke?.match(/^(\d+(?:\.\d+)?)px\s+(.+)$/);
+  const strokeWidth = strokeMatch ? parseFloat(strokeMatch[1]) * (scaledFontSize / 48) : 0;
+  const stroke = strokeMatch ? strokeMatch[2] : undefined;
+  const letterMatch = overlay.letterSpacing?.match(/(-?\d+(?:\.\d+)?)px/);
+  const letterSpacing = letterMatch ? parseFloat(letterMatch[1]) * (scaledFontSize / 48) : 0;
+  const maxW = ((overlay.maxWidth || 90) / 100) * canvasWidth;
+  return {
+    id: overlay.id,
+    name: overlay.text.slice(0, 20),
+    type: 'text',
+    visible: true,
+    locked: false,
+    opacity: 100,
+    blendMode: 'normal',
+    transform: {
+      x: (overlay.x / 100) * canvasWidth,
+      y: (overlay.y / 100) * canvasHeight,
+      width: Math.max(120, maxW),
+      height: Math.max(scaledFontSize * 1.4, 80),
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+      skewX: 0,
+      skewY: 0,
+    },
+    effects: [],
+    content: overlay.text,
+    fontFamily: overlay.fontFamily || 'Impact, sans-serif',
+    fontSize: scaledFontSize,
+    fontWeight: parseInt(overlay.fontWeight, 10) || 900,
+    fontStyle: 'normal',
+    textAlign: 'left',
+    verticalAlign: 'top',
+    fill: overlay.color || '#FFFFFF',
+    stroke,
+    strokeWidth,
+    letterSpacing,
+    lineHeight: 0.96,
+    textDecoration: 'none',
+    textTransform: 'uppercase',
+    textShadow: overlay.textShadow,
+    backgroundColor: overlay.backgroundColor,
+    backgroundPadding: Math.round(scaledFontSize * 0.16),
+    curve: overlay.curve ?? 0,
+    warpType: overlay.warpType ?? 'none',
+    warpIntensity: overlay.warpIntensity ?? 0,
+    liftShadow: overlay.liftShadow ?? false,
+    hardShadow: overlay.hardShadow ?? null,
+    outerStroke: overlay.outerStroke ?? true,
+  };
+}
+
+const QuickEditWarpedTextCanvas: React.FC<{
+  overlay: TextOverlay;
+  scaledFontSize: number;
+  maxPixelWidth: number;
+}> = ({ overlay, scaledFontSize, maxPixelWidth }) => {
+  const ref = useRef<HTMLCanvasElement>(null);
+  React.useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const ctx = getSrgbContext(c);
+    if (!ctx) return;
+    const pad = 48;
+    const w = Math.max(200, Math.round(maxPixelWidth));
+    const h = Math.max(120, Math.round(scaledFontSize * 2.8));
+    c.width = w + pad * 2;
+    c.height = h + pad * 2;
+    const layer = overlayToTextLayer(
+      { ...overlay, x: 0, y: 0, fontSize: (scaledFontSize / 720) * 720 },
+      w,
+      720
+    );
+    layer.fontSize = scaledFontSize;
+    layer.transform.width = w;
+    layer.transform.height = h;
+    layer.textAlign = 'center';
+    void ensureFontsLoaded([layer]).then(() => {
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.save();
+      ctx.translate(pad, pad);
+      renderEnhancedTextLayer(ctx, layer);
+      ctx.restore();
+    });
+  }, [overlay, scaledFontSize, maxPixelWidth]);
+
+  return (
+    <canvas
+      ref={ref}
+      style={{
+        display: 'block',
+        maxWidth: '100%',
+        height: 'auto',
+        pointerEvents: 'none',
+      }}
+    />
+  );
+};
 import Tooltip from '../../ui/Tooltip';
 import AICommandBar from '../../editor/components/AICommandBar';
 import { safeCanvasToDataURL } from '../../../utils/browserCompat';
@@ -418,76 +526,20 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth || 1280;
     canvas.height = img.naturalHeight || 720;
-    const ctx = canvas.getContext('2d');
+    const ctx = getSrgbContext(canvas);
     if (!ctx) return null;
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-    for (const overlay of textOverlays) {
-      const scaledFontSize = (overlay.fontSize / 720) * canvas.height;
-      ctx.font = `${overlay.fontWeight} ${scaledFontSize}px ${overlay.fontFamily || 'sans-serif'}`;
-      ctx.fillStyle = overlay.color;
-      ctx.textBaseline = 'top';
+    const textLayers = textOverlays.map((overlay) =>
+      overlayToTextLayer(overlay, canvas.width, canvas.height)
+    );
+    await ensureFontsLoaded(textLayers);
 
-      const x = (overlay.x / 100) * canvas.width;
-      const y = (overlay.y / 100) * canvas.height;
-      const maxW = ((overlay.maxWidth || 90) / 100) * canvas.width;
-
-      const words = overlay.text.toUpperCase().split(' ');
-      const lines: string[] = [];
-      let currentLine = '';
-      for (const word of words) {
-        const testLine = currentLine ? `${currentLine} ${word}` : word;
-        if (ctx.measureText(testLine).width > maxW && currentLine) {
-          lines.push(currentLine);
-          currentLine = word;
-        } else {
-          currentLine = testLine;
-        }
-      }
-      if (currentLine) lines.push(currentLine);
-
-      const lineHeight = scaledFontSize * 1.15;
-      const totalHeight = lines.length * lineHeight;
-      const padding = overlay.backgroundColor ? scaledFontSize * 0.15 : 0;
-      const hPadding = overlay.backgroundColor ? scaledFontSize * 0.3 : 0;
-
-      if (overlay.backgroundColor) {
-        let maxLineWidth = 0;
-        for (const line of lines) maxLineWidth = Math.max(maxLineWidth, ctx.measureText(line).width);
-        ctx.fillStyle = overlay.backgroundColor;
-        const rx = 8 * (scaledFontSize / 48);
-        const bgX = x - hPadding;
-        const bgY = y - padding;
-        const bgW = maxLineWidth + hPadding * 2;
-        const bgH = totalHeight + padding * 2;
-        ctx.beginPath();
-        ctx.moveTo(bgX + rx, bgY);
-        ctx.lineTo(bgX + bgW - rx, bgY);
-        ctx.quadraticCurveTo(bgX + bgW, bgY, bgX + bgW, bgY + rx);
-        ctx.lineTo(bgX + bgW, bgY + bgH - rx);
-        ctx.quadraticCurveTo(bgX + bgW, bgY + bgH, bgX + bgW - rx, bgY + bgH);
-        ctx.lineTo(bgX + rx, bgY + bgH);
-        ctx.quadraticCurveTo(bgX, bgY + bgH, bgX, bgY + bgH - rx);
-        ctx.lineTo(bgX, bgY + rx);
-        ctx.quadraticCurveTo(bgX, bgY, bgX + rx, bgY);
-        ctx.closePath();
-        ctx.fill();
-        ctx.fillStyle = overlay.color;
-      }
-
-      for (let i = 0; i < lines.length; i++) {
-        const ly = y + i * lineHeight;
-        if (overlay.textStroke) {
-          const strokeMatch = overlay.textStroke.match(/^(\d+)px\s+(.+)$/);
-          if (strokeMatch) {
-            ctx.strokeStyle = strokeMatch[2];
-            ctx.lineWidth = parseFloat(strokeMatch[1]) * (scaledFontSize / 48);
-            ctx.lineJoin = 'round';
-            ctx.strokeText(lines[i], x, ly);
-          }
-        }
-        ctx.fillText(lines[i], x, ly);
-      }
+    for (const layer of textLayers) {
+      ctx.save();
+      ctx.translate(layer.transform.x, layer.transform.y);
+      renderEnhancedTextLayer(ctx, layer);
+      ctx.restore();
     }
 
     return safeCanvasToDataURL(canvas, 'image/jpeg', 0.92);
@@ -689,6 +741,12 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                       onKeyDown={inlineEdit.handleKeyDown}
                       style={{ ...INLINE_EDIT_STYLES, height: 'auto', caretColor: '#a855f7' }}
                       className="inline-edit-textarea"
+                    />
+                  ) : (overlay.curve ?? 0) !== 0 || (overlay.warpType && overlay.warpType !== 'none') ? (
+                    <QuickEditWarpedTextCanvas
+                      overlay={overlay}
+                      scaledFontSize={scaledFontSize}
+                      maxPixelWidth={canvasSize.width > 0 ? ((overlay.maxWidth || 90) / 100) * canvasSize.width : 420}
                     />
                   ) : (
                     overlay.text

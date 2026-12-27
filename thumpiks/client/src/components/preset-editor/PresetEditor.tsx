@@ -36,6 +36,7 @@ import type {
 import type { ExtractedFrame } from '../../services/video';
 import { useSaveThumbnail } from '../../hooks/useSaveThumbnail';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
+import { ingestImageBlob } from '../editor/canvas/imageIngest';
 import './PresetEditor.css';
 
 // ============================================================================
@@ -579,6 +580,12 @@ const PresetEditor: React.FC<PresetEditorProps> = ({ preset, onClose, onOpenFull
             onTemplateDragOutside={handleTemplateDragOutside}
             onTemplateDragReturn={handleTemplateDragReturn}
             onGroupMove={handleGroupMove}
+            onLayerTransformChange={(layerId, updates) => dispatch({ type: 'UPDATE_LAYER', layerId, updates })}
+            onImageDrop={(file) => {
+              void ingestImageBlob(file, 2560).then((ingested) => {
+                addImageLayer(ingested.dataUrl, file.name || 'Dropped Image');
+              }).catch(() => {});
+            }}
           />
           <TrashDropZone getGroupLayerCount={getGroupLayerCount} />
         </div>

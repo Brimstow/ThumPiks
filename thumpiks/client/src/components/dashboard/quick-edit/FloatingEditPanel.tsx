@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { X, ChevronRight } from 'lucide-react';
 import Tooltip from '../../ui/Tooltip';
-import { THUMBNAIL_FONTS, TEXT_COLOR_PRESETS } from '../../../constants/text-styles';
+import { THUMBNAIL_FONTS, TEXT_COLOR_PRESETS, TEXT_STYLE_PRESETS } from '../../../constants/text-styles';
 import type { TextOverlay } from './types';
 
 interface FloatingEditPanelProps {
@@ -225,6 +225,77 @@ const FloatingEditPanel: React.FC<FloatingEditPanelProps> = ({
           <span className="text-gray-400 text-[10px] w-6">
             {overlay.fontSize}
           </span>
+        </div>
+
+        {/* YouTube Style Presets */}
+        <div>
+          <span className="text-[10px] text-gray-500 uppercase tracking-wider block mb-1">
+            YouTube Presets
+          </span>
+          <div className="grid grid-cols-3 gap-1">
+            {TEXT_STYLE_PRESETS.map(preset => (
+              <button
+                key={preset.id}
+                onClick={() =>
+                  onUpdate({
+                    fontFamily: preset.fontFamily,
+                    fontWeight: String(preset.fontWeight ?? 900),
+                    color: preset.fill,
+                    textStroke: preset.strokeWidth ? `${preset.strokeWidth}px ${preset.stroke}` : '',
+                    textShadow: preset.textShadow,
+                    backgroundColor: preset.backgroundColor,
+                    letterSpacing: preset.letterSpacing ? `${preset.letterSpacing}px` : '0px',
+                    liftShadow: preset.liftShadow ?? false,
+                    hardShadow: preset.hardShadow ?? null,
+                    outerStroke: preset.outerStroke ?? true,
+                  })
+                }
+                className="px-1.5 py-1 rounded text-[10px] font-bold bg-gray-900 text-gray-200 hover:bg-gray-700 truncate border border-gray-700/60"
+                title={preset.label}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Curve & Warp Bending */}
+        <div className="space-y-1.5 pt-1 border-t border-gray-700/60">
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-gray-500 w-9">Curve</span>
+            <input
+              type="range"
+              min={-100}
+              max={100}
+              value={overlay.curve ?? 0}
+              onChange={e => onUpdate({ curve: Number(e.target.value), warpType: 'none' })}
+              className="flex-1 accent-purple-500"
+              aria-label="Text curve"
+            />
+            <span className="text-gray-400 text-[10px] w-7 text-right">{overlay.curve ?? 0}</span>
+          </div>
+          <div className="flex items-center gap-1 flex-wrap">
+            <span className="text-[10px] text-gray-500 mr-1">Warp:</span>
+            {(['none', 'arch', 'wave', 'bulge', 'perspective'] as const).map(w => (
+              <button
+                key={w}
+                onClick={() =>
+                  onUpdate({
+                    warpType: w,
+                    warpIntensity: w === 'none' ? 0 : overlay.warpIntensity || 50,
+                    curve: w === 'none' ? overlay.curve : 0,
+                  })
+                }
+                className={`px-1.5 py-0.5 rounded text-[10px] capitalize ${
+                  (overlay.warpType ?? 'none') === w
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-gray-900 text-gray-400 hover:bg-gray-700'
+                }`}
+              >
+                {w === 'perspective' ? 'tilt' : w}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Banner toggle */}

@@ -155,6 +155,14 @@ interface EditorStoreActions {
   
   // Clear canvas (preserves dimensions/settings)
   clearCanvas: () => void;
+
+  // Hydrate full layered document (replaces layers/order, resets history baseline)
+  hydrateDocument: (doc: {
+    layers: Layer[];
+    layerOrder: string[];
+    canvas?: Partial<CanvasState>;
+    adjustments?: Partial<AdjustmentState>;
+  }) => void;
   
   // Layer helpers
   addImageLayer: (src: string, name?: string, locked?: boolean) => string;
@@ -603,6 +611,38 @@ export function createEditorStore(storageKey: string) {
           history: [initialSnapshot],
           historyIndex: 0,
           isModified: true,
+        });
+      },
+
+      // ============================================
+      // HYDRATE DOCUMENT
+      // ============================================
+
+      hydrateDocument: (doc) => {
+        const state = get();
+        const nextCanvas = doc.canvas ? { ...state.canvas, ...doc.canvas } : state.canvas;
+        const nextAdjustments = doc.adjustments
+          ? { ...DEFAULT_ADJUSTMENTS, ...doc.adjustments }
+          : state.adjustments;
+        const nextSelection: Selection = { layerIds: [] };
+        const nextLayerOrder =
+          doc.layerOrder.length > 0 ? [...doc.layerOrder] : doc.layers.map((l) => l.id);
+        const baseline = createHistoryEntry(
+          'Loaded document',
+          doc.layers,
+          nextLayerOrder,
+          nextSelection,
+          nextAdjustments
+        );
+        set({
+          layers: JSON.parse(JSON.stringify(doc.layers)),
+          layerOrder: nextLayerOrder,
+          selection: nextSelection,
+          canvas: nextCanvas,
+          adjustments: nextAdjustments,
+          history: [baseline],
+          historyIndex: 0,
+          isModified: false,
         });
       },
 

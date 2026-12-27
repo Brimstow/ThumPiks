@@ -9,6 +9,7 @@
 
 import React, { useMemo } from 'react';
 import type { PlatformPreview, DevicePreview, PlatformPreviewConfig } from '../types/editor.types';
+import { getYouTubeDangerZonesScaled } from '../canvas/feedCollision';
 
 // ============================================
 // TYPES
@@ -82,36 +83,8 @@ interface DangerZone {
   severity: 'high' | 'medium' | 'low';
 }
 
-function getYouTubeDangerZones(width: number, height: number): DangerZone[] {
-  return [
-    // Duration badge zone (bottom right)
-    {
-      x: width - 50,
-      y: height - 20,
-      width: 50,
-      height: 20,
-      label: 'Duration Badge',
-      severity: 'high',
-    },
-    // Watch later icon zone (top right on hover)
-    {
-      x: width - 30,
-      y: 4,
-      width: 26,
-      height: 26,
-      label: 'Watch Later',
-      severity: 'low',
-    },
-    // Add to queue icon zone (top right on hover)
-    {
-      x: width - 60,
-      y: 4,
-      width: 26,
-      height: 26,
-      label: 'Queue',
-      severity: 'low',
-    },
-  ];
+function getYouTubeDangerZones(width: number, height: number, durationText = '12:34'): DangerZone[] {
+  return getYouTubeDangerZonesScaled(width, height, durationText);
 }
 
 function getTwitchDangerZones(width: number, height: number): DangerZone[] {
@@ -175,7 +148,7 @@ const PlatformPreviewOverlay: React.FC<PlatformPreviewOverlayProps> = ({
     switch (config.platform) {
       case 'youtube':
       case 'youtube-shorts':
-        return getYouTubeDangerZones(canvasWidth, canvasHeight);
+        return getYouTubeDangerZones(canvasWidth, canvasHeight, config.durationText);
       case 'twitch':
         return getTwitchDangerZones(canvasWidth, canvasHeight);
       case 'tiktok':

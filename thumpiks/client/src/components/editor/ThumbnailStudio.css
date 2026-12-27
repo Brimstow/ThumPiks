@@ -160,6 +160,7 @@
 .editor-main {
   display: flex;
   flex: 1;
+  min-height: 0;
   overflow: clip;
 }
 
@@ -615,6 +616,7 @@
   width: 400px;
   min-width: 400px;
   max-width: 400px;
+  min-height: 0;
   background: var(--editor-bg-darker);
   border-left: 1px solid var(--editor-border-default);
   flex-direction: column;
@@ -718,7 +720,10 @@
 
 /* Panel content */
 .panel-content {
+  display: flex;
+  flex-direction: column;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -1319,6 +1324,38 @@
 }
 
 .properties-btn--active {
+  background: var(--editor-accent-subtle);
+  border-color: var(--editor-accent);
+  color: var(--editor-accent);
+}
+
+.properties-chip {
+  width: auto;
+  min-width: 0;
+  height: auto;
+  min-height: 26px;
+  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  white-space: nowrap;
+  background: var(--editor-bg-dark);
+  border: 1px solid var(--editor-border-default);
+  color: var(--editor-text-secondary);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: var(--editor-radius-sm);
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.properties-chip:hover {
+  border-color: var(--editor-accent);
+  color: var(--editor-text-primary);
+}
+
+.properties-chip--active {
   background: var(--editor-accent-subtle);
   border-color: var(--editor-accent);
   color: var(--editor-accent);

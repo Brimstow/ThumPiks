@@ -1,400 +1,1190 @@
 import React from 'react';
-import type { Layer, ImageLayer, TextLayer } from '../types/editor.types';
-import { THUMBNAIL_FONTS, TEXT_COLOR_PRESETS, TEXT_STYLE_PRESETS } from '../../../constants/text-styles';
+import type {
+  CalloutStyle,
+  ImageLayer,
+  Layer,
+  ShapeLayer,
+  TextLayer,
+  TextStyleRun,
+  TextWarpType,
+} from '../types/editor.types';
+import {
+  THUMBNAIL_FONTS,
+  TEXT_COLOR_PRESETS,
+  TEXT_STYLE_PRESETS,
+} from '../../../constants/text-styles';
+import { BUILTIN_LOGOS } from '../canvas/imageIngest';
 
 interface PropertiesPanelProps {
   selectedLayers: Layer[];
-  onUpdateLayer: (layerId: string, updates: Partial<ImageLayer> | Partial<TextLayer> | Partial<Layer>) => void;
+  onUpdateLayer: (
+    layerId: string,
+    updates: Partial<ImageLayer> | Partial<TextLayer> | Partial<ShapeLayer> | Partial<Layer>
+  ) => void;
+  onAddScrim?: (targetTextLayer?: TextLayer) => void;
+  onAddCallout?: (style: CalloutStyle) => void;
+  onAddBuiltinLogo?: (logoId: string) => void;
+  onUploadLogoFile?: (file: File) => void;
 }
 
-const PropertiesPanel: React.FC<PropertiesPanelProps> = ({ selectedLayers, onUpdateLayer }) => {
-  if (selectedLayers.length === 0) {
-    return (
-      <div style={{
-        padding: '24px',
-        textAlign: 'center',
-        color: 'var(--editor-text-muted)',
-        fontSize: '12px',
-      }}>
-        Select a layer to view properties
-      </div>
-    );
+const WARP_OPTIONS: Array<{ id: TextWarpType; label: string }> = [
+  { id: 'none', label: 'None' },
+  { id: 'arch', label: 'Arch' },
+  { id: 'wave', label: 'Wave' },
+  { id: 'bulge', label: 'Bulge' },
+  { id: 'perspective', label: 'Tilt' },
+];
+
+/** Splits text into clickable word spans for per-word highlight (StyledRun[]). */
+function getWordRanges(text: string): Array<{ word: string; start: number; end: number }> {
+  const results: Array<{ word: string; start: number; end: number }> = [];
+  const re = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    results.push({ word: m[0], start: m.index, end: m.index + m[0].length });
   }
+  return results;
+}
+
+const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
+  selectedLayers,
+  onUpdateLayer,
+  onAddScrim,
+  onAddCallout,
+  onAddBuiltinLogo,
+  onUploadLogoFile,
+}) => {
+  const toggleWordHighlight = (
+    textLayer: TextLayer,
+    start: number,
+    end: number,
+    mode: 'red' | 'yellow-pill' | 'lime' | 'clear'
+  ) => {
+    const existing = (textLayer.styleRuns || []).filter(
+      (r) => r.end <= start || r.start >= end
+    );
+    if (mode === 'clear') {
+      onUpdateLayer(textLayer.id, { styleRuns: existing } as Partial<TextLayer>);
+      return;
+    }
+    const newRun: TextStyleRun =
+      mode === 'red'
+        ? { start, end, fill: '#FF2E2E', strokeColor: '#000000' }
+        : mode === 'lime'
+          ? { start, end, fill: '#B4FF00', strokeColor: '#000000' }
+          : {
+              start,
+              end,
+              fill: '#0A0A0A',
+              highlightBg: '#FFD600',
+              highlightPadX: 10,
+              highlightPadY: 4,
+              highlightRadius: 6,
+            };
+    onUpdateLayer(textLayer.id, {
+      styleRuns: [...existing, newRun],
+    } as Partial<TextLayer>);
+  };
 
   return (
     <div>
-      <div className="properties-section">
-        <h4 className="properties-section__title">Transform</h4>
-        {selectedLayers.map(layer => (
-          <div key={layer.id}>
+      {/* Compact Quick Insert Strip — always accessible in Simple & Pro */}
+      {(onAddCallout || onAddBuiltinLogo || onAddScrim) && (
+        <div className="properties-section">
+          <h4 className="properties-section__title">Quick Insert</h4>
+          {onAddCallout && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('arrow-bold')}>
+                Arrow
+              </button>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('circle-highlight')}>
+                Circle
+              </button>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('strikethrough')}>
+                Strike
+              </button>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('marker-box')}>
+                Marker
+              </button>
+              {onAddScrim && (
+                <button
+                  type="button"
+                  className="properties-chip"
+                  onClick={() => onAddScrim(selectedLayers[0]?.type === 'text' ? (selectedLayers[0] as TextLayer) : undefined)}
+                  title="Insert WCAG 7:1 directional contrast scrim"
+                >
+                  7:1 Scrim
+                </button>
+              )}
+            </div>
+          )}
+          {onAddBuiltinLogo && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <span style={{ fontSize: 10, color: '#9ca3af', width: '100%' }}>Logos (SVG):</span>
+              {BUILTIN_LOGOS.map((logo) => (
+                <button
+                  key={logo.id}
+                  type="button"
+                  className="properties-chip"
+                  onClick={() => onAddBuiltinLogo(logo.id)}
+                >
+                  {logo.label}
+                </button>
+              ))}
+              {onUploadLogoFile && (
+                <label
+                  className="properties-chip"
+                  style={{ cursor: 'pointer' }}
+                >
+                  + SVG/PNG
+                  <input
+                    type="file"
+                    accept="image/svg+xml,image/png,image/jpeg,image/webp"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUploadLogoFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedLayers.length === 0 && (
+        <div
+          style={{
+            padding: '20px',
+            textAlign: 'center',
+            color: 'var(--editor-text-muted)',
+            fontSize: '12px',
+          }}
+        >
+          Select a layer to view properties
+        </div>
+      )}
+
+      {selectedLayers.length > 0 && (
+        <div className="properties-section">
+          <h4 className="properties-section__title">Transform</h4>
+          {selectedLayers.map((layer) => (
+            <div key={layer.id}>
+              <div className="properties-row">
+                <span className="properties-label">X</span>
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={Math.round(layer.transform.x)}
+                  onChange={(e) =>
+                    onUpdateLayer(layer.id, {
+                      transform: { ...layer.transform, x: parseInt(e.target.value) || 0 },
+                    })
+                  }
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Y</span>
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={Math.round(layer.transform.y)}
+                  onChange={(e) =>
+                    onUpdateLayer(layer.id, {
+                      transform: { ...layer.transform, y: parseInt(e.target.value) || 0 },
+                    })
+                  }
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Width</span>
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={Math.round(layer.transform.width)}
+                  onChange={(e) => {
+                    const nextWidth = parseInt(e.target.value) || 1;
+                    const isFlatText =
+                      layer.type === 'text' && ((layer as TextLayer).curve ?? 0) === 0;
+                    onUpdateLayer(
+                      layer.id,
+                      isFlatText
+                        ? ({
+                            transform: { ...layer.transform, width: nextWidth },
+                            autoWidth: false,
+                          } as Partial<TextLayer>)
+                        : {
+                            transform: { ...layer.transform, width: nextWidth },
+                          }
+                    );
+                  }}
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Height</span>
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={Math.round(layer.transform.height)}
+                  onChange={(e) =>
+                    onUpdateLayer(layer.id, {
+                      transform: { ...layer.transform, height: parseInt(e.target.value) || 1 },
+                    })
+                  }
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Rotation</span>
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={Math.round(layer.transform.rotation)}
+                  onChange={(e) =>
+                    onUpdateLayer(layer.id, {
+                      transform: { ...layer.transform, rotation: parseInt(e.target.value) || 0 },
+                    })
+                  }
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Scrim Layer Controls */}
+      {selectedLayers.length === 1 &&
+        selectedLayers[0].type === 'shape' &&
+        (selectedLayers[0] as ShapeLayer).scrimConfig && (() => {
+          const shape = selectedLayers[0] as ShapeLayer;
+          const cfg = shape.scrimConfig!;
+          return (
+            <div className="properties-section">
+              <h4 className="properties-section__title">Adaptive Contrast Scrim</h4>
+              <div className="properties-row">
+                <span className="properties-label">Direction</span>
+                <select
+                  className="properties-input"
+                  value={cfg.direction}
+                  onChange={(e) =>
+                    onUpdateLayer(shape.id, {
+                      scrimConfig: {
+                        ...cfg,
+                        direction: e.target.value as typeof cfg.direction,
+                      },
+                    } as Partial<ShapeLayer>)
+                  }
+                >
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                  <option value="top">Top</option>
+                  <option value="bottom">Bottom</option>
+                  <option value="radial">Radial</option>
+                </select>
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Color</span>
+                <input
+                  type="color"
+                  className="properties-color"
+                  value={cfg.color}
+                  onChange={(e) =>
+                    onUpdateLayer(shape.id, {
+                      scrimConfig: { ...cfg, color: e.target.value },
+                    } as Partial<ShapeLayer>)
+                  }
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Opacity</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value={Math.round(cfg.opacity * 100)}
+                  onChange={(e) =>
+                    onUpdateLayer(shape.id, {
+                      scrimConfig: { ...cfg, opacity: parseInt(e.target.value) / 100 },
+                    } as Partial<ShapeLayer>)
+                  }
+                  className="properties-slider"
+                />
+                <span className="properties-value">{Math.round(cfg.opacity * 100)}%</span>
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Coverage</span>
+                <input
+                  type="range"
+                  min="20"
+                  max="100"
+                  value={Math.round(cfg.coverage * 100)}
+                  onChange={(e) =>
+                    onUpdateLayer(shape.id, {
+                      scrimConfig: { ...cfg, coverage: parseInt(e.target.value) / 100 },
+                    } as Partial<ShapeLayer>)
+                  }
+                  className="properties-slider"
+                />
+                <span className="properties-value">{Math.round(cfg.coverage * 100)}%</span>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Per-layer image filters + Cutout & Card Framing */}
+      {selectedLayers.length === 1 && selectedLayers[0].type === 'image' && (() => {
+        const imgLayer = selectedLayers[0] as ImageLayer;
+        const filters = imgLayer.filters || {
+          brightness: 100,
+          contrast: 100,
+          saturation: 100,
+          hue: 0,
+          blur: 0,
+          sharpen: 0,
+          noise: 0,
+          sepia: 0,
+          grayscale: 0,
+          invert: 0,
+        };
+        const outline = imgLayer.cutoutOutline ?? { enabled: false, color: '#FFFFFF', width: 10 };
+        const glow = imgLayer.cutoutGlow ?? { enabled: false, color: '#FFD600', blur: 24, opacity: 80 };
+        const rim = imgLayer.rimLight ?? { enabled: false, color: '#38BDF8', angle: 45, intensity: 70, blur: 12 };
+        const contact = imgLayer.contactShadow ?? { enabled: false, opacity: 55, blur: 22, offsetY: 6 };
+        const cast = imgLayer.colorCast ?? { enabled: false, color: '#FF9900', intensity: 25 };
+        const card = imgLayer.cardFrame ?? { enabled: false, cornerRadius: 16, borderColor: '#FFFFFF', borderWidth: 4, shadow: true };
+        const vig = imgLayer.vignette ?? { enabled: false, intensity: 50 };
+        const loupe = imgLayer.zoomCallout ?? {
+          enabled: false,
+          srcX: 0.5,
+          srcY: 0.5,
+          zoom: 2.5,
+          radius: 75,
+          destX: Math.round(imgLayer.transform.width * 0.78),
+          destY: Math.round(imgLayer.transform.height * 0.35),
+          borderColor: '#FFD600',
+          borderWidth: 5,
+        };
+
+        return (
+          <>
+            <div className="properties-section">
+              <h4 className="properties-section__title">Filters</h4>
+              {(['brightness', 'contrast', 'saturation'] as const).map((key) => (
+                <div className="properties-row" key={key}>
+                  <span className="properties-label" style={{ textTransform: 'capitalize' }}>
+                    {key}
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="200"
+                    value={filters[key]}
+                    onChange={(e) =>
+                      onUpdateLayer(imgLayer.id, {
+                        filters: { ...filters, [key]: parseInt(e.target.value) },
+                      } as Partial<ImageLayer>)
+                    }
+                    className="properties-slider"
+                  />
+                  <span className="properties-value">{filters[key]}%</span>
+                </div>
+              ))}
+              <div className="properties-row">
+                <span className="properties-label">Hue</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="360"
+                  value={filters.hue}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      filters: { ...filters, hue: parseInt(e.target.value) },
+                    } as Partial<ImageLayer>)
+                  }
+                  className="properties-slider"
+                />
+                <span className="properties-value">{filters.hue}°</span>
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Blur</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="20"
+                  value={filters.blur}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      filters: { ...filters, blur: parseInt(e.target.value) },
+                    } as Partial<ImageLayer>)
+                  }
+                  className="properties-slider"
+                />
+                <span className="properties-value">{filters.blur}px</span>
+              </div>
+            </div>
+
+            <div className="properties-section">
+              <h4 className="properties-section__title">Cutout &amp; Depth</h4>
+              {/* Sticker Outline */}
+              <div className="properties-row">
+                <span className="properties-label">Outline</span>
+                <input
+                  type="checkbox"
+                  checked={outline.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      cutoutOutline: { ...outline, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {outline.enabled && (
+                  <>
+                    <input
+                      type="color"
+                      className="properties-color"
+                      style={{ width: 24, height: 24 }}
+                      value={outline.color}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cutoutOutline: { ...outline, color: e.target.value },
+                        } as Partial<ImageLayer>)
+                      }
+                    />
+                    <input
+                      type="range"
+                      min="1"
+                      max="30"
+                      value={outline.width}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cutoutOutline: { ...outline, width: parseInt(e.target.value) },
+                        } as Partial<ImageLayer>)
+                      }
+                      className="properties-slider"
+                    />
+                    <span className="properties-value">{outline.width}</span>
+                  </>
+                )}
+              </div>
+
+              {/* Outer Glow */}
+              <div className="properties-row">
+                <span className="properties-label">Glow</span>
+                <input
+                  type="checkbox"
+                  checked={glow.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      cutoutGlow: { ...glow, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {glow.enabled && (
+                  <>
+                    <input
+                      type="color"
+                      className="properties-color"
+                      style={{ width: 24, height: 24 }}
+                      value={glow.color}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cutoutGlow: { ...glow, color: e.target.value },
+                        } as Partial<ImageLayer>)
+                      }
+                    />
+                    <input
+                      type="range"
+                      min="4"
+                      max="60"
+                      value={glow.blur}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cutoutGlow: { ...glow, blur: parseInt(e.target.value) },
+                        } as Partial<ImageLayer>)
+                      }
+                      className="properties-slider"
+                    />
+                  </>
+                )}
+              </div>
+
+              {/* Rim Light */}
+              <div className="properties-row">
+                <span className="properties-label">Rim Light</span>
+                <input
+                  type="checkbox"
+                  checked={rim.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      rimLight: { ...rim, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {rim.enabled && (
+                  <>
+                    <input
+                      type="color"
+                      className="properties-color"
+                      style={{ width: 24, height: 24 }}
+                      value={rim.color}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          rimLight: { ...rim, color: e.target.value },
+                        } as Partial<ImageLayer>)
+                      }
+                    />
+                    <input
+                      type="range"
+                      min="0"
+                      max="360"
+                      value={rim.angle}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          rimLight: { ...rim, angle: parseInt(e.target.value) },
+                        } as Partial<ImageLayer>)
+                      }
+                      className="properties-slider"
+                      title="Rim light angle"
+                    />
+                  </>
+                )}
+              </div>
+
+              {/* Contact Shadow */}
+              <div className="properties-row">
+                <span className="properties-label">Contact</span>
+                <input
+                  type="checkbox"
+                  checked={contact.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      contactShadow: { ...contact, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {contact.enabled && (
+                  <input
+                    type="range"
+                    min="10"
+                    max="100"
+                    value={contact.opacity}
+                    onChange={(e) =>
+                      onUpdateLayer(imgLayer.id, {
+                        contactShadow: { ...contact, opacity: parseInt(e.target.value) },
+                      } as Partial<ImageLayer>)
+                    }
+                    className="properties-slider"
+                  />
+                )}
+              </div>
+
+              {/* Color Cast */}
+              <div className="properties-row">
+                <span className="properties-label">Color Cast</span>
+                <input
+                  type="checkbox"
+                  checked={cast.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      colorCast: { ...cast, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {cast.enabled && (
+                  <>
+                    <input
+                      type="color"
+                      className="properties-color"
+                      style={{ width: 24, height: 24 }}
+                      value={cast.color}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          colorCast: { ...cast, color: e.target.value },
+                        } as Partial<ImageLayer>)
+                      }
+                    />
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      value={cast.intensity}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          colorCast: { ...cast, intensity: parseInt(e.target.value) },
+                        } as Partial<ImageLayer>)
+                      }
+                      className="properties-slider"
+                    />
+                  </>
+                )}
+              </div>
+
+              {/* UI Screenshot Card Frame */}
+              <div className="properties-row">
+                <span className="properties-label">UI Card</span>
+                <input
+                  type="checkbox"
+                  checked={card.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      cardFrame: { ...card, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {card.enabled && (
+                  <>
+                    <input
+                      type="range"
+                      min="0"
+                      max="48"
+                      value={card.cornerRadius}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cardFrame: { ...card, cornerRadius: parseInt(e.target.value) },
+                        } as Partial<ImageLayer>)
+                      }
+                      className="properties-slider"
+                      title="Corner radius"
+                    />
+                    <input
+                      type="color"
+                      className="properties-color"
+                      style={{ width: 24, height: 24 }}
+                      value={card.borderColor}
+                      onChange={(e) =>
+                        onUpdateLayer(imgLayer.id, {
+                          cardFrame: { ...card, borderColor: e.target.value },
+                        } as Partial<ImageLayer>)
+                      }
+                    />
+                  </>
+                )}
+              </div>
+
+              {/* Zoom Callout Loupe */}
+              <div className="properties-row">
+                <span className="properties-label">Zoom Loupe</span>
+                <input
+                  type="checkbox"
+                  checked={loupe.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      zoomCallout: { ...loupe, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {loupe.enabled && (
+                  <input
+                    type="range"
+                    min="15"
+                    max="45"
+                    value={Math.round(loupe.zoom * 10)}
+                    onChange={(e) =>
+                      onUpdateLayer(imgLayer.id, {
+                        zoomCallout: { ...loupe, zoom: parseInt(e.target.value) / 10 },
+                      } as Partial<ImageLayer>)
+                    }
+                    className="properties-slider"
+                    title="Zoom magnification"
+                  />
+                )}
+              </div>
+
+              {/* Vignette & Dark-Mode Edge Lift */}
+              <div className="properties-row">
+                <span className="properties-label">Vignette</span>
+                <input
+                  type="checkbox"
+                  checked={vig.enabled}
+                  onChange={(e) =>
+                    onUpdateLayer(imgLayer.id, {
+                      vignette: { ...vig, enabled: e.target.checked },
+                    } as Partial<ImageLayer>)
+                  }
+                />
+                {vig.enabled && (
+                  <input
+                    type="range"
+                    min="10"
+                    max="100"
+                    value={vig.intensity}
+                    onChange={(e) =>
+                      onUpdateLayer(imgLayer.id, {
+                        vignette: { ...vig, intensity: parseInt(e.target.value) },
+                      } as Partial<ImageLayer>)
+                    }
+                    className="properties-slider"
+                  />
+                )}
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Dark Lift</span>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={!!imgLayer.darkModeEdgeLift}
+                    onChange={(e) =>
+                      onUpdateLayer(imgLayer.id, {
+                        darkModeEdgeLift: e.target.checked,
+                      } as Partial<ImageLayer>)
+                    }
+                  />
+                  <span style={{ fontSize: 11, color: '#9ca3af' }}>YT #0F0F0F edge</span>
+                </label>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
+      {/* Per-layer YouTube Typography Controls */}
+      {selectedLayers.length === 1 && selectedLayers[0].type === 'text' && (() => {
+        const textLayer = selectedLayers[0] as TextLayer;
+        const words = getWordRanges(
+          textLayer.textTransform === 'uppercase'
+            ? textLayer.content.toUpperCase()
+            : textLayer.content
+        );
+        return (
+          <div className="properties-section">
+            <h4 className="properties-section__title">YouTube Typography</h4>
+
             <div className="properties-row">
-              <span className="properties-label">X</span>
+              <span className="properties-label">Content</span>
               <input
-                type="number"
+                type="text"
                 className="properties-input"
-                value={Math.round(layer.transform.x)}
-                onChange={(e) => onUpdateLayer(layer.id, {
-                  transform: { ...layer.transform, x: parseInt(e.target.value) || 0 }
-                })}
+                value={textLayer.content}
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    content: e.target.value,
+                    styleRuns: undefined,
+                  } as Partial<TextLayer>)
+                }
               />
             </div>
+
             <div className="properties-row">
-              <span className="properties-label">Y</span>
+              <span className="properties-label">Font</span>
+              <select
+                className="properties-input"
+                value={textLayer.fontFamily}
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    fontFamily: e.target.value,
+                  } as Partial<TextLayer>)
+                }
+              >
+                {THUMBNAIL_FONTS.map((f) => (
+                  <option key={f.value} value={f.value}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="properties-row">
+              <span className="properties-label">Size</span>
               <input
                 type="number"
                 className="properties-input"
-                value={Math.round(layer.transform.y)}
-                onChange={(e) => onUpdateLayer(layer.id, {
-                  transform: { ...layer.transform, y: parseInt(e.target.value) || 0 }
-                })}
+                value={textLayer.fontSize}
+                min="8"
+                max="260"
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    fontSize: parseInt(e.target.value) || 16,
+                  } as Partial<TextLayer>)
+                }
               />
             </div>
+
             <div className="properties-row">
-              <span className="properties-label">Width</span>
-              <input
-                type="number"
-                className="properties-input"
-                value={Math.round(layer.transform.width)}
-                onChange={(e) => onUpdateLayer(layer.id, {
-                  transform: { ...layer.transform, width: parseInt(e.target.value) || 1 }
-                })}
-              />
+              <span className="properties-label">Color</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
+                <input
+                  type="color"
+                  value={textLayer.fill}
+                  onChange={(e) =>
+                    onUpdateLayer(textLayer.id, {
+                      fill: e.target.value,
+                    } as Partial<TextLayer>)
+                  }
+                  className="properties-color"
+                />
+                <div className="properties-color-presets">
+                  {TEXT_COLOR_PRESETS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`properties-color-swatch ${textLayer.fill === c ? 'properties-color-swatch--active' : ''}`}
+                      style={{ background: c }}
+                      onClick={() => onUpdateLayer(textLayer.id, { fill: c } as Partial<TextLayer>)}
+                    />
+                  ))}
+                </div>
+              </div>
             </div>
+
             <div className="properties-row">
-              <span className="properties-label">Height</span>
-              <input
-                type="number"
-                className="properties-input"
-                value={Math.round(layer.transform.height)}
-                onChange={(e) => onUpdateLayer(layer.id, {
-                  transform: { ...layer.transform, height: parseInt(e.target.value) || 1 }
-                })}
-              />
+              <span className="properties-label">Align</span>
+              <div className="properties-buttons">
+                {(['left', 'center', 'right'] as const).map((align) => (
+                  <button
+                    key={align}
+                    type="button"
+                    className={`properties-btn ${textLayer.textAlign === align ? 'properties-btn--active' : ''}`}
+                    onClick={() =>
+                      onUpdateLayer(textLayer.id, { textAlign: align } as Partial<TextLayer>)
+                    }
+                  >
+                    {align[0].toUpperCase()}
+                  </button>
+                ))}
+              </div>
             </div>
+
             <div className="properties-row">
-              <span className="properties-label">Rotation</span>
-              <input
-                type="number"
+              <span className="properties-label">Case</span>
+              <div className="properties-buttons">
+                {([
+                  ['none', 'Aa'],
+                  ['uppercase', 'AA'],
+                  ['capitalize', 'Ab'],
+                ] as const).map(([val, lbl]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`properties-btn ${textLayer.textTransform === val ? 'properties-btn--active' : ''}`}
+                    onClick={() =>
+                      onUpdateLayer(textLayer.id, { textTransform: val } as Partial<TextLayer>)
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="properties-row">
+              <span className="properties-label">Weight</span>
+              <select
                 className="properties-input"
-                value={Math.round(layer.transform.rotation)}
-                onChange={(e) => onUpdateLayer(layer.id, {
-                  transform: { ...layer.transform, rotation: parseInt(e.target.value) || 0 }
-                })}
+                value={textLayer.fontWeight}
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    fontWeight: parseInt(e.target.value),
+                  } as Partial<TextLayer>)
+                }
+              >
+                <option value="400">Normal</option>
+                <option value="600">Semi Bold</option>
+                <option value="700">Bold</option>
+                <option value="800">Extra Bold</option>
+                <option value="900">Black</option>
+              </select>
+            </div>
+
+            <div className="properties-row">
+              <span className="properties-label">Tracking</span>
+              <input
+                type="range"
+                min="-8"
+                max="24"
+                value={textLayer.letterSpacing || 0}
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    letterSpacing: parseInt(e.target.value),
+                  } as Partial<TextLayer>)
+                }
+                className="properties-slider"
               />
+              <span className="properties-value">{textLayer.letterSpacing || 0}px</span>
+            </div>
+
+            <div className="properties-row">
+              <span className="properties-label">Line Ht</span>
+              <input
+                type="range"
+                min="75"
+                max="180"
+                value={Math.round((textLayer.lineHeight || 1.1) * 100)}
+                onChange={(e) =>
+                  onUpdateLayer(textLayer.id, {
+                    lineHeight: parseInt(e.target.value) / 100,
+                  } as Partial<TextLayer>)
+                }
+                className="properties-slider"
+              />
+              <span className="properties-value">{(textLayer.lineHeight || 1.1).toFixed(2)}</span>
+            </div>
+
+            {/* Curve & Warp Bending */}
+            <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', margin: '8px 0', paddingTop: 8 }}>
+              <div className="properties-row">
+                <span className="properties-label">Curve</span>
+                <input
+                  type="range"
+                  min="-100"
+                  max="100"
+                  value={textLayer.curve ?? 0}
+                  onChange={(e) =>
+                    onUpdateLayer(textLayer.id, {
+                      curve: parseInt(e.target.value),
+                      warpType: 'none',
+                    } as Partial<TextLayer>)
+                  }
+                  className="properties-slider"
+                />
+                <span className="properties-value">{textLayer.curve ?? 0}</span>
+              </div>
+
+              <div className="properties-row">
+                <span className="properties-label">Warp</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                  {WARP_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`properties-chip ${(textLayer.warpType ?? 'none') === opt.id ? 'properties-chip--active' : ''}`}
+                      onClick={() =>
+                        onUpdateLayer(textLayer.id, {
+                          warpType: opt.id,
+                          warpIntensity: opt.id === 'none' ? 0 : textLayer.warpIntensity || 50,
+                          curve: opt.id === 'none' ? textLayer.curve : 0,
+                        } as Partial<TextLayer>)
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(textLayer.warpType ?? 'none') !== 'none' && (
+                <div className="properties-row">
+                  <span className="properties-label">Amount</span>
+                  <input
+                    type="range"
+                    min="-100"
+                    max="100"
+                    value={textLayer.warpIntensity ?? 50}
+                    onChange={(e) =>
+                      onUpdateLayer(textLayer.id, {
+                        warpIntensity: parseInt(e.target.value),
+                      } as Partial<TextLayer>)
+                    }
+                    className="properties-slider"
+                  />
+                  <span className="properties-value">{textLayer.warpIntensity ?? 50}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Outer Stroke */}
+            <div className="properties-row">
+              <span className="properties-label">Stroke</span>
+              <div style={{ display: 'flex', gap: 6, flex: 1, alignItems: 'center' }}>
+                <input
+                  type="color"
+                  value={textLayer.stroke || '#000000'}
+                  onChange={(e) =>
+                    onUpdateLayer(textLayer.id, {
+                      stroke: e.target.value,
+                      strokeWidth: textLayer.strokeWidth || 6,
+                      outerStroke: true,
+                    } as Partial<TextLayer>)
+                  }
+                  className="properties-color"
+                  style={{ width: 28, height: 28 }}
+                />
+                <input
+                  type="number"
+                  className="properties-input"
+                  value={textLayer.strokeWidth || 0}
+                  min="0"
+                  max="30"
+                  step="1"
+                  style={{ width: 60 }}
+                  onChange={(e) =>
+                    onUpdateLayer(textLayer.id, {
+                      strokeWidth: parseInt(e.target.value) || 0,
+                      outerStroke: true,
+                    } as Partial<TextLayer>)
+                  }
+                />
+                <span style={{ fontSize: 10, color: '#9ca3af' }}>px</span>
+              </div>
+            </div>
+
+            {/* Lift & Hard Sticker Shadows */}
+            <div className="properties-row">
+              <span className="properties-label">Effects</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`properties-chip ${textLayer.liftShadow ? 'properties-chip--active' : ''}`}
+                  onClick={() =>
+                    onUpdateLayer(textLayer.id, {
+                      liftShadow: !textLayer.liftShadow,
+                    } as Partial<TextLayer>)
+                  }
+                >
+                  Lift Glow
+                </button>
+                <button
+                  type="button"
+                  className={`properties-chip ${textLayer.hardShadow ? 'properties-chip--active' : ''}`}
+                  onClick={() =>
+                    onUpdateLayer(textLayer.id, {
+                      hardShadow: textLayer.hardShadow
+                        ? null
+                        : { offsetX: 8, offsetY: 8, color: '#000000' },
+                    } as Partial<TextLayer>)
+                  }
+                >
+                  Sticker Shadow
+                </button>
+                <button
+                  type="button"
+                  className={`properties-chip ${textLayer.backgroundColor ? 'properties-chip--active' : ''}`}
+                  onClick={() =>
+                    onUpdateLayer(textLayer.id, {
+                      backgroundColor: textLayer.backgroundColor ? '' : 'rgba(0,0,0,0.68)',
+                    } as Partial<TextLayer>)
+                  }
+                >
+                  Banner
+                </button>
+              </div>
+            </div>
+
+            {/* 1-Click Adaptive 7:1 Contrast Scrim */}
+            {onAddScrim && (
+              <div style={{ margin: '6px 0' }}>
+                <button
+                  type="button"
+                  className="properties-chip"
+                  style={{ width: '100%', padding: '6px 10px' }}
+                  onClick={() => onAddScrim(textLayer)}
+                >
+                  + Add Adaptive 7:1 Scrim Behind Text
+                </button>
+              </div>
+            )}
+
+            {/* Per-Word Highlight Chips (StyledRun[]) */}
+            {words.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <span className="properties-label" style={{ display: 'block', marginBottom: 4 }}>
+                  Highlight Word
+                </span>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {words.slice(0, 6).map((w) => (
+                    <div
+                      key={`${w.start}-${w.end}`}
+                      style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                    >
+                      <span style={{ flex: 1, color: '#e5e7eb', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {w.word}
+                      </span>
+                      <button
+                        type="button"
+                        className="properties-chip"
+                        style={{ padding: '2px 7px', fontSize: 10, minHeight: 22, color: '#f87171' }}
+                        onClick={() => toggleWordHighlight(textLayer, w.start, w.end, 'red')}
+                        title="Alarm red"
+                      >
+                        R
+                      </button>
+                      <button
+                        type="button"
+                        className="properties-chip"
+                        style={{ padding: '2px 7px', fontSize: 10, minHeight: 22, color: '#b4ff00' }}
+                        onClick={() => toggleWordHighlight(textLayer, w.start, w.end, 'lime')}
+                        title="Neon lime"
+                      >
+                        L
+                      </button>
+                      <button
+                        type="button"
+                        className="properties-chip"
+                        style={{ padding: '2px 7px', fontSize: 10, minHeight: 22, color: '#facc15' }}
+                        onClick={() => toggleWordHighlight(textLayer, w.start, w.end, 'yellow-pill')}
+                        title="Yellow marker pill"
+                      >
+                        Box
+                      </button>
+                      <button
+                        type="button"
+                        className="properties-chip"
+                        style={{ padding: '2px 7px', fontSize: 10, minHeight: 22 }}
+                        onClick={() => toggleWordHighlight(textLayer, w.start, w.end, 'clear')}
+                        title="Reset word"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 6 Modern YouTube Style Presets */}
+            <div style={{ marginTop: 10 }}>
+              <span className="properties-label" style={{ display: 'block', marginBottom: 6 }}>
+                YouTube Presets
+              </span>
+              <div className="style-presets-grid">
+                {TEXT_STYLE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className="style-preset-card"
+                    onClick={() =>
+                      onUpdateLayer(textLayer.id, {
+                        fontFamily: preset.fontFamily,
+                        fontWeight: preset.fontWeight ?? 900,
+                        fill: preset.fill,
+                        stroke: preset.stroke,
+                        strokeWidth: preset.strokeWidth,
+                        textShadow: preset.textShadow,
+                        backgroundColor: preset.backgroundColor,
+                        letterSpacing: preset.letterSpacing ?? 0,
+                        lineHeight: preset.lineHeight ?? 0.95,
+                        textTransform: preset.textTransform ?? 'uppercase',
+                        liftShadow: preset.liftShadow ?? false,
+                        hardShadow: preset.hardShadow ?? null,
+                        outerStroke: preset.outerStroke ?? true,
+                      } as Partial<TextLayer>)
+                    }
+                    title={preset.label}
+                  >
+                    <span
+                      className="style-preset-preview"
+                      style={{
+                        fontFamily: preset.fontFamily,
+                        color: preset.fill,
+                        WebkitTextStroke: preset.strokeWidth
+                          ? `${Math.min(preset.strokeWidth, 2)}px ${preset.stroke}`
+                          : undefined,
+                        textShadow: preset.textShadow || undefined,
+                        backgroundColor: preset.backgroundColor || undefined,
+                        padding: preset.backgroundColor ? '2px 6px' : undefined,
+                        borderRadius: preset.backgroundColor ? 3 : undefined,
+                      }}
+                    >
+                      Aa
+                    </span>
+                    <span className="style-preset-label">{preset.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
-        ))}
-      </div>
-
-      {/* Per-layer filters - only for image layers */}
-      {selectedLayers.length === 1 && selectedLayers[0].type === 'image' && (
-        <div className="properties-section">
-          <h4 className="properties-section__title">Filters</h4>
-          {(() => {
-            const imgLayer = selectedLayers[0] as ImageLayer;
-            const filters = imgLayer.filters || { brightness: 100, contrast: 100, saturation: 100, hue: 0, blur: 0 };
-            return (
-              <>
-                <div className="properties-row">
-                  <span className="properties-label">Brightness</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="200"
-                    value={filters.brightness}
-                    onChange={(e) => onUpdateLayer(imgLayer.id, {
-                      filters: { ...filters, brightness: parseInt(e.target.value) }
-                    } as Partial<ImageLayer>)}
-                    className="properties-slider"
-                  />
-                  <span className="properties-value">{filters.brightness}%</span>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Contrast</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="200"
-                    value={filters.contrast}
-                    onChange={(e) => onUpdateLayer(imgLayer.id, {
-                      filters: { ...filters, contrast: parseInt(e.target.value) }
-                    } as Partial<ImageLayer>)}
-                    className="properties-slider"
-                  />
-                  <span className="properties-value">{filters.contrast}%</span>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Saturation</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="200"
-                    value={filters.saturation}
-                    onChange={(e) => onUpdateLayer(imgLayer.id, {
-                      filters: { ...filters, saturation: parseInt(e.target.value) }
-                    } as Partial<ImageLayer>)}
-                    className="properties-slider"
-                  />
-                  <span className="properties-value">{filters.saturation}%</span>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Hue</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="360"
-                    value={filters.hue}
-                    onChange={(e) => onUpdateLayer(imgLayer.id, {
-                      filters: { ...filters, hue: parseInt(e.target.value) }
-                    } as Partial<ImageLayer>)}
-                    className="properties-slider"
-                  />
-                  <span className="properties-value">{filters.hue}°</span>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Blur</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="20"
-                    value={filters.blur}
-                    onChange={(e) => onUpdateLayer(imgLayer.id, {
-                      filters: { ...filters, blur: parseInt(e.target.value) }
-                    } as Partial<ImageLayer>)}
-                    className="properties-slider"
-                  />
-                  <span className="properties-value">{filters.blur}px</span>
-                </div>
-              </>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* Per-layer text properties - only for text layers */}
-      {selectedLayers.length === 1 && selectedLayers[0].type === 'text' && (
-        <div className="properties-section">
-          <h4 className="properties-section__title">Text</h4>
-          {(() => {
-            const textLayer = selectedLayers[0] as TextLayer;
-            return (
-              <>
-                <div className="properties-row">
-                  <span className="properties-label">Content</span>
-                  <input
-                    type="text"
-                    className="properties-input"
-                    value={textLayer.content}
-                    onChange={(e) => onUpdateLayer(textLayer.id, {
-                      content: e.target.value
-                    } as Partial<TextLayer>)}
-                  />
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Font</span>
-                  <select
-                    className="properties-input"
-                    value={textLayer.fontFamily}
-                    onChange={(e) => onUpdateLayer(textLayer.id, {
-                      fontFamily: e.target.value
-                    } as Partial<TextLayer>)}
-                  >
-                    {THUMBNAIL_FONTS.map(f => (
-                      <option key={f.value} value={f.value}>{f.label}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Size</span>
-                  <input
-                    type="number"
-                    className="properties-input"
-                    value={textLayer.fontSize}
-                    min="8"
-                    max="200"
-                    onChange={(e) => onUpdateLayer(textLayer.id, {
-                      fontSize: parseInt(e.target.value) || 16
-                    } as Partial<TextLayer>)}
-                  />
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Color</span>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
-                    <input
-                      type="color"
-                      value={textLayer.fill}
-                      onChange={(e) => onUpdateLayer(textLayer.id, {
-                        fill: e.target.value
-                      } as Partial<TextLayer>)}
-                      className="properties-color"
-                    />
-                    <div className="properties-color-presets">
-                      {TEXT_COLOR_PRESETS.map(c => (
-                        <button
-                          key={c}
-                          className={`properties-color-swatch ${textLayer.fill === c ? 'properties-color-swatch--active' : ''}`}
-                          style={{ background: c }}
-                          onClick={() => onUpdateLayer(textLayer.id, { fill: c } as Partial<TextLayer>)}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Align</span>
-                  <div className="properties-buttons">
-                    {(['left', 'center', 'right'] as const).map(align => (
-                      <button
-                        key={align}
-                        className={`properties-btn ${textLayer.textAlign === align ? 'properties-btn--active' : ''}`}
-                        onClick={() => onUpdateLayer(textLayer.id, {
-                          textAlign: align
-                        } as Partial<TextLayer>)}
-                      >
-                        {align[0].toUpperCase()}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="properties-row">
-                  <span className="properties-label">Weight</span>
-                  <select
-                    className="properties-input"
-                    value={textLayer.fontWeight}
-                    onChange={(e) => onUpdateLayer(textLayer.id, {
-                      fontWeight: parseInt(e.target.value)
-                    } as Partial<TextLayer>)}
-                  >
-                    <option value="300">Light</option>
-                    <option value="400">Normal</option>
-                    <option value="500">Medium</option>
-                    <option value="600">Semi Bold</option>
-                    <option value="700">Bold</option>
-                    <option value="800">Extra Bold</option>
-                    <option value="900">Black</option>
-                  </select>
-                </div>
-
-                {/* Stroke controls */}
-                <div className="properties-row">
-                  <span className="properties-label">Stroke</span>
-                  <div style={{ display: 'flex', gap: 6, flex: 1, alignItems: 'center' }}>
-                    <input
-                      type="color"
-                      value={textLayer.stroke || '#000000'}
-                      onChange={(e) => onUpdateLayer(textLayer.id, {
-                        stroke: e.target.value,
-                        strokeWidth: textLayer.strokeWidth || 2
-                      } as Partial<TextLayer>)}
-                      className="properties-color"
-                      style={{ width: 28, height: 28 }}
-                    />
-                    <input
-                      type="number"
-                      className="properties-input"
-                      value={textLayer.strokeWidth || 0}
-                      min="0"
-                      max="20"
-                      step="1"
-                      style={{ width: 60 }}
-                      onChange={(e) => onUpdateLayer(textLayer.id, {
-                        strokeWidth: parseInt(e.target.value) || 0
-                      } as Partial<TextLayer>)}
-                    />
-                    <span style={{ fontSize: 10, color: '#9ca3af' }}>px</span>
-                  </div>
-                </div>
-
-                {/* Shadow toggle */}
-                <div className="properties-row">
-                  <span className="properties-label">Shadow</span>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={!!textLayer.textShadow}
-                      onChange={(e) => onUpdateLayer(textLayer.id, {
-                        textShadow: e.target.checked ? '3px 3px 6px rgba(0,0,0,0.8)' : ''
-                      } as Partial<TextLayer>)}
-                    />
-                    <span style={{ fontSize: 11, color: '#d1d5db' }}>
-                      {textLayer.textShadow ? 'On' : 'Off'}
-                    </span>
-                  </label>
-                </div>
-
-                {/* Background banner toggle */}
-                <div className="properties-row">
-                  <span className="properties-label">Banner</span>
-                  <div style={{ display: 'flex', gap: 6, flex: 1, alignItems: 'center' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={!!textLayer.backgroundColor}
-                        onChange={(e) => onUpdateLayer(textLayer.id, {
-                          backgroundColor: e.target.checked ? 'rgba(0,0,0,0.6)' : ''
-                        } as Partial<TextLayer>)}
-                      />
-                      <span style={{ fontSize: 11, color: '#d1d5db' }}>
-                        {textLayer.backgroundColor ? 'On' : 'Off'}
-                      </span>
-                    </label>
-                    {textLayer.backgroundColor && (
-                      <input
-                        type="color"
-                        value={textLayer.backgroundColor.startsWith('rgba') ? '#000000' : textLayer.backgroundColor}
-                        onChange={(e) => onUpdateLayer(textLayer.id, {
-                          backgroundColor: e.target.value
-                        } as Partial<TextLayer>)}
-                        className="properties-color"
-                        style={{ width: 24, height: 24 }}
-                      />
-                    )}
-                  </div>
-                </div>
-
-                {/* Style Presets */}
-                <div style={{ marginTop: 8 }}>
-                  <span className="properties-label" style={{ display: 'block', marginBottom: 6 }}>Presets</span>
-                  <div className="style-presets-grid">
-                    {TEXT_STYLE_PRESETS.map(preset => (
-                      <button
-                        key={preset.id}
-                        className="style-preset-card"
-                        onClick={() => onUpdateLayer(textLayer.id, {
-                          fontFamily: preset.fontFamily,
-                          fill: preset.fill,
-                          stroke: preset.stroke,
-                          strokeWidth: preset.strokeWidth,
-                          textShadow: preset.textShadow,
-                          backgroundColor: preset.backgroundColor,
-                          fontWeight: 900,
-                        } as Partial<TextLayer>)}
-                        title={preset.label}
-                      >
-                        <span
-                          className="style-preset-preview"
-                          style={{
-                            fontFamily: preset.fontFamily,
-                            color: preset.fill,
-                            WebkitTextStroke: preset.strokeWidth ? `${Math.min(preset.strokeWidth, 2)}px ${preset.stroke}` : undefined,
-                            textShadow: preset.textShadow || undefined,
-                            backgroundColor: preset.backgroundColor || undefined,
-                            padding: preset.backgroundColor ? '2px 6px' : undefined,
-                            borderRadius: preset.backgroundColor ? 3 : undefined,
-                          }}
-                        >
-                          Aa
-                        </span>
-                        <span className="style-preset-label">{preset.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
-            );
-          })()}
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

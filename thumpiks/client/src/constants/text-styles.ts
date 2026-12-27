@@ -16,11 +16,18 @@ export interface TextStylePreset {
   id: string;
   label: string;
   fontFamily: string;
+  fontWeight?: number;
   fill: string;
   stroke: string;
   strokeWidth: number;
   textShadow: string;
   backgroundColor: string;
+  letterSpacing?: number;
+  lineHeight?: number;
+  textTransform?: 'none' | 'uppercase' | 'lowercase' | 'capitalize';
+  liftShadow?: boolean;
+  hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
+  outerStroke?: boolean;
 }
 
 // --- Fonts ---
@@ -29,17 +36,18 @@ export interface TextStylePreset {
 
 export const THUMBNAIL_FONTS: ThumbnailFont[] = [
   // Display fonts (YouTube thumbnail staples)
-  { label: 'Impact', value: 'Impact, Arial Black, sans-serif', category: 'display' },
-  { label: 'Oswald', value: "'Oswald', sans-serif", category: 'display' },
-  { label: 'Bangers', value: "'Bangers', cursive", category: 'display' },
-  { label: 'Bebas Neue', value: "'Bebas Neue', sans-serif", category: 'display' },
   { label: 'Anton', value: "'Anton', sans-serif", category: 'display' },
+  { label: 'Archivo Black', value: "'Archivo Black', sans-serif", category: 'display' },
+  { label: 'Bebas Neue', value: "'Bebas Neue', sans-serif", category: 'display' },
+  { label: 'Oswald', value: "'Oswald', sans-serif", category: 'display' },
+  { label: 'Impact', value: 'Impact, Arial Black, sans-serif', category: 'display' },
+  { label: 'Bangers', value: "'Bangers', cursive", category: 'display' },
   // Handwritten
   { label: 'Permanent Marker', value: "'Permanent Marker', cursive", category: 'handwritten' },
   // Sans-serif
   { label: 'Montserrat', value: "'Montserrat', sans-serif", category: 'sans' },
+  { label: 'Inter', value: "'Inter', sans-serif", category: 'sans' },
   { label: 'Poppins', value: "'Poppins', sans-serif", category: 'sans' },
-  { label: 'Inter', value: 'Inter, sans-serif', category: 'sans' },
   { label: 'Arial', value: 'Arial, Helvetica, sans-serif', category: 'sans' },
   // Serif
   { label: 'Playfair Display', value: "'Playfair Display', serif", category: 'serif' },
@@ -102,64 +110,106 @@ export const DEFAULT_TEXT_STYLE: {
 
 export const TEXT_STYLE_PRESETS: TextStylePreset[] = [
   {
-    id: 'yt-bold',
-    label: 'YouTube Bold',
-    fontFamily: 'Impact, Arial Black, sans-serif',
+    id: 'beast',
+    label: 'Beast',
+    fontFamily: "'Anton', sans-serif",
+    fontWeight: 900,
     fill: '#FFFFFF',
     stroke: '#000000',
-    strokeWidth: 4,
-    textShadow: '3px 3px 6px rgba(0,0,0,0.8)',
+    strokeWidth: 10,
+    textShadow: '6px 6px 0px #000000',
     backgroundColor: '',
+    letterSpacing: -1,
+    lineHeight: 0.9,
+    textTransform: 'uppercase',
+    liftShadow: false,
+    hardShadow: { offsetX: 8, offsetY: 8, color: '#000000' },
+    outerStroke: true,
   },
   {
-    id: 'banner-dark',
-    label: 'Dark Banner',
-    fontFamily: "'Montserrat', sans-serif",
-    fill: '#FFFFFF',
-    stroke: '',
-    strokeWidth: 0,
-    textShadow: '2px 2px 4px rgba(0,0,0,0.7)',
-    backgroundColor: 'rgba(0,0,0,0.6)',
-  },
-  {
-    id: 'neon-pop',
-    label: 'Neon Pop',
-    fontFamily: "'Bangers', cursive",
-    fill: '#00E676',
-    stroke: '#000000',
-    strokeWidth: 3,
-    textShadow: '0 0 20px rgba(0,230,118,0.6), 0 0 40px rgba(0,230,118,0.3)',
-    backgroundColor: '',
-  },
-  {
-    id: 'fire-red',
-    label: 'Fire Red',
-    fontFamily: "'Oswald', sans-serif",
-    fill: '#FF0000',
-    stroke: '#000000',
-    strokeWidth: 3,
-    textShadow: '3px 3px 8px rgba(0,0,0,0.9)',
-    backgroundColor: '',
-  },
-  {
-    id: 'gold-luxury',
-    label: 'Gold Luxury',
-    fontFamily: "'Playfair Display', serif",
+    id: 'fire',
+    label: 'Fire',
+    fontFamily: "'Anton', sans-serif",
+    fontWeight: 900,
     fill: '#FFD600',
-    stroke: '#000000',
-    strokeWidth: 2,
-    textShadow: '2px 2px 6px rgba(0,0,0,0.8)',
+    stroke: '#B91C1C',
+    strokeWidth: 9,
+    textShadow: '0 0 22px rgba(239,68,68,0.85), 5px 5px 0px #000000',
     backgroundColor: '',
+    letterSpacing: -1,
+    lineHeight: 0.92,
+    textTransform: 'uppercase',
+    liftShadow: true,
+    hardShadow: { offsetX: 6, offsetY: 6, color: '#000000' },
+    outerStroke: true,
   },
   {
-    id: 'clean-pro',
-    label: 'Clean Pro',
-    fontFamily: "'Poppins', sans-serif",
+    id: 'neon-lime',
+    label: 'Neon Lime',
+    fontFamily: "'Archivo Black', sans-serif",
+    fontWeight: 900,
+    fill: '#B4FF00',
+    stroke: '#000000',
+    strokeWidth: 10,
+    textShadow: '0 0 20px rgba(180,255,0,0.45), 6px 6px 0px #000000',
+    backgroundColor: '',
+    letterSpacing: -1,
+    lineHeight: 0.92,
+    textTransform: 'uppercase',
+    liftShadow: false,
+    hardShadow: { offsetX: 7, offsetY: 7, color: '#000000' },
+    outerStroke: true,
+  },
+  {
+    id: 'marker-box',
+    label: 'Marker Box',
+    fontFamily: "'Montserrat', sans-serif",
+    fontWeight: 900,
+    fill: '#0A0A0A',
+    stroke: '',
+    strokeWidth: 0,
+    textShadow: '',
+    backgroundColor: '#FFD600',
+    letterSpacing: -1,
+    lineHeight: 1.05,
+    textTransform: 'uppercase',
+    liftShadow: false,
+    hardShadow: null,
+    outerStroke: true,
+  },
+  {
+    id: 'clean-glass',
+    label: 'Clean Glass',
+    fontFamily: "'Inter', sans-serif",
+    fontWeight: 800,
     fill: '#FFFFFF',
     stroke: '',
     strokeWidth: 0,
-    textShadow: '1px 1px 3px rgba(0,0,0,0.5)',
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    textShadow: '0 2px 12px rgba(0,0,0,0.6)',
+    backgroundColor: 'rgba(15,15,15,0.72)',
+    letterSpacing: -1,
+    lineHeight: 1.1,
+    textTransform: 'none',
+    liftShadow: true,
+    hardShadow: null,
+    outerStroke: true,
+  },
+  {
+    id: 'canva-lift',
+    label: 'Canva Lift',
+    fontFamily: "'Bebas Neue', sans-serif",
+    fontWeight: 700,
+    fill: '#FFFFFF',
+    stroke: '',
+    strokeWidth: 0,
+    textShadow: '0 6px 28px rgba(0,0,0,0.92), 0 2px 10px rgba(0,0,0,0.85)',
+    backgroundColor: '',
+    letterSpacing: 1,
+    lineHeight: 0.92,
+    textTransform: 'uppercase',
+    liftShadow: true,
+    hardShadow: null,
+    outerStroke: true,
   },
 ];
 

@@ -1,13 +1,23 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { authPost } from '../../../utils/api';
 import { drawTiledWatermark } from '../../../utils/drawWatermark';
 import { safeCanvasToBlob, safeCanvasToDataURL } from '../../../utils/browserCompat';
+import type { AdjustmentState, CanvasDocument, CanvasState, Layer } from '../types/editor.types';
+import { renderSceneToSrgbCanvas } from '../canvas/canvasExport';
+import { getSrgbContext } from '../canvas/scratchCanvasPool';
 
 interface UseEditorExportOptions {
   isYouTubeMode: boolean;
   shouldWatermark: boolean;
   watermarkFreeRemaining: number;
   refreshSubscription: () => void;
+  /** Optional scene state for decoupled 2x supersampled sRGB export */
+  getScene?: () => {
+    layers: Layer[];
+    layerOrder: string[];
+    canvas: CanvasState;
+    adjustments?: AdjustmentState;
+  };
 }
 
 interface UseEditorExportReturn {
@@ -18,32 +28,39 @@ interface UseEditorExportReturn {
   isExporting: boolean;
   exportError: string | null;
   setExportError: (error: string | null) => void;
+  lastExportSizeBytes: number | null;
   handleExport: () => Promise<void>;
   handleSave: (opts: {
     thumbnailId?: string;
-    adjustments?: any;
-    layers: any[];
+    adjustments?: AdjustmentState;
+    layers: Layer[];
+    layerOrder?: string[];
+    canvas?: { width: number; height: number; backgroundColor: string };
     markSaved: () => void;
-    onSave?: (data: { layers: any[]; preview: string }) => void;
+    onSave?: (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => void;
   }) => Promise<void>;
 }
 
 const YOUTUBE_MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
+const YOUTUBE_TARGET_BUDGET = 1_950_000;
 
 export function useEditorExport({
   isYouTubeMode,
   shouldWatermark,
   watermarkFreeRemaining,
   refreshSubscription,
+  getScene,
 }: UseEditorExportOptions): UseEditorExportReturn {
   const [exportFormat, setExportFormat] = useState<'png' | 'jpg' | 'webp'>('png');
-  const [exportQuality, setExportQuality] = useState(85);
+  const [exportQuality, setExportQuality] = useState(90);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [lastExportSizeBytes, setLastExportSizeBytes] = useState<number | null>(null);
+  const inFlightSaveRef = useRef(false);
 
-  // Auto-switch to JPG when YouTube mode is activated
+  // YouTube rejects WebP; auto-switch to JPG when YouTube mode is activated
   useEffect(() => {
-    if (isYouTubeMode && exportFormat !== 'jpg') {
+    if (isYouTubeMode && (exportFormat === 'webp' || exportFormat !== 'jpg')) {
       setExportFormat('jpg');
       setExportQuality(90);
     }
@@ -54,111 +71,161 @@ export function useEditorExport({
     format: 'png' | 'jpg' | 'webp',
     initialQuality: number,
     maxSizeBytes?: number
-  ): Promise<{ blob: Blob; finalQuality: number }> => {
-    const mimeType = format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+  ): Promise<{ blob: Blob; finalQuality: number; usedFormat: 'png' | 'jpg' | 'webp' }> => {
+    const effectiveFormat = isYouTubeMode && format === 'webp' ? 'jpg' : format;
+    const mimeType =
+      effectiveFormat === 'jpg'
+        ? 'image/jpeg'
+        : effectiveFormat === 'webp'
+          ? 'image/webp'
+          : 'image/png';
 
-    if (format === 'png') {
+    if (effectiveFormat === 'png') {
       const blob = await safeCanvasToBlob(canvas, mimeType);
-      if (blob) return { blob, finalQuality: 100 };
-      throw new Error('Failed to create PNG blob');
-    }
-
-    let quality = initialQuality / 100;
-    let blob: Blob | null = null;
-    let attempts = 0;
-    const maxAttempts = 10;
-    const qualityStep = 0.1;
-
-    while (attempts < maxAttempts) {
-      blob = await safeCanvasToBlob(canvas, mimeType, quality);
-      if (!blob) throw new Error(`Failed to create ${format.toUpperCase()} blob`);
-      if (!maxSizeBytes || blob.size <= maxSizeBytes) {
-        return { blob, finalQuality: Math.round(quality * 100) };
+      if (!blob) throw new Error('Failed to create PNG blob');
+      // If YouTube mode PNG exceeds 2MB, binary-search JPG quality cleanly
+      if (maxSizeBytes && blob.size > maxSizeBytes) {
+        let low = 0.55;
+        let high = 0.95;
+        let bestBlob: Blob = blob;
+        let bestQ = 0.9;
+        for (let i = 0; i < 6; i++) {
+          const mid = (low + high) / 2;
+          const candidate = await safeCanvasToBlob(canvas, 'image/jpeg', mid);
+          if (!candidate) break;
+          if (candidate.size <= YOUTUBE_TARGET_BUDGET) {
+            bestBlob = candidate;
+            bestQ = mid;
+            low = mid;
+          } else {
+            high = mid;
+          }
+        }
+        return { blob: bestBlob, finalQuality: Math.round(bestQ * 100), usedFormat: 'jpg' };
       }
-      quality = Math.max(0.1, quality - qualityStep);
-      attempts++;
+      return { blob, finalQuality: 100, usedFormat: 'png' };
     }
 
-    if (blob && maxSizeBytes && blob.size > maxSizeBytes) {
-      console.warn(`[Export] Could not reduce file size below ${(maxSizeBytes / 1024 / 1024).toFixed(2)}MB`);
+    // 6-step binary search when maxSizeBytes applies (YouTube <= 2MB)
+    if (maxSizeBytes) {
+      const initialBlob = await safeCanvasToBlob(canvas, mimeType, initialQuality / 100);
+      if (initialBlob && initialBlob.size <= maxSizeBytes) {
+        return { blob: initialBlob, finalQuality: initialQuality, usedFormat: effectiveFormat };
+      }
+      let low = 0.55;
+      let high = Math.max(0.56, Math.min(0.95, initialQuality / 100));
+      let bestBlob: Blob | null = initialBlob;
+      let bestQ = low;
+      for (let i = 0; i < 6; i++) {
+        const mid = (low + high) / 2;
+        const candidate = await safeCanvasToBlob(canvas, mimeType, mid);
+        if (!candidate) continue;
+        if (candidate.size <= YOUTUBE_TARGET_BUDGET) {
+          bestBlob = candidate;
+          bestQ = mid;
+          low = mid;
+        } else {
+          high = mid;
+        }
+      }
+      if (!bestBlob) throw new Error(`Failed to create ${effectiveFormat.toUpperCase()} blob`);
+      return { blob: bestBlob, finalQuality: Math.round(bestQ * 100), usedFormat: effectiveFormat };
     }
 
-    return { blob: blob!, finalQuality: Math.round(quality * 100) };
-  }, []);
+    const blob = await safeCanvasToBlob(canvas, mimeType, initialQuality / 100);
+    if (!blob) throw new Error(`Failed to create ${effectiveFormat.toUpperCase()} blob`);
+    return { blob, finalQuality: initialQuality, usedFormat: effectiveFormat };
+  }, [isYouTubeMode]);
 
   const handleExport = useCallback(async () => {
-    const canvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement;
-    if (!canvas) return;
-
     setIsExporting(true);
     setExportError(null);
 
     try {
-      let extension: string;
-      let maxSize: number | undefined;
+      const scene = getScene?.();
+      let sourceCanvas: HTMLCanvasElement | null = null;
+      let disposeSource = false;
 
-      switch (exportFormat) {
-        case 'jpg':
-          extension = 'jpg';
-          maxSize = isYouTubeMode ? YOUTUBE_MAX_FILE_SIZE : undefined;
-          break;
-        case 'webp':
-          extension = 'webp';
-          break;
-        case 'png':
-        default:
-          extension = 'png';
-          break;
+      if (scene && scene.layers.length > 0) {
+        sourceCanvas = await renderSceneToSrgbCanvas({
+          layers: scene.layers,
+          layerOrder: scene.layerOrder,
+          width: scene.canvas.width,
+          height: scene.canvas.height,
+          backgroundColor: scene.canvas.backgroundColor,
+          adjustments: scene.adjustments,
+          supersample: 2,
+        });
+        disposeSource = true;
+      } else {
+        sourceCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
       }
 
-      let exportCanvas = canvas;
-      let usedWatermarkFree = false;
-      if (shouldWatermark) {
-        if (watermarkFreeRemaining > 0) {
-          try {
-            const wmResponse = await authPost('/api/subscription/use-watermark-free-export', {});
-            if (wmResponse.ok) usedWatermarkFree = true;
-          } catch { /* fall through to watermarked export */ }
-        }
+      if (!sourceCanvas) return;
 
-        if (!usedWatermarkFree) {
-          const clone = document.createElement('canvas');
-          clone.width = canvas.width;
-          clone.height = canvas.height;
-          const ctx = clone.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(canvas, 0, 0);
-            drawTiledWatermark(ctx, clone.width, clone.height);
-            exportCanvas = clone;
+      const maxSize = isYouTubeMode ? YOUTUBE_MAX_FILE_SIZE : undefined;
+      let exportCanvas = sourceCanvas;
+      let watermarkClone: HTMLCanvasElement | null = null;
+      let usedWatermarkFree = false;
+
+      try {
+        if (shouldWatermark) {
+          if (watermarkFreeRemaining > 0) {
+            try {
+              const wmResponse = await authPost('/api/subscription/use-watermark-free-export', {});
+              if (wmResponse.ok) usedWatermarkFree = true;
+            } catch { /* fall through to watermarked export */ }
+          }
+
+          if (!usedWatermarkFree) {
+            watermarkClone = document.createElement('canvas');
+            watermarkClone.width = sourceCanvas.width;
+            watermarkClone.height = sourceCanvas.height;
+            const ctx = getSrgbContext(watermarkClone);
+            if (ctx) {
+              ctx.drawImage(sourceCanvas, 0, 0);
+              drawTiledWatermark(ctx, watermarkClone.width, watermarkClone.height);
+              exportCanvas = watermarkClone;
+            }
           }
         }
-      }
 
-      const { blob, finalQuality } = await canvasToOptimizedBlob(
-        exportCanvas,
-        exportFormat,
-        exportQuality,
-        maxSize
-      );
+        const { blob, finalQuality, usedFormat } = await canvasToOptimizedBlob(
+          exportCanvas,
+          exportFormat,
+          exportQuality,
+          maxSize
+        );
+        setLastExportSizeBytes(blob.size);
 
-      if (isYouTubeMode && blob.size > YOUTUBE_MAX_FILE_SIZE) {
-        setExportError(`File size (${(blob.size / 1024 / 1024).toFixed(2)}MB) exceeds YouTube's 2MB limit. Try reducing canvas size or using simpler content.`);
-        return;
-      }
+        if (isYouTubeMode && blob.size > YOUTUBE_MAX_FILE_SIZE) {
+          setExportError(`File size (${(blob.size / 1024 / 1024).toFixed(2)}MB) exceeds YouTube's 2MB limit. Try reducing canvas size or using simpler content.`);
+          return;
+        }
 
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.download = `thumbnail-${Date.now()}${isYouTubeMode ? '-youtube' : ''}.${extension}`;
-      link.href = url;
-      link.click();
-      URL.revokeObjectURL(url);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.download = `thumbnail-${Date.now()}${isYouTubeMode ? '-youtube' : ''}.${usedFormat}`;
+        link.href = url;
+        link.click();
+        URL.revokeObjectURL(url);
 
-      if (finalQuality !== exportQuality) {
-        setExportQuality(finalQuality);
-      }
+        if (finalQuality !== exportQuality && usedFormat === 'jpg') {
+          setExportQuality(finalQuality);
+        }
 
-      if (usedWatermarkFree) {
-        refreshSubscription();
+        if (usedWatermarkFree) {
+          refreshSubscription();
+        }
+      } finally {
+        if (watermarkClone) {
+          watermarkClone.width = 1;
+          watermarkClone.height = 1;
+        }
+        if (disposeSource && sourceCanvas) {
+          sourceCanvas.width = 1;
+          sourceCanvas.height = 1;
+        }
       }
     } catch (error) {
       console.error('[Export] Error:', error);
@@ -166,34 +233,49 @@ export function useEditorExport({
     } finally {
       setIsExporting(false);
     }
-  }, [exportFormat, exportQuality, isYouTubeMode, canvasToOptimizedBlob, shouldWatermark, watermarkFreeRemaining, refreshSubscription]);
+  }, [exportFormat, exportQuality, isYouTubeMode, canvasToOptimizedBlob, shouldWatermark, watermarkFreeRemaining, refreshSubscription, getScene]);
 
   const handleSave = useCallback(async (opts: {
     thumbnailId?: string;
-    adjustments?: any;
-    layers: any[];
+    adjustments?: AdjustmentState;
+    layers: Layer[];
+    layerOrder?: string[];
+    canvas?: { width: number; height: number; backgroundColor: string };
     markSaved: () => void;
-    onSave?: (data: { layers: any[]; preview: string }) => void;
+    onSave?: (data: { layers: Layer[]; preview: string; savedOnServer?: boolean }) => void;
   }) => {
-    const canvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement;
-    if (!canvas) return;
+    if (inFlightSaveRef.current) return;
+    inFlightSaveRef.current = true;
+    try {
+      const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
+      const preview = domCanvas ? safeCanvasToDataURL(domCanvas, 'image/png') : '';
+      const canvasDocument: CanvasDocument = {
+        schemaVersion: 1,
+        canvas: opts.canvas,
+        layers: opts.layers,
+        layerOrder: opts.layerOrder ?? opts.layers.map((l) => l.id),
+        updatedAt: new Date().toISOString(),
+      };
 
-    const preview = safeCanvasToDataURL(canvas, 'image/png');
-
-    if (opts.thumbnailId && opts.adjustments) {
-      try {
-        const response = await authPost(`/api/thumbnails/${opts.thumbnailId}/edit`, { edits: opts.adjustments });
-        if (!response.ok) throw new Error('Failed to save adjustments');
-        opts.markSaved();
-      } catch (error) {
-        console.error('Error saving adjustments:', error);
-        return;
+      let savedOnServer = false;
+      if (opts.thumbnailId) {
+        const response = await authPost(`/api/thumbnails/${opts.thumbnailId}/edit`, {
+          edits: opts.adjustments,
+          canvasDocument,
+          previewImage: preview || undefined,
+        });
+        if (!response.ok) throw new Error('Failed to save thumbnail');
+        savedOnServer = true;
       }
-    } else {
-      opts.markSaved();
-    }
 
-    opts.onSave?.({ layers: opts.layers, preview });
+      opts.markSaved();
+      opts.onSave?.({ layers: opts.layers, preview, savedOnServer });
+    } catch (error) {
+      console.error('Error saving thumbnail:', error);
+      setExportError(error instanceof Error ? error.message : 'Failed to save thumbnail');
+    } finally {
+      inFlightSaveRef.current = false;
+    }
   }, []);
 
   return {
@@ -204,6 +286,7 @@ export function useEditorExport({
     isExporting,
     exportError,
     setExportError,
+    lastExportSizeBytes,
     handleExport,
     handleSave,
   };

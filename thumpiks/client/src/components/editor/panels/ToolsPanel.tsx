@@ -434,6 +434,8 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
     <button
       className={`tool-button ${activeTool === tool.id ? 'tool-button--active' : ''}`}
       onClick={() => onToolSelect(tool.id)}
+      title={`${tool.label} (${tool.shortcut})`}
+      aria-label={`${tool.label} (${tool.shortcut})`}
     >
       {tool.icon}
       <span className="tool-button__tooltip">

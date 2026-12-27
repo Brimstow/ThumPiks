@@ -5,6 +5,32 @@ import { INLINE_EDIT_STYLES } from '../../../hooks/useInlineTextEdit';
 import { UploadZoneOverlay } from './UploadZoneOverlay';
 import { TemplateGroupDragHandle } from '../../../features/drag-drop/components/TemplateGroupDragHandle';
 import type { LayoutPreset } from '../../../features/composition-templates/types';
+import { getSrgbContext } from './scratchCanvasPool';
+import {
+  ensureFontsLoaded,
+  renderEnhancedTextLayer,
+  computeCenteredCurvedLayout,
+  hitTestCurvedText,
+  TEXT_BOX_PAD_X,
+} from './textRenderEngine';
+import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
+import { renderScrimLayer } from './scrimContrast';
+import {
+  getHandlePositions,
+  getHandleCursor,
+  hitTestHandles,
+  hitTestRotatedBox,
+  computeRotatedAngle,
+  computeResizedLayerUpdates,
+  canvasToLocal,
+  localToCanvas,
+  shouldHideSideHandles,
+  ROTATE_HANDLE_OFFSET,
+  type HandleId,
+} from './transformHandles';
+
+const isCurvedOrWarpedText = (layer: TextLayer): boolean =>
+  (layer.curve ?? 0) !== 0 || (layer.warpType ?? 'none') !== 'none';
 
 interface CanvasEngineProps {
   state: EditorState;
@@ -38,6 +64,10 @@ interface CanvasEngineProps {
   onTemplateDragReturn?: () => void;
   /** Move all layers in a template group at once (batch move, no history push) */
   onGroupMove?: (moves: Array<{ layerId: string; x: number; y: number }>) => void;
+  /** Update layer transform / fontSize during direct-manipulation resize or rotate */
+  onLayerTransformChange?: (layerId: string, updates: Partial<Layer>) => void;
+  /** Called when a user drops a local image or SVG file directly onto the canvas */
+  onImageDrop?: (file: File) => void;
 }
 
 const CanvasEngine: React.FC<CanvasEngineProps> = ({
@@ -65,6 +95,8 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   onTemplateDragOutside,
   onTemplateDragReturn,
   onGroupMove,
+  onLayerTransformChange,
+  onImageDrop,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -96,11 +128,30 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   
   // Gradient tool state
   const [gradientStart, setGradientStart] = useState<{ x: number; y: number } | null>(null);
+  const curvedInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (editingTextLayerId) {
+      curvedInputRef.current?.focus();
+    }
+  }, [editingTextLayerId]);
   const [gradientEnd, setGradientEnd] = useState<{ x: number; y: number } | null>(null);
 
-  // Image cache to store loaded HTMLImageElement objects
+  // Image cache to store loaded HTMLImageElement objects & track failures
   const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
+  const failedImages = useRef<Set<string>>(new Set());
   const [imagesLoaded, setImagesLoaded] = useState(0); // Trigger re-render when images load
+  const [fontsLoadedTick, setFontsLoadedTick] = useState(0);
+
+  // Interactive handle drag state (8 resize + 1 rotate)
+  const [activeHandle, setActiveHandle] = useState<HandleId | null>(null);
+  const handleDragRef = useRef<{
+    layerId: string;
+    handle: HandleId;
+    startTransform: LayerTransform;
+    startFontSize?: number;
+  } | null>(null);
+  const [hoverCursor, setHoverCursor] = useState<string | null>(null);
 
   const { canvas, layers, layerOrder, selection, activeTool, toolSettings, adjustments } = state;
 
@@ -168,25 +219,36 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     return transform.trim();
   }, [adjustments]);
 
-  // Preload images when layers change
+  // Preload images when layers change (crossOrigin='anonymous' BEFORE src for Safari WebKit #291793)
   useEffect(() => {
     const imageLayers = layers.filter(l => l.type === 'image') as ImageLayer[];
     
     imageLayers.forEach(layer => {
       const src = layer.src;
-      if (!src || imageCache.current.has(src)) return;
+      if (!src || imageCache.current.has(src) || failedImages.current.has(src)) return;
       
       const img = new Image();
-      img.crossOrigin = 'anonymous'; // Handle CORS for external images
+      img.crossOrigin = 'anonymous';
       img.onload = () => {
+        failedImages.current.delete(src);
         imageCache.current.set(src, img);
         setImagesLoaded(prev => prev + 1); // Trigger re-render
       };
       img.onerror = () => {
-        console.error('Failed to load image:', src);
+        failedImages.current.add(src);
+        setImagesLoaded(prev => prev + 1);
       };
       img.src = src;
     });
+  }, [layers]);
+
+  // Preload actual caption text fonts before painting
+  useEffect(() => {
+    let cancelled = false;
+    void ensureFontsLoaded(layers).then(() => {
+      if (!cancelled) setFontsLoadedTick(prev => prev + 1);
+    });
+    return () => { cancelled = true; };
   }, [layers]);
 
   // --- Effect rendering helpers ---
@@ -274,7 +336,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
 
   // Render all layers to canvas
   const renderLayers = useCallback(() => {
-    const ctx = canvasRef.current?.getContext('2d');
+    const ctx = canvasRef.current ? getSrgbContext(canvasRef.current) : null;
     if (!ctx || !canvasRef.current) return;
 
     // Clear canvas
@@ -331,8 +393,9 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
           renderImageLayer(ctx, layer as ImageLayer);
           break;
         case 'text':
-          // Skip canvas rendering when inline textarea is visible (prevents ghost/double text)
-          if (editingTextLayerId !== layer.id) {
+          // Keep live curved/warped text visible while editing via floating pill;
+          // hide flat canvas text when in-place textarea is active (prevents ghosting)
+          if (editingTextLayerId !== layer.id || isCurvedOrWarpedText(layer as TextLayer)) {
             renderTextLayer(ctx, layer as TextLayer);
           }
           break;
@@ -363,7 +426,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
 
     // Render selection overlay
     renderSelectionOverlay();
-  }, [layers, layerOrder, canvas, selection, imagesLoaded, editingTextLayerId]);
+  }, [layers, layerOrder, canvas, selection, imagesLoaded, fontsLoadedTick, editingTextLayerId]);
 
   // Helper to get parent group's transform
   const getParentTransform = (parentId: string, layers: Layer[]): LayerTransform | null => {
@@ -416,7 +479,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
           renderImageLayer(ctx, childLayer as ImageLayer);
           break;
         case 'text':
-          if (editingTextLayerId !== childLayer.id) {
+          if (editingTextLayerId !== childLayer.id || isCurvedOrWarpedText(childLayer as TextLayer)) {
             renderTextLayer(ctx, childLayer as TextLayer);
           }
           break;
@@ -435,122 +498,47 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   };
 
   const renderImageLayer = (ctx: CanvasRenderingContext2D, layer: ImageLayer) => {
-    // Get cached image
     const img = imageCache.current.get(layer.src);
     if (!img) {
-      // Image not loaded yet, draw placeholder
-      ctx.fillStyle = '#2a2a3e';
+      const isFailed = failedImages.current.has(layer.src);
+      ctx.fillStyle = isFailed ? '#3f1d24' : '#2a2a3e';
       ctx.fillRect(0, 0, layer.transform.width, layer.transform.height);
-      ctx.fillStyle = '#6b7280';
+      if (isFailed) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.strokeRect(2, 2, Math.max(0, layer.transform.width - 4), Math.max(0, layer.transform.height - 4));
+        ctx.setLineDash([]);
+      }
+      ctx.fillStyle = isFailed ? '#fca5a5' : '#6b7280';
       ctx.font = '14px Inter, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Loading...', layer.transform.width / 2, layer.transform.height / 2);
+      ctx.fillText(
+        isFailed ? 'Image failed to load' : 'Loading...',
+        layer.transform.width / 2,
+        layer.transform.height / 2
+      );
       return;
     }
-    
-    // Apply filters
-    const { brightness, contrast, saturation, blur, grayscale, sepia } = layer.filters;
-    ctx.filter = `
-      brightness(${brightness}%)
-      contrast(${contrast}%)
-      saturate(${saturation}%)
-      blur(${blur}px)
-      grayscale(${grayscale}%)
-      sepia(${sepia}%)
-    `;
-    ctx.drawImage(img, 0, 0, layer.transform.width, layer.transform.height);
-    ctx.filter = 'none';
+
+    renderEnhancedImageLayer(ctx, img, layer);
   };
 
   const renderTextLayer = (ctx: CanvasRenderingContext2D, layer: TextLayer) => {
-    ctx.font = `${layer.fontStyle} ${layer.fontWeight} ${layer.fontSize}px ${layer.fontFamily}`;
-    ctx.fillStyle = layer.fill;
-    ctx.textAlign = layer.textAlign === 'justify' ? 'left' : layer.textAlign;
-    ctx.textBaseline = 'top';
-
-    const lines = layer.content.split('\n');
-    const lineHeight = layer.fontSize * layer.lineHeight;
-    // Vertical centering offset (match textarea paddingTop formula)
-    const visibleTextHeight = lines.length === 1
-      ? layer.fontSize
-      : layer.fontSize + (lines.length - 1) * lineHeight;
-    const vertOffset = Math.max(0, (layer.transform.height - visibleTextHeight) / 2);
-
-    // Background banner
-    if (layer.backgroundColor) {
-      const pad = layer.backgroundPadding ?? 8;
-      ctx.save();
-      ctx.fillStyle = layer.backgroundColor;
-      lines.forEach((line: string, i: number) => {
-        const metrics = ctx.measureText(line);
-        const textW = metrics.width;
-        const x = layer.textAlign === 'center' ? layer.transform.width / 2 - textW / 2 :
-                  layer.textAlign === 'right' ? layer.transform.width - textW : 0;
-        const y = vertOffset + i * lineHeight;
-        const radius = 4;
-        const bx = x - pad;
-        const by = y - pad / 2;
-        const bw = textW + pad * 2;
-        const bh = layer.fontSize + pad;
-        ctx.beginPath();
-        ctx.moveTo(bx + radius, by);
-        ctx.lineTo(bx + bw - radius, by);
-        ctx.quadraticCurveTo(bx + bw, by, bx + bw, by + radius);
-        ctx.lineTo(bx + bw, by + bh - radius);
-        ctx.quadraticCurveTo(bx + bw, by + bh, bx + bw - radius, by + bh);
-        ctx.lineTo(bx + radius, by + bh);
-        ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - radius);
-        ctx.lineTo(bx, by + radius);
-        ctx.quadraticCurveTo(bx, by, bx + radius, by);
-        ctx.closePath();
-        ctx.fill();
-      });
-      ctx.restore();
-    }
-
-    // Apply shadow from CSS textShadow string (skip if new-style effects already set shadow)
-    const hasEffectShadow = (layer.effects || []).some(
-      (e: LayerEffect) => e.enabled && (e.type === 'shadow' || e.type === 'glow')
-    );
-    const shadow = (!hasEffectShadow && layer.textShadow) ? parseTextShadow(layer.textShadow) : null;
-    if (shadow) {
-      ctx.shadowOffsetX = shadow.offsetX;
-      ctx.shadowOffsetY = shadow.offsetY;
-      ctx.shadowBlur = shadow.blur;
-      ctx.shadowColor = shadow.color;
-    }
-
-    // Stroke BEFORE fill so stroke appears behind the fill
-    if (layer.stroke && layer.strokeWidth) {
-      ctx.strokeStyle = layer.stroke;
-      ctx.lineWidth = layer.strokeWidth;
-      ctx.lineJoin = 'round';
-      lines.forEach((line: string, i: number) => {
-        const x = layer.textAlign === 'center' ? layer.transform.width / 2 :
-                  layer.textAlign === 'right' ? layer.transform.width : 0;
-        ctx.strokeText(line, x, vertOffset + i * lineHeight);
-      });
-    }
-
-    // Fill text on top
-    ctx.fillStyle = layer.fill;
-    lines.forEach((line: string, i: number) => {
-      const x = layer.textAlign === 'center' ? layer.transform.width / 2 :
-                layer.textAlign === 'right' ? layer.transform.width : 0;
-      ctx.fillText(line, x, vertOffset + i * lineHeight);
-    });
-
-    // Reset shadow state
-    if (shadow) {
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 0;
-      ctx.shadowBlur = 0;
-      ctx.shadowColor = 'transparent';
-    }
+    renderEnhancedTextLayer(ctx, layer);
+    void parseTextShadow;
   };
 
   const renderShapeLayer = (ctx: CanvasRenderingContext2D, layer: ShapeLayer) => {
+    if (layer.scrimConfig) {
+      renderScrimLayer(ctx, layer);
+      return;
+    }
+    if (layer.calloutStyle) {
+      renderCalloutShape(ctx, layer);
+      return;
+    }
     const { width, height } = layer.transform;
 
     ctx.fillStyle = layer.fill;
@@ -624,44 +612,105 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   };
 
   const renderSelectionOverlay = () => {
-    const overlayCtx = overlayCanvasRef.current?.getContext('2d');
+    const overlayCtx = overlayCanvasRef.current ? getSrgbContext(overlayCanvasRef.current) : null;
     if (!overlayCtx || !overlayCanvasRef.current) return;
 
     // Clear overlay
     overlayCtx.clearRect(0, 0, canvas.width, canvas.height);
 
-    // Draw selection boxes
+    // Draw rotated selection boxes + 8 resize handles + top rotation handle
+    const handleSize = Math.max(8, Math.round(10 / Math.max(0.25, canvas.zoom)));
     selection.layerIds.forEach(layerId => {
       const layer = layers.find(l => l.id === layerId);
       if (!layer) return;
 
-      const { x, y, width, height } = layer.transform;
+      const { x, y, width, height, rotation = 0 } = layer.transform;
+      const cx = x + width / 2;
+      const cy = y + height / 2;
 
-      overlayCtx.strokeStyle = '#3b82f6';
-      overlayCtx.lineWidth = 2;
-      overlayCtx.setLineDash([]);
-      overlayCtx.strokeRect(x, y, width, height);
+      overlayCtx.save();
+      overlayCtx.translate(cx, cy);
+      overlayCtx.rotate((rotation * Math.PI) / 180);
+      overlayCtx.strokeStyle = layer.locked ? '#f59e0b' : '#3b82f6';
+      overlayCtx.lineWidth = Math.max(1.5, 2 / Math.max(0.3, canvas.zoom));
+      overlayCtx.setLineDash(layer.locked ? [6, 4] : []);
+      overlayCtx.strokeRect(-width / 2, -height / 2, width, height);
+      overlayCtx.restore();
 
-      // Draw handles
-      const handleSize = 8;
+      // Subtle Canva-style dashed arc guide when curved text is selected
+      if (layer.type === 'text') {
+        const tl = layer as TextLayer;
+        if ((tl.curve ?? 0) !== 0 && (tl.warpType ?? 'none') === 'none') {
+          overlayCtx.save();
+          overlayCtx.translate(cx, cy);
+          overlayCtx.rotate((rotation * Math.PI) / 180);
+          overlayCtx.translate(-width / 2, -height / 2);
+          const { layout } = computeCenteredCurvedLayout(overlayCtx, tl, width, height);
+          if (Number.isFinite(layout.radius)) {
+            const circleX = layout.apexX;
+            const circleY = layout.apexY + layout.sign * layout.radius;
+            const padAngle = Math.min(0.35, 24 / Math.max(20, layout.radius));
+            const baseAngle = layout.sign > 0 ? -Math.PI / 2 : Math.PI / 2;
+            const halfSpan = layout.turn / 2 + padAngle;
+            overlayCtx.strokeStyle = 'rgba(99, 102, 241, 0.55)';
+            overlayCtx.lineWidth = Math.max(1.25, 1.5 / Math.max(0.3, canvas.zoom));
+            overlayCtx.setLineDash([6, 5]);
+            overlayCtx.beginPath();
+            overlayCtx.arc(
+              circleX,
+              circleY,
+              layout.radius,
+              baseAngle - halfSpan,
+              baseAngle + halfSpan,
+              false
+            );
+            overlayCtx.stroke();
+          }
+          overlayCtx.restore();
+        }
+      }
+
+      if (layer.locked) return;
+
+      const hideSide = shouldHideSideHandles(layer);
+      const handles = getHandlePositions(layer.transform, ROTATE_HANDLE_OFFSET, hideSide);
+      const topMid = localToCanvas(cx, cy, 0, -height / 2, rotation);
+      const rotHandle = handles.find(h => h.id === 'rotate');
+      if (rotHandle) {
+        overlayCtx.save();
+        overlayCtx.strokeStyle = '#3b82f6';
+        overlayCtx.lineWidth = 1.5;
+        overlayCtx.setLineDash([]);
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(topMid.x, topMid.y);
+        overlayCtx.lineTo(rotHandle.x, rotHandle.y);
+        overlayCtx.stroke();
+        overlayCtx.restore();
+      }
+
       overlayCtx.fillStyle = '#ffffff';
       overlayCtx.strokeStyle = '#3b82f6';
-      overlayCtx.lineWidth = 1;
-
-      const handles = [
-        { x: x - handleSize / 2, y: y - handleSize / 2 },
-        { x: x + width / 2 - handleSize / 2, y: y - handleSize / 2 },
-        { x: x + width - handleSize / 2, y: y - handleSize / 2 },
-        { x: x + width - handleSize / 2, y: y + height / 2 - handleSize / 2 },
-        { x: x + width - handleSize / 2, y: y + height - handleSize / 2 },
-        { x: x + width / 2 - handleSize / 2, y: y + height - handleSize / 2 },
-        { x: x - handleSize / 2, y: y + height - handleSize / 2 },
-        { x: x - handleSize / 2, y: y + height / 2 - handleSize / 2 },
-      ];
-
+      overlayCtx.lineWidth = 1.5;
       handles.forEach(handle => {
-        overlayCtx.fillRect(handle.x, handle.y, handleSize, handleSize);
-        overlayCtx.strokeRect(handle.x, handle.y, handleSize, handleSize);
+        if (handle.id === 'rotate') {
+          overlayCtx.beginPath();
+          overlayCtx.arc(handle.x, handle.y, handleSize * 0.65, 0, Math.PI * 2);
+          overlayCtx.fill();
+          overlayCtx.stroke();
+        } else {
+          overlayCtx.fillRect(
+            handle.x - handleSize / 2,
+            handle.y - handleSize / 2,
+            handleSize,
+            handleSize
+          );
+          overlayCtx.strokeRect(
+            handle.x - handleSize / 2,
+            handle.y - handleSize / 2,
+            handleSize,
+            handleSize
+          );
+        }
       });
     });
 
@@ -953,63 +1002,85 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       return;
     }
 
-    if (activeTool === 'move') {
-      // Check if clicked on a layer for dragging
-      const clickedLayer = [...layerOrder].reverse().find(layerId => {
+    // Hit-test helper respecting curved text polar bounds and layer rotation
+    const findHitLayer = (px: number, py: number): string | undefined => {
+      const ctx = canvasRef.current ? getSrgbContext(canvasRef.current) : null;
+      return [...layerOrder].reverse().find(layerId => {
         const layer = layers.find(l => l.id === layerId);
         if (!layer || !layer.visible) return false;
-        const { x, y, width, height } = layer.transform;
-        return coords.x >= x && coords.x <= x + width &&
-               coords.y >= y && coords.y <= y + height;
-      });
-      if (clickedLayer) {
-        onLayerSelect(clickedLayer);
-        const layer = layers.find(l => l.id === clickedLayer)!;
-        setIsDraggingLayer(true);
-        setDraggedLayerId(clickedLayer);
-        setDragStartPos(coords);
-        setDragLayerStartTransform({ x: layer.transform.x, y: layer.transform.y });
-        // Store start transforms of all group members for group dragging
-        if (layer.groupId) {
-          const starts = new Map<string, { x: number; y: number }>();
-          layers.filter(l => l.groupId === layer.groupId).forEach(l => {
-            starts.set(l.id, { x: l.transform.x, y: l.transform.y });
-          });
-          groupDragStartTransformsRef.current = starts;
-        } else {
-          groupDragStartTransformsRef.current = new Map();
+        if (layer.type === 'text') {
+          const tl = layer as TextLayer;
+          if ((tl.curve ?? 0) !== 0 && (tl.warpType ?? 'none') === 'none' && ctx) {
+            const cx = tl.transform.x + tl.transform.width / 2;
+            const cy = tl.transform.y + tl.transform.height / 2;
+            const local = canvasToLocal(cx, cy, px, py, tl.transform.rotation || 0);
+            ctx.save();
+            const { layout, strokePad } = computeCenteredCurvedLayout(
+              ctx,
+              tl,
+              tl.transform.width,
+              tl.transform.height
+            );
+            ctx.restore();
+            return hitTestCurvedText(
+              local.x + tl.transform.width / 2,
+              local.y + tl.transform.height / 2,
+              layout,
+              tl.fontSize,
+              strokePad + 12
+            );
+          }
         }
-      } else {
-        onLayerSelect(null);
-      }
-      return;
-    }
-
-    if (activeTool === 'select') {
-      // Click to select a layer; template-group layers are also draggable
-      // so the user can drag them off-canvas to remove without switching tools
-      const clickedLayer = [...layerOrder].reverse().find(layerId => {
-        const layer = layers.find(l => l.id === layerId);
-        if (!layer || !layer.visible) return false;
-        const { x, y, width, height } = layer.transform;
-        return coords.x >= x && coords.x <= x + width &&
-               coords.y >= y && coords.y <= y + height;
+        return hitTestRotatedBox(px, py, layer.transform);
       });
+    };
+
+    if (activeTool === 'move' || activeTool === 'select') {
+      // 1. Check active resize/rotate handles on currently selected unlocked layer first
+      if (selection.layerIds.length === 1) {
+        const selected = layers.find(l => l.id === selection.layerIds[0]);
+        if (selected && selected.visible && !selected.locked) {
+          const hitRadius = Math.max(10, 14 / Math.max(0.25, canvas.zoom));
+          const handle = hitTestHandles(
+            coords.x,
+            coords.y,
+            selected.transform,
+            hitRadius,
+            ROTATE_HANDLE_OFFSET,
+            shouldHideSideHandles(selected)
+          );
+          if (handle) {
+            setActiveHandle(handle);
+            handleDragRef.current = {
+              layerId: selected.id,
+              handle,
+              startTransform: { ...selected.transform },
+              startFontSize: selected.type === 'text' ? (selected as TextLayer).fontSize : undefined,
+            };
+            return;
+          }
+        }
+      }
+
+      // 2. Hit-test layers to select & immediately drag ANY unlocked layer
+      const clickedLayer = findHitLayer(coords.x, coords.y);
       if (clickedLayer) {
         onLayerSelect(clickedLayer);
         const layer = layers.find(l => l.id === clickedLayer)!;
-        // Template-group layers: enable drag so user can drag off canvas to remove
-        if (layer.groupId) {
+        if (!layer.locked) {
           setIsDraggingLayer(true);
           setDraggedLayerId(clickedLayer);
           setDragStartPos(coords);
           setDragLayerStartTransform({ x: layer.transform.x, y: layer.transform.y });
-          // Store start transforms of all group members for group dragging
-          const starts = new Map<string, { x: number; y: number }>();
-          layers.filter(l => l.groupId === layer.groupId).forEach(l => {
-            starts.set(l.id, { x: l.transform.x, y: l.transform.y });
-          });
-          groupDragStartTransformsRef.current = starts;
+          if (layer.groupId) {
+            const starts = new Map<string, { x: number; y: number }>();
+            layers.filter(l => l.groupId === layer.groupId).forEach(l => {
+              starts.set(l.id, { x: l.transform.x, y: l.transform.y });
+            });
+            groupDragStartTransformsRef.current = starts;
+          } else {
+            groupDragStartTransformsRef.current = new Map();
+          }
         }
       } else {
         onLayerSelect(null);
@@ -1018,6 +1089,8 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
 
     if (activeTool === 'text') {
+      // Prevent browser mousedown focus shift from immediately blurring the new inline textarea
+      e.preventDefault();
       // Create text layer at click position, start inline editing
       onTextCreate?.(coords.x, coords.y);
       onToolChange?.('select');
@@ -1088,6 +1161,53 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       return;
     }
 
+    // Direct manipulation: active resize / rotate handle drag
+    if (activeHandle && handleDragRef.current) {
+      const coords = getCanvasCoords(e);
+      const { layerId, handle, startTransform, startFontSize } = handleDragRef.current;
+      const targetLayer = layers.find(l => l.id === layerId);
+      if (targetLayer) {
+        if (handle === 'rotate') {
+          const nextRotation = computeRotatedAngle(startTransform, coords.x, coords.y, e.shiftKey);
+          onLayerTransformChange?.(layerId, {
+            transform: { ...startTransform, rotation: nextRotation },
+          });
+        } else {
+          const updates = computeResizedLayerUpdates(
+            targetLayer,
+            startTransform,
+            startFontSize,
+            handle,
+            coords.x,
+            coords.y,
+            e.shiftKey
+          );
+          onLayerTransformChange?.(layerId, updates);
+        }
+      }
+      return;
+    }
+
+    // Update hover cursor when hovering selection handles
+    if (!isDraggingLayer && !isDrawing && !isPanning && (activeTool === 'select' || activeTool === 'move') && selection.layerIds.length === 1) {
+      const selected = layers.find(l => l.id === selection.layerIds[0]);
+      if (selected && selected.visible && !selected.locked) {
+        const coords = getCanvasCoords(e);
+        const hitRadius = Math.max(10, 14 / Math.max(0.25, canvas.zoom));
+        const handle = hitTestHandles(
+          coords.x,
+          coords.y,
+          selected.transform,
+          hitRadius,
+          ROTATE_HANDLE_OFFSET,
+          shouldHideSideHandles(selected)
+        );
+        setHoverCursor(handle ? getHandleCursor(handle) : null);
+      } else if (hoverCursor) {
+        setHoverCursor(null);
+      }
+    }
+
     // Move tool layer dragging
     if (isDraggingLayer && draggedLayerId) {
       const coords = getCanvasCoords(e);
@@ -1140,6 +1260,12 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   const handleMouseUp = () => {
     if (isPanning) {
       setIsPanning(false);
+      return;
+    }
+
+    if (activeHandle) {
+      setActiveHandle(null);
+      handleDragRef.current = null;
       return;
     }
 
@@ -1364,8 +1490,11 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     setCropRect(null);
   };
 
-  // Cursor based on tool
+  // Cursor based on tool or active/hovered handle
   const getCursor = () => {
+    if (activeHandle === 'rotate') return 'grabbing';
+    if (activeHandle) return getHandleCursor(activeHandle);
+    if (hoverCursor && (activeTool === 'select' || activeTool === 'move')) return hoverCursor;
     switch (activeTool) {
       case 'hand': return isPanning ? 'grabbing' : 'grab';
       case 'move': return isDraggingLayer ? 'grabbing' : 'move';
@@ -1382,8 +1511,31 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
   };
 
+  const handleFileDragOver = (e: React.DragEvent) => {
+    if (onImageDrop && e.dataTransfer.types.includes('Files')) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  const handleFileDrop = (e: React.DragEvent) => {
+    if (!onImageDrop || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    const files = Array.from(e.dataTransfer.files).filter(
+      f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg|heic|heif)$/i.test(f.name)
+    );
+    if (files.length === 0) return;
+    e.preventDefault();
+    files.forEach(f => onImageDrop(f));
+  };
+
   return (
-    <div className="canvas-container">
+    <div
+      className="canvas-container"
+      role="application"
+      aria-label="Thumbnail canvas workspace"
+      onDragOver={handleFileDragOver}
+      onDrop={handleFileDrop}
+    >
       <div
         ref={containerRef}
         className="canvas-viewport"
@@ -1446,22 +1598,95 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
               selection={selection}
               onRemoveGroup={onRemoveTemplateGroup}
             />
-            {/* Inline text editing overlay with seamless type-to-drag zones */}
+            {/* Inline text editing overlay: floating pill for curved/warped text, metric-synced box for flat text */}
             {editingTextLayerId && (() => {
               const editLayer = layers.find(
                 (l): l is TextLayer => l.id === editingTextLayerId && l.type === 'text'
               );
               if (!editLayer) return null;
               const t = editLayer.transform;
+
+              if (isCurvedOrWarpedText(editLayer)) {
+                const pillW = Math.min(360, Math.max(220, canvas.width - 16));
+                const pillLeft = Math.max(
+                  8,
+                  Math.min(canvas.width - pillW - 8, t.x + t.width / 2 - pillW / 2)
+                );
+                const belowTop = t.y + t.height + 14;
+                const pillTop = belowTop + 90 > canvas.height ? Math.max(8, t.y - 86) : belowTop;
+                const modeLabel = (editLayer.warpType ?? 'none') !== 'none' ? 'warped' : 'curved';
+                return (
+                  <div
+                    className="inline-edit-curved-pill"
+                    role="dialog"
+                    aria-label={`Edit ${modeLabel} text`}
+                    style={{
+                      position: 'absolute',
+                      left: pillLeft,
+                      top: pillTop,
+                      width: pillW,
+                      zIndex: 60,
+                      background: 'rgba(17, 24, 39, 0.94)',
+                      border: '1.5px solid rgba(99, 102, 241, 0.85)',
+                      borderRadius: 10,
+                      padding: '8px 10px',
+                      boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
+                      boxSizing: 'border-box',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color: '#a5b4fc',
+                        marginBottom: 4,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                      }}
+                    >
+                      <span>Editing {modeLabel} text (live preview)</span>
+                      <span style={{ color: '#9ca3af' }}>Esc to finish</span>
+                    </div>
+                    <textarea
+                      ref={curvedInputRef}
+                      className="inline-edit-textarea inline-edit-textarea--curved"
+                      aria-label={`Live ${modeLabel} text input`}
+                      rows={2}
+                      value={editLayer.content}
+                      onChange={e => onTextContentChange?.(editLayer.id, e.target.value)}
+                      onBlur={() => onTextEditEnd?.()}
+                      onMouseDown={e => e.stopPropagation()}
+                      onKeyDown={e => {
+                        if (e.key === 'Escape') onTextEditEnd?.();
+                      }}
+                      style={{
+                        width: '100%',
+                        background: 'rgba(255, 255, 255, 0.06)',
+                        border: '1px solid rgba(255, 255, 255, 0.14)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        color: '#f9fafb',
+                        fontFamily: 'Inter, sans-serif',
+                        fontSize: 16,
+                        lineHeight: '22px',
+                        outline: 'none',
+                        resize: 'none',
+                        boxSizing: 'border-box',
+                      }}
+                    />
+                  </div>
+                );
+              }
+
               const grabPad = 12; // px — outer grab zone around the textarea
-              // Approximate vertical centering: compute top padding
+              const strokePad = editLayer.strokeWidth || 0;
+              const bgPad = editLayer.backgroundColor ? (editLayer.backgroundPadding ?? 10) : 0;
+              const isAreaText = editLayer.autoWidth === false;
+              const padX = isAreaText ? TEXT_BOX_PAD_X + strokePad + bgPad : 4;
               const lineCount = Math.max(1, (editLayer.content || '').split('\n').length);
-              // Use fontSize for glyph height + lineHeight spacing between lines
-              const lineH = editLayer.fontSize * (editLayer.lineHeight || 1.4);
-              const textHeight = lineCount === 1
-                ? editLayer.fontSize  // single line: just glyph height
-                : editLayer.fontSize + (lineCount - 1) * lineH; // multi-line: first line + rest with spacing
-              const vertPad = Math.max(0, (t.height - textHeight) / 2);
+              const lineH = Math.ceil(editLayer.fontSize * (editLayer.lineHeight || 1.15));
+              const textareaContentHeight = lineCount * lineH;
+              const vertPad = Math.max(0, Math.floor((t.height - textareaContentHeight) / 2));
               return (
                 <div
                   style={{
@@ -1470,6 +1695,8 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
                     top: t.y - grabPad,
                     width: t.width + grabPad * 2,
                     height: t.height + grabPad * 2,
+                    transform: t.rotation ? `rotate(${t.rotation}deg)` : undefined,
+                    transformOrigin: 'center center',
                     zIndex: 50,
                     cursor: 'grab',
                     border: '1.5px dashed rgba(168,85,247,0.7)',
@@ -1488,9 +1715,12 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
                   }}
                 >
                   <textarea
+                    className="inline-edit-textarea"
                     autoFocus
+                    wrap={isAreaText ? 'soft' : 'off'}
                     value={editLayer.content}
                     onChange={e => onTextContentChange?.(editLayer.id, e.target.value)}
+                    onBlur={() => onTextEditEnd?.()}
                     onKeyDown={e => {
                       if (e.key === 'Escape') onTextEditEnd?.();
                     }}
@@ -1507,13 +1737,19 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
                       height: t.height,
                       boxSizing: 'border-box',
                       paddingTop: vertPad,
+                      paddingLeft: padX,
+                      paddingRight: padX,
                       color: editLayer.fill,
                       fontFamily: editLayer.fontFamily,
                       fontSize: editLayer.fontSize,
                       fontWeight: editLayer.fontWeight,
                       fontStyle: editLayer.fontStyle,
                       textAlign: editLayer.textAlign as CanvasTextAlign,
-                      lineHeight: editLayer.lineHeight,
+                      letterSpacing: `${editLayer.letterSpacing || 0}px`,
+                      textTransform: editLayer.textTransform,
+                      lineHeight: `${lineH}px`,
+                      whiteSpace: isAreaText ? 'pre-wrap' : 'pre',
+                      overflowWrap: isAreaText ? 'anywhere' : 'normal',
                       caretColor: '#a855f7',
                       cursor: 'text',
                     }}
