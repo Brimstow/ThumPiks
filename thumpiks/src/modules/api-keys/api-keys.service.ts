@@ -59,10 +59,16 @@ export class ApiKeyService {
     return isProductionLike() ? 'live' : 'test';
   }
 
-  async createApiKey(
-    userId: string,
-    input: CreateApiKeyInput
-  ): Promise<CreatedApiKeyResult> {
+  private prepareCreateInput(input: CreateApiKeyInput): {
+    name: string;
+    scopes: string[];
+    expiresAt: Date | null;
+    source: 'manual' | 'cli_device';
+    deviceInfo: ApiKeyMetadata['deviceInfo'];
+    plaintext: string;
+    keyPrefix: string;
+    keyHash: string;
+  } {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (name.length === 0 || name.length > MAX_KEY_NAME_LENGTH) {
       throw new InvalidApiKeyInputError(
@@ -90,30 +96,72 @@ export class ApiKeyService {
       this.pepper
     );
 
+    return {
+      name,
+      scopes,
+      expiresAt: input.expiresAt ?? null,
+      source: input.source === 'cli_device' ? 'cli_device' : 'manual',
+      deviceInfo: input.deviceInfo ?? null,
+      plaintext,
+      keyPrefix,
+      keyHash,
+    };
+  }
+
+  async createApiKey(
+    userId: string,
+    input: CreateApiKeyInput
+  ): Promise<CreatedApiKeyResult> {
+    const prepared = this.prepareCreateInput(input);
     const created = await this.repository.createWithActiveCap(
       {
         userId,
-        name,
-        keyPrefix,
-        keyHash,
-        scopes,
-        expiresAt: input.expiresAt ?? null,
+        name: prepared.name,
+        keyPrefix: prepared.keyPrefix,
+        keyHash: prepared.keyHash,
+        scopes: prepared.scopes,
+        expiresAt: prepared.expiresAt,
+        source: prepared.source,
+        deviceInfo: prepared.deviceInfo,
       },
       MAX_ACTIVE_API_KEYS
     );
 
     return {
-      id: created.id,
-      userId: created.userId,
-      name: created.name,
-      keyPrefix: created.keyPrefix,
-      scopes: created.scopes,
-      lastUsedAt: created.lastUsedAt,
-      expiresAt: created.expiresAt,
-      revokedAt: created.revokedAt,
-      createdAt: created.createdAt,
-      plaintext,
+      ...created,
+      plaintext: prepared.plaintext,
     };
+  }
+
+  async createApiKeyInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    input: CreateApiKeyInput
+  ): Promise<CreatedApiKeyResult> {
+    const prepared = this.prepareCreateInput(input);
+    const created = await this.repository.createWithActiveCapInTx(
+      tx,
+      {
+        userId,
+        name: prepared.name,
+        keyPrefix: prepared.keyPrefix,
+        keyHash: prepared.keyHash,
+        scopes: prepared.scopes,
+        expiresAt: prepared.expiresAt,
+        source: prepared.source,
+        deviceInfo: prepared.deviceInfo,
+      },
+      MAX_ACTIVE_API_KEYS
+    );
+
+    return {
+      ...created,
+      plaintext: prepared.plaintext,
+    };
+  }
+
+  async countActiveApiKeys(userId: string): Promise<number> {
+    return this.repository.countActiveByUser(userId);
   }
 
   async listApiKeys(userId: string): Promise<ApiKeyMetadata[]> {
@@ -184,6 +232,16 @@ export class ApiKeyService {
 
   async revokeApiKey(id: string, userId: string): Promise<boolean> {
     const count = await this.repository.revokeById(id, userId, 'user_revoked');
+    if (count === 0) {
+      return false;
+    }
+
+    this.lastUsedThrottle.delete(id);
+    return true;
+  }
+
+  async revokeCurrentApiKey(id: string, userId: string): Promise<boolean> {
+    const count = await this.repository.revokeById(id, userId, 'cli_logout');
     if (count === 0) {
       return false;
     }

@@ -63,6 +63,7 @@ import ChangelogPage from './pages/ChangelogPage';
 import VideoEditorPage from './pages/VideoEditorPage';
 import CreatePlusPage from './pages/CreatePlusPage';
 import DemoCheckout from './components/dashboard/DemoCheckout';
+import { CliAuthorizePage } from './features/api-keys';
 
 // Import custom styles
 import './styles/animations.css';
@@ -253,6 +254,16 @@ function App() {
                 element={
                   <ProtectedRoute>
                     <DemoCheckout />
+                  </ProtectedRoute>
+                }
+              />
+
+              {/* CLI Device Authorization (RFC 8628 browser approve page) */}
+              <Route
+                path="/cli/authorize"
+                element={
+                  <ProtectedRoute>
+                    <CliAuthorizePage />
                   </ProtectedRoute>
                 }
               />

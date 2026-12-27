@@ -74,6 +74,7 @@ import polarWebhookRoutes from './modules/billing/polar-webhook.routes';
 import userSettingsRoutes from './modules/user/user-settings.routes';
 import accountRoutes from './modules/account/account.routes';
 import { apiKeysRoutes } from './modules/api-keys';
+import { cliAuthRoutes } from './modules/cli-auth';
 import visionRoutes from './modules/vision/vision.routes';
 import visualSearchRoutes from './modules/visual-search/visual-search.routes';
 import abTestingRoutes from './modules/ab-testing/ab-testing.routes';
@@ -500,6 +501,7 @@ if (!isProductionLike()) {
 }
 
 // Routes
+app.use('/api/auth/device', cliAuthRoutes);
 app.use(
   '/api/auth',
   createAuthRoutes(

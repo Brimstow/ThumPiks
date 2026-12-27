@@ -956,6 +956,8 @@ model ApiKey {
   keyPrefix     String
   keyHash       String    @unique
   scopes        String[]  @default([])
+  source        String    @default("manual")
+  deviceInfo    Json?
   lastUsedAt    DateTime?
   expiresAt     DateTime?
   revokedAt     DateTime?
@@ -982,4 +984,27 @@ model ApiIdempotencyRecord {
 
   @@unique([userId, route, idempotencyKey])
   @@index([expiresAt])
+}
+
+model CliDeviceAuth {
+  id                 String    @id @default(uuid())
+  deviceCodeHash     String    @unique
+  userCodeNormalized String    @unique
+  userCodeDisplay    String
+  status             String    @default("pending")
+  userId             String?
+  scopes             String[]  @default([])
+  deviceName         String
+  deviceInfo         Json?
+  intervalSeconds    Int       @default(5)
+  lastPolledAt       DateTime?
+  slowDownCount      Int       @default(0)
+  approvedAt         DateTime?
+  consumedAt         DateTime?
+  apiKeyId           String?
+  expiresAt          DateTime
+  createdAt          DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@index([userId])
 }

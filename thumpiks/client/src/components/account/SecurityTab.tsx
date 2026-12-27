@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Shield, Smartphone, Monitor, Globe, Clock, RefreshCw } from 'lucide-react';
 import * as accountService from '../../services/account.service';
 import type { TwoFactorStatus, ActiveSession, LoginHistoryEntry } from '../../services/account.service';
+import { ApiKeysSection } from '../../features/api-keys';
 
 const SecurityTab: React.FC = () => {
   const [twoFactorStatus, setTwoFactorStatus] = useState<TwoFactorStatus | null>(null);
@@ -47,6 +48,9 @@ const SecurityTab: React.FC = () => {
 
   return (
     <>
+      {/* Connected CLI Devices & Manual API Keys */}
+      <ApiKeysSection />
+
       {/* Two-Factor Authentication */}
       <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 sm:p-6">
         <div className="flex flex-col sm:flex-row items-start justify-between gap-3">
