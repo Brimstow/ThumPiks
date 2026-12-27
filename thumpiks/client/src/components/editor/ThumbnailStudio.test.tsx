@@ -99,14 +99,24 @@ jest.mock('./panels/ToolsPanel', () => ({ __esModule: true, default: () => <div 
 jest.mock('../ui/Tooltip', () => ({ __esModule: true, default: ({ children }: any) => <>{children}</> }));
 
 // Mock hooks and stores that require external providers
+const mockHydrateDocument = jest.fn();
+let mockIsModified = false;
 jest.mock('./hooks/useEditorState', () => ({
   useEditorState: () => ({
-    state: { isModified: false, layers: [], selectedLayerId: null, adjustments: { brightness: 0, contrast: 0, saturation: 0 }, history: { past: [], future: [] } },
+    state: {
+      isModified: mockIsModified,
+      layers: [],
+      layerOrder: [],
+      selectedLayerId: null,
+      canvas: { width: 1280, height: 720, zoom: 1, panX: 0, panY: 0, backgroundColor: '#1a1a2e' },
+      adjustments: { brightness: 0, contrast: 0, saturation: 0 },
+      history: { past: [], future: [] },
+    },
     dispatch: jest.fn(),
     addImageLayer: jest.fn(), addTextLayer: jest.fn(), addShapeLayer: jest.fn(), addDrawingLayer: jest.fn(),
     selectLayer: jest.fn(), clearSelection: jest.fn(), selectedLayers: [], orderedLayers: [],
     canUndo: false, canRedo: false,
-    updateAdjustments: jest.fn(), markSaved: jest.fn(),
+    updateAdjustments: jest.fn(), hydrateDocument: mockHydrateDocument, markSaved: jest.fn(),
     setSmartSelection: jest.fn(), clearSmartSelection: jest.fn(), smartSelection: null,
     clearCanvas: jest.fn(),
   }),
@@ -133,6 +143,7 @@ describe('ThumbnailStudio', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockIsModified = false;
   });
 
   describe('basic rendering', () => {
@@ -169,27 +180,151 @@ describe('ThumbnailStudio', () => {
   });
 
   describe('thumbnail loading', () => {
-    it('creates base layer when thumbnailData is provided', async () => {
-      const thumbnailData = {
-        id: 'thumb-123',
-        imageUrl: 'https://example.com/thumbnail.png',
-        title: 'Test Thumbnail',
-        parameters: {},
+    it('atomically hydrates Background layer sized to match canvas dimensions', async () => {
+      const originalImage = global.Image;
+      const mockDecode = jest.fn().mockResolvedValue(undefined);
+      (global as any).Image = class MockImage {
+        crossOrigin = '';
+        complete = false;
+        naturalWidth = 1080;
+        naturalHeight = 1920;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        decode = mockDecode;
+        set src(_v: string) {
+          this.complete = true;
+        }
       };
 
-      renderWithProviders(
-        <ThumbnailStudio
-          {...defaultProps}
-          thumbnailId="thumb-123"
-          thumbnailData={thumbnailData}
-        />
-      );
+      try {
+        const thumbnailData = {
+          id: 'thumb-123',
+          imageUrl: 'https://example.com/thumbnail.png',
+          title: 'Portrait Short',
+          parameters: {},
+        };
 
-      // Wait for layer to be created (via useEffect)
-      await waitFor(() => {
-        // The layers panel should show the Background layer
-        expect(screen.queryByText('No layers yet.')).not.toBeInTheDocument();
-      });
+        renderWithProviders(
+          <ThumbnailStudio
+            {...defaultProps}
+            thumbnailId="thumb-123"
+            thumbnailData={thumbnailData}
+          />
+        );
+
+        await waitFor(() => {
+          expect(mockHydrateDocument).toHaveBeenCalledTimes(1);
+        });
+
+        const payload = mockHydrateDocument.mock.calls[0][0];
+        expect(payload.canvas).toEqual({ width: 1080, height: 1920 });
+        expect(payload.layers).toHaveLength(1);
+        expect(payload.layers[0].name).toBe('Background');
+        expect(payload.layers[0].transform.width).toBe(payload.canvas.width);
+        expect(payload.layers[0].transform.height).toBe(payload.canvas.height);
+        expect(payload.layerOrder).toEqual([payload.layers[0].id]);
+      } finally {
+        global.Image = originalImage;
+      }
+    });
+
+    it('clamps huge probed image dimensions to cross-browser canvas limits', async () => {
+      const originalImage = global.Image;
+      const mockDecode = jest.fn().mockResolvedValue(undefined);
+      (global as any).Image = class MockImage {
+        crossOrigin = '';
+        complete = false;
+        naturalWidth = 12000;
+        naturalHeight = 6000;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        decode = mockDecode;
+        set src(_v: string) {
+          this.complete = true;
+        }
+      };
+
+      try {
+        renderWithProviders(
+          <ThumbnailStudio
+            {...defaultProps}
+            thumbnailId="thumb-huge"
+            thumbnailData={{
+              id: 'thumb-huge',
+              imageUrl: 'https://example.com/huge.png',
+              title: 'Huge Image',
+              parameters: {},
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(mockHydrateDocument).toHaveBeenCalledTimes(1);
+        });
+
+        const payload = mockHydrateDocument.mock.calls[0][0];
+        expect(payload.canvas).toEqual({ width: 4096, height: 2048 });
+        expect(payload.layers[0].transform.width).toBe(4096);
+        expect(payload.layers[0].transform.height).toBe(2048);
+      } finally {
+        global.Image = originalImage;
+      }
+    });
+
+    it('skips hydrateDocument if the document becomes modified while probing', async () => {
+      const originalImage = global.Image;
+      let resolveDecode: (() => void) | null = null;
+      (global as any).Image = class MockImage {
+        crossOrigin = '';
+        complete = false;
+        naturalWidth = 1280;
+        naturalHeight = 720;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        decode = () => new Promise<void>(resolve => { resolveDecode = resolve; });
+        set src(_v: string) {
+          this.complete = false;
+        }
+      };
+
+      try {
+        const thumbnailData = {
+          id: 'thumb-race',
+          imageUrl: 'https://example.com/slow.png',
+          title: 'Slow Image',
+          parameters: {},
+        };
+
+        const { rerender } = renderWithProviders(
+          <ThumbnailStudio
+            {...defaultProps}
+            thumbnailId="thumb-race"
+            thumbnailData={thumbnailData}
+          />
+        );
+
+        expect(screen.getByRole('status')).toHaveTextContent('Loading image...');
+
+        mockIsModified = true;
+        rerender(
+          <TooltipProvider>
+            <ThumbnailStudio
+              {...defaultProps}
+              thumbnailId="thumb-race"
+              thumbnailData={thumbnailData}
+            />
+          </TooltipProvider>
+        );
+
+        resolveDecode?.();
+        await waitFor(() => {
+          expect(screen.queryByRole('status')).not.toBeInTheDocument();
+        });
+
+        expect(mockHydrateDocument).not.toHaveBeenCalled();
+      } finally {
+        global.Image = originalImage;
+      }
     });
   });
 

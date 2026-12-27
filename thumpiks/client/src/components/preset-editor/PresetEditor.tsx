@@ -98,22 +98,6 @@ const PresetEditor: React.FC<PresetEditorProps> = ({ preset, onClose, onOpenFull
   const canvasContainerRef = useRef<HTMLDivElement>(null);
   const { callBackendAI, isLoading: isAILoading } = useBackendAI();
 
-  // Auto-fit canvas to viewport on mount so all presets are centered and visible
-  useEffect(() => {
-    const container = canvasContainerRef.current;
-    if (!container) return;
-    // Wait one frame for layout to settle
-    const raf = requestAnimationFrame(() => {
-      const rect = container.getBoundingClientRect();
-      const padding = 48;
-      const scaleX = (rect.width - padding) / preset.width;
-      const scaleY = (rect.height - padding) / preset.height;
-      const fitZoom = Math.min(scaleX, scaleY, 1);
-      dispatch({ type: 'SET_CANVAS', canvas: { zoom: fitZoom, panX: 0, panY: 0 } });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [preset.width, preset.height, dispatch]);
-
   // ---- Handlers (same pattern as ThumbnailStudio) ---
   const handleLayerSelect = useCallback((layerId: string | null) => {
     if (layerId) selectLayer(layerId);
@@ -566,6 +550,7 @@ const PresetEditor: React.FC<PresetEditorProps> = ({ preset, onClose, onOpenFull
         <div className="preset-editor__canvas" ref={canvasContainerRef}>
           <CanvasEngine
             state={state}
+            documentKey={`${preset.platform}-${preset.width}x${preset.height}`}
             onZoomChange={handleZoomChange}
             onPanChange={handlePanChange}
             onLayerSelect={handleLayerSelect}

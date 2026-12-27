@@ -74,6 +74,13 @@ import { useSubscription } from '../../hooks/useSubscription';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
 import { useEditorKeyboardShortcuts } from './hooks/useEditorKeyboardShortcuts';
 import { useEditorExport } from './hooks/useEditorExport';
+import {
+  DEFAULT_CANVAS_WIDTH,
+  DEFAULT_CANVAS_HEIGHT,
+  clampCanvasDimensions,
+  probeImageDimensions,
+  createBackgroundImageLayer,
+} from './utils/probeImageDimensions';
 import Icons from './EditorIcons';
 import './ThumbnailStudio.css';
 
@@ -127,7 +134,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     smartSelection,
     // Clear canvas
     clearCanvas,
-  } = useEditorState(1920, 1080);
+  } = useEditorState(
+    platformPreset?.width ?? DEFAULT_CANVAS_WIDTH,
+    platformPreset?.height ?? DEFAULT_CANVAS_HEIGHT
+  );
 
   // Editor mode (Simple/Pro toggle)
   const { isSimpleMode } = useEditorMode();
@@ -139,6 +149,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [activeTab, setActiveTab] = useState<PanelTab>('layers');
   const [isPanelCollapsed, setIsPanelCollapsed] = useState(false);
   const [isFullCanvas, setIsFullCanvas] = useState(false);
+  const [isHydratingImage, setIsHydratingImage] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [showFeedMock, setShowFeedMock] = useState(false);
   const [feedMockPreview, setFeedMockPreview] = useState<string | null>(null);
@@ -156,7 +167,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     showPlayButton: false,
     showTitle: true,
     durationText: '10:30',
-    titleText: 'Video Title Preview',
+    titleText: thumbnailData?.title || 'Video Title Preview',
   });
   const [smartGuides, setSmartGuides] = useState<SmartGuidesState>({
     enabled: false,
@@ -208,41 +219,117 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     editVersionRef.current += 1;
   }, [state.layers, state.layerOrder, state.adjustments, state.canvas]);
 
-  // Load initial image or thumbnail data if provided (hydrating saved layers when present, including empty cleared canvases)
+  // Load initial image or thumbnail data atomically (matching image natural dimensions when no saved document exists)
   const hydratedThumbnailIdRef = useRef<string | null>(null);
+  const hydratedInitialImageRef = useRef<string | null>(null);
+  const isModifiedRef = useRef(state.isModified);
+  isModifiedRef.current = state.isModified;
+
   useEffect(() => {
+    if (!thumbnailData?.title) return;
+    setPlatformPreview(prev =>
+      prev.titleText === 'Video Title Preview'
+        ? { ...prev, titleText: thumbnailData.title! }
+        : prev
+    );
+  }, [thumbnailData?.title]);
+
+  useEffect(() => {
+    let cancelled = false;
+
     if (thumbnailData) {
       if (hydratedThumbnailIdRef.current === thumbnailData.id) return;
-      hydratedThumbnailIdRef.current = thumbnailData.id;
 
       const doc = thumbnailData.parameters?.canvasDocument;
       if (doc && Array.isArray(doc.layers)) {
+        hydratedThumbnailIdRef.current = thumbnailData.id;
+        setIsHydratingImage(false);
+        const clamped = doc.canvas
+          ? clampCanvasDimensions(doc.canvas.width, doc.canvas.height)
+          : { width: DEFAULT_CANVAS_WIDTH, height: DEFAULT_CANVAS_HEIGHT };
         hydrateDocument({
           layers: doc.layers,
           layerOrder: doc.layerOrder,
           canvas: doc.canvas
             ? {
-                width: doc.canvas.width,
-                height: doc.canvas.height,
+                width: clamped.width,
+                height: clamped.height,
                 backgroundColor: doc.canvas.backgroundColor,
               }
-            : { width: 1280, height: 720 },
+            : { width: DEFAULT_CANVAS_WIDTH, height: DEFAULT_CANVAS_HEIGHT },
           adjustments: thumbnailData.parameters?.edits,
         });
         return;
       }
 
       if (thumbnailData.imageUrl) {
-        addImageLayer(thumbnailData.imageUrl, 'Background', true);
-        dispatch({ type: 'SET_CANVAS', canvas: { width: 1280, height: 720 } });
-        if (thumbnailData.parameters?.edits) {
-          updateAdjustments(thumbnailData.parameters.edits);
-        }
+        setIsHydratingImage(true);
+        void (async () => {
+          try {
+            const probed = await probeImageDimensions(thumbnailData.imageUrl);
+            if (cancelled || isModifiedRef.current) return;
+            const { width: targetW, height: targetH } = clampCanvasDimensions(
+              probed?.width ?? platformPreset?.width ?? DEFAULT_CANVAS_WIDTH,
+              probed?.height ?? platformPreset?.height ?? DEFAULT_CANVAS_HEIGHT
+            );
+            const bgLayer = createBackgroundImageLayer(
+              thumbnailData.imageUrl,
+              targetW,
+              targetH,
+              true
+            );
+            hydratedThumbnailIdRef.current = thumbnailData.id;
+            hydrateDocument({
+              layers: [bgLayer],
+              layerOrder: [bgLayer.id],
+              canvas: { width: targetW, height: targetH },
+              adjustments: thumbnailData.parameters?.edits,
+            });
+          } finally {
+            if (!cancelled) {
+              setIsHydratingImage(false);
+            }
+          }
+        })();
       }
     } else if (initialImage) {
-      addImageLayer(initialImage, 'Background');
+      if (hydratedInitialImageRef.current === initialImage) return;
+
+      setIsHydratingImage(true);
+      void (async () => {
+        try {
+          const probed = platformPreset
+            ? null
+            : await probeImageDimensions(initialImage);
+          if (cancelled || isModifiedRef.current) return;
+          const { width: targetW, height: targetH } = clampCanvasDimensions(
+            platformPreset?.width ?? probed?.width ?? DEFAULT_CANVAS_WIDTH,
+            platformPreset?.height ?? probed?.height ?? DEFAULT_CANVAS_HEIGHT
+          );
+          const bgLayer = createBackgroundImageLayer(
+            initialImage,
+            targetW,
+            targetH,
+            false
+          );
+          hydratedInitialImageRef.current = initialImage;
+          hydrateDocument({
+            layers: [bgLayer],
+            layerOrder: [bgLayer.id],
+            canvas: { width: targetW, height: targetH },
+          });
+        } finally {
+          if (!cancelled) {
+            setIsHydratingImage(false);
+          }
+        }
+      })();
     }
-  }, [thumbnailData, initialImage, addImageLayer, dispatch, updateAdjustments, hydrateDocument]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [thumbnailData, initialImage, platformPreset, hydrateDocument]);
 
   // Keyboard shortcuts are registered via useEditorKeyboardShortcuts below (after handleSave/handleExport are defined)
 
@@ -301,13 +388,17 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   }, [dispatch]);
 
   const handleAddLayer = useCallback((type: LayerType) => {
+    const centerX = Math.round(state.canvas.width / 2);
+    const centerY = Math.round(state.canvas.height / 2);
     switch (type) {
       case 'text':
-        addTextLayer('New Text', 100, 100);
+        addTextLayer('New Text', 0, 0, { centerAt: { x: centerX, y: centerY } });
         break;
-      case 'shape':
-        addShapeLayer('rectangle', 100, 100, 200, 200);
+      case 'shape': {
+        const size = Math.min(200, Math.round(Math.min(state.canvas.width, state.canvas.height) * 0.3));
+        addShapeLayer('rectangle', Math.max(0, Math.round(centerX - size / 2)), Math.max(0, Math.round(centerY - size / 2)), size, size);
         break;
+      }
       case 'drawing':
         addDrawingLayer();
         break;
@@ -329,7 +420,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         input.click();
         break;
     }
-  }, [addTextLayer, addShapeLayer, addDrawingLayer, addImageLayer]);
+  }, [addTextLayer, addShapeLayer, addDrawingLayer, addImageLayer, state.canvas.width, state.canvas.height]);
 
   const handleGroupLayers = useCallback(() => {
     const ids = selectionRef.current.layerIds;
@@ -1427,8 +1518,30 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         {/* Canvas Area with Floating Toolbar - Wrapped in CanvasDropZone for template drag-drop */}
         <CanvasDropZone>
         <div ref={canvasContainerRef} className="canvas-area-wrapper">
+          {isHydratingImage && (
+            <div
+              role="status"
+              aria-busy="true"
+              aria-live="polite"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                zIndex: 40,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'rgba(10, 10, 20, 0.55)',
+                color: '#e5e7eb',
+                fontSize: 13,
+                pointerEvents: 'all',
+              }}
+            >
+              Loading image...
+            </div>
+          )}
           <CanvasWithDragPreview
             state={state}
+            documentKey={thumbnailData?.id || initialImage || 'blank'}
             onZoomChange={handleZoomChange}
             onPanChange={handlePanChange}
             onLayerSelect={handleLayerSelect}

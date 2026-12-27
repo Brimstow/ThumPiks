@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useCallback, useState, useMemo } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useCallback, useState, useMemo } from 'react';
 import type { EditorState, Layer, LayerTransform, LayerEffect, GroupLayer, TextLayer, ImageLayer, ShapeLayer, DrawingLayer, DrawingPath } from '../types/editor.types';
 import { parseTextShadow } from '../../../constants/text-styles';
 import { INLINE_EDIT_STYLES } from '../../../hooks/useInlineTextEdit';
@@ -35,6 +35,8 @@ import {
   ROTATE_HANDLE_OFFSET,
   type HandleId,
 } from './transformHandles';
+
+const MIN_ZOOM = 0.02;
 
 const isCurvedOrWarpedText = (layer: TextLayer): boolean =>
   (layer.curve ?? 0) !== 0 || (layer.warpType ?? 'none') !== 'none';
@@ -79,6 +81,8 @@ interface CanvasEngineProps {
   onLayerTransformSilent?: (layerId: string, updates: Partial<Layer>) => void;
   /** Called when a user drops a local image or SVG file directly onto the canvas */
   onImageDrop?: (file: File) => void;
+  /** Stable identifier for the loaded document — resets auto-fit zoom when changed */
+  documentKey?: string;
 }
 
 const CanvasEngine: React.FC<CanvasEngineProps> = ({
@@ -110,10 +114,20 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   onLayerTransformChange,
   onLayerTransformSilent,
   onImageDrop,
+  documentKey,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const hasUserZoomedRef = useRef(false);
+  const latestZoomRef = useRef(state.canvas.zoom);
+  const latestPanRef = useRef({ x: state.canvas.panX, y: state.canvas.panY });
+  const onZoomChangeRef = useRef(onZoomChange);
+  const onPanChangeRef = useRef(onPanChange);
+  latestZoomRef.current = state.canvas.zoom;
+  latestPanRef.current = { x: state.canvas.panX, y: state.canvas.panY };
+  onZoomChangeRef.current = onZoomChange;
+  onPanChangeRef.current = onPanChange;
   const [isPanning, setIsPanning] = useState(false);
   const [isDrawing, setIsDrawing] = useState(false);
   const [lastPosition, setLastPosition] = useState({ x: 0, y: 0 });
@@ -1067,9 +1081,10 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
 
     if (activeTool === 'zoom') {
+      hasUserZoomedRef.current = true;
       // Click to zoom in, Alt+Click to zoom out
       if (e.altKey) {
-        onZoomChange(Math.max(canvas.zoom / 1.25, 0.1));
+        onZoomChange(Math.max(canvas.zoom / 1.25, MIN_ZOOM));
       } else {
         onZoomChange(Math.min(canvas.zoom * 1.25, 5));
       }
@@ -1094,6 +1109,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
 
   const handleMouseMove = (e: React.MouseEvent) => {
     if (isPanning) {
+      hasUserZoomedRef.current = true;
       const dx = e.clientX - lastPosition.x;
       const dy = e.clientY - lastPosition.y;
       onPanChange(canvas.panX + dx, canvas.panY + dy);
@@ -1379,10 +1395,11 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   }, [isDragOutside, onRemoveTemplateGroup, onTemplateDragReturn, layers, draggedLayerId]);
 
   const handleWheel = (e: React.WheelEvent) => {
+    hasUserZoomedRef.current = true;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const delta = e.deltaY > 0 ? 0.9 : 1.1;
-      const newZoom = Math.min(Math.max(canvas.zoom * delta, 0.1), 5);
+      const newZoom = Math.min(Math.max(canvas.zoom * delta, MIN_ZOOM), 5);
       onZoomChange(newZoom);
     } else {
       onPanChange(canvas.panX - e.deltaX, canvas.panY - e.deltaY);
@@ -1422,16 +1439,58 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
   };
 
+  // Single-writer auto-fit zoom helper (measures clientWidth/clientHeight to ignore CSS transforms)
+  const computeAndApplyFit = useCallback((resetPan: boolean) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const availW = el.clientWidth;
+    const availH = el.clientHeight;
+    if (availW <= 0 || availH <= 0 || canvas.width <= 0 || canvas.height <= 0) return;
+    const FIT_PADDING = 48;
+    const padX = Math.min(FIT_PADDING, Math.floor(availW * 0.2));
+    const padY = Math.min(FIT_PADDING, Math.floor(availH * 0.2));
+    const scaleX = (availW - padX) / canvas.width;
+    const scaleY = (availH - padY) / canvas.height;
+    const fitZoom = Math.round(Math.max(MIN_ZOOM, Math.min(scaleX, scaleY, 1)) * 10000) / 10000;
+    if (Math.abs(fitZoom - latestZoomRef.current) >= 0.001) {
+      onZoomChangeRef.current(fitZoom);
+    }
+    if (resetPan && (latestPanRef.current.x !== 0 || latestPanRef.current.y !== 0)) {
+      onPanChangeRef.current(0, 0);
+    }
+  }, [canvas.width, canvas.height]);
+
+  // Reset auto-fit latch and fit synchronously when document or canvas dimensions change
+  useLayoutEffect(() => {
+    hasUserZoomedRef.current = false;
+    computeAndApplyFit(true);
+  }, [canvas.width, canvas.height, documentKey, computeAndApplyFit]);
+
+  // Re-fit on viewport resize while the user hasn't manually zoomed or panned
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (!hasUserZoomedRef.current) {
+        computeAndApplyFit(true);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [computeAndApplyFit]);
+
   // Zoom controls
-  const zoomIn = () => onZoomChange(Math.min(canvas.zoom * 1.25, 5));
-  const zoomOut = () => onZoomChange(Math.max(canvas.zoom / 1.25, 0.1));
+  const zoomIn = () => {
+    hasUserZoomedRef.current = true;
+    onZoomChange(Math.min(canvas.zoom * 1.25, 5));
+  };
+  const zoomOut = () => {
+    hasUserZoomedRef.current = true;
+    onZoomChange(Math.max(canvas.zoom / 1.25, MIN_ZOOM));
+  };
   const zoomFit = () => {
-    if (!containerRef.current) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    const scaleX = (rect.width - 48) / canvas.width;
-    const scaleY = (rect.height - 48) / canvas.height;
-    onZoomChange(Math.min(scaleX, scaleY, 1));
-    onPanChange(0, 0);
+    hasUserZoomedRef.current = false;
+    computeAndApplyFit(true);
   };
 
   // Crop controls

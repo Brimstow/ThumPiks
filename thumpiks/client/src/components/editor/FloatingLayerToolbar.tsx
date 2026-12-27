@@ -7,6 +7,7 @@
 
 import React, { useState, useMemo, useCallback } from 'react';
 import { useBackendAI, BackendAIOperation } from '../../hooks/useBackendAI';
+import { useModelTiers } from '../../features/ai-tools';
 import type { Layer, ImageLayer } from './types/editor.types';
 import Tooltip from '../ui/Tooltip';
 
@@ -24,7 +25,6 @@ interface AIAction {
   id: BackendAIOperation;
   label: string;
   icon: React.ReactNode;
-  creditCost: number;
   requiresImage: boolean;
 }
 
@@ -80,21 +80,18 @@ const AI_ACTIONS: AIAction[] = [
     id: 'remove-background',
     label: 'Remove BG',
     icon: <Icons.RemoveBg />,
-    creditCost: 1,
     requiresImage: true,
   },
   {
     id: 'enhance',
     label: 'Enhance',
     icon: <Icons.Enhance />,
-    creditCost: 1,
     requiresImage: true,
   },
   {
     id: 'upscale',
     label: 'Upscale',
     icon: <Icons.Upscale />,
-    creditCost: 2,
     requiresImage: true,
   },
 ];
@@ -109,8 +106,22 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
   canvasContainerRef,
 }) => {
   const { callBackendAI, isLoading, progress } = useBackendAI();
+  const { getFlatConfig, getDefault } = useModelTiers();
   const [activeOperation, setActiveOperation] = useState<BackendAIOperation | null>(null);
   const [hoveredAction, setHoveredAction] = useState<string | null>(null);
+
+  const getActionCreditCost = useCallback((actionId: BackendAIOperation): number | null => {
+    switch (actionId) {
+      case 'remove-background':
+        return getFlatConfig('remove-bg')?.credits ?? null;
+      case 'enhance':
+        return getFlatConfig('enhance')?.credits ?? null;
+      case 'upscale':
+        return getDefault('upscale')?.credits ?? null;
+      default:
+        return null;
+    }
+  }, [getFlatConfig, getDefault]);
 
   // Get the first selected image layer (AI ops only work on images)
   const selectedImageLayer = useMemo(() => {
@@ -213,10 +224,15 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
       {AI_ACTIONS.map((action) => {
         const isActive = activeOperation === action.id;
         const isDisabled = isLoading || !action.requiresImage;
+        const creditCost = getActionCreditCost(action.id);
+        const tooltipLabel =
+          typeof creditCost === 'number'
+            ? `${action.label} (${creditCost} credit${creditCost === 1 ? '' : 's'})`
+            : action.label;
 
         return (
           <div key={action.id} className="floating-toolbar__btn-wrapper">
-            <Tooltip content={`${action.label} (${action.creditCost} credit${action.creditCost > 1 ? 's' : ''})`} side="top">
+            <Tooltip content={tooltipLabel} side="top">
             <button
               className={`floating-toolbar__btn ${isActive ? 'floating-toolbar__btn--active' : ''}`}
               onClick={() => handleAIAction(action)}

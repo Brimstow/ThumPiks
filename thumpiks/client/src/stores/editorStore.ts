@@ -202,7 +202,7 @@ const createHistoryEntry = (
   adjustments: { ...adjustments },
 });
 
-const createInitialState = (width = 1920, height = 1080): EditorStoreState => {
+const createInitialState = (width = 1280, height = 720): EditorStoreState => {
   const layers: Layer[] = [];
   const layerOrder: string[] = [];
   const selection: Selection = { layerIds: [] };
@@ -585,7 +585,7 @@ export function createEditorStore(storageKey: string) {
       // RESET
       // ============================================
 
-      reset: (width = 1920, height = 1080) => set(createInitialState(width, height)),
+      reset: (width = 1280, height = 720) => set(createInitialState(width, height)),
 
       // ============================================
       // CLEAR CANVAS (preserves dimensions/settings)
