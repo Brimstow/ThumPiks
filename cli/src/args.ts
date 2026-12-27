@@ -1,0 +1,796 @@
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
+import {
+  CLI_VERSION,
+  EXIT_CODES,
+  VALID_STYLES,
+  VALID_TIERS,
+  type GenerationTier,
+  type ThumbnailStyle,
+} from './constants.js';
+import { CliError } from './errors.js';
+
+export interface GlobalFlags {
+  json: boolean;
+  quiet: boolean;
+  apiUrl?: string;
+}
+
+export type ParsedCommand =
+  | { kind: 'help'; global: GlobalFlags }
+  | { kind: 'version'; global: GlobalFlags }
+  | {
+      kind: 'command';
+      command: 'auth login';
+      global: GlobalFlags;
+      options: { noBrowser: boolean; noWait: boolean; resume: boolean };
+    }
+  | {
+      kind: 'command';
+      command: 'auth status';
+      global: GlobalFlags;
+      options: Record<string, never>;
+    }
+  | {
+      kind: 'command';
+      command: 'auth logout';
+      global: GlobalFlags;
+      options: { force: boolean };
+    }
+  | {
+      kind: 'command';
+      command: 'brand-kits list';
+      global: GlobalFlags;
+      options: Record<string, never>;
+    }
+  | {
+      kind: 'command';
+      command: 'generate';
+      global: GlobalFlags;
+      options: {
+        prompt: string;
+        variants: number;
+        tier: GenerationTier;
+        style?: ThumbnailStyle;
+        projectId?: string;
+        brandKit?: boolean | string;
+        outDir?: string;
+        idempotencyKey?: string;
+      };
+    }
+  | {
+      kind: 'command';
+      command: 'projects list';
+      global: GlobalFlags;
+      options: { page?: number; limit?: number; search?: string };
+    }
+  | {
+      kind: 'command';
+      command: 'projects get';
+      global: GlobalFlags;
+      options: { id: string };
+    }
+  | {
+      kind: 'command';
+      command: 'projects create';
+      global: GlobalFlags;
+      options: { name: string; description?: string; parentProjectId?: string };
+    }
+  | {
+      kind: 'command';
+      command: 'export';
+      global: GlobalFlags;
+      options: {
+        id: string;
+        outPath: string;
+        width?: number;
+        height?: number;
+      };
+    }
+  | {
+      kind: 'command';
+      command: 'editor-command';
+      global: GlobalFlags;
+      options: { prompt: string; contextJson: string };
+    };
+
+export const HELP_TEXT = `thumpiks v${CLI_VERSION} — ThumPiks AI Thumbnail CLI
+
+Usage:
+  thumpiks <command> [options]
+
+Commands:
+  auth login [--no-browser] [--no-wait | --resume]
+                                         Authorize this device via browser (RFC 8628)
+  auth status                            Show active auth source, user, and scopes
+  auth logout [--force]                  Revoke current CLI key and clear local creds
+  brand-kits list                        List your brand kit settings
+  generate --prompt <text> [options]     Generate 1..4 thumbnail variants
+    --variants <1-4>                     Number of variants (default: 1)
+    --tier <flash|standard|pro>          Model quality tier (default: standard)
+    --style <style>                      Optional preset (${VALID_STYLES.join(', ')})
+    --project-id <id>                    Target project ID
+    --brand-kit [id]                     Apply default brand kit or specific ID
+    --no-brand-kit                       Explicitly disable brand kit enrichment
+    --out <dir>                          Download generated 1280x720 PNGs to <dir>
+    --idempotency-key <key>              Custom Idempotency-Key for safe retries
+  projects list [--page N] [--limit N] [--search <q>]
+  projects get <projectId>
+  projects create --name <name> [--description <text>] [--parent-id <id>]
+  export <thumbnailId> --out <file.png> [--width N] [--height N]
+  editor-command --prompt <text> --context <json>
+
+Global options:
+  --json                                 Emit pure JSON envelope on stdout
+  --quiet                                Suppress non-error stderr progress logs
+  --api-url <url>                        Override API origin (env: THUMPIKS_API_URL)
+  -h, --help                             Show this help message
+  -v, --version                          Show CLI version
+
+Auth:
+  Use \`thumpiks auth login\` for interactive sign-in, or set THUMPIKS_API_KEY in CI.
+  Never pass API keys via CLI flags.
+`;
+
+const FORBIDDEN_SECRET_FLAGS = new Set(['--api-key', '--token']);
+
+const GLOBAL_OPTIONS = {
+  json: { type: 'boolean' },
+  quiet: { type: 'boolean' },
+  'api-url': { type: 'string' },
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
+} as const satisfies ParseArgsOptionsConfig;
+
+function assertNoForbiddenFlags(argv: string[]): void {
+  for (const arg of argv) {
+    if (arg === '--') break;
+    const eqIdx = arg.indexOf('=');
+    const flag = eqIdx >= 0 ? arg.slice(0, eqIdx) : arg;
+    if (FORBIDDEN_SECRET_FLAGS.has(flag)) {
+      throw new CliError(
+        `Refusing "${flag}" to prevent leaking secrets in shell history or process lists. Use \`thumpiks auth login\` or set the THUMPIKS_API_KEY environment variable.`,
+        {
+          code: 'SECRET_FLAG_FORBIDDEN',
+          exitCode: EXIT_CODES.USAGE,
+        }
+      );
+    }
+  }
+}
+
+function getStringFlag(
+  values: Record<string, unknown>,
+  key: string
+): string | undefined {
+  if (!Object.hasOwn(values, key)) return undefined;
+  const val = values[key];
+  return typeof val === 'string' ? val : undefined;
+}
+
+function getBoolFlag(
+  values: Record<string, unknown>,
+  key: string
+): boolean {
+  return Object.hasOwn(values, key) && values[key] === true;
+}
+
+function buildKnownFlagSets(
+  options: ParseArgsOptionsConfig,
+  includeGlobal: boolean
+): { longFlags: Set<string>; shortChars: Set<string> } {
+  const longFlags = new Set<string>();
+  const shortChars = new Set<string>();
+
+  const register = (cfg: ParseArgsOptionsConfig) => {
+    for (const [name, desc] of Object.entries(cfg)) {
+      longFlags.add(`--${name}`);
+      if (desc.type === 'boolean') {
+        longFlags.add(`--no-${name}`);
+      }
+      if (desc.short) {
+        shortChars.add(desc.short);
+      }
+    }
+  };
+
+  register(options);
+  if (includeGlobal) {
+    register(GLOBAL_OPTIONS);
+  }
+  return { longFlags, shortChars };
+}
+
+function isKnownFlagToken(
+  value: string,
+  known: { longFlags: Set<string>; shortChars: Set<string> }
+): boolean {
+  if (value === '--') return true;
+  if (value.startsWith('--')) {
+    const eqIdx = value.indexOf('=');
+    const flag = eqIdx >= 0 ? value.slice(0, eqIdx) : value;
+    return known.longFlags.has(flag);
+  }
+  if (/^-[a-zA-Z]$/.test(value)) {
+    return known.shortChars.has(value[1]!);
+  }
+  if (/^-[a-zA-Z]{2,}$/.test(value)) {
+    return [...value.slice(1)].every(ch => known.shortChars.has(ch));
+  }
+  return false;
+}
+
+function inlineHyphenValuesForStringOptions(
+  args: string[],
+  options: ParseArgsOptionsConfig,
+  known: { longFlags: Set<string>; shortChars: Set<string> }
+): string[] {
+  const stringLongFlags = new Set<string>();
+  const stringShortFlags = new Set<string>();
+  for (const [name, desc] of Object.entries(options)) {
+    if (desc.type === 'string') {
+      stringLongFlags.add(`--${name}`);
+      if (desc.short) {
+        stringShortFlags.add(`-${desc.short}`);
+      }
+    }
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const cur = args[i]!;
+    if (cur === '--') {
+      out.push(...args.slice(i));
+      break;
+    }
+    const next = args[i + 1];
+    if (
+      (stringLongFlags.has(cur) || stringShortFlags.has(cur)) &&
+      next !== undefined &&
+      next.startsWith('-') &&
+      !isKnownFlagToken(next, known)
+    ) {
+      out.push(`${cur}=${next}`);
+      i += 1;
+      continue;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
+function parseStrict<T extends ParseArgsOptionsConfig>(
+  args: string[],
+  options: T
+): { values: Record<string, unknown>; positionals: string[] } {
+  const known = buildKnownFlagSets(options, true);
+  // Node's util.parseArgs({ strict: true }) rejects un-inlined `-...` values via
+  // checkOptionLikeValue; rewrite non-flag values (e.g. `--prompt -draft`) to `--prompt=-draft`.
+  const normalizedArgs = inlineHyphenValuesForStringOptions(args, options, known);
+
+  let result;
+  try {
+    result = parseArgs({
+      args: normalizedArgs,
+      options,
+      strict: true,
+      allowPositionals: true,
+      tokens: true,
+    });
+  } catch (err) {
+    throw new CliError(err instanceof Error ? err.message : String(err), {
+      code: 'INVALID_ARGUMENTS',
+      exitCode: EXIT_CODES.USAGE,
+      cause: err,
+    });
+  }
+
+  for (const token of result.tokens) {
+    if (
+      token.kind === 'option' &&
+      typeof token.value === 'string' &&
+      !token.inlineValue &&
+      isKnownFlagToken(token.value, known)
+    ) {
+      throw new CliError(
+        `Option "--${token.name}" is missing a value (got flag "${token.value}"). Use "--${token.name}=${token.value}" for literal flag text.`,
+        {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        }
+      );
+    }
+  }
+
+  return {
+    values: result.values as Record<string, unknown>,
+    positionals: result.positionals,
+  };
+}
+
+function extractGlobalAndRest(argv: string[]): {
+  global: GlobalFlags;
+  help: boolean;
+  version: boolean;
+  positionals: string[];
+  restAfterGlobal: string[];
+} {
+  let stage1;
+  try {
+    stage1 = parseArgs({
+      args: argv,
+      options: GLOBAL_OPTIONS,
+      strict: false,
+      allowPositionals: true,
+      tokens: true,
+    });
+  } catch (err) {
+    throw new CliError(err instanceof Error ? err.message : String(err), {
+      code: 'INVALID_ARGUMENTS',
+      exitCode: EXIT_CODES.USAGE,
+      cause: err,
+    });
+  }
+
+  const values = stage1.values as Record<string, unknown>;
+  const global: GlobalFlags = {
+    json: getBoolFlag(values, 'json'),
+    quiet: getBoolFlag(values, 'quiet'),
+    ...(getStringFlag(values, 'api-url') !== undefined
+      ? { apiUrl: getStringFlag(values, 'api-url') }
+      : {}),
+  };
+
+  // Strip recognized global flags so subcommand strict parsers only see subcommand flags
+  const globalKnown = buildKnownFlagSets(GLOBAL_OPTIONS, false);
+  const skipIndexes = new Set<number>();
+  for (const token of stage1.tokens) {
+    if (token.kind !== 'option') continue;
+    if (Object.hasOwn(GLOBAL_OPTIONS, token.name)) {
+      if (
+        typeof token.value === 'string' &&
+        !token.inlineValue &&
+        isKnownFlagToken(token.value, globalKnown)
+      ) {
+        throw new CliError(
+          `Option "--${token.name}" is missing a value (got flag "${token.value}").`,
+          {
+            code: 'INVALID_ARGUMENTS',
+            exitCode: EXIT_CODES.USAGE,
+          }
+        );
+      }
+      skipIndexes.add(token.index);
+      if (typeof token.value === 'string' && !token.inlineValue) {
+        skipIndexes.add(token.index + 1);
+      }
+    }
+  }
+
+  const restAfterGlobal = argv.filter((_, idx) => !skipIndexes.has(idx));
+  const positionals = stage1.tokens
+    .filter(
+      (t): t is Extract<typeof t, { kind: 'positional' }> =>
+        t.kind === 'positional'
+    )
+    .map(t => t.value);
+
+  return {
+    global,
+    help: getBoolFlag(values, 'help'),
+    version: getBoolFlag(values, 'version'),
+    positionals,
+    restAfterGlobal,
+  };
+}
+
+function parsePositiveInt(
+  raw: string,
+  name: string,
+  min: number,
+  max: number
+): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new CliError(`${name} must be an integer between ${min} and ${max}.`, {
+      code: 'INVALID_ARGUMENTS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new CliError(`${name} must be an integer between ${min} and ${max}.`, {
+      code: 'INVALID_ARGUMENTS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return n;
+}
+
+function extractBrandKitFlag(args: string[]): {
+  brandKit?: boolean | string;
+  remaining: string[];
+} {
+  let brandKit: boolean | string | undefined;
+  const remaining: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      remaining.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--no-brand-kit') {
+      brandKit = false;
+      continue;
+    }
+    if (arg.startsWith('--brand-kit=')) {
+      const val = arg.slice('--brand-kit='.length).trim();
+      brandKit = val ? val : true;
+      continue;
+    }
+    if (arg === '--brand-kit') {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        brandKit = next;
+        i += 1;
+      } else {
+        brandKit = true;
+      }
+      continue;
+    }
+    remaining.push(arg);
+  }
+
+  return { brandKit, remaining };
+}
+
+function dropLeadingPositionals(args: string[], count: number): string[] {
+  const result: string[] = [];
+  let dropped = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (dropped < count && !token.startsWith('-')) {
+      dropped += 1;
+      continue;
+    }
+    result.push(token);
+  }
+  return result;
+}
+
+export function parseCliArgs(argv: string[]): ParsedCommand {
+  assertNoForbiddenFlags(argv);
+
+  const { global, help, version, positionals, restAfterGlobal } =
+    extractGlobalAndRest(argv);
+
+  if (version) {
+    return { kind: 'version', global };
+  }
+  if (help || positionals.length === 0) {
+    return { kind: 'help', global };
+  }
+
+  const primary = positionals[0]!;
+  const secondary = positionals[1];
+
+  if (primary === 'auth') {
+    if (secondary === 'login') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
+        'no-browser': { type: 'boolean' },
+        'no-wait': { type: 'boolean' },
+        resume: { type: 'boolean' },
+      } as const);
+      if (sub.positionals.length > 0) {
+        throw new CliError(
+          `Unexpected argument for \`auth login\`: "${sub.positionals[0]}"`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      const noWait = getBoolFlag(sub.values, 'no-wait');
+      const resume = getBoolFlag(sub.values, 'resume');
+      if (noWait && resume) {
+        throw new CliError(
+          'Cannot combine `--no-wait` and `--resume`. Start login with `--no-wait`, then finish with `--resume`.',
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      return {
+        kind: 'command',
+        command: 'auth login',
+        global,
+        options: {
+          noBrowser: getBoolFlag(sub.values, 'no-browser'),
+          noWait,
+          resume,
+        },
+      };
+    }
+
+    if (secondary === 'status') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {});
+      if (sub.positionals.length > 0) {
+        throw new CliError(
+          `Unexpected argument for \`auth status\`: "${sub.positionals[0]}"`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      return {
+        kind: 'command',
+        command: 'auth status',
+        global,
+        options: {},
+      };
+    }
+
+    if (secondary === 'logout') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
+        force: { type: 'boolean' },
+      } as const);
+      if (sub.positionals.length > 0) {
+        throw new CliError(
+          `Unexpected argument for \`auth logout\`: "${sub.positionals[0]}"`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      return {
+        kind: 'command',
+        command: 'auth logout',
+        global,
+        options: { force: getBoolFlag(sub.values, 'force') },
+      };
+    }
+
+    throw new CliError(
+      `Unknown auth subcommand: "${secondary ?? ''}". Expected login, status, or logout.`,
+      { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+    );
+  }
+
+  if (primary === 'brand-kits') {
+    if (secondary !== 'list') {
+      throw new CliError(
+        `Unknown brand-kits subcommand: "${secondary ?? ''}". Expected list.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {});
+    if (sub.positionals.length > 0) {
+      throw new CliError(
+        `Unexpected argument for \`brand-kits list\`: "${sub.positionals[0]}"`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    return {
+      kind: 'command',
+      command: 'brand-kits list',
+      global,
+      options: {},
+    };
+  }
+
+  if (primary === 'generate') {
+    const rawSubArgs = dropLeadingPositionals(restAfterGlobal, 1);
+    const { brandKit, remaining } = extractBrandKitFlag(rawSubArgs);
+    const sub = parseStrict(remaining, {
+      prompt: { type: 'string' },
+      variants: { type: 'string' },
+      tier: { type: 'string' },
+      style: { type: 'string' },
+      'project-id': { type: 'string' },
+      out: { type: 'string' },
+      'idempotency-key': { type: 'string' },
+    } as const);
+
+    if (sub.positionals.length > 0) {
+      throw new CliError(
+        `Unexpected positional argument for \`generate\`: "${sub.positionals[0]}"`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const prompt = getStringFlag(sub.values, 'prompt')?.trim();
+    if (!prompt) {
+      throw new CliError('`generate` requires --prompt <text>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+
+    const rawVariants = getStringFlag(sub.values, 'variants');
+    const variants = rawVariants
+      ? parsePositiveInt(rawVariants, '--variants', 1, 4)
+      : 1;
+
+    const rawTier = getStringFlag(sub.values, 'tier') ?? 'standard';
+    if (!(VALID_TIERS as readonly string[]).includes(rawTier)) {
+      throw new CliError(
+        `Invalid --tier "${rawTier}". Expected one of: ${VALID_TIERS.join(', ')}.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const rawStyle = getStringFlag(sub.values, 'style');
+    if (rawStyle && !(VALID_STYLES as readonly string[]).includes(rawStyle)) {
+      throw new CliError(
+        `Invalid --style "${rawStyle}". Expected one of: ${VALID_STYLES.join(', ')}.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    return {
+      kind: 'command',
+      command: 'generate',
+      global,
+      options: {
+        prompt,
+        variants,
+        tier: rawTier as GenerationTier,
+        ...(rawStyle ? { style: rawStyle as ThumbnailStyle } : {}),
+        ...(getStringFlag(sub.values, 'project-id')
+          ? { projectId: getStringFlag(sub.values, 'project-id') }
+          : {}),
+        ...(brandKit !== undefined ? { brandKit } : {}),
+        ...(getStringFlag(sub.values, 'out')
+          ? { outDir: getStringFlag(sub.values, 'out') }
+          : {}),
+        ...(getStringFlag(sub.values, 'idempotency-key')
+          ? { idempotencyKey: getStringFlag(sub.values, 'idempotency-key') }
+          : {}),
+      },
+    };
+  }
+
+  if (primary === 'projects') {
+    if (secondary === 'list') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
+        page: { type: 'string' },
+        limit: { type: 'string' },
+        search: { type: 'string' },
+      } as const);
+      if (sub.positionals.length > 0) {
+        throw new CliError(
+          `Unexpected argument for \`projects list\`: "${sub.positionals[0]}"`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      const rawPage = getStringFlag(sub.values, 'page');
+      const rawLimit = getStringFlag(sub.values, 'limit');
+      return {
+        kind: 'command',
+        command: 'projects list',
+        global,
+        options: {
+          ...(rawPage ? { page: parsePositiveInt(rawPage, '--page', 1, 10000) } : {}),
+          ...(rawLimit ? { limit: parsePositiveInt(rawLimit, '--limit', 1, 100) } : {}),
+          ...(getStringFlag(sub.values, 'search')
+            ? { search: getStringFlag(sub.values, 'search') }
+            : {}),
+        },
+      };
+    }
+
+    if (secondary === 'get') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {});
+      const id = sub.positionals[0]?.trim();
+      if (!id || sub.positionals.length > 1) {
+        throw new CliError('`projects get` requires exactly one <projectId>.', {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      return {
+        kind: 'command',
+        command: 'projects get',
+        global,
+        options: { id },
+      };
+    }
+
+    if (secondary === 'create') {
+      const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
+        name: { type: 'string' },
+        description: { type: 'string' },
+        'parent-id': { type: 'string' },
+      } as const);
+      if (sub.positionals.length > 0) {
+        throw new CliError(
+          `Unexpected argument for \`projects create\`: "${sub.positionals[0]}"`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      const name = getStringFlag(sub.values, 'name')?.trim();
+      if (!name) {
+        throw new CliError('`projects create` requires --name <name>.', {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      return {
+        kind: 'command',
+        command: 'projects create',
+        global,
+        options: {
+          name,
+          ...(getStringFlag(sub.values, 'description')
+            ? { description: getStringFlag(sub.values, 'description') }
+            : {}),
+          ...(getStringFlag(sub.values, 'parent-id')
+            ? { parentProjectId: getStringFlag(sub.values, 'parent-id') }
+            : {}),
+        },
+      };
+    }
+
+    throw new CliError(
+      `Unknown projects subcommand: "${secondary ?? ''}". Expected list, get, or create.`,
+      { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+    );
+  }
+
+  if (primary === 'export') {
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 1), {
+      out: { type: 'string' },
+      width: { type: 'string' },
+      height: { type: 'string' },
+    } as const);
+    const id = sub.positionals[0]?.trim();
+    if (!id || sub.positionals.length > 1) {
+      throw new CliError('`export` requires exactly one <thumbnailId>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    const outPath = getStringFlag(sub.values, 'out')?.trim();
+    if (!outPath) {
+      throw new CliError('`export` requires --out <file.png>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    const rawW = getStringFlag(sub.values, 'width');
+    const rawH = getStringFlag(sub.values, 'height');
+    return {
+      kind: 'command',
+      command: 'export',
+      global,
+      options: {
+        id,
+        outPath,
+        ...(rawW ? { width: parsePositiveInt(rawW, '--width', 256, 3840) } : {}),
+        ...(rawH ? { height: parsePositiveInt(rawH, '--height', 256, 3840) } : {}),
+      },
+    };
+  }
+
+  if (primary === 'editor-command') {
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 1), {
+      prompt: { type: 'string' },
+      context: { type: 'string' },
+    } as const);
+    if (sub.positionals.length > 0) {
+      throw new CliError(
+        `Unexpected positional argument for \`editor-command\`: "${sub.positionals[0]}"`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    const prompt = getStringFlag(sub.values, 'prompt')?.trim();
+    const contextJson = getStringFlag(sub.values, 'context')?.trim();
+    if (!prompt || !contextJson) {
+      throw new CliError(
+        '`editor-command` requires --prompt <text> and --context <json>.',
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    return {
+      kind: 'command',
+      command: 'editor-command',
+      global,
+      options: { prompt, contextJson },
+    };
+  }
+
+  throw new CliError(
+    `Unknown command: "${primary}". Run \`thumpiks --help\` for usage.`,
+    { code: 'UNKNOWN_COMMAND', exitCode: EXIT_CODES.USAGE }
+  );
+}
