@@ -1,5 +1,6 @@
 import { renderHook, act } from '@testing-library/react';
 import { useEditorState } from './useEditorState';
+import { createEditorStore } from '../../../stores/editorStore';
 import { DEFAULT_ADJUSTMENTS } from '../types/editor.types';
 
 describe('useEditorState', () => {
@@ -737,6 +738,7 @@ describe('useEditorState', () => {
 
     it('ignores persisted layers from another documentId and restores matching documentId', () => {
       const mockSetProjectId = jest.fn();
+      const mockSyncFromReducer = jest.fn();
       const staleLayer = {
         id: 'stale-1',
         name: 'Stale Background',
@@ -763,7 +765,7 @@ describe('useEditorState', () => {
         adjustments: DEFAULT_ADJUSTMENTS,
         smartSelection: { mode: 'auto', points: [], masks: [], selectedMaskIds: [], isProcessing: false },
         projectId: 'doc-A',
-        syncFromReducer: jest.fn(),
+        syncFromReducer: mockSyncFromReducer,
         setProjectId: mockSetProjectId,
       })) as any;
 
@@ -771,6 +773,14 @@ describe('useEditorState', () => {
         useEditorState(1280, 720, { store: mockStoreHook, documentId: 'doc-B' })
       );
       expect(mismatch.result.current.state.layers).toEqual([]);
+      expect(mockSyncFromReducer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          layers: [],
+          layerOrder: [],
+          isModified: false,
+          projectId: 'doc-B',
+        })
+      );
       expect(mockSetProjectId).toHaveBeenCalledWith('doc-B');
 
       const match = renderHook(() =>
@@ -778,6 +788,64 @@ describe('useEditorState', () => {
       );
       expect(match.result.current.state.layers).toHaveLength(1);
       expect(match.result.current.state.layers[0].id).toBe('stale-1');
+    });
+
+    it('atomically resets a real Zustand store once on document switch without relabelling or looping', () => {
+      window.sessionStorage.removeItem('test-doc-switch-isolation');
+      const realStore = createEditorStore('test-doc-switch-isolation');
+      const docALayer = {
+        id: 'doc-a-layer',
+        name: 'Doc A Background',
+        type: 'image' as const,
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blendMode: 'normal' as const,
+        transform: { x: 0, y: 0, width: 1280, height: 720, rotation: 0, scaleX: 1, scaleY: 1, skewX: 0, skewY: 0 },
+        effects: [],
+        src: 'https://example.com/doc-a.png',
+        originalWidth: 1280,
+        originalHeight: 720,
+        filters: { brightness: 100, contrast: 100, saturation: 100, hue: 0, blur: 0, sharpen: 0, noise: 0, sepia: 0, grayscale: 0, invert: 0 },
+      };
+
+      realStore.getState().syncFromReducer({
+        layers: [docALayer],
+        layerOrder: ['doc-a-layer'],
+        isModified: true,
+        projectId: 'doc-A',
+      });
+
+      const originalReset = realStore.getState().resetForDocument;
+      const resetSpy = jest.fn((id: string | null) => originalReset(id));
+      realStore.setState({ resetForDocument: resetSpy });
+
+      const firstMount = renderHook(() =>
+        useEditorState(1280, 720, { store: realStore, documentId: 'doc-B' })
+      );
+
+      // Immediately cleared synchronously before the 300ms debounce
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      expect(resetSpy).toHaveBeenCalledWith('doc-B');
+      expect(realStore.getState().projectId).toBe('doc-B');
+      expect(realStore.getState().layers).toEqual([]);
+      expect(realStore.getState().layerOrder).toEqual([]);
+      expect(realStore.getState().isModified).toBe(false);
+      expect(firstMount.result.current.state.layers).toEqual([]);
+
+      // Trigger a rerender / state change — reset must NOT loop
+      act(() => {
+        firstMount.result.current.updateAdjustments({ brightness: 110 });
+      });
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+
+      // Remounting doc-B must NOT restore doc-A's layers
+      const remount = renderHook(() =>
+        useEditorState(1280, 720, { store: realStore, documentId: 'doc-B' })
+      );
+      expect(remount.result.current.state.layers).toEqual([]);
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      window.sessionStorage.removeItem('test-doc-switch-isolation');
     });
   });
 });

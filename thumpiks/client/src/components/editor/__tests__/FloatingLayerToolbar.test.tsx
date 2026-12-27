@@ -184,4 +184,180 @@ describe('FloatingLayerToolbar server-driven credits', () => {
       (global as any).PointerEvent = originalPE;
     }
   });
+
+  it('avoids canvas and Ask AI pill when top-right corner overlaps canvas', () => {
+    mockGetFlatConfig.mockReturnValue(null);
+    mockGetDefault.mockReturnValue(null);
+
+    const canvasEl = document.createElement('div');
+    canvasEl.className = 'canvas-wrapper';
+    // Canvas occupies top-center and top-right, leaving open dark space on the bottom-left
+    canvasEl.getBoundingClientRect = () => ({
+      left: 260,
+      top: 10,
+      right: 1120,
+      bottom: 620,
+      width: 860,
+      height: 610,
+      x: 260,
+      y: 10,
+      toJSON: () => ({}),
+    });
+
+    const askAiEl = document.createElement('button');
+    askAiEl.className = 'ai-command-trigger';
+    askAiEl.getBoundingClientRect = () => ({
+      left: 490,
+      top: 12,
+      right: 630,
+      bottom: 44,
+      width: 140,
+      height: 32,
+      x: 490,
+      y: 12,
+      toJSON: () => ({}),
+    });
+
+    const containerEl = document.createElement('div');
+    containerEl.appendChild(canvasEl);
+    containerEl.appendChild(askAiEl);
+    Object.defineProperty(containerEl, 'clientWidth', { value: 1120, configurable: true });
+    Object.defineProperty(containerEl, 'clientHeight', { value: 860, configurable: true });
+    containerEl.getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 1120,
+      bottom: 860,
+      width: 1120,
+      height: 860,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const ref = { current: containerEl };
+
+    const { container } = render(
+      <FloatingLayerToolbar
+        selectedLayers={[imageLayer]}
+        onUpdateLayer={jest.fn()}
+        canvasContainerRef={ref}
+        canvasZoom={0.8}
+      />
+    );
+
+    const toolbar = container.querySelector('.floating-toolbar') as HTMLElement;
+    Object.defineProperty(toolbar, 'offsetWidth', { value: 220, configurable: true });
+    Object.defineProperty(toolbar, 'offsetHeight', { value: 44, configurable: true });
+    render(
+      <FloatingLayerToolbar
+        selectedLayers={[imageLayer]}
+        onUpdateLayer={jest.fn()}
+        canvasContainerRef={ref}
+        canvasZoom={0.81}
+      />,
+      { container }
+    );
+
+    const match = toolbar.style.transform.match(/translate3d\(([\d.-]+)px,\s*([\d.-]+)px/);
+    expect(match).not.toBeNull();
+    const x = Number(match![1]);
+    // Placed in the free top-left dark margin (0..260), NOT overlapping canvas (260..1120) or Ask AI
+    expect(x + 220).toBeLessThanOrEqual(260);
+  });
+
+  it('cancels an active drag when selection switches away from an image layer and allows re-dragging', () => {
+    const originalPE = (global as any).PointerEvent;
+    class MockPointerEvent extends MouseEvent {
+      pointerId: number;
+      isPrimary: boolean;
+      constructor(type: string, props: PointerEventInit = {}) {
+        super(type, props);
+        this.pointerId = props.pointerId ?? 1;
+        this.isPrimary = props.isPrimary ?? true;
+      }
+    }
+    (global as any).PointerEvent = MockPointerEvent;
+
+    try {
+      mockGetFlatConfig.mockReturnValue(null);
+      mockGetDefault.mockReturnValue(null);
+
+      const containerEl = document.createElement('div');
+      Object.defineProperty(containerEl, 'clientWidth', { value: 1120, configurable: true });
+      Object.defineProperty(containerEl, 'clientHeight', { value: 860, configurable: true });
+      containerEl.getBoundingClientRect = () => ({
+        left: 0,
+        top: 0,
+        right: 1120,
+        bottom: 860,
+        width: 1120,
+        height: 860,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const ref = { current: containerEl };
+
+      const textLayer = {
+        ...imageLayer,
+        id: 'txt-1',
+        name: 'Text',
+        type: 'text' as const,
+        content: 'Hello',
+        fontFamily: 'Inter',
+        fontSize: 48,
+        fontWeight: 600,
+        fontStyle: 'normal' as const,
+        textAlign: 'left' as const,
+        lineHeight: 1.2,
+        letterSpacing: 0,
+        color: '#ffffff',
+        autoWidth: true,
+      };
+
+      const { rerender, container } = render(
+        <FloatingLayerToolbar
+          selectedLayers={[imageLayer]}
+          onUpdateLayer={jest.fn()}
+          canvasContainerRef={ref}
+        />
+      );
+
+      const handle = screen.getByRole('button', { name: /Drag floating toolbar/i });
+      fireEvent(handle, new MockPointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 1, clientX: 800, clientY: 12 }));
+      fireEvent(handle, new MockPointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 1, clientX: 700, clientY: 100 }));
+
+      // Switch selection to text layer mid-drag -> enabled flips false, drag must cancel
+      rerender(
+        <FloatingLayerToolbar
+          selectedLayers={[textLayer]}
+          onUpdateLayer={jest.fn()}
+          canvasContainerRef={ref}
+        />
+      );
+      expect(container.querySelector('.floating-toolbar')).toBeNull();
+
+      // Re-select image layer -> toolbar must NOT be stuck dragging and must drag cleanly
+      rerender(
+        <FloatingLayerToolbar
+          selectedLayers={[imageLayer]}
+          onUpdateLayer={jest.fn()}
+          canvasContainerRef={ref}
+        />
+      );
+      const toolbar = container.querySelector('.floating-toolbar') as HTMLElement;
+      expect(toolbar.className).not.toContain('floating-toolbar--dragging');
+
+      const newHandle = screen.getByRole('button', { name: /Drag floating toolbar/i });
+      fireEvent(newHandle, new MockPointerEvent('pointerdown', { bubbles: true, cancelable: true, isPrimary: true, button: 0, pointerId: 2, clientX: 800, clientY: 12 }));
+      fireEvent(newHandle, new MockPointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 2, clientX: 500, clientY: 200 }));
+      fireEvent(newHandle, new MockPointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 2, clientX: 500, clientY: 200 }));
+
+      const saved = JSON.parse(window.localStorage.getItem('thumpiks_floating_layer_toolbar_pos') || 'null');
+      expect(saved).not.toBeNull();
+      expect(saved.y).toBe(200);
+    } finally {
+      (global as any).PointerEvent = originalPE;
+    }
+  });
 });

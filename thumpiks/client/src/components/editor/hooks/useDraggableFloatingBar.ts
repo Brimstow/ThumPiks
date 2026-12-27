@@ -19,6 +19,31 @@ const EDGE_MARGIN = 12;
 const CANVAS_GAP = 12;
 const CONTROLS_BAR_HEIGHT = 36;
 const ASK_AI_CLEARANCE = 56;
+const ASK_AI_GAP = 6;
+const HUD_OBSTACLE_WEIGHT = 10;
+const DRAG_SLOP_PX = 4;
+
+interface Rect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function rectOverlapArea(a: Rect, b: Rect): number {
+  const overlapW = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+  const overlapH = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+  return overlapW * overlapH;
+}
+
+function inflateRect(r: Rect, pad: number): Rect {
+  return {
+    left: r.left - pad,
+    top: r.top - pad,
+    right: r.right + pad,
+    bottom: r.bottom + pad,
+  };
+}
 
 function readPersistedPos(storageKey: string): FloatingBarPos | null {
   try {
@@ -77,6 +102,7 @@ export function useDraggableFloatingBar({
     originY: number;
     latestX: number;
     latestY: number;
+    hasMoved: boolean;
   } | null>(null);
 
   const clampPos = useCallback((x: number, y: number): FloatingBarPos => {
@@ -112,6 +138,9 @@ export function useDraggableFloatingBar({
 
     if (containerW <= 0 || containerH <= 0) return null;
 
+    const maxX = Math.max(EDGE_MARGIN, containerW - barW - EDGE_MARGIN);
+    const maxY = Math.max(EDGE_MARGIN, containerH - CONTROLS_BAR_HEIGHT - barH - EDGE_MARGIN);
+
     const canvasWrapper =
       typeof container.querySelector === 'function'
         ? (container.querySelector('.canvas-wrapper') as HTMLElement | null)
@@ -119,29 +148,91 @@ export function useDraggableFloatingBar({
     const canvasRect = canvasWrapper ? canvasWrapper.getBoundingClientRect() : null;
     const hasCanvasRect = Boolean(canvasRect && canvasRect.width > 0 && canvasRect.height > 0);
 
-    const centerX =
-      hasCanvasRect && canvasRect
-        ? canvasRect.left - containerRect.left + (canvasRect.width - barW) / 2
-        : (containerW - barW) / 2;
-
-    if (defaultAnchor === 'below-canvas') {
-      const targetY =
-        hasCanvasRect && canvasRect
-          ? canvasRect.bottom - containerRect.top + CANVAS_GAP
-          : containerH - CONTROLS_BAR_HEIGHT - barH - EDGE_MARGIN;
-      return clampPos(centerX, targetY);
+    if (!hasCanvasRect || !canvasRect) {
+      return defaultAnchor === 'below-canvas'
+        ? clampPos((containerW - barW) / 2, maxY)
+        : clampPos(maxX, EDGE_MARGIN);
     }
 
-    // above-canvas: center above canvas when top margin clears the Ask AI pill,
-    // otherwise dock in top-right dark margin so it never overlaps Ask AI or the image.
-    if (hasCanvasRect && canvasRect) {
-      const idealTopY = canvasRect.top - containerRect.top - barH - CANVAS_GAP;
-      if (idealTopY >= ASK_AI_CLEARANCE) {
-        return clampPos(centerX, idealTopY);
+    const canvasRel: Rect = {
+      left: canvasRect.left - containerRect.left,
+      top: canvasRect.top - containerRect.top,
+      right: canvasRect.right - containerRect.left,
+      bottom: canvasRect.bottom - containerRect.top,
+    };
+
+    const askAiEl =
+      typeof container.querySelector === 'function'
+        ? (container.querySelector('.ai-command-trigger') as HTMLElement | null)
+        : null;
+    const askAiDomRect = askAiEl ? askAiEl.getBoundingClientRect() : null;
+    const askAiRect: Rect =
+      askAiDomRect && askAiDomRect.width > 0 && askAiDomRect.height > 0
+        ? inflateRect(
+            {
+              left: askAiDomRect.left - containerRect.left,
+              top: askAiDomRect.top - containerRect.top,
+              right: askAiDomRect.right - containerRect.left,
+              bottom: askAiDomRect.bottom - containerRect.top,
+            },
+            ASK_AI_GAP
+          )
+        : {
+            left: containerW / 2 - 70,
+            top: 0,
+            right: containerW / 2 + 70,
+            bottom: ASK_AI_CLEARANCE,
+          };
+
+    const canvasCenterX = canvasRel.left + (canvasRel.right - canvasRel.left - barW) / 2;
+    const candidates: FloatingBarPos[] =
+      defaultAnchor === 'below-canvas'
+        ? [
+            { x: canvasCenterX, y: canvasRel.bottom + CANVAS_GAP },
+            { x: maxX, y: maxY },
+            { x: EDGE_MARGIN, y: maxY },
+            { x: canvasRel.right + CANVAS_GAP, y: Math.min(maxY, canvasRel.bottom - barH) },
+            { x: canvasRel.left - barW - CANVAS_GAP, y: Math.min(maxY, canvasRel.bottom - barH) },
+            { x: canvasCenterX, y: canvasRel.top - barH - CANVAS_GAP },
+            { x: maxX, y: EDGE_MARGIN },
+            { x: EDGE_MARGIN, y: EDGE_MARGIN },
+          ]
+        : [
+            { x: canvasCenterX, y: canvasRel.top - barH - CANVAS_GAP },
+            { x: maxX, y: EDGE_MARGIN },
+            { x: EDGE_MARGIN, y: EDGE_MARGIN },
+            { x: canvasRel.right + CANVAS_GAP, y: Math.max(EDGE_MARGIN, canvasRel.top) },
+            { x: canvasRel.left - barW - CANVAS_GAP, y: Math.max(EDGE_MARGIN, canvasRel.top) },
+            { x: maxX, y: maxY },
+            { x: EDGE_MARGIN, y: maxY },
+          ];
+
+    const effW = Math.max(barW, 1);
+    const effH = Math.max(barH, 1);
+    let bestPos: FloatingBarPos | null = null;
+    let bestScore = Infinity;
+
+    for (const candidate of candidates) {
+      const clamped = clampPos(candidate.x, candidate.y);
+      const candRect: Rect = {
+        left: clamped.x,
+        top: clamped.y,
+        right: clamped.x + effW,
+        bottom: clamped.y + effH,
+      };
+      const score =
+        rectOverlapArea(candRect, askAiRect) * HUD_OBSTACLE_WEIGHT +
+        rectOverlapArea(candRect, canvasRel);
+      if (score === 0) {
+        return clamped;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestPos = clamped;
       }
     }
 
-    return clampPos(containerW - barW - EDGE_MARGIN, EDGE_MARGIN);
+    return bestPos ?? clampPos(maxX, EDGE_MARGIN);
   }, [containerRef, toolbarRef, defaultAnchor, clampPos]);
 
   const applyEffectivePos = useCallback(() => {
@@ -187,29 +278,42 @@ export function useDraggableFloatingBar({
     if (!active) return;
     dragRef.current = null;
     try {
-      if (active.handleEl.hasPointerCapture?.(active.pointerId)) {
+      if (active.handleEl.isConnected && active.handleEl.hasPointerCapture?.(active.pointerId)) {
         active.handleEl.releasePointerCapture(active.pointerId);
       }
     } catch {
       // Ignore capture release errors
     }
-    if (toolbarRef.current) {
+    if (active.hasMoved && toolbarRef.current) {
       toolbarRef.current.style.transform = `translate3d(${active.originX}px, ${active.originY}px, 0)`;
     }
     setIsDragging(false);
   }, [toolbarRef]);
 
-  // Escape key cancels an active drag
+  // Cancel active drag if toolbar is disabled (e.g. selection switch) or unmounted
+  useEffect(() => {
+    if (!enabled) {
+      cancelActiveDrag();
+    }
+  }, [enabled, cancelActiveDrag]);
+
+  useEffect(() => () => {
+    cancelActiveDrag();
+  }, [cancelActiveDrag]);
+
+  // Escape key cancels an active drag (capture phase prevents editor clearSelection)
   useEffect(() => {
     if (!isDragging) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         cancelActiveDrag();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
   }, [isDragging, cancelActiveDrag]);
 
   const resetPosition = useCallback(() => {
@@ -244,19 +348,24 @@ export function useDraggableFloatingBar({
       originY: currentPos.y,
       latestX: currentPos.x,
       latestY: currentPos.y,
+      hasMoved: false,
     };
-    setIsDragging(true);
-    e.preventDefault();
+    // Omit e.preventDefault() so W3C compatibility mouse events (dblclick) still fire;
+    // drag handle CSS applies touch-action: none and user-select: none.
     e.stopPropagation();
   }, [computeDefaultPos]);
 
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
     const active = dragRef.current;
     if (!active || active.pointerId !== e.pointerId) return;
-    const next = clampPos(
-      active.originX + (e.clientX - active.startX),
-      active.originY + (e.clientY - active.startY)
-    );
+    const dx = e.clientX - active.startX;
+    const dy = e.clientY - active.startY;
+    if (!active.hasMoved) {
+      if (Math.hypot(dx, dy) < DRAG_SLOP_PX) return;
+      active.hasMoved = true;
+      setIsDragging(true);
+    }
+    const next = clampPos(active.originX + dx, active.originY + dy);
     active.latestX = next.x;
     active.latestY = next.y;
     if (toolbarRef.current) {
@@ -269,11 +378,15 @@ export function useDraggableFloatingBar({
     if (!active || active.pointerId !== e.pointerId) return;
     dragRef.current = null;
     try {
-      if (active.handleEl.hasPointerCapture?.(active.pointerId)) {
+      if (active.handleEl.isConnected && active.handleEl.hasPointerCapture?.(active.pointerId)) {
         active.handleEl.releasePointerCapture(active.pointerId);
       }
     } catch {
       // Ignore capture release errors
+    }
+    if (!active.hasMoved) {
+      setIsDragging(false);
+      return;
     }
     const finalPos = { x: active.latestX, y: active.latestY };
     setPos(finalPos);
