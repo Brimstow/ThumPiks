@@ -318,7 +318,9 @@ export class OpenRouterAIService {
         refs,
         styledPrompt,
         model,
-        'generate'
+        'generate',
+        aspectRatio,
+        options?.imageSize
       );
     }
 
@@ -1979,6 +1981,17 @@ Rules:
           requestBody.modalities = ['image', 'text'];
         }
 
+        // Preserve target aspect ratio & resolution for Gemini/Google chat image models
+        if (model.includes('gemini') || model.includes('google/')) {
+          const imageConfig: Record<string, unknown> = {
+            aspect_ratio: aspectRatio,
+          };
+          if (imageSize) {
+            imageConfig.image_size = imageSize;
+          }
+          requestBody.image_config = imageConfig;
+        }
+
         // Add image_config for Gemini models
         if (model.includes('gemini') || model.includes('google/')) {
           const imageConfig: Record<string, unknown> = {
@@ -2059,7 +2072,9 @@ Rules:
     imagesBase64: string[],
     prompt: string,
     model: string,
-    toolType?: string
+    toolType?: string,
+    aspectRatio: string = '16:9',
+    imageSize?: '1K' | '2K' | '4K'
   ): Promise<string[]> {
     let lastError: Error | null = null;
 
@@ -2079,8 +2094,8 @@ Rules:
           return await this.executeDedicatedImageRequest(
             prompt,
             model,
-            '16:9',
-            undefined,
+            aspectRatio,
+            imageSize,
             imagesBase64,
             toolType
           );
@@ -2146,6 +2161,17 @@ Rules:
           model.includes('gpt-')
         ) {
           requestBody.modalities = ['image', 'text'];
+        }
+
+        // Preserve target aspect ratio & resolution for Gemini/Google chat image models
+        if (model.includes('gemini') || model.includes('google/')) {
+          const imageConfig: Record<string, unknown> = {
+            aspect_ratio: aspectRatio,
+          };
+          if (imageSize) {
+            imageConfig.image_size = imageSize;
+          }
+          requestBody.image_config = imageConfig;
         }
 
         const response = await fetch(`${this.apiUrl}/chat/completions`, {

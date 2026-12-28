@@ -928,4 +928,29 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
     assert.equal(flatRes.exitCode, EXIT_CODES.OK);
     assert.equal(seenPayloads[1]?.layered, false);
   });
+
+  it('rejects combined CLI asset payload exceeding 8 MiB before sending POST', async () => {
+    const tok = syntheticToken('test', 's');
+    const face1 = path.join(tmpDir, 'face1.png');
+    const face2 = path.join(tmpDir, 'face2.png');
+    // Two 4 MiB files base64-encode to ~10.7 MiB > 8 MiB budget
+    const bigBuf = Buffer.alloc(4 * 1024 * 1024, 0x42);
+    await fs.writeFile(face1, bigBuf);
+    await fs.writeFile(face2, bigBuf);
+
+    let called = false;
+    handler = (_req, res) => {
+      called = true;
+      res.writeHead(200);
+      res.end('{}');
+    };
+
+    const res = await execCli(
+      ['generate', '--prompt', 'Big assets', '--face', face1, '--face', face2, '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(res.exitCode, EXIT_CODES.USAGE);
+    assert.equal(JSON.parse(res.stdout).error.code, 'PAYLOAD_TOO_LARGE');
+    assert.equal(called, false);
+  });
 });

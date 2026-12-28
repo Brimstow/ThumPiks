@@ -114,7 +114,7 @@ export const PlannedBetSchema = z.object({
     'versus-contrast',
     'metaphor-scene',
   ]),
-  headline: z.string().min(1).max(60),
+  headline: z.string().min(1).max(80),
   textPreset: z.enum(['beast', 'fire', 'neon', 'clean', 'marker']),
   palette: z.object({
     primary: z.string().regex(HEX_COLOR_RE),
@@ -361,7 +361,7 @@ function enforceOrthogonality(
       extractFallbackHeadline(params.prompt)
     )
       .trim()
-      .slice(0, 60);
+      .slice(0, 80);
 
     const assetSlot =
       params.hasScreenshot || params.hasLogo
@@ -403,7 +403,7 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
     bets.push({
       textLane: lane,
       archetype,
-      headline: headlineBase.slice(0, 60),
+      headline: headlineBase.slice(0, 80),
       textPreset: pal.preset,
       palette: {
         primary:
@@ -680,10 +680,29 @@ export async function planThumbnailBets(
         continue;
       }
 
+      const rawBets = validated.data.bets;
+      const isShortResponse = rawBets.length < params.variants;
+      const paddedBets = isShortResponse
+        ? [...rawBets, ...buildFallbackBets(params).slice(rawBets.length)]
+        : rawBets;
+      if (isShortResponse) {
+        logger.warn(
+          'Thumbnail planner returned fewer bets than requested; padding with fallback bets',
+          {
+            requested: params.variants,
+            received: rawBets.length,
+            plannerModel,
+          }
+        );
+      }
+
       return {
-        bets: enforceOrthogonality(validated.data.bets, params),
-        plannerFallback: false,
+        bets: enforceOrthogonality(paddedBets, params),
+        plannerFallback: isShortResponse,
         plannerModel,
+        ...(isShortResponse
+          ? { fallbackReason: 'short_planner_response' }
+          : {}),
       };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {

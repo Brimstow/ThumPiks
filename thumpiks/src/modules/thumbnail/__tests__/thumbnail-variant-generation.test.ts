@@ -1172,5 +1172,201 @@ describe('thumbnail-variant-generation.service', () => {
       expect(mismatch.statusCode).toBe(422);
       expect(mismatch.body.code).toBe('IDEMPOTENCY_PAYLOAD_MISMATCH');
     });
+
+    it('rejects layered-only assets (logo, screenshot, inspire) in flat mode with 400 before charging', async () => {
+      mockDeductCreditsWithReceipt.mockClear();
+      const pngBuf = await sharp({
+        create: {
+          width: 32,
+          height: 32,
+          channels: 4,
+          background: { r: 0, g: 0, b: 0, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const uri = `data:image/png;base64,${pngBuf.toString('base64')}`;
+
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Flat with logo',
+          variants: 1,
+          tier: 'standard',
+          layered: false,
+          assets: { logo: uri },
+        },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(res.statusCode).toBe(400);
+      expect(res.body.code).toBe('INVALID_ASSETS');
+      expect(mockDeductCreditsWithReceipt).not.toHaveBeenCalled();
+    });
+
+    it('watermarks base plate in canvasDocument for free-tier users so no clean plate URL leaks', async () => {
+      const pngBuf = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 4,
+          background: { r: 40, g: 60, b: 120, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const cleanUri = `data:image/png;base64,${pngBuf.toString('base64')}`;
+      const wmUri = 'https://res.cloudinary.com/demo/wm-plate.png';
+
+      mockWatermarkImageUrls
+        .mockResolvedValueOnce({
+          displayUrls: [wmUri],
+          displayPublicIds: ['wm-plate-1'],
+          originalUrls: [cleanUri],
+          originalPublicIds: ['clean-plate-1'],
+          watermarked: true,
+        })
+        .mockResolvedValueOnce({
+          displayUrls: ['https://res.cloudinary.com/demo/wm-preview.png'],
+          displayPublicIds: ['wm-prev-1'],
+          originalUrls: [cleanUri],
+          originalPublicIds: ['clean-prev-1'],
+          watermarked: true,
+        });
+
+      mockGenerateSingle.mockResolvedValueOnce(cleanUri);
+      const mockPlanBets = jest.fn(async () => ({
+        plannerFallback: false,
+        plannerModel: 'openai/gpt-5-nano',
+        bets: [
+          {
+            textLane: 'left-third' as const,
+            archetype: 'emotion-reaction' as const,
+            headline: 'FREE TIER',
+            textPreset: 'beast' as const,
+            palette: {
+              primary: '#FACC15',
+              accent: '#EF4444',
+              scrimColor: '#090B10',
+            },
+            scenePrompt: 'Portrait. No text, no watermark.',
+          },
+        ],
+      }));
+      const res = await generateThumbnailVariants(
+        'user-free',
+        {
+          prompt: 'Free layered test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: mockPlanBets,
+          renderPreview: jest.fn(async () => pngBuf),
+          unitCost: 2,
+        }
+      );
+      expect(res.statusCode).toBe(200);
+      const saved =
+        mockCreateThumbnail.mock.calls[
+          mockCreateThumbnail.mock.calls.length - 1
+        ][0];
+      expect(saved.data.parameters.canvasDocument.layers[0].src).toBe(wmUri);
+    });
+
+    it('refunds full credits and releases idempotency if planner throws post-charge', async () => {
+      mockRefundCredits.mockClear();
+      mockRefundCredits.mockResolvedValueOnce(true);
+      const store = new InMemoryVariantIdempotencyStore();
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Planner crash test',
+          variants: 2,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => {
+            throw new Error('planner boom');
+          }),
+          unitCost: 2,
+          idempotencyKey: 'idem-planner-boom',
+          idempotencyStore: store,
+        }
+      );
+      expect(res.statusCode).toBe(502);
+      expect(res.body.creditsCharged).toBe(0);
+      expect(res.body.creditsRefunded).toBe(4);
+      expect(mockRefundCredits).toHaveBeenCalledTimes(1);
+    });
+
+    it('deletes orphaned base plate if final upload fails after plate upload', async () => {
+      const pngBuf = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 4,
+          background: { r: 20, g: 30, b: 40, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const dataUri = `data:image/png;base64,${pngBuf.toString('base64')}`;
+      mockStorageDelete.mockClear();
+      mockStorageUpload.mockReset();
+      mockStorageUpload.mockResolvedValueOnce({
+        secureUrl: 'https://res.cloudinary.com/demo/orphan-plate.png',
+        publicId: 'orphan-plate-1',
+      });
+      // First watermark call (base plate) succeeds; second (preview watermark) throws
+      mockWatermarkImageUrls
+        .mockResolvedValueOnce({
+          displayUrls: [dataUri],
+          displayPublicIds: [],
+          originalUrls: [dataUri],
+          originalPublicIds: [],
+          watermarked: false,
+        })
+        .mockRejectedValueOnce(new Error('preview watermark boom'));
+      mockGenerateSingle.mockResolvedValueOnce(dataUri);
+
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Plate cleanup test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: false,
+            plannerModel: 'openai/gpt-5-nano',
+            bets: [
+              {
+                textLane: 'left-third' as const,
+                archetype: 'emotion-reaction' as const,
+                headline: 'CLEANUP',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                scenePrompt: 'Portrait. No text, no watermark.',
+              },
+            ],
+          })),
+          renderPreview: jest.fn(async () => pngBuf),
+          unitCost: 2,
+        }
+      );
+      expect(res.statusCode).toBe(502);
+      expect(mockStorageDelete).toHaveBeenCalledWith('orphan-plate-1');
+    });
   });
 });

@@ -64,6 +64,7 @@ interface GenerateVariantsResponse {
 }
 
 const MAX_LOCAL_ASSET_BYTES = 5 * 1024 * 1024;
+const MAX_COMBINED_JSON_BYTES = 8 * 1024 * 1024;
 
 function sanitizeFileToken(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'variant';
@@ -177,6 +178,14 @@ export async function runGenerate(
     ...(options.headline ? { headline: options.headline } : {}),
     ...(Object.keys(assets).length > 0 ? { assets } : {}),
   };
+
+  const payloadBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (payloadBytes > MAX_COMBINED_JSON_BYTES) {
+    throw new CliError(
+      `Combined request payload (${(payloadBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the ${(MAX_COMBINED_JSON_BYTES / (1024 * 1024)).toFixed(0)} MiB limit. Compress or remove one or more reference images before generating.`,
+      { code: 'PAYLOAD_TOO_LARGE', exitCode: EXIT_CODES.USAGE }
+    );
+  }
 
   output.info(`Generating ${options.variants} thumbnail variant(s) (${options.tier})...`);
 

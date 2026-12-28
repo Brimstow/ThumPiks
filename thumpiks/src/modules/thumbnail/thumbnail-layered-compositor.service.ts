@@ -202,15 +202,25 @@ function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
 }
 
 function computeScreenshotBox(bet: PlannedBet, aspectRatio = 16 / 10): BoxRect {
+  const safeAspect = Math.max(0.5, Math.min(3.0, aspectRatio));
   const slot = bet.assetSlot;
+  const maxW = slot
+    ? Math.max(260, Math.min(540, Math.round(slot.width * CANVAS_WIDTH)))
+    : 450;
+  const maxH = slot
+    ? Math.max(160, Math.min(400, Math.round(slot.height * CANVAS_HEIGHT)))
+    : 340;
+
+  let w = maxW;
+  let h = Math.round(w / safeAspect);
+  if (h > maxH) {
+    h = maxH;
+    w = Math.round(h * safeAspect);
+  }
+  w = Math.max(120, w);
+  h = Math.max(80, h);
+
   if (slot) {
-    const maxW = Math.round(slot.width * CANVAS_WIDTH);
-    const maxH = Math.round(slot.height * CANVAS_HEIGHT);
-    const w = Math.max(260, Math.min(540, maxW));
-    const h = Math.max(
-      180,
-      Math.min(400, Math.round(Math.min(maxH, w / aspectRatio)))
-    );
     return clampRectOutOfDurationCorner({
       x: Math.round(slot.x * CANVAS_WIDTH),
       y: Math.round(slot.y * CANVAS_HEIGHT),
@@ -218,8 +228,6 @@ function computeScreenshotBox(bet: PlannedBet, aspectRatio = 16 / 10): BoxRect {
       height: h,
     });
   }
-  const w = 450;
-  const h = Math.round(w / Math.max(0.8, Math.min(2.4, aspectRatio)));
   if (bet.textLane === 'left-third') {
     return clampRectOutOfDurationCorner({
       x: 750,
@@ -231,7 +239,7 @@ function computeScreenshotBox(bet: PlannedBet, aspectRatio = 16 / 10): BoxRect {
   if (bet.textLane === 'right-third') {
     return clampRectOutOfDurationCorner({ x: 72, y: 120, width: w, height: h });
   }
-  return clampRectOutOfDurationCorner({ x: 720, y: 240, width: w, height: h });
+  return clampRectOutOfDurationCorner({ x: 720, y: 270, width: w, height: h });
 }
 
 function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
@@ -239,10 +247,11 @@ function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
   const maxDim = 128;
   const width = safeAspect >= 1 ? maxDim : Math.round(maxDim * safeAspect);
   const height = safeAspect >= 1 ? Math.round(maxDim / safeAspect) : maxDim;
-  if (bet.textLane === 'left-third') {
+  // Place logo clear of headline lane, default screenshot slot, and bottom-right 12:34 pill
+  if (bet.textLane === 'left-third' || bet.textLane === 'bottom-band') {
     return { x: CANVAS_WIDTH - width - 44, y: 36, width, height };
   }
-  return { x: 44, y: 36, width, height };
+  return { x: 44, y: CANVAS_HEIGHT - height - 36, width, height };
 }
 
 function makeBaseLayerFields(
@@ -257,7 +266,8 @@ function makeBaseLayerFields(
     type,
     visible: true,
     locked: false,
-    opacity: 1,
+    // Studio CanvasEngine & canvasExport divide opacity by 100
+    opacity: 100,
     blendMode: 'normal',
     transform: {
       x: Math.round(rect.x),
@@ -533,7 +543,7 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
 
     const maxChars = t.width >= 800 ? 18 : 11;
     const lines = wrapHeadlineLines(textLayer.content, maxChars);
-    const lineStep = Math.round(fontSize * 1.02);
+    const lineStep = Math.round(fontSize * 0.96);
     const blockHeight = lines.length * lineStep;
     const firstBaselineY = Math.round(
       t.y + (t.height - blockHeight) / 2 + fontSize * 0.84
@@ -604,7 +614,7 @@ async function buildRoundedCardBuffer(
     limitInputPixels: 25_000_000,
     animated: false,
   })
-    .resize(width, height, { fit: 'cover', position: 'centre' })
+    .resize(width, height, { fit: 'fill' })
     .ensureAlpha()
     .composite([{ input: maskSvg, blend: 'dest-in' }])
     .png()

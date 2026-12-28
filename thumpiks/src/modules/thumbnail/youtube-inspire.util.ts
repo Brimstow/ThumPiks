@@ -64,6 +64,10 @@ const UNSAFE_SVG_PATTERNS: Array<{ re: RegExp; reason: string }> = [
     reason: 'Script elements are forbidden in SVG uploads',
   },
   {
+    re: /<\s*image\b/i,
+    reason: 'Embedded <image> elements are forbidden in SVG uploads',
+  },
+  {
     re: /\bon[a-z]+\s*=/i,
     reason: 'Inline event handlers are forbidden in SVG uploads',
   },
@@ -76,8 +80,8 @@ const UNSAFE_SVG_PATTERNS: Array<{ re: RegExp; reason: string }> = [
     reason: 'javascript: URLs are forbidden in SVG uploads',
   },
   {
-    re: /(?:xlink:)?href\s*=\s*["']\s*(?:https?:|\/\/|file:|ftp:)/i,
-    reason: 'External href references are forbidden in SVG uploads',
+    re: /(?:xlink:)?href\s*=\s*(?:["']\s*(?!#)|[^"'\s>#])/i,
+    reason: 'Non-fragment href references are forbidden in SVG uploads',
   },
 ];
 
@@ -333,6 +337,12 @@ export function sanitizeAndRasterizeSvgBuffer(svgBuffer: Buffer): {
   }
 
   const text = svgBuffer.toString('utf8');
+  if (text.includes('<!--')) {
+    throw new AssetValidationError(
+      'XML comments are forbidden in SVG uploads',
+      'UNSAFE_SVG_ASSET'
+    );
+  }
   if (!/<svg[\s>]/i.test(text)) {
     throw new AssetValidationError(
       'Invalid SVG payload: missing <svg> root element.'
@@ -345,11 +355,61 @@ export function sanitizeAndRasterizeSvgBuffer(svgBuffer: Buffer): {
     }
   }
 
+  const MAX_SVG_PIXELS = MAX_SVG_DIM * MAX_SVG_DIM;
+  const MAX_SVG_ASPECT_RATIO = 20;
+
   try {
-    const resvg = new Resvg(text, {
-      fitTo: { mode: 'width', value: MAX_SVG_DIM },
+    // Two-step geometry probe: parse usvg tree BEFORE allocating a Pixmap
+    const probe = new Resvg(text, {
       font: { loadSystemFonts: false },
     });
+    const probeW = probe.width;
+    const probeH = probe.height;
+    if (
+      !Number.isFinite(probeW) ||
+      !Number.isFinite(probeH) ||
+      probeW <= 0 ||
+      probeH <= 0
+    ) {
+      throw new AssetValidationError(
+        'SVG logo has invalid or zero dimensions.'
+      );
+    }
+    const aspectRatio = Math.max(probeW / probeH, probeH / probeW);
+    if (aspectRatio > MAX_SVG_ASPECT_RATIO) {
+      throw new AssetValidationError(
+        `SVG logo aspect ratio (${aspectRatio.toFixed(1)}:1) exceeds safety limit of ${MAX_SVG_ASPECT_RATIO}:1.`
+      );
+    }
+
+    const fitTo =
+      probeW >= probeH
+        ? {
+            mode: 'width' as const,
+            value: Math.min(MAX_SVG_DIM, Math.max(1, Math.ceil(probeW))),
+          }
+        : {
+            mode: 'height' as const,
+            value: Math.min(MAX_SVG_DIM, Math.max(1, Math.ceil(probeH))),
+          };
+
+    const resvg = new Resvg(text, {
+      fitTo,
+      font: { loadSystemFonts: false },
+    });
+    if (
+      !Number.isFinite(resvg.width) ||
+      !Number.isFinite(resvg.height) ||
+      resvg.width <= 0 ||
+      resvg.height <= 0 ||
+      resvg.width > MAX_SVG_DIM ||
+      resvg.height > MAX_SVG_DIM ||
+      resvg.width * resvg.height > MAX_SVG_PIXELS
+    ) {
+      throw new AssetValidationError(
+        'SVG logo output dimensions exceed safety limits.'
+      );
+    }
     const rendered = resvg.render();
     const pngBuffer = rendered.asPng();
     return {
@@ -358,6 +418,9 @@ export function sanitizeAndRasterizeSvgBuffer(svgBuffer: Buffer): {
       height: rendered.height,
     };
   } catch (err) {
+    if (err instanceof AssetValidationError) {
+      throw err;
+    }
     throw new AssetValidationError(
       `Failed to rasterize SVG logo safely: ${err instanceof Error ? err.message : String(err)}`
     );

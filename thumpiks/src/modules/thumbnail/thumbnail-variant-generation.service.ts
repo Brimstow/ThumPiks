@@ -1133,6 +1133,13 @@ function validateVariantInput(
         : undefined;
 
     if (faces.length > 0 || logo || screenshot || inspire) {
+      if (!layered && (logo || screenshot || inspire)) {
+        return errorResult(
+          400,
+          'INVALID_ASSETS',
+          'logo, screenshot, and inspire assets require layered: true; only face references are supported in flat mode'
+        );
+      }
       assets = {
         faces,
         ...(logo ? { logo } : {}),
@@ -1602,114 +1609,139 @@ async function persistSingleVariant(params: {
 }): Promise<GeneratedVariantSummary> {
   const prisma = getPrisma();
 
+  const cleanupIds: Array<string | undefined> = [];
   let basePlateUrl: string | undefined;
-  let basePlatePublicId: string | undefined;
   let canvasDocument: ReturnType<typeof buildLayeredCanvasDocument> | undefined;
   let previewSourceUrl = params.rawImageUrl;
 
-  if (params.layered && params.bet) {
-    // 1. Persist the clean text-free base plate so Studio opens with separable layers
-    const plateUpload = await uploadVariantIfNeeded(
-      params.rawImageUrl,
-      `plate-${uuidv4()}`
-    );
-    basePlateUrl = plateUpload.imageUrl;
-    basePlatePublicId = plateUpload.publicId;
+  try {
+    if (params.layered && params.bet) {
+      // 1. Watermark the base plate for free-tier users BEFORE persisting or
+      // embedding it in canvasDocument so no clean URL leaks to clients.
+      const plateWm = await watermarkImageUrls(params.userId, [
+        params.rawImageUrl,
+      ]);
+      const plateCandidate = plateWm.displayUrls[0] ?? params.rawImageUrl;
+      cleanupIds.push(
+        plateWm.displayPublicIds?.[0],
+        plateWm.watermarked ? plateWm.originalPublicIds?.[0] : undefined
+      );
 
-    canvasDocument = buildLayeredCanvasDocument({
-      bet: params.bet,
-      basePlateUrl,
-      ...(params.screenshotUrl ? { screenshotUrl: params.screenshotUrl } : {}),
-      ...(params.logoUrl ? { logoUrl: params.logoUrl } : {}),
-      ...(params.logoAsset && params.logoAsset.height > 0
-        ? { logoAspectRatio: params.logoAsset.width / params.logoAsset.height }
-        : {}),
-      ...(params.screenshotAsset && params.screenshotAsset.height > 0
+      const plateUpload = await uploadVariantIfNeeded(
+        plateCandidate,
+        `plate-${uuidv4()}`,
+        {
+          preserveInlineFallback:
+            plateWm.watermarked && isDataUri(plateCandidate),
+        }
+      );
+      basePlateUrl = plateUpload.imageUrl;
+      cleanupIds.push(plateUpload.publicId);
+
+      canvasDocument = buildLayeredCanvasDocument({
+        bet: params.bet,
+        basePlateUrl,
+        ...(params.screenshotUrl
+          ? { screenshotUrl: params.screenshotUrl }
+          : {}),
+        ...(params.logoUrl ? { logoUrl: params.logoUrl } : {}),
+        ...(params.logoAsset && params.logoAsset.height > 0
+          ? {
+              logoAspectRatio: params.logoAsset.width / params.logoAsset.height,
+            }
+          : {}),
+        ...(params.screenshotAsset && params.screenshotAsset.height > 0
+          ? {
+              screenshotAspectRatio:
+                params.screenshotAsset.width / params.screenshotAsset.height,
+            }
+          : {}),
+      });
+
+      // 2. Render deterministic preview PNG from the watermark-safe plate
+      try {
+        const basePlateBuffer = await resolveBufferFromRawImage(plateCandidate);
+        if (basePlateBuffer) {
+          const renderer = params.renderPreview ?? renderLayeredPreviewPng;
+          const compositedPng = await renderer({
+            basePlateBuffer,
+            doc: canvasDocument,
+            ...(params.screenshotAsset
+              ? { screenshotBuffer: params.screenshotAsset.buffer }
+              : {}),
+            ...(params.logoAsset
+              ? { logoBuffer: params.logoAsset.buffer }
+              : {}),
+          });
+          previewSourceUrl = `data:image/png;base64,${compositedPng.toString('base64')}`;
+        }
+      } catch (renderErr) {
+        logger.warn(
+          'Layered preview compositing failed; falling back to watermark-safe base plate for display',
+          {
+            userId: params.userId,
+            error:
+              renderErr instanceof Error
+                ? renderErr.message
+                : String(renderErr),
+          }
+        );
+        previewSourceUrl = basePlateUrl;
+      }
+    }
+
+    const wmResult = await watermarkImageUrls(params.userId, [
+      previewSourceUrl,
+    ]);
+    const displayCandidate = wmResult.displayUrls[0] ?? previewSourceUrl;
+    const originalCandidate = wmResult.originalUrls[0];
+    const wmDisplayPublicId = wmResult.displayPublicIds?.[0] || undefined;
+    const cleanOriginalPublicId = wmResult.watermarked
+      ? wmResult.originalPublicIds?.[0] || undefined
+      : undefined;
+    cleanupIds.push(wmDisplayPublicId, cleanOriginalPublicId);
+
+    const uploaded = await uploadVariantIfNeeded(
+      displayCandidate,
+      `variant-${uuidv4()}`,
+      {
+        preserveInlineFallback:
+          wmResult.watermarked && isDataUri(displayCandidate),
+      }
+    );
+    const displayPublicId = uploaded.publicId ?? wmDisplayPublicId;
+    cleanupIds.push(uploaded.publicId, displayPublicId);
+
+    const id = uuidv4();
+    const displayImageUrl = isDataUri(uploaded.imageUrl)
+      ? `/api/thumbnails/${id}/image`
+      : uploaded.imageUrl;
+
+    const parametersPayload = stripNulBytes({
+      style: params.style,
+      tier: params.tier,
+      variation: params.variationNumber,
+      aiGenerated: true,
+      ...(params.layered && params.bet && canvasDocument
         ? {
-            screenshotAspectRatio:
-              params.screenshotAsset.width / params.screenshotAsset.height,
+            layered: true,
+            canvasDocument,
+            generationManifest: {
+              archetype: params.bet.archetype,
+              textLane: params.bet.textLane,
+              textPreset: params.bet.textPreset,
+              headline: params.bet.headline,
+              palette: params.bet.palette,
+              plannerFallback: Boolean(params.plannerFallback),
+              plannerModel: params.plannerModel ?? null,
+              hasLogo: Boolean(params.logoUrl),
+              hasScreenshot: Boolean(params.screenshotUrl),
+              inspireVideoId: params.inspireVideoId ?? null,
+            },
           }
         : {}),
     });
 
-    // 2. Render deterministic preview PNG with @resvg/resvg-js + Sharp
-    try {
-      const basePlateBuffer = await resolveBufferFromRawImage(
-        params.rawImageUrl
-      );
-      if (basePlateBuffer) {
-        const renderer = params.renderPreview ?? renderLayeredPreviewPng;
-        const compositedPng = await renderer({
-          basePlateBuffer,
-          doc: canvasDocument,
-          ...(params.screenshotAsset
-            ? { screenshotBuffer: params.screenshotAsset.buffer }
-            : {}),
-          ...(params.logoAsset ? { logoBuffer: params.logoAsset.buffer } : {}),
-        });
-        previewSourceUrl = `data:image/png;base64,${compositedPng.toString('base64')}`;
-      }
-    } catch (renderErr) {
-      logger.warn(
-        'Layered preview compositing failed; falling back to clean base plate for display',
-        {
-          userId: params.userId,
-          error:
-            renderErr instanceof Error ? renderErr.message : String(renderErr),
-        }
-      );
-      previewSourceUrl = basePlateUrl;
-    }
-  }
-
-  const wmResult = await watermarkImageUrls(params.userId, [previewSourceUrl]);
-  const displayCandidate = wmResult.displayUrls[0] ?? previewSourceUrl;
-  const originalCandidate = wmResult.originalUrls[0];
-  const wmDisplayPublicId = wmResult.displayPublicIds?.[0] || undefined;
-  const cleanOriginalPublicId = wmResult.watermarked
-    ? wmResult.originalPublicIds?.[0] || undefined
-    : undefined;
-
-  const uploaded = await uploadVariantIfNeeded(
-    displayCandidate,
-    `variant-${uuidv4()}`,
-    {
-      preserveInlineFallback:
-        wmResult.watermarked && isDataUri(displayCandidate),
-    }
-  );
-  const displayPublicId = uploaded.publicId ?? wmDisplayPublicId;
-  const id = uuidv4();
-  const displayImageUrl = isDataUri(uploaded.imageUrl)
-    ? `/api/thumbnails/${id}/image`
-    : uploaded.imageUrl;
-
-  const parametersPayload = stripNulBytes({
-    style: params.style,
-    tier: params.tier,
-    variation: params.variationNumber,
-    aiGenerated: true,
-    ...(params.layered && params.bet && canvasDocument
-      ? {
-          layered: true,
-          canvasDocument,
-          generationManifest: {
-            archetype: params.bet.archetype,
-            textLane: params.bet.textLane,
-            textPreset: params.bet.textPreset,
-            headline: params.bet.headline,
-            palette: params.bet.palette,
-            plannerFallback: Boolean(params.plannerFallback),
-            plannerModel: params.plannerModel ?? null,
-            hasLogo: Boolean(params.logoUrl),
-            hasScreenshot: Boolean(params.screenshotUrl),
-            inspireVideoId: params.inspireVideoId ?? null,
-          },
-        }
-      : {}),
-  });
-
-  try {
     const saved = await prisma.thumbnail.create({
       data: {
         id,
@@ -1771,14 +1803,9 @@ async function persistSingleVariant(params: {
           }
         : {}),
     };
-  } catch (dbError) {
-    await deleteStorageAssetsBestEffort([
-      uploaded.publicId,
-      displayPublicId,
-      cleanOriginalPublicId,
-      basePlatePublicId,
-    ]);
-    throw dbError;
+  } catch (persistErr) {
+    await deleteStorageAssetsBestEffort(cleanupIds);
+    throw persistErr;
   }
 }
 
@@ -2021,36 +2048,105 @@ export async function generateThumbnailVariants(
   let uploadedScreenshot: { imageUrl: string; publicId?: string } | undefined;
 
   if (validated.layered) {
-    const plannerFn = deps.planBets ?? planThumbnailBets;
-    const planResult = await plannerFn({
-      prompt: enrichedPrompt,
-      style: validated.style,
-      variants: validated.variants,
-      ...(validated.headline ? { headlineOverride: validated.headline } : {}),
-      brandContext,
-      hasFaceRefs: resolvedAssets.faceDataUris.length > 0,
-      faceRefCount: resolvedAssets.faceDataUris.length,
-      hasLogo: Boolean(resolvedAssets.logo),
-      hasScreenshot: Boolean(resolvedAssets.screenshot),
-      ...(resolvedAssets.inspireDataUri
-        ? { inspireImageDataUri: resolvedAssets.inspireDataUri }
-        : {}),
-    });
-    plannedBets = planResult.bets;
-    plannerFallback = planResult.plannerFallback;
-    plannerModel = planResult.plannerModel;
+    try {
+      const plannerFn = deps.planBets ?? planThumbnailBets;
+      const planResult = await plannerFn({
+        prompt: enrichedPrompt,
+        style: validated.style,
+        variants: validated.variants,
+        ...(validated.headline ? { headlineOverride: validated.headline } : {}),
+        brandContext,
+        hasFaceRefs: resolvedAssets.faceDataUris.length > 0,
+        faceRefCount: resolvedAssets.faceDataUris.length,
+        hasLogo: Boolean(resolvedAssets.logo),
+        hasScreenshot: Boolean(resolvedAssets.screenshot),
+        ...(resolvedAssets.inspireDataUri
+          ? { inspireImageDataUri: resolvedAssets.inspireDataUri }
+          : {}),
+      });
+      plannedBets = planResult.bets;
+      plannerFallback = planResult.plannerFallback;
+      plannerModel = planResult.plannerModel;
 
-    if (resolvedAssets.logo) {
-      uploadedLogo = await uploadVariantIfNeeded(
-        resolvedAssets.logo.dataUri,
-        `logo-${uuidv4()}`
+      if (resolvedAssets.logo) {
+        uploadedLogo = await uploadVariantIfNeeded(
+          resolvedAssets.logo.dataUri,
+          `logo-${uuidv4()}`
+        );
+      }
+      if (resolvedAssets.screenshot) {
+        uploadedScreenshot = await uploadVariantIfNeeded(
+          resolvedAssets.screenshot.dataUri,
+          `shot-${uuidv4()}`
+        );
+      }
+    } catch (prepError) {
+      await deleteStorageAssetsBestEffort([
+        uploadedLogo?.publicId,
+        uploadedScreenshot?.publicId,
+      ]);
+      const prepMessage =
+        prepError instanceof Error ? prepError.message : String(prepError);
+      const refundReason = `Layered preparation failed: ${prepMessage}`;
+      let markedPrepRefundedInTx = false;
+      const refunded = await refundCredits(
+        userId,
+        totalCost,
+        refundReason,
+        receipt,
+        idemScope &&
+          lockToken &&
+          typeof idemStore.markRefundedInTx === 'function'
+          ? {
+              onBeforeCommit: async (tx: Prisma.TransactionClient) => {
+                await idemStore.markRefundedInTx!(tx, idemScope, lockToken!);
+                markedPrepRefundedInTx = true;
+              },
+            }
+          : undefined
       );
-    }
-    if (resolvedAssets.screenshot) {
-      uploadedScreenshot = await uploadVariantIfNeeded(
-        resolvedAssets.screenshot.dataUri,
-        `shot-${uuidv4()}`
+      const prepFailResult = errorResult(
+        502,
+        'GENERATION_FAILED',
+        'Failed to prepare layered thumbnail generation',
+        {
+          requested: validated.variants,
+          succeeded: 0,
+          failed: validated.variants,
+          creditsCharged: refunded ? 0 : totalCost,
+          creditsRefunded: refunded ? totalCost : 0,
+          ...(!refunded ? { refundPending: true } : {}),
+          errors: [{ index: 0, message: prepMessage }],
+        }
       );
+      if (idemScope && lockToken) {
+        if (!refunded && typeof idemStore.markRefundPending === 'function') {
+          await idemStore
+            .markRefundPending(idemScope, lockToken, {
+              kind: 'full',
+              amount: totalCost,
+              reason: refundReason,
+              receipt,
+              baseResult: prepFailResult,
+            })
+            .catch(() => {});
+          lockToken = null;
+        } else if (markedPrepRefundedInTx) {
+          lockToken = null;
+        } else if (refunded && typeof idemStore.markRefunded === 'function') {
+          await idemStore
+            .markRefunded(idemScope, lockToken)
+            .then(() => {
+              lockToken = null;
+            })
+            .catch(async () => {
+              await releaseClaim(true);
+            });
+        } else {
+          await releaseClaim(refunded);
+        }
+      }
+      return prepFailResult;
     }
   }
 

@@ -151,5 +151,23 @@ describe('youtube-inspire.util', () => {
         sanitizeAndRasterizeUploadedAsset(cleanUri, 'face')
       ).rejects.toThrow(AssetValidationError);
     });
+
+    it('rejects SVG local-file <image href>, XML comments, and extreme aspect-ratio OOM bombs', async () => {
+      const localFileSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><image href="/etc/passwd" width="100" height="100"/></svg>';
+      const relFileSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><image xlink:href="../secret.svg" width="100" height="100"/></svg>';
+      const commentBypassSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><!-- decoy --></svg>';
+      const bombSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="100000"><rect width="1" height="100000" fill="#000"/></svg>';
+
+      for (const bad of [localFileSvg, relFileSvg, commentBypassSvg, bombSvg]) {
+        const uri = `data:image/svg+xml;base64,${Buffer.from(bad).toString('base64')}`;
+        await expect(
+          sanitizeAndRasterizeUploadedAsset(uri, 'logo')
+        ).rejects.toThrow(AssetValidationError);
+      }
+    });
   });
 });

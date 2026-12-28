@@ -122,4 +122,54 @@ describe('thumbnail-planner.service', () => {
     expect(new Set(result.bets.map(b => b.textLane)).size).toBe(3);
     expect(result.bets.every(b => b.headline === 'SITE DOWN')).toBe(true);
   });
+
+  it('pads short planner responses to requested variant count with plannerFallback=true and preserves 61-80 char headline overrides', async () => {
+    const longHeadline = 'A'.repeat(74);
+    const mockFetch = jest.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    bets: [
+                      {
+                        textLane: 'left-third',
+                        archetype: 'emotion-reaction',
+                        headline: 'SHORT',
+                        textPreset: 'beast',
+                        palette: {
+                          primary: '#FACC15',
+                          accent: '#EF4444',
+                          scrimColor: '#090B10',
+                        },
+                        scenePrompt:
+                          'Dramatic studio portrait with moody warm rim light and dark left space.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+    ) as unknown as typeof fetch;
+
+    const result = await planThumbnailBets({
+      prompt: 'Deep dive on latency budgets',
+      style: 'bold',
+      variants: 3,
+      headlineOverride: longHeadline,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    expect(result.plannerFallback).toBe(true);
+    expect(result.fallbackReason).toBe('short_planner_response');
+    expect(result.bets).toHaveLength(3);
+    expect(new Set(result.bets.map(b => b.textLane)).size).toBe(3);
+    expect(result.bets.every(b => b.headline === longHeadline)).toBe(true);
+  });
 });

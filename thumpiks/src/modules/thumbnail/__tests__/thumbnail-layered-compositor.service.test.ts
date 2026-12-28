@@ -123,4 +123,57 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(meta.height).toBe(720);
     expect(outPng.length).toBeGreaterThan(5000);
   });
+
+  it('uses Studio percentage opacity (100), matches lineHeight 0.96, and avoids logo/headline/screenshot overlap', () => {
+    const rectsOverlap = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number }
+    ) =>
+      a.x < b.x + b.width &&
+      a.x + a.width > b.x &&
+      a.y < b.y + b.height &&
+      a.y + a.height > b.y;
+
+    for (const lane of [
+      'left-third',
+      'right-third',
+      'top-band',
+      'bottom-band',
+    ] as const) {
+      const doc = buildLayeredCanvasDocument({
+        bet: { ...sampleBet, textLane: lane },
+        basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+        screenshotUrl: 'https://res.cloudinary.com/demo/shot.png',
+        logoUrl: 'https://res.cloudinary.com/demo/logo.png',
+      });
+
+      // Every generated layer uses Studio's 0..100 opacity percentage scale
+      for (const layer of doc.layers) {
+        expect((layer as { opacity?: number }).opacity).toBe(100);
+      }
+
+      const headline = doc.layers.find(
+        l => (l as { id?: string }).id === 'headline-text'
+      ) as {
+        lineHeight: number;
+        transform: { x: number; y: number; width: number; height: number };
+      };
+      const logo = doc.layers.find(
+        l => (l as { id?: string }).id === 'brand-logo'
+      ) as {
+        transform: { x: number; y: number; width: number; height: number };
+      };
+      const shot = doc.layers.find(
+        l => (l as { id?: string }).id === 'screenshot-card'
+      ) as {
+        transform: { x: number; y: number; width: number; height: number };
+      };
+
+      expect(headline.lineHeight).toBe(0.96);
+      expect(rectsOverlap(logo.transform, headline.transform)).toBe(false);
+      if (lane === 'right-third') {
+        expect(rectsOverlap(logo.transform, shot.transform)).toBe(false);
+      }
+    }
+  });
 });

@@ -4,7 +4,7 @@ import { Video, Layers, Wand2, FileText, Link2, UploadCloud, MonitorPlay, Smartp
 import CreateThumbnail, {
   type CreateThumbnailLayeredOptions,
 } from '../components/CreateThumbnail';
-import { authPost, createAIToolAbortController } from '../utils/api';
+import { authGet, authPost, createAIToolAbortController } from '../utils/api';
 
 interface AspectRatioPreset {
   id: string;
@@ -28,6 +28,8 @@ const CreatePlusPage: React.FC = () => {
   const navigate = useNavigate();
   const [showAiPromptModal, setShowAiPromptModal] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [userProjects, setUserProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const pendingGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedPreset, setSelectedPreset] = useState<string>('youtube-16-9');
   const [customWidth, setCustomWidth] = useState<number>(1920);
@@ -63,6 +65,39 @@ const CreatePlusPage: React.FC = () => {
     { id: 'upscrolled-9-16', name: 'UpScrolled', platform: 'UpScrolled', ratio: '9:16', width: 1080, height: 1920, icon: Smartphone, color: 'from-cyan-500/20 to-cyan-600/20' },
     { id: 'instagram', name: 'Instagram', platform: 'Instagram', ratio: 'Multiple', width: 1080, height: 1080, icon: Instagram, color: 'from-purple-500/20 to-purple-600/20' },
   ];
+
+  // Load real user projects for the AI generation modal
+  useEffect(() => {
+    let cancelled = false;
+    void authGet('/api/projects')
+      .then(async res => {
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => null);
+        const rawList = Array.isArray(data?.projects)
+          ? data.projects
+          : Array.isArray(data?.data)
+            ? data.data
+            : [];
+        const normalized = rawList
+          .filter(
+            (p: unknown): p is { id: string; name?: string } =>
+              Boolean(p && typeof p === 'object' && typeof (p as { id?: unknown }).id === 'string')
+          )
+          .map((p: { id: string; name?: string }) => ({
+            id: p.id,
+            name: p.name?.trim() || 'Untitled Project',
+          }));
+        if (!cancelled) {
+          setUserProjects(normalized);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: fall back to Auto AI Generated project
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Load saved presets from localStorage
   useEffect(() => {
@@ -170,11 +205,28 @@ const CreatePlusPage: React.FC = () => {
     setShowAiPromptModal(false);
     setIsGenerating(true);
     try {
-      const { controller, timeoutId } = createAIToolAbortController('generate');
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `gen-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const { controller, timeoutId } = createAIToolAbortController('generate-variants');
+      const sig = JSON.stringify({
+        prompt,
+        style,
+        projectId,
+        variants: options?.variants ?? 1,
+        tier: options?.tier ?? 'standard',
+        layered: options?.layered ?? true,
+        headline: options?.headline ?? '',
+        faces: options?.assets?.faces?.map(f => `${f.length}:${f.slice(-16)}`) ?? [],
+        logo: options?.assets?.logo ? `${options.assets.logo.length}:${options.assets.logo.slice(-16)}` : '',
+        screenshot: options?.assets?.screenshot ? `${options.assets.screenshot.length}:${options.assets.screenshot.slice(-16)}` : '',
+        inspire: options?.assets?.inspire ? `${options.assets.inspire.length}:${options.assets.inspire.slice(-16)}` : '',
+      });
+      if (!pendingGenKeyRef.current || pendingGenKeyRef.current.sig !== sig) {
+        const key =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `gen-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        pendingGenKeyRef.current = { sig, key };
+      }
+      const idempotencyKey = pendingGenKeyRef.current.key;
       const isUuidProject =
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId);
 
@@ -215,6 +267,9 @@ const CreatePlusPage: React.FC = () => {
       if (createdVariants.length === 0) {
         throw new Error('No images generated');
       }
+
+      // Clear stable Idempotency-Key only after verified completion
+      pendingGenKeyRef.current = null;
 
       if (createdVariants.length === 1) {
         const first = createdVariants[0];
@@ -667,11 +722,11 @@ const CreatePlusPage: React.FC = () => {
         <CreateThumbnail
           onClose={() => setShowAiPromptModal(false)}
           onCreate={handleAiPromptCreate}
-          projects={[
-            { id: '1', name: 'Default Project' },
-            { id: '2', name: 'Marketing Campaign' },
-            { id: '3', name: 'Personal Channel' },
-          ]}
+          projects={
+            userProjects.length > 0
+              ? userProjects
+              : [{ id: 'auto', name: 'AI Generated (Auto)' }]
+          }
         />
       )}
     </div>
