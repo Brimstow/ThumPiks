@@ -64,6 +64,11 @@ export const GENERAL_RATE_LIMIT_EXEMPT_PREFIXES: readonly string[] = [
   '/api/health',
 ];
 
+export const GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS: readonly string[] = [
+  '/api/telemetry/client-events',
+  '/api/telemetry/summary',
+];
+
 const MAX_LAYERED_RATE_LIMIT_PER_MIN = 100_000;
 
 export interface LayeredApiRateLimitConfig {
@@ -83,9 +88,28 @@ export const DEFAULT_LAYERED_API_RATE_LIMITS: Readonly<LayeredApiRateLimitConfig
     ipCeilingPerMin: 1000,
   });
 
+function normalizePathForExemptCheck(fullPath: string): string {
+  const pathOnly = (fullPath.split('?')[0] ?? '').toLowerCase();
+  return pathOnly.replace(/\/+$/, '') || '/';
+}
+
 function isPathMatchingPrefix(fullPath: string, prefix: string): boolean {
-  const pathOnly = fullPath.split('?')[0] ?? '';
-  return pathOnly === prefix || pathOnly.startsWith(`${prefix}/`);
+  const normalizedPath = normalizePathForExemptCheck(fullPath);
+  const normalizedPrefix = prefix.toLowerCase().replace(/\/+$/, '') || '/';
+  return (
+    normalizedPath === normalizedPrefix ||
+    normalizedPath.startsWith(`${normalizedPrefix}/`)
+  );
+}
+
+function isPathExemptFromGeneralRateLimit(fullPath: string): boolean {
+  const normalizedPath = normalizePathForExemptCheck(fullPath);
+  if (GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS.includes(normalizedPath)) {
+    return true;
+  }
+  return GENERAL_RATE_LIMIT_EXEMPT_PREFIXES.some(prefix =>
+    isPathMatchingPrefix(normalizedPath, prefix)
+  );
 }
 
 function parsePositiveIntOverride(
@@ -586,11 +610,7 @@ export function createLayeredApiRateLimit(
     }
 
     const fullPath = req.originalUrl || req.url || '';
-    if (
-      GENERAL_RATE_LIMIT_EXEMPT_PREFIXES.some(prefix =>
-        isPathMatchingPrefix(fullPath, prefix)
-      )
-    ) {
+    if (isPathExemptFromGeneralRateLimit(fullPath)) {
       next();
       return;
     }

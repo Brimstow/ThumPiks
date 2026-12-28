@@ -356,4 +356,141 @@ describe('telemetry.routes', () => {
     const topFpSql = String(mockQueryRaw.mock.calls[1][0].join(' '));
     expect(topFpSql).toContain('layout_switched');
   });
+
+  it('rejects missing or non-JSON Content-Type with 415 before json32kb or global urlencoded parser runs', async () => {
+    const app = express();
+    const urlencodedSpy = jest.fn();
+    app.post(
+      '/api/telemetry/client-events',
+      ...createTelemetryIngestGuards({
+        rateLimitPoints: 30,
+        rateLimitDurationSec: 60,
+        keyPrefix: `test-ct-${Math.random().toString(36).slice(2)}`,
+      })
+    );
+    app.use((req, res, next) => {
+      if (req.is('application/x-www-form-urlencoded')) {
+        urlencodedSpy();
+      }
+      express.urlencoded({ extended: true, limit: '10mb' })(req, res, next);
+    });
+    app.use(
+      '/api/telemetry',
+      createTelemetryRoutes({ includeIngestGuards: false })
+    );
+
+    const formRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/x-www-form-urlencoded')
+      .send('events=1');
+    expect(formRes.status).toBe(415);
+    expect(formRes.body).toEqual({
+      success: false,
+      error: 'Content-Type must be application/json',
+    });
+    expect(urlencodedSpy).not.toHaveBeenCalled();
+
+    const textRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'text/plain')
+      .send('hello');
+    expect(textRes.status).toBe(415);
+
+    const missingRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .send();
+    expect(missingRes.status).toBe(415);
+
+    // Chunked non-JSON also rejected with 415
+    const chunkedStatus = await new Promise<number>((resolve, reject) => {
+      const server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/telemetry/client-events',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/plain',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          res => {
+            res.resume();
+            res.on('end', () =>
+              server.close(() => resolve(res.statusCode ?? 0))
+            );
+          }
+        );
+        req.on('error', err => server.close(() => reject(err)));
+        req.write('not json');
+        req.end();
+      });
+    });
+    expect(chunkedStatus).toBe(415);
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('accepts application/json; charset=utf-8 with 202', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/json; charset=utf-8')
+      .send(
+        JSON.stringify({ events: [{ kind: 'window_error', message: 'ok' }] })
+      );
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ success: true, accepted: 1 });
+  });
+
+  it('returns 400 on malformed JSON and 415 on unsupported charset or content-encoding', async () => {
+    const app = buildApp();
+    const badJsonRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/json')
+      .send('{malformed');
+    expect(badJsonRes.status).toBe(400);
+
+    const badCharsetRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/json; charset=iso-8859-1')
+      .send('{"events":[]}');
+    expect(badCharsetRes.status).toBe(415);
+
+    const badEncodingRes = await request(app)
+      .post('/api/telemetry/client-events')
+      .set('Content-Type', 'application/json')
+      .set('Content-Encoding', 'unsupported-codec')
+      .send('{"events":[]}');
+    expect(badEncodingRes.status).toBe(415);
+    expect(mockCreateMany).not.toHaveBeenCalled();
+  });
+
+  it('rate-limits GET /summary with 429 using dedicated telemetrySummaryRateLimit (60 req/60s default)', async () => {
+    const app = express();
+    app.use(
+      '/api/telemetry',
+      createTelemetryRoutes({
+        rateLimitPoints: 30,
+        rateLimitDurationSec: 60,
+        keyPrefix: `test-ingest-${Math.random().toString(36).slice(2)}`,
+        summaryKeyPrefix: `test-summary-${Math.random().toString(36).slice(2)}`,
+      })
+    );
+
+    let saw429 = false;
+    let status200or401Count = 0;
+    for (let i = 0; i < 61; i += 1) {
+      const res = await request(app).get('/api/telemetry/summary');
+      if (res.status === 429) {
+        saw429 = true;
+        break;
+      }
+      status200or401Count += 1;
+    }
+    expect(status200or401Count).toBe(60);
+    expect(saw429).toBe(true);
+  });
 });

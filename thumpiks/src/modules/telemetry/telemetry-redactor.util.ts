@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { redactSecretString } from '../../utils/secret-redactor.util';
 
 export const MAX_MESSAGE_LEN = 2000;
 export const MAX_STACK_LEN = 8000;
@@ -9,140 +10,26 @@ export const MAX_PAYLOAD_BYTES = 32_768;
 const SKIP_FRAME_RE =
   /node_modules|chrome-extension:\/\/|moz-extension:\/\/|safari-extension:\/\/|webpack-internal|<anonymous>/i;
 
-function stripControlChars(input: string, preserveNewlines: boolean): string {
-  let out = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (preserveNewlines && (code === 10 || code === 13)) {
-      if (code === 13 && input.charCodeAt(i + 1) === 10) {
-        continue;
-      }
-      out += '\n';
-      continue;
-    }
-    if (code === 9 || code === 10 || code === 13) {
-      out += ' ';
-      continue;
-    }
-    if (code < 32 || code === 127) {
-      continue;
-    }
-    out += input[i];
-  }
-  return out;
-}
-
 /**
  * Truncates BEFORE running regexes so adversarial inputs can never trigger ReDoS.
- * Strips control characters, data URIs, credentials, tokens, cookies, API keys, and emails.
+ * Delegates to pure secret-redactor.util with control-char stripping and email redaction enabled.
  */
 export function redactTelemetryString(
   input: unknown,
   maxLen: number = MAX_MESSAGE_LEN,
   options: { preserveNewlines?: boolean } = {}
 ): string {
-  if (input === null || input === undefined) {
-    return '';
-  }
-
   const limit =
     Number.isFinite(maxLen) && maxLen > 0
       ? Math.floor(maxLen)
       : MAX_MESSAGE_LEN;
 
-  // Truncate raw input FIRST (ReDoS guard)
-  let text = String(input);
-  if (text.length > limit) {
-    text = text.slice(0, limit);
-  }
-
-  // Strip ASCII control characters without control-regex lint suppressions
-  text = stripControlChars(text, Boolean(options.preserveNewlines));
-
-  // Inline base64 / data URIs (never persist image blobs)
-  text = text.replace(
-    /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*,[A-Za-z0-9+/=_\s-]+/gi,
-    '[REDACTED_DATA_URI]'
-  );
-
-  // URL credentials (https://user:pass@host)
-  text = text.replace(
-    /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
-    '$1[REDACTED]@'
-  );
-
-  // Escaped JSON secrets (e.g. {\"cookie\":\"sid=SECRET\"}, {\"password\":\"SECRET\"})
-  text = text.replace(
-    /(\\"[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)\\"\s*:\s*\\")(?!\[REDACTED\])(?:[^"\\\r\n]|\\[^"])*(\\")/gi,
-    '$1[REDACTED]$2'
-  );
-
-  // Double-quoted JSON secrets (e.g. {"cookie":"sid=SECRET"}, {"password":"SECRET"})
-  text = text.replace(
-    /("[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)"\s*:\s*")(?!\[REDACTED\])(?:[^"\\\r\n]|\\.)*(")/gi,
-    '$1[REDACTED]$2'
-  );
-
-  // Single-quoted JS object secrets (e.g. {'password':'SECRET'})
-  text = text.replace(
-    /('[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)'\s*:\s*')(?!\[REDACTED\])(?:[^'\\\r\n]|\\.)*(')/gi,
-    '$1[REDACTED]$2'
-  );
-
-  // Sensitive HTTP header values (quoted or unquoted)
-  text = text.replace(
-    /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*"(?:[^"\\\r\n]|\\.)*"/gi,
-    '$1: "[REDACTED]"'
-  );
-  text = text.replace(
-    /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*[^|;,\n]+/gi,
-    '$1: [REDACTED]'
-  );
-  text = text.replace(
-    /\b(set-cookie|cookie)\s*:\s*"(?:[^"\\\r\n]|\\.)*"/gi,
-    '$1: "[REDACTED]"'
-  );
-  text = text.replace(
-    /\b(set-cookie|cookie)\s*:\s*[^|\n]+/gi,
-    '$1: [REDACTED]'
-  );
-
-  // Bearer tokens (require >=8 chars so prose like "missing Bearer token" is preserved)
-  text = text.replace(
-    /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-    'Bearer [REDACTED]'
-  );
-
-  // JWTs (header.payload.signature)
-  text = text.replace(
-    /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*/g,
-    '[REDACTED_JWT]'
-  );
-
-  // Known API key prefixes (including fal_sk_)
-  text = text.replace(
-    /\b(sk_live|sk_test|pk_live|pk_test|rk_live|rk_test|whsec|ghp|gho|ghu|ghs|ghr|github_pat|polar_oat|fal_sk|re)_[A-Za-z0-9_:-]+/g,
-    '$1_[REDACTED]'
-  );
-  text = text.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-[REDACTED]');
-  text = text.replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA[REDACTED]');
-
-  // Email addresses
-  text = text.replace(
-    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
-    '[REDACTED_EMAIL]'
-  );
-
-  // Generic token=/secret=/password=/api_key= params
-  text = text.replace(
-    /\b(token|access_token|refresh_token|secret|password|api_key|apikey)=([^&\s|;\n]+)/gi,
-    '$1=[REDACTED]'
-  );
-
-  if (text.length > limit) {
-    return text.slice(0, limit);
-  }
-  return text;
+  return redactSecretString(input, {
+    maxLen: limit,
+    preserveNewlines: Boolean(options.preserveNewlines),
+    stripControl: true,
+    redactEmails: true,
+  });
 }
 
 /**

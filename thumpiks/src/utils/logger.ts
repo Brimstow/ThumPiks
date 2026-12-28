@@ -3,6 +3,12 @@ import DailyRotateFile from 'winston-daily-rotate-file';
 import path from 'path';
 import { getRequestId } from './request-context';
 import { isProductionLike, isDevelopmentEnv } from './env';
+import {
+  DEFAULT_LOG_REDACT_MAX_LEN,
+  redactSecretString,
+  redactSecretsInValue,
+  type RedactSecretOptions,
+} from './secret-redactor.util';
 
 interface LogContext {
   userId?: string;
@@ -15,44 +21,23 @@ interface LogContext {
 const isTestEnv = (): boolean =>
   process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
 
-const API_KEY_LOG_PATTERN = /\btpk_[A-Za-z0-9_-]{8,}\b/g;
+const LOGGER_REDACT_OPTIONS: Readonly<RedactSecretOptions> = Object.freeze({
+  maxLen: DEFAULT_LOG_REDACT_MAX_LEN,
+  preserveNewlines: true,
+  stripControl: false,
+  redactEmails: false,
+});
 
 /**
- * Redact ThumPiks personal API keys (`tpk_...`) from free-form log strings.
+ * Redact ThumPiks personal API keys (`tpk_...`) and other secrets from free-form log strings.
+ * Preserves email addresses for operational debugging.
  */
 export function redactApiKeys(input: string): string {
-  return input.replace(API_KEY_LOG_PATTERN, '[REDACTED_API_KEY]');
+  return redactSecretString(input, LOGGER_REDACT_OPTIONS);
 }
 
-function redactLogValue(
-  value: unknown,
-  seen: WeakSet<object> = new WeakSet()
-): unknown {
-  if (typeof value === 'string') {
-    return redactApiKeys(value);
-  }
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (
-    value instanceof Date ||
-    value instanceof RegExp ||
-    Buffer.isBuffer(value)
-  ) {
-    return value;
-  }
-  if (seen.has(value)) {
-    return '[Circular]';
-  }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.map(item => redactLogValue(item, seen));
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = redactLogValue(v, seen);
-  }
-  return out;
+function redactLogValue(value: unknown): unknown {
+  return redactSecretsInValue(value, LOGGER_REDACT_OPTIONS);
 }
 
 // Create logs directory path

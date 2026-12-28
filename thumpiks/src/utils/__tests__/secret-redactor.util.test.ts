@@ -1,0 +1,258 @@
+import {
+  DEFAULT_LOG_REDACT_MAX_LEN,
+  TPK_API_KEY_RE,
+  DATA_SVG_URI_RE,
+  DATA_URI_RE,
+  BLOB_URL_RE,
+  URL_CREDS_RE,
+  BEARER_TOKEN_RE,
+  JWT_RE,
+  PROVIDER_PREFIX_KEY_RE,
+  SK_DASH_KEY_RE,
+  AWS_KEY_RE,
+  GOOGLE_API_KEY_RE,
+  ALWAYS_SENSITIVE_KV_RE,
+  QUERY_ONLY_SENSITIVE_PARAM_RE,
+  EMAIL_RE,
+  stripControlChars,
+  redactSecretString,
+  redactSecretsInValue,
+} from '../secret-redactor.util';
+
+describe('secret-redactor.util', () => {
+  it('exports DEFAULT_LOG_REDACT_MAX_LEN as 16384 and expected regexes', () => {
+    expect(DEFAULT_LOG_REDACT_MAX_LEN).toBe(16_384);
+    for (const re of [
+      TPK_API_KEY_RE,
+      DATA_SVG_URI_RE,
+      DATA_URI_RE,
+      BLOB_URL_RE,
+      URL_CREDS_RE,
+      BEARER_TOKEN_RE,
+      JWT_RE,
+      PROVIDER_PREFIX_KEY_RE,
+      SK_DASH_KEY_RE,
+      AWS_KEY_RE,
+      GOOGLE_API_KEY_RE,
+      ALWAYS_SENSITIVE_KV_RE,
+      QUERY_ONLY_SENSITIVE_PARAM_RE,
+      EMAIL_RE,
+    ]) {
+      expect(re).toBeInstanceOf(RegExp);
+    }
+  });
+
+  it('redacts tpk_ keys, provider prefixes (incl. r8_, gsk_, hf_, fal_sk_), sk-, AWS, Google, Bearer, JWT, URL creds, blob URLs', () => {
+    const tpk = 'tpk_live_AbCdEfGh12345678';
+    const googleKey = `AIza${'S'.repeat(35)}`;
+    const awsKey = 'AKIAIOSFODNN7EXAMPLE';
+    const input = [
+      `Authorization: Bearer ${tpk}`,
+      'Authorization: Bearer opaque-bearer-secret-999',
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sigValue123',
+      'https://alice:s3cr3t@api.example.com/v1',
+      'blob:https://app.thumpiks.com/550e8400-e29b-41d4-a716-446655440000',
+      'fal_sk_123456:secretpart',
+      'sk_live_51AbcDef',
+      'sk_test_51AbcDef',
+      'pk_live_51AbcDef',
+      'pk_test_51AbcDef',
+      'rk_live_51AbcDef',
+      'rk_test_51AbcDef',
+      'whsec_abc123',
+      'ghp_abc123',
+      'gho_abc123',
+      'ghu_abc123',
+      'ghs_abc123',
+      'ghr_abc123',
+      'github_pat_abc123',
+      'polar_oat_abc123',
+      're_resendSecret123',
+      'r8_replicateSecret123',
+      'gsk_groqSecret123',
+      'hf_huggingFaceSecret123',
+      'sk-openaiSecret12345',
+      awsKey,
+      googleKey,
+    ].join(' | ');
+
+    const out = redactSecretString(input, { redactEmails: true });
+    expect(out).toContain('[REDACTED_API_KEY]');
+    expect(out).toContain('[REDACTED_JWT]');
+    expect(out).toContain('[REDACTED_BLOB_URL]');
+    expect(out).not.toContain(tpk);
+    expect(out).not.toContain('opaque-bearer-secret-999');
+    expect(out).not.toContain('sigValue123');
+    expect(out).not.toContain('s3cr3t');
+    expect(out).not.toContain('550e8400-e29b-41d4-a716-446655440000');
+    expect(out).not.toContain('secretpart');
+    expect(out).not.toContain('51AbcDef');
+    expect(out).not.toContain('whsec_abc123');
+    expect(out).not.toContain('ghp_abc123');
+    expect(out).not.toContain('gho_abc123');
+    expect(out).not.toContain('ghu_abc123');
+    expect(out).not.toContain('ghs_abc123');
+    expect(out).not.toContain('ghr_abc123');
+    expect(out).not.toContain('github_pat_abc123');
+    expect(out).not.toContain('polar_oat_abc123');
+    expect(out).not.toContain('resendSecret123');
+    expect(out).not.toContain('replicateSecret123');
+    expect(out).not.toContain('groqSecret123');
+    expect(out).not.toContain('huggingFaceSecret123');
+    expect(out).not.toContain('openaiSecret12345');
+    expect(out).not.toContain(awsKey);
+    expect(out).not.toContain(googleKey);
+  });
+
+  it('redacts raw and URL-encoded data:image/svg+xml URIs and generic data URIs', () => {
+    const rawSvg =
+      'img=data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"><text>secret</text></svg> ok=1';
+    const encodedSvg =
+      'bg=url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctext%3Esecret2%3C%2Ftext%3E%3C%2Fsvg%3E") done';
+    const pngDataUri =
+      'pic=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA next=ok';
+
+    const outRaw = redactSecretString(rawSvg);
+    expect(outRaw).not.toContain('secret');
+    expect(outRaw).toContain('[REDACTED_DATA_URI]');
+    expect(outRaw).toContain('ok=1');
+
+    const outEncoded = redactSecretString(encodedSvg);
+    expect(outEncoded).not.toContain('secret2');
+    expect(outEncoded).toContain('[REDACTED_DATA_URI]');
+    expect(outEncoded).toContain('done');
+
+    const outPng = redactSecretString(pngDataUri);
+    expect(outPng).not.toContain('iVBORw0KGgo');
+    expect(outPng).toContain('[REDACTED_DATA_URI]');
+    expect(outPng).toContain('next=ok');
+  });
+
+  it('scrubs percent-encoded SVGs with literal spaces/quotes, pre-truncated SVGs, base64 SVGs, and preserves trailing text', () => {
+    const pctWithSpacesQuotes =
+      'bg=data:image/svg+xml;utf8,%3Csvg width="100"%3Esecret%3C/svg%3E after';
+    const outPct = redactSecretString(pctWithSpacesQuotes);
+    expect(outPct).toBe('bg=[REDACTED_DATA_URI] after');
+
+    const pctTruncated =
+      'bg=data:image/svg+xml;utf8,%3Csvg width="100"%3Esecret';
+    const outPctTrunc = redactSecretString(pctTruncated);
+    expect(outPctTrunc).toBe('bg=[REDACTED_DATA_URI]');
+
+    const rawClosed =
+      'img=data:image/svg+xml;utf8,<svg width="100"><text>secret raw</text></svg> after';
+    expect(redactSecretString(rawClosed)).toBe('img=[REDACTED_DATA_URI] after');
+
+    const rawTruncated =
+      'img=data:image/svg+xml;utf8,<svg width="100"><text>secret unclosed';
+    expect(redactSecretString(rawTruncated)).toBe('img=[REDACTED_DATA_URI]');
+
+    const base64Svg =
+      'icon=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTAwIj48L3N2Zz4= after';
+    expect(redactSecretString(base64Svg)).toBe(
+      'icon=[REDACTED_DATA_URI] after'
+    );
+
+    // Unrelated raw <svg> later on the same line must NOT be eaten past a closed %3C/svg%3E
+    const pctThenUnrelated =
+      'a=data:image/svg+xml;utf8,%3Csvg%3Es1%3C/svg%3E b=<svg>keep</svg>';
+    expect(redactSecretString(pctThenUnrelated)).toBe(
+      'a=[REDACTED_DATA_URI] b=<svg>keep</svg>'
+    );
+
+    // Pre-truncated 16_384-char unclosed SVG finishes linearly in < 50ms
+    const hugeUnclosed = `data:image/svg+xml;utf8,%3Csvg width="100"%3E${'x'.repeat(16_384)}`;
+    const start = performance.now();
+    const outHuge = redactSecretString(hugeUnclosed, { maxLen: 16_384 });
+    expect(performance.now() - start).toBeLessThan(50);
+    expect(outHuge).toBe('[REDACTED_DATA_URI]');
+  });
+
+  it('scopes query-only params to ? and & so prose like code=INVALID_TIER is preserved', () => {
+    const input =
+      'Error code=INVALID_TIER state=loading key=Enter on https://app.thumpiks.com/cb?code=oauth-secret&state=csrf-token&sig=hmac-sig&key=api-secret-query';
+    const out = redactSecretString(input);
+
+    expect(out).toContain('code=INVALID_TIER');
+    expect(out).toContain('state=loading');
+    expect(out).toContain('key=Enter');
+    expect(out).not.toContain('oauth-secret');
+    expect(out).not.toContain('csrf-token');
+    expect(out).not.toContain('hmac-sig');
+    expect(out).not.toContain('api-secret-query');
+    expect(out).toContain('?code=[REDACTED]');
+    expect(out).toContain('&state=[REDACTED]');
+    expect(out).toContain('&sig=[REDACTED]');
+    expect(out).toContain('&key=[REDACTED]');
+  });
+
+  it('toggles email redaction via redactEmails option and handles quoted/escaped JSON secrets and headers', () => {
+    const sample =
+      'user=alice@example.com {"cookie":"sid=SECRET_C"} {\\"token\\":\\"SECRET_T\\"} {\'password\':\'SECRET_P\'} authorization: "Bearer SECRET_HDR" missing Bearer token';
+
+    const withEmails = redactSecretString(sample, { redactEmails: true });
+    expect(withEmails).toContain('[REDACTED_EMAIL]');
+    expect(withEmails).not.toContain('alice@example.com');
+    expect(withEmails).not.toContain('SECRET_C');
+    expect(withEmails).not.toContain('SECRET_T');
+    expect(withEmails).not.toContain('SECRET_P');
+    expect(withEmails).not.toContain('SECRET_HDR');
+    expect(withEmails).toContain('missing Bearer token');
+
+    const withoutEmails = redactSecretString(sample, { redactEmails: false });
+    expect(withoutEmails).toContain('alice@example.com');
+    expect(withoutEmails).not.toContain('SECRET_C');
+    expect(withoutEmails).not.toContain('SECRET_T');
+    expect(withoutEmails).not.toContain('SECRET_P');
+    expect(withoutEmails).not.toContain('SECRET_HDR');
+  });
+
+  it('strips ASCII control chars optionally preserving normalized newlines', () => {
+    expect(stripControlChars('a\x00b\r\nc\td\x7f', false)).toBe('ab c d');
+    expect(stripControlChars('a\x00b\r\nc\td\x7f', true)).toBe('ab\nc d');
+  });
+
+  it('truncates BEFORE running regexes and finishes 100 KB adversarial inputs in < 50ms', () => {
+    const inputs = [
+      `Bearer ${'a'.repeat(100_000)}`,
+      `${'a.b.'.repeat(25_000)}@`,
+      `data:image/svg+xml;utf8,<svg>${'x'.repeat(100_000)}`,
+      `{"token":"${'z'.repeat(100_000)}`,
+    ];
+
+    for (const adversarial of inputs) {
+      const start = performance.now();
+      const out = redactSecretString(adversarial, {
+        maxLen: 2000,
+        stripControl: true,
+        redactEmails: true,
+      });
+      const elapsed = performance.now() - start;
+      expect(elapsed).toBeLessThan(50);
+      expect(out.length).toBeLessThanOrEqual(2000);
+    }
+  });
+
+  it('redactSecretsInValue recursively redacts objects and arrays safely with circular references', () => {
+    const circular: Record<string, unknown> = {
+      msg: 'Bearer tpk_live_12345678',
+      nested: [{ url: 'https://u:p@example.com', email: 'bob@example.com' }],
+      date: new Date('2026-01-01T00:00:00.000Z'),
+      count: 42,
+      ok: true,
+    };
+    circular.self = circular;
+
+    const redacted = redactSecretsInValue(circular, {
+      redactEmails: true,
+    }) as Record<string, unknown>;
+    expect(redacted.msg).toContain('[REDACTED_API_KEY]');
+    expect(redacted.msg).not.toContain('tpk_live_12345678');
+    expect(redacted.self).toBe('[Circular]');
+    expect(redacted.count).toBe(42);
+    expect(redacted.ok).toBe(true);
+    const nested = redacted.nested as Array<Record<string, unknown>>;
+    expect(nested[0]?.url).toBe('https://[REDACTED]@example.com');
+    expect(nested[0]?.email).toBe('[REDACTED_EMAIL]');
+  });
+});

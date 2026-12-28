@@ -73,12 +73,15 @@ export interface ClientTelemetryEventPayload {
 
 const TELEMETRY_ENDPOINT = '/api/telemetry/client-events';
 const MAX_BREADCRUMBS = 25;
-const MAX_QUEUE_SIZE = 10;
+const MAX_FAULT_QUEUE_SIZE = 10;
+const MAX_UX_QUEUE_SIZE = 10;
 const MAX_SESSION_EVENTS = 25;
 const MAX_SESSION_UX_EVENTS = 10;
 const MAX_PAYLOAD_BYTES = 32_768;
 const MAX_SEND_RETRIES = 2;
 const MAX_STRING_LEN = 200;
+
+type TelemetryQueueKind = 'fault' | 'ux';
 
 interface QueuedTelemetryItem {
   payload: ClientTelemetryEventPayload;
@@ -87,8 +90,175 @@ interface QueuedTelemetryItem {
 const MAX_MESSAGE_LEN = 2000;
 const MAX_STACK_LEN = 8000;
 
+// Cross-package DRY exception: browser bundle cannot import backend
+// `src/utils/secret-redactor.util.ts` directly. Keep these patterns & scanner aligned.
+const SVG_HEADER_PREFIX = 'data:image/svg+xml';
+const SVG_HEADER_WINDOW = 128;
+const SVG_DATA_HEADER_RE =
+  /^data:image\/svg\+xml(?:;[a-z0-9.+-]+(?:=[a-z0-9.+-]+)?){0,4}$/i;
+
+function isBase64PayloadChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 || // =
+    code === 95 || // _
+    code === 37 || // %
+    code === 46 || // .
+    code === 44 || // ,
+    code === 58 || // :
+    code === 126 || // ~
+    code === 45 // -
+  );
+}
+
+function findEarliestSvgClose(
+  lower: string,
+  from: number,
+  closers: readonly string[]
+): { idx: number; len: number } | null {
+  let bestIdx = -1;
+  let bestLen = 0;
+  for (let i = 0; i < closers.length; i += 1) {
+    const token = closers[i];
+    const idx = lower.indexOf(token, from);
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx;
+      bestLen = token.length;
+    }
+  }
+  return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+}
+
+function redactSvgDataUris(input: string): string {
+  const lower = input.toLowerCase();
+  let pos = 0;
+  let matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+  if (matchIdx === -1) {
+    return input;
+  }
+
+  let out = '';
+  while (matchIdx !== -1) {
+    const commaIdx = lower.indexOf(',', matchIdx);
+    if (commaIdx === -1) {
+      break;
+    }
+    if (commaIdx - matchIdx > SVG_HEADER_WINDOW) {
+      out += input.slice(pos, matchIdx + SVG_HEADER_PREFIX.length);
+      pos = matchIdx + SVG_HEADER_PREFIX.length;
+      matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+      continue;
+    }
+
+    const header = lower.slice(matchIdx, commaIdx);
+    if (!SVG_DATA_HEADER_RE.test(header)) {
+      out += input.slice(pos, matchIdx + SVG_HEADER_PREFIX.length);
+      pos = matchIdx + SVG_HEADER_PREFIX.length;
+      matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+      continue;
+    }
+
+    out += input.slice(pos, matchIdx);
+    let cursor = commaIdx + 1;
+
+    while (
+      cursor < input.length &&
+      (input.charCodeAt(cursor) === 32 ||
+        input.charCodeAt(cursor) === 9 ||
+        input.charCodeAt(cursor) === 10 ||
+        input.charCodeAt(cursor) === 13)
+    ) {
+      cursor += 1;
+    }
+
+    let end = cursor;
+    if (header.includes(';base64')) {
+      while (end < input.length && isBase64PayloadChar(input.charCodeAt(end))) {
+        end += 1;
+      }
+    } else if (lower.startsWith('<svg', cursor)) {
+      const closeIdx = lower.indexOf('</svg>', cursor);
+      end = closeIdx === -1 ? input.length : closeIdx + '</svg>'.length;
+    } else if (lower.startsWith('%3csvg', cursor)) {
+      const close = findEarliestSvgClose(lower, cursor, [
+        '%3c%2fsvg%3e',
+        '%3c/svg%3e',
+      ]);
+      end = close ? close.idx + close.len : input.length;
+    } else {
+      const nlIdx = lower.indexOf('\n', cursor);
+      const svgIdx = lower.indexOf('<svg', cursor);
+      if (svgIdx !== -1 && (nlIdx === -1 || svgIdx < nlIdx)) {
+        const closeIdx = lower.indexOf('</svg>', cursor);
+        end = closeIdx === -1 ? input.length : closeIdx + '</svg>'.length;
+      } else {
+        const close = findEarliestSvgClose(lower, cursor, [
+          '</svg>',
+          '%3c%2fsvg%3e',
+          '%3c/svg%3e',
+        ]);
+        if (close) {
+          end = close.idx + close.len;
+        } else if (
+          lower.startsWith('<', cursor) ||
+          lower.startsWith('%3c', cursor)
+        ) {
+          end = nlIdx === -1 ? input.length : nlIdx;
+        } else {
+          while (
+            end < input.length &&
+            isBase64PayloadChar(input.charCodeAt(end))
+          ) {
+            end += 1;
+          }
+        }
+      }
+    }
+
+    out += '[REDACTED_DATA_URI]';
+    pos = end;
+    matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+  }
+
+  out += input.slice(pos);
+  return out;
+}
+
 const DATA_URI_RE =
-  /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*,[A-Za-z0-9+/=_\s-]+/gi;
+  /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*,[A-Za-z0-9+/=_%.,:~-]+/gi;
+const BLOB_URL_RE = /blob:(?:https?:\/\/|null\/)[^\s"'<>)]+/gi;
+const URL_CREDS_RE = /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
+const TPK_API_KEY_RE = /\btpk_[A-Za-z0-9_-]{8,}\b/g;
+const PROVIDER_PREFIX_KEY_RE =
+  /\b(sk_live|sk_test|pk_live|pk_test|rk_live|rk_test|whsec|ghp|gho|ghu|ghs|ghr|github_pat|polar_oat|fal_sk|re|r8|gsk|hf)_[A-Za-z0-9_:-]+/g;
+const SK_DASH_KEY_RE = /\bsk-[A-Za-z0-9_-]{8,}/g;
+const AWS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
+const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{35}\b/g;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*/g;
+const ESCAPED_JSON_SECRET_RE =
+  /(\\"[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)\\"\s*:\s*\\")(?!\[REDACTED(?:_[A-Z_]+)?\]\\")(?:[^"\\\r\n]|\\[^"])*(\\")/gi;
+const DOUBLE_QUOTED_JSON_SECRET_RE =
+  /("[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)"\s*:\s*")(?!\[REDACTED(?:_[A-Z_]+)?\]")(?:[^"\\\r\n]|\\.)*(")/gi;
+const SINGLE_QUOTED_OBJ_SECRET_RE =
+  /('[A-Za-z0-9_.-]*(?:cookie|password|passwd|pwd|secret|token|api[_-]?key|authorization|session(?:id)?)'\s*:\s*')(?!\[REDACTED(?:_[A-Z_]+)?\]')(?:[^'\\\r\n]|\\.)*(')/gi;
+const QUOTED_SENSITIVE_HEADER_RE =
+  /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*"(?!(?:Bearer\s+)?\[REDACTED(?:_[A-Z_]+)?\]")(?:[^"\\\r\n]|\\.)*"/gi;
+const UNQUOTED_SENSITIVE_HEADER_RE =
+  /\b(authorization|proxy-authorization|x-canary-token|x-api-key|x-proxy-secret)\s*:\s*(?!"|(?:Bearer\s+)?\[REDACTED(?:_[A-Z_]+)?\]\s*(?=$|[|;,\n]))[^\s|;,\n][^|;,\n]*/gi;
+const QUOTED_COOKIE_HEADER_RE =
+  /\b(set-cookie|cookie)\s*:\s*"(?!\[REDACTED(?:_[A-Z_]+)?\]")(?:[^"\\\r\n]|\\.)*"/gi;
+const UNQUOTED_COOKIE_HEADER_RE =
+  /\b(set-cookie|cookie)\s*:\s*(?!"|\[REDACTED(?:_[A-Z_]+)?\]\s*(?=$|[|\n]))[^\s|\n][^|\n]*/gi;
+const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const ALWAYS_SENSITIVE_KV_RE =
+  /\b(token|access_token|refresh_token|id_token|client_secret|api_secret|secret|password|passwd|pwd|api_key|apikey|x-api-key|x-canary-token|x-proxy-secret)=(?!\[REDACTED(?:_[A-Z_]+)?\](?=$|[&\s|;\n]))([^&\s|;\n]+)/gi;
+const QUERY_ONLY_SENSITIVE_PARAM_RE =
+  /([?&](?:code|state|sig|signature|auth|key|session|sessionid|jwt)=)(?!\[REDACTED(?:_[A-Z_]+)?\](?=$|[&\s|;\n#]))([^&\s|;\n#]+)/gi;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 const NOISE_ERROR_RE = /ResizeObserver loop|Script error\.?$/i;
 
@@ -105,7 +275,8 @@ function createSessionId(): string {
 
 let sessionId = createSessionId();
 let breadcrumbs: TelemetryBreadcrumb[] = [];
-let eventQueue: QueuedTelemetryItem[] = [];
+let faultQueue: QueuedTelemetryItem[] = [];
+let uxQueue: QueuedTelemetryItem[] = [];
 let fingerprintCounts = new Map<string, number>();
 let sessionEmittedCount = 0;
 let sessionUxEmittedCount = 0;
@@ -115,12 +286,52 @@ let cleanupListeners: (() => void) | null = null;
 
 function sanitizeClientString(raw: unknown, maxLen: number = MAX_STRING_LEN): string {
   if (raw === null || raw === undefined) return '';
+  // Truncate raw input FIRST (ReDoS guard)
   let text = String(raw);
   if (text.length > maxLen) {
     text = text.slice(0, maxLen);
   }
+  text = redactSvgDataUris(text);
   text = text.replace(DATA_URI_RE, '[REDACTED_DATA_URI]');
-  return text;
+  text = text.replace(BLOB_URL_RE, '[REDACTED_BLOB_URL]');
+  text = text.replace(URL_CREDS_RE, '$1[REDACTED]@');
+  text = text.replace(TPK_API_KEY_RE, '[REDACTED_API_KEY]');
+  text = text.replace(PROVIDER_PREFIX_KEY_RE, '$1_[REDACTED]');
+  text = text.replace(SK_DASH_KEY_RE, 'sk-[REDACTED]');
+  text = text.replace(AWS_KEY_RE, 'AKIA[REDACTED]');
+  text = text.replace(GOOGLE_API_KEY_RE, 'AIza[REDACTED]');
+  text = text.replace(JWT_RE, '[REDACTED_JWT]');
+  text = text.replace(ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2');
+  text = text.replace(DOUBLE_QUOTED_JSON_SECRET_RE, '$1[REDACTED]$2');
+  text = text.replace(SINGLE_QUOTED_OBJ_SECRET_RE, '$1[REDACTED]$2');
+  text = text.replace(QUOTED_SENSITIVE_HEADER_RE, '$1: "[REDACTED]"');
+  text = text.replace(UNQUOTED_SENSITIVE_HEADER_RE, '$1: [REDACTED]');
+  text = text.replace(QUOTED_COOKIE_HEADER_RE, '$1: "[REDACTED]"');
+  text = text.replace(UNQUOTED_COOKIE_HEADER_RE, '$1: [REDACTED]');
+  text = text.replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]');
+  text = text.replace(ALWAYS_SENSITIVE_KV_RE, '$1=[REDACTED]');
+  text = text.replace(QUERY_ONLY_SENSITIVE_PARAM_RE, '$1[REDACTED]');
+  if (text.includes('@')) {
+    text = text.replace(EMAIL_RE, '[REDACTED_EMAIL]');
+  }
+  return text.length > maxLen ? text.slice(0, maxLen) : text;
+}
+
+function sanitizeStateSnapshot(
+  snapshot?: StudioStateSnapshot
+): StudioStateSnapshot | undefined {
+  if (!snapshot) return undefined;
+  const sanitized: StudioStateSnapshot = { ...snapshot };
+  if (typeof sanitized.documentId === 'string') {
+    sanitized.documentId = sanitizeClientString(sanitized.documentId, 128);
+  }
+  if (typeof sanitized.activeTool === 'string') {
+    sanitized.activeTool = sanitizeClientString(sanitized.activeTool, 64);
+  }
+  if (typeof sanitized.buildSha === 'string') {
+    sanitized.buildSha = sanitizeClientString(sanitized.buildSha, 64);
+  }
+  return sanitized;
 }
 
 function sanitizeMeta(
@@ -268,24 +479,85 @@ function trySendBeacon(body: string): boolean {
   return false;
 }
 
-function requeueItems(items: QueuedTelemetryItem[]): void {
+function faultPriority(kind: TelemetryKind): number {
+  if (kind === 'react_crash') return 3;
+  if (kind === 'window_error' || kind === 'unhandled_rejection') return 2;
+  return 1;
+}
+
+function enqueueItem(
+  queueKind: TelemetryQueueKind,
+  item: QueuedTelemetryItem
+): void {
+  if (queueKind === 'ux') {
+    uxQueue.push(item);
+    if (uxQueue.length > MAX_UX_QUEUE_SIZE) {
+      uxQueue.shift();
+    }
+    return;
+  }
+
+  if (faultQueue.length < MAX_FAULT_QUEUE_SIZE) {
+    faultQueue.push(item);
+    return;
+  }
+
+  const incomingRank = faultPriority(item.payload.kind);
+  let lowestIdx = 0;
+  let lowestRank = faultPriority(faultQueue[0].payload.kind);
+  for (let i = 1; i < faultQueue.length; i += 1) {
+    const rank = faultPriority(faultQueue[i].payload.kind);
+    if (rank < lowestRank) {
+      lowestRank = rank;
+      lowestIdx = i;
+    }
+  }
+  if (incomingRank >= lowestRank) {
+    faultQueue.splice(lowestIdx, 1);
+    faultQueue.push(item);
+  }
+}
+
+function requeueItems(
+  queueKind: TelemetryQueueKind,
+  items: QueuedTelemetryItem[]
+): void {
   const retryable = items
     .filter(item => item.retries < MAX_SEND_RETRIES)
     .map(item => ({ payload: item.payload, retries: item.retries + 1 }));
   if (retryable.length === 0) return;
-  eventQueue = [...retryable, ...eventQueue].slice(0, MAX_QUEUE_SIZE);
+
+  if (queueKind === 'ux') {
+    const merged = [...retryable, ...uxQueue];
+    uxQueue =
+      merged.length > MAX_UX_QUEUE_SIZE
+        ? merged.slice(merged.length - MAX_UX_QUEUE_SIZE)
+        : merged;
+    return;
+  }
+
+  const combined = [...retryable, ...faultQueue];
+  while (combined.length > MAX_FAULT_QUEUE_SIZE) {
+    let lowestIdx = 0;
+    let lowestRank = faultPriority(combined[0].payload.kind);
+    for (let i = 1; i < combined.length; i += 1) {
+      const rank = faultPriority(combined[i].payload.kind);
+      if (rank < lowestRank) {
+        lowestRank = rank;
+        lowestIdx = i;
+      }
+    }
+    combined.splice(lowestIdx, 1);
+  }
+  faultQueue = combined;
 }
 
-export function flushTelemetry(): void {
-  if (eventQueue.length === 0) return;
-
-  const batchItems = eventQueue.splice(0, MAX_QUEUE_SIZE);
-  const batch = batchItems.map(item => item.payload);
+function serializeQueueBatch(batch: ClientTelemetryEventPayload[]): string | null {
   let body: string;
   try {
     body = JSON.stringify({ events: batch });
   } catch {
-    return;
+    return null;
   }
 
   if (utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
@@ -294,11 +566,50 @@ export function flushTelemetry(): void {
     try {
       body = JSON.stringify({ events: compact });
     } catch {
-      return;
+      return null;
     }
     if (utf8ByteLength(body) > MAX_PAYLOAD_BYTES) {
+      return null;
+    }
+  }
+  return body;
+}
+
+function flushSingleQueue(
+  queueKind: TelemetryQueueKind,
+  mode: 'async' | 'beacon' = 'async'
+): void {
+  const queue = queueKind === 'ux' ? uxQueue : faultQueue;
+  if (queue.length === 0) return;
+
+  const limit = queueKind === 'ux' ? MAX_UX_QUEUE_SIZE : MAX_FAULT_QUEUE_SIZE;
+  const batchItems = queue.splice(0, limit);
+  const body = serializeQueueBatch(batchItems.map(item => item.payload));
+  if (!body) return;
+
+  if (mode === 'beacon') {
+    if (trySendBeacon(body)) {
       return;
     }
+    // Preserve fetch keepalive fallback when sendBeacon is unavailable or returns false (e.g. jsdom)
+    try {
+      if (typeof fetch === 'function') {
+        void fetch(TELEMETRY_ENDPOINT, {
+          method: 'POST',
+          keepalive: true,
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        }).catch(() => {
+          requeueItems(queueKind, batchItems);
+        });
+        return;
+      }
+    } catch {
+      // Fall through to bounded retry
+    }
+    requeueItems(queueKind, batchItems);
+    return;
   }
 
   try {
@@ -311,9 +622,9 @@ export function flushTelemetry(): void {
         body,
       }).catch(() => {
         // Transport rejection ONLY (never HTTP 4xx/5xx): fall back to sendBeacon,
-        // otherwise re-queue with bounded retry count.
+        // otherwise re-queue into its own queue with bounded retry count.
         if (!trySendBeacon(body)) {
-          requeueItems(batchItems);
+          requeueItems(queueKind, batchItems);
         }
       });
       return;
@@ -323,8 +634,14 @@ export function flushTelemetry(): void {
   }
 
   if (!trySendBeacon(body)) {
-    requeueItems(batchItems);
+    requeueItems(queueKind, batchItems);
   }
+}
+
+export function flushTelemetry(mode: 'async' | 'beacon' = 'async'): void {
+  // Always drain faultQueue FIRST so critical crashes are never starved by UX toggles
+  flushSingleQueue('fault', mode);
+  flushSingleQueue('ux', mode);
 }
 
 export function reportClientEvent(input: {
@@ -343,16 +660,18 @@ export function reportClientEvent(input: {
 
     const action = input.action ? sanitizeClientString(input.action, 64) : undefined;
     const isUxEvent = input.kind === 'layout_switched';
+    const queueKind: TelemetryQueueKind = isUxEvent ? 'ux' : 'fault';
     const dedupeKey = `${input.kind}|${action ?? ''}|${message.slice(0, 120)}`;
     if (!shouldEmitForKey(dedupeKey, isUxEvent)) {
       return;
     }
 
     const baseSnapshot = readSnapshot();
-    const stateSnapshot =
+    const stateSnapshot = sanitizeStateSnapshot(
       baseSnapshot || input.stateSnapshotOverrides
         ? { ...baseSnapshot, ...input.stateSnapshotOverrides }
-        : undefined;
+        : undefined
+    );
     const route = safeCurrentRoute();
     const event: ClientTelemetryEventPayload = {
       kind: input.kind,
@@ -370,9 +689,11 @@ export function reportClientEvent(input: {
       ...(route ? { route } : {}),
     };
 
-    eventQueue.push({ payload: event, retries: 0 });
-    if (eventQueue.length >= MAX_QUEUE_SIZE || input.immediate !== false) {
-      flushTelemetry();
+    enqueueItem(queueKind, { payload: event, retries: 0 });
+    const currentQueueLen = queueKind === 'ux' ? uxQueue.length : faultQueue.length;
+    const maxLen = queueKind === 'ux' ? MAX_UX_QUEUE_SIZE : MAX_FAULT_QUEUE_SIZE;
+    if (currentQueueLen >= maxLen || input.immediate !== false) {
+      flushSingleQueue(queueKind, 'async');
     }
   } catch {
     // Telemetry must never break the app
@@ -457,12 +778,12 @@ export function initGlobalClientTelemetry(): () => void {
 
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
-      flushTelemetry();
+      flushTelemetry('async');
     }
   };
 
   const onPageHide = () => {
-    flushTelemetry();
+    flushTelemetry('beacon');
   };
 
   window.addEventListener('error', onWindowError);
@@ -486,11 +807,16 @@ export function getBreadcrumbsForTest(): TelemetryBreadcrumb[] {
   return [...breadcrumbs];
 }
 
+export function getQueueSizesForTest(): { fault: number; ux: number } {
+  return { fault: faultQueue.length, ux: uxQueue.length };
+}
+
 export function __resetTelemetryForTests(): void {
   cleanupListeners?.();
   sessionId = createSessionId();
   breadcrumbs = [];
-  eventQueue = [];
+  faultQueue = [];
+  uxQueue = [];
   fingerprintCounts = new Map();
   sessionEmittedCount = 0;
   sessionUxEmittedCount = 0;

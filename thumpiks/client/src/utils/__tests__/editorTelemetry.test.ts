@@ -1,24 +1,36 @@
 import {
   recordBreadcrumb,
   getBreadcrumbsForTest,
+  getQueueSizesForTest,
   reportClientEvent,
   reportLayoutSwitched,
   setStudioSnapshotProvider,
   initGlobalClientTelemetry,
+  flushTelemetry,
   __resetTelemetryForTests,
 } from '../editorTelemetry';
 
 describe('editorTelemetry', () => {
   const originalFetch = global.fetch;
+  const originalSendBeaconDescriptor = Object.getOwnPropertyDescriptor(navigator, 'sendBeacon');
 
   beforeEach(() => {
     __resetTelemetryForTests();
     global.fetch = jest.fn().mockResolvedValue({ ok: true }) as unknown as typeof fetch;
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: undefined,
+      configurable: true,
+    });
   });
 
   afterEach(() => {
     __resetTelemetryForTests();
     global.fetch = originalFetch;
+    if (originalSendBeaconDescriptor) {
+      Object.defineProperty(navigator, 'sendBeacon', originalSendBeaconDescriptor);
+    } else {
+      delete (navigator as { sendBeacon?: unknown }).sendBeacon;
+    }
   });
 
   it('maintains a 25-entry FIFO breadcrumb ring buffer and redacts data URIs', () => {
@@ -163,5 +175,231 @@ describe('editorTelemetry', () => {
       immediate: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(11);
+  });
+
+  it('redacts SVG data URIs, generic data URIs, blob URLs, URL creds, Bearer, JWT, tpk_, provider keys, KV/query params, emails, and stateSnapshot strings', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    setStudioSnapshotProvider(() => ({
+      documentId: 'doc-tpk_live_DocSecret12345',
+      activeTool: 'tool-alice@example.com',
+      buildSha: 'sha-sk_live_BuildSecret123',
+      editorMode: 'pro',
+      railMode: 'adaptive',
+      chatMode: 'floating',
+    }));
+
+    const hugeRaw = `Bearer ${'a'.repeat(50_000)}`;
+    const start = performance.now();
+    reportClientEvent({
+      kind: 'tool_error',
+      action: 'op-tpk_test_ActionKey12345',
+      message: [
+        'data:image/svg+xml;utf8,%3Csvg%3Esvgsecret%3C%2Fsvg%3E',
+        'data:image/png;base64,iVBORw0KGgo=',
+        'blob:https://app.thumpiks.com/11111111-2222-3333-4444-555555555555',
+        'https://user:pass99@api.example.com/cb?code=oauth99&state=csrf99',
+        'error code=INVALID_TIER',
+        'Bearer bearer-secret-12345',
+        'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.jwtSig123',
+        'tpk_live_MsgKey12345',
+        'fal_sk_123:falSecret',
+        'r8_repSecret gsk_groqSecret hf_hfSecret',
+        'token=kvTokenSecret',
+        'bob@example.com',
+        hugeRaw,
+      ].join(' | '),
+      immediate: true,
+    });
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const payload = JSON.parse(fetchMock.mock.calls[0][1].body).events[0];
+    const serialized = JSON.stringify(payload);
+    for (const secret of [
+      'svgsecret',
+      'iVBORw0KGgo',
+      '11111111-2222-3333-4444-555555555555',
+      'pass99',
+      'oauth99',
+      'csrf99',
+      'bearer-secret-12345',
+      'jwtSig123',
+      'tpk_live_MsgKey12345',
+      'falSecret',
+      'repSecret',
+      'groqSecret',
+      'hfSecret',
+      'kvTokenSecret',
+      'bob@example.com',
+      'DocSecret12345',
+      'alice@example.com',
+      'BuildSecret123',
+      'ActionKey12345',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(payload.stateSnapshot.documentId).toContain('[REDACTED_API_KEY]');
+    expect(payload.stateSnapshot.activeTool).toContain('[REDACTED_EMAIL]');
+    expect(payload.message).toContain('[REDACTED_DATA_URI]');
+    expect(payload.message).toContain('[REDACTED_BLOB_URL]');
+    expect(payload.message).toContain('[REDACTED_JWT]');
+    expect(payload.message).toContain('code=INVALID_TIER');
+  });
+
+  it('isolates offline faultQueue and uxQueue with priority eviction on faults and FIFO on UX', async () => {
+    const fetchMock = jest.fn().mockRejectedValue(new TypeError('offline'));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    // Queue 1 tool_error (priority 1) while offline and immediate: false
+    reportClientEvent({
+      kind: 'tool_error',
+      message: 'low-priority-tool-error',
+      immediate: false,
+    });
+    expect(getQueueSizesForTest()).toEqual({ fault: 1, ux: 0 });
+
+    // Trigger 10 offline layout_switched toggles -> MUST NOT flush or burn retries on faultQueue!
+    for (let i = 0; i < 10; i += 1) {
+      reportLayoutSwitched('rail', 'adaptive', `classic-${i}`);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    // Every toggle only attempted to send its own UX event (1 event per fetch call)
+    for (const call of fetchMock.mock.calls) {
+      const parsed = JSON.parse(call[1].body);
+      expect(parsed.events.every((e: { kind: string }) => e.kind === 'layout_switched')).toBe(true);
+    }
+    // The queued fault event is still untouched in faultQueue
+    expect(getQueueSizesForTest().fault).toBe(1);
+
+    // Fill faultQueue to capacity (10) with tool_errors and window_errors, then add a react_crash
+    for (let i = 0; i < 9; i += 1) {
+      reportClientEvent({
+        kind: i < 4 ? 'tool_error' : 'window_error',
+        message: `queued-fault-${i}`,
+        immediate: false,
+      });
+    }
+    // 10th item triggers auto-flush; wait for offline rejection to re-queue all 10 items
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().fault).toBe(10);
+
+    // Adding a high-priority react_crash evicts a low-priority tool_error
+    reportClientEvent({
+      kind: 'react_crash',
+      message: 'critical-react-crash',
+      immediate: false,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().fault).toBe(10);
+
+    // Flush online and verify react_crash survived while low-priority-tool-error was evicted
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({ ok: true });
+    flushTelemetry('async');
+    expect(fetchMock).toHaveBeenCalled();
+    const faultBatch = JSON.parse(fetchMock.mock.calls[0][1].body).events;
+    expect(faultBatch.some((e: { message: string }) => e.message === 'critical-react-crash')).toBe(true);
+    expect(faultBatch.some((e: { message: string }) => e.message === 'low-priority-tool-error')).toBe(false);
+    expect(getQueueSizesForTest()).toEqual({ fault: 0, ux: 0 });
+  });
+
+  it('on pagehide uses synchronous sendBeacon FIRST draining faultQueue before uxQueue, falling back to fetch only if beacon fails', () => {
+    const sentBodies: string[] = [];
+    const sendBeaconMock = jest.fn((_url: string, data: Blob) => {
+      // Capture Blob text synchronously via mock inspection
+      sentBodies.push(String(data.size));
+      return true;
+    });
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: sendBeaconMock,
+      configurable: true,
+    });
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const beaconPayloads: Array<{ events: Array<{ kind: string; message: string }> }> = [];
+    const OriginalBlob = global.Blob;
+    class CapturingBlob extends OriginalBlob {
+      constructor(parts: BlobPart[], options?: BlobPropertyBag) {
+        super(parts, options);
+        beaconPayloads.push(JSON.parse(String(parts[0])));
+      }
+    }
+    global.Blob = CapturingBlob as typeof Blob;
+
+    try {
+      initGlobalClientTelemetry();
+      reportClientEvent({ kind: 'layout_switched', severity: 'info', message: 'ux-1', immediate: false });
+      reportClientEvent({ kind: 'react_crash', message: 'fault-1', immediate: false });
+
+      window.dispatchEvent(new Event('pagehide'));
+
+      expect(sendBeaconMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(beaconPayloads[0].events[0].kind).toBe('react_crash');
+      expect(beaconPayloads[1].events[0].kind).toBe('layout_switched');
+      expect(getQueueSizesForTest()).toEqual({ fault: 0, ux: 0 });
+
+      // When sendBeacon returns false, pagehide falls back to fetch keepalive
+      sendBeaconMock.mockReturnValue(false);
+      reportClientEvent({ kind: 'window_error', message: 'fallback-fault', immediate: false });
+      window.dispatchEvent(new Event('pagehide'));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({ keepalive: true });
+    } finally {
+      global.Blob = OriginalBlob;
+    }
+  });
+
+  it('uses linear SVG data URI scanner for percent-encoded spaces/quotes, pre-truncated SVGs, base64, and preserves trailing text', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    const cases = [
+      {
+        input: 'bg=data:image/svg+xml;utf8,%3Csvg width="100"%3Esecret%3C/svg%3E after',
+        expected: 'bg=[REDACTED_DATA_URI] after',
+      },
+      {
+        input: 'bg=data:image/svg+xml;utf8,%3Csvg width="100"%3Esecret',
+        expected: 'bg=[REDACTED_DATA_URI]',
+      },
+      {
+        input: 'img=data:image/svg+xml;utf8,<svg width="100"><text>raw</text></svg> after',
+        expected: 'img=[REDACTED_DATA_URI] after',
+      },
+      {
+        input: 'img=data:image/svg+xml;utf8,<svg width="100"><text>unclosed',
+        expected: 'img=[REDACTED_DATA_URI]',
+      },
+      {
+        input: 'icon=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTAwIj48L3N2Zz4= after',
+        expected: 'icon=[REDACTED_DATA_URI] after',
+      },
+    ];
+
+    cases.forEach(({ input, expected }, idx) => {
+      reportClientEvent({
+        kind: 'tool_error',
+        action: `svg-case-${idx}`,
+        message: input,
+        immediate: true,
+      });
+      const body = JSON.parse(fetchMock.mock.calls[idx][1].body);
+      expect(body.events[0].message).toBe(expected);
+    });
+
+    // Large unclosed SVG stays linear (< 50ms)
+    const start = performance.now();
+    reportClientEvent({
+      kind: 'tool_error',
+      action: 'svg-redos',
+      message: `data:image/svg+xml;utf8,%3Csvg width="100"%3E${'x'.repeat(16_384)}`,
+      immediate: true,
+    });
+    expect(performance.now() - start).toBeLessThan(50);
+    const lastBody = JSON.parse(fetchMock.mock.calls[cases.length][1].body);
+    expect(lastBody.events[0].message).toBe('[REDACTED_DATA_URI]');
   });
 });

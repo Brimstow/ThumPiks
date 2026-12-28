@@ -13,6 +13,9 @@ import {
   stripDangerousInput,
   resolveTrustedClientIp,
   createGeneralRateLimit,
+  createLayeredApiRateLimit,
+  GENERAL_RATE_LIMIT_EXEMPT_PREFIXES,
+  GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS,
   createAuthRateLimit,
   httpsRedirect,
   parseCorsOrigins,
@@ -1234,6 +1237,72 @@ describe('Security Middleware', () => {
       });
 
       expect(opts.inMemoryBlockOnConsumed).toBe(baseConfig.points + 1);
+    });
+  });
+
+  describe('GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS telemetry exemption', () => {
+    it('exempts exact case-insensitive telemetry endpoints while rate-limiting /api/telemetry/other and /api/telemetry-other', async () => {
+      expect(GENERAL_RATE_LIMIT_EXEMPT_PREFIXES).not.toContain(
+        '/api/telemetry'
+      );
+      expect(GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS).toEqual([
+        '/api/telemetry/client-events',
+        '/api/telemetry/summary',
+      ]);
+
+      const limiter = createLayeredApiRateLimit({
+        windowSeconds: 60,
+        readPerMin: 1,
+        writePerMin: 1,
+        anonPerMin: 1,
+        ipCeilingPerMin: 1,
+      });
+
+      const run = (path: string) =>
+        new Promise<{ nextCalled: boolean; status?: number }>(resolve => {
+          const req = {
+            method: 'POST',
+            originalUrl: path,
+            url: path,
+            headers: {},
+            ip: '198.51.100.200',
+            get: jest.fn(),
+          } as unknown as Request;
+          const res = {
+            statusCode: 200,
+            set: jest.fn(),
+            on: jest.fn(),
+            status: jest.fn().mockImplementation((code: number) => {
+              resolve({ nextCalled: false, status: code });
+              return res;
+            }),
+            json: jest.fn().mockReturnThis(),
+          } as unknown as Response;
+          limiter(req, res, () => resolve({ nextCalled: true }));
+        });
+
+      // Exact telemetry endpoints (including mixed case & trailing slash) are exempt
+      expect(await run('/api/telemetry/client-events')).toEqual({
+        nextCalled: true,
+      });
+      expect(await run('/API/Telemetry/Client-Events/')).toEqual({
+        nextCalled: true,
+      });
+      expect(await run('/api/telemetry/summary')).toEqual({ nextCalled: true });
+      expect(await run('/API/TELEMETRY/SUMMARY/')).toEqual({
+        nextCalled: true,
+      });
+
+      // Unknown /api/telemetry subroutes and lookalikes are NOT exempt
+      expect(await run('/api/telemetry/other')).toEqual({ nextCalled: true });
+      expect(await run('/api/telemetry/other')).toEqual({
+        nextCalled: false,
+        status: 429,
+      });
+      expect(await run('/api/telemetry-other')).toEqual({
+        nextCalled: false,
+        status: 429,
+      });
     });
   });
 });
