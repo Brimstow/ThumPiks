@@ -38,6 +38,7 @@ export const LayerDragContext = React.createContext<LayerDragContextValue>({
 export const LayerSortableList: React.FC<LayerSortableListProps> = ({
   layerOrder,
   onReorder,
+  ariaLabel = 'Layer list',
   children,
 }) => {
   const [isDraggingId, setIsDraggingId] = useState<string | null>(null);
@@ -93,8 +94,10 @@ export const LayerSortableList: React.FC<LayerSortableListProps> = ({
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
       >
-        {children}
-        {/* ARIA live region for screen reader announcements */}
+        <div role="list" aria-label={ariaLabel}>
+          {children}
+        </div>
+        {/* ARIA live region for screen reader announcements (kept outside role="list") */}
         <div 
           aria-live="assertive" 
           aria-atomic="true" 

@@ -23,6 +23,13 @@ import {
 import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
+  isAnyModalOpen,
+  isEditableElement,
+  isImeComposing,
+  isInteractiveControl,
+  isReservedEditorShortcut,
+} from '../../../utils/keyboardGuards';
+import {
   getHandlePositions,
   getHandleCursor,
   hitTestHandles,
@@ -864,19 +871,25 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     renderSelectionOverlay();
   }, [dragPreviewTemplate]);
 
-  // Figma-style: selected text layer + any printable key → start editing
+  // Figma-style: selected single unlocked text layer + any printable key → start editing
   useEffect(() => {
     if (editingTextLayerId) return; // already editing
+    if (selection.layerIds.length !== 1) return;
     const selectedId = selection.layerIds[0];
     if (!selectedId) return;
     const selectedLayer = layers.find(l => l.id === selectedId);
-    if (!selectedLayer || selectedLayer.type !== 'text') return;
+    if (!selectedLayer || selectedLayer.type !== 'text' || selectedLayer.locked) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Yield to shortcuts/overlays that already handled this key (e.g. Shift+L)
+      // Yield to IME composition, shortcuts/overlays, modals, editable fields, interactive controls, and reserved shortcuts
+      if (isImeComposing(e)) return;
       if (e.defaultPrevented) return;
-      // Ignore modifier-only keys, navigation, and shortcuts
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isAnyModalOpen()) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (isInteractiveControl(e.target) || isInteractiveControl(document.activeElement)) return;
+      if (isReservedEditorShortcut(e)) return;
+
       if (['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock',
            'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
            'Delete', 'Backspace', 'F1', 'F2', 'F3', 'F4', 'F5',
@@ -886,6 +899,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       // Enter key or any printable key → start editing
       if (e.key === 'Enter' || e.key.length === 1) {
         e.preventDefault();
+        e.stopPropagation();
         onTextEditStart?.(selectedId);
       }
     };

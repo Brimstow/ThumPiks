@@ -1,5 +1,10 @@
 import { useEffect } from 'react';
 import type { ToolType } from '../types/editor.types';
+import {
+  isAnyModalOpen,
+  isEditableElement,
+  isImeComposing,
+} from '../../../utils/keyboardGuards';
 
 interface UseEditorKeyboardShortcutsOptions {
   dispatch: (action: any) => void;
@@ -32,10 +37,12 @@ export function useEditorKeyboardShortcuts({
 }: UseEditorKeyboardShortcutsOptions) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Prevent shortcuts when typing in inputs
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      // Prevent shortcuts during IME composition, inside editable elements, or behind open modals
+      if (isImeComposing(e)) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
         return;
       }
+      if (isAnyModalOpen()) return;
 
       const isMod = e.ctrlKey || e.metaKey;
 
@@ -52,6 +59,7 @@ export function useEditorKeyboardShortcuts({
 
       // Tool shortcuts (allows Shift+<tool> as before; Shift+L falls through here in Classic mode)
       if (!isMod) {
+        if (e.defaultPrevented) return;
         const toolMap: Record<string, ToolType> = {
           'v': 'select',
           'w': 'smart-select',

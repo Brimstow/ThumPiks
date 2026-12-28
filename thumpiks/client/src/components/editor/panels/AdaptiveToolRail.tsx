@@ -126,15 +126,16 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
 }) => {
   const [imageSubView, setImageSubView] = useState<'props' | 'ai'>('props');
   const contextLabel = useMemo(() => getContextLabel(selectedLayers), [selectedLayers]);
-  const isSingleImageSelected =
-    selectedLayers.length === 1 && selectedLayers[0].type === 'image';
+  const singleSelectedImageId =
+    selectedLayers.length === 1 && selectedLayers[0].type === 'image'
+      ? selectedLayers[0].id
+      : null;
+  const isSingleImageSelected = singleSelectedImageId !== null;
 
-  // Reset image sub-view when switching away from image layers
+  // Reset image sub-view whenever selected image identity changes
   useEffect(() => {
-    if (!isSingleImageSelected) {
-      setImageSubView('props');
-    }
-  }, [isSingleImageSelected]);
+    setImageSubView('props');
+  }, [singleSelectedImageId]);
 
   const handleSuggestionClick = (panelId: AdaptivePanelId) => {
     if (panelId === 'layers') {
@@ -389,7 +390,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
         {/* Single persistent AIToolsPanel mount so decompose/grab results & in-flight jobs survive selection/tab switches */}
         <div
           className="ai-tab-content"
-          style={{ display: showAiPanel ? 'block' : 'none' }}
+          style={{ display: showAiPanel ? 'flex' : 'none' }}
           aria-hidden={!showAiPanel}
         >
           <AIToolsPanel

@@ -90,6 +90,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           ref={textareaRef}
           className="chat-input__textarea"
           placeholder="Ask the AI assistant..."
+          aria-label="AI Chat prompt"
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={handleKeyDown}
@@ -103,6 +104,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
+                aria-label="Upload image for AI Chat"
+                tabIndex={-1}
                 onChange={handleFileChange}
                 className="chat-input__file-hidden"
               />

@@ -7,6 +7,7 @@ import type { ChatMessage } from '../../types';
 jest.mock('../ChatPanel', () => ({
   ChatPanel: ({ onToggleCollapse, onToggleDockMode, dockMode }: any) => (
     <div data-testid="mock-chat-panel" data-dock={dockMode}>
+      <textarea aria-label="AI Chat prompt" />
       <button type="button" onClick={onToggleCollapse}>
         Collapse Chat
       </button>
@@ -88,6 +89,79 @@ describe('FloatingChatOverlay', () => {
     render(<Wrapper messages={msgs} />);
 
     expect(screen.getByTestId('floating-chat-unread')).toHaveTextContent('2');
+    fireEvent.click(screen.getByRole('button', { name: /Open AI Chat/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Chat' }));
+    expect(screen.queryByTestId('floating-chat-unread')).not.toBeInTheDocument();
+  });
+
+  it('synchronously focuses chat input on open, restores focus to pill on Escape, and uses descriptive unread aria-label + STUDIO_Z_INDEX.FLOATING_CHAT', () => {
+    const msgs: ChatMessage[] = [
+      { id: 'm1', role: 'assistant', content: 'One!', timestamp: 1 },
+    ];
+    render(<Wrapper messages={msgs} />);
+
+    const overlay = screen.getByTestId('floating-chat-overlay');
+    expect(overlay).toHaveStyle({ zIndex: '240' });
+
+    const pillBtn = screen.getByRole('button', {
+      name: 'Open AI Chat (1 unread message)',
+    });
+    expect(screen.getByTestId('floating-chat-unread')).toHaveAttribute('aria-hidden', 'true');
+
+    fireEvent.click(pillBtn);
+    expect(screen.getByLabelText('AI Chat prompt')).toHaveFocus();
+
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'AI Chat' }), { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'Open AI Chat' })).toHaveFocus();
+  });
+
+  it('yields Escape to open .ai-command-bar modal', () => {
+    render(<Wrapper />);
+    fireEvent.click(screen.getByRole('button', { name: /Open AI Chat/i }));
+
+    const cmdBar = document.createElement('div');
+    cmdBar.className = 'ai-command-bar';
+    document.body.appendChild(cmdBar);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('mock-chat-panel')).toBeInTheDocument();
+
+    cmdBar.remove();
+  });
+
+  it('increments unread badge when an assistant message finishes streaming while collapsed, and clears on reopen', () => {
+    const { rerender } = render(<Wrapper messages={[]} />);
+
+    // Open chat
+    fireEvent.click(screen.getByRole('button', { name: /Open AI Chat/i }));
+
+    // Push empty streaming assistant message
+    rerender(
+      <Wrapper
+        messages={[
+          { id: 'a1', role: 'assistant', content: '', timestamp: 1, isStreaming: true },
+        ]}
+      />
+    );
+
+    // Collapse chat while still streaming — no unread badge yet
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse Chat' }));
+    expect(screen.queryByTestId('floating-chat-unread')).not.toBeInTheDocument();
+
+    // Streaming completes while collapsed -> badge displays 1
+    rerender(
+      <Wrapper
+        messages={[
+          { id: 'a1', role: 'assistant', content: 'Done', timestamp: 1, isStreaming: false },
+        ]}
+      />
+    );
+    expect(screen.getByTestId('floating-chat-unread')).toHaveTextContent('1');
+    expect(
+      screen.getByRole('button', { name: 'Open AI Chat (1 unread message)' })
+    ).toBeInTheDocument();
+
+    // Reopen and collapse again -> badge cleared
     fireEvent.click(screen.getByRole('button', { name: /Open AI Chat/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Collapse Chat' }));
     expect(screen.queryByTestId('floating-chat-unread')).not.toBeInTheDocument();

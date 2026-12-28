@@ -1,6 +1,12 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { ChatPanel } from './ChatPanel';
 import { useDraggableFloatingBar } from '../../../components/editor/hooks/useDraggableFloatingBar';
+import { STUDIO_Z_INDEX } from '../../../components/editor/constants/zIndex';
+import {
+  isAnyModalOpen,
+  isEditableElement,
+  isImeComposing,
+} from '../../../utils/keyboardGuards';
 import type { ChatMessage as ChatMessageType, PlatformPresetContext } from '../types';
 import type { Layer } from '../../../components/editor/types/editor.types';
 import './ChatPanel.css';
@@ -19,22 +25,6 @@ interface FloatingChatOverlayProps {
   onDismissActions?: (messageId: string) => void;
   onToggleDockMode: () => void;
   defaultOpen?: boolean;
-}
-
-const MODAL_OPEN_SELECTOR =
-  '[role="dialog"][aria-modal="true"], dialog[open], .ai-command-bar-overlay, .editor-dialog-overlay';
-
-function isEditableOutsideOverlay(overlay: HTMLElement | null): boolean {
-  const active = document.activeElement;
-  if (!(active instanceof HTMLElement)) return false;
-  if (overlay?.contains(active)) return false;
-  const tag = active.tagName.toLowerCase();
-  return (
-    tag === 'input' ||
-    tag === 'textarea' ||
-    active.isContentEditable ||
-    active.getAttribute('contenteditable') === 'true'
-  );
 }
 
 /**
@@ -63,9 +53,11 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const overlayRef = useRef<HTMLDivElement>(null);
   const pillBtnRef = useRef<HTMLButtonElement>(null);
+  const wasOpenRef = useRef(defaultOpen);
+  const restoreFocusOnCloseRef = useRef(false);
 
   const assistantCount = useMemo(
-    () => messages.filter(m => m.role === 'assistant').length,
+    () => messages.filter(m => m.role === 'assistant' && !m.isStreaming).length,
     [messages]
   );
   const [seenAssistantCount, setSeenAssistantCount] = useState(() =>
@@ -92,13 +84,24 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
   });
 
   const closeOverlay = useCallback((restoreFocus = false) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
     setIsOpen(false);
-    if (restoreFocus) {
-      requestAnimationFrame(() => {
-        pillBtnRef.current?.focus();
-      });
-    }
   }, []);
+
+  // Synchronously focus chat input when opened and restore focus to pill on Escape close
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      const target =
+        overlayRef.current?.querySelector<HTMLElement>('.floating-chat-card textarea') ??
+        overlayRef.current?.querySelector<HTMLElement>('.floating-chat-card input') ??
+        overlayRef.current?.querySelector<HTMLElement>('.floating-chat-card');
+      target?.focus();
+    } else if (!isOpen && wasOpenRef.current && restoreFocusOnCloseRef.current) {
+      restoreFocusOnCloseRef.current = false;
+      pillBtnRef.current?.focus();
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen]);
 
   // Bubble-phase fallback Escape handler: yields to IME, defaultPrevented,
   // active modals/command bars, and editable fields outside the chat overlay.
@@ -106,11 +109,12 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
     if (!isOpen || isDragging) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (document.querySelector(MODAL_OPEN_SELECTOR)) return;
-      if (isEditableOutsideOverlay(overlayRef.current)) return;
+      if (e.defaultPrevented || isImeComposing(e)) return;
+      if (isAnyModalOpen()) return;
+      const active = document.activeElement;
+      if (!overlayRef.current?.contains(active) && isEditableElement(active)) return;
       e.preventDefault();
-      closeOverlay(overlayRef.current?.contains(document.activeElement) ?? false);
+      closeOverlay(overlayRef.current?.contains(active) ?? false);
     };
     window.addEventListener('keydown', onKeyDown, false);
     return () => window.removeEventListener('keydown', onKeyDown, false);
@@ -119,7 +123,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
   const handleCardKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (e.key !== 'Escape') return;
-      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) {
+      if (e.defaultPrevented || isImeComposing(e)) {
         return;
       }
       e.preventDefault();
@@ -130,6 +134,10 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
   );
 
   const resolvedPos = pos ?? { x: 16, y: 16 };
+  const pillAriaLabel =
+    unreadCount > 0
+      ? `Open AI Chat (${unreadCount} unread ${unreadCount === 1 ? 'message' : 'messages'})`
+      : 'Open AI Chat';
 
   return (
     <div
@@ -141,7 +149,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
         left: 0,
         top: 0,
         transform: `translate3d(${resolvedPos.x}px, ${resolvedPos.y}px, 0)`,
-        zIndex: 210,
+        zIndex: STUDIO_Z_INDEX.FLOATING_CHAT,
       }}
     >
       {!isOpen ? (
@@ -169,14 +177,18 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
             className="floating-chat-pill__btn"
             onClick={() => setIsOpen(true)}
             aria-expanded={false}
-            aria-label="Open AI Chat"
+            aria-label={pillAriaLabel}
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14" aria-hidden="true">
               <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
             </svg>
             <span>AI Chat</span>
             {unreadCount > 0 && (
-              <span className="chat-section__badge" data-testid="floating-chat-unread">
+              <span
+                className="chat-section__badge"
+                data-testid="floating-chat-unread"
+                aria-hidden="true"
+              >
                 {unreadCount}
               </span>
             )}
@@ -188,6 +200,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
           className="floating-chat-card"
           role="dialog"
           aria-label="AI Chat"
+          tabIndex={-1}
         >
           <ChatPanel
             messages={messages}

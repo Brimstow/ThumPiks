@@ -47,6 +47,7 @@ export const SortableLayerItem: React.FC<SortableLayerItemProps> = ({
     <SortableItemContext.Provider value={{ isDragging, handleRef }}>
       <div
         ref={ref}
+        role="listitem"
         data-sortable-id={id}
         data-sortable-index={index}
         style={{

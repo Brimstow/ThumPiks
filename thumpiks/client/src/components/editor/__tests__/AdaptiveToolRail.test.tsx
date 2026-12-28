@@ -255,4 +255,80 @@ describe('AdaptiveToolRail & useRailLayout', () => {
     expect(screen.getByTestId('mock-ai-panel')).toBeVisible();
     expect(screen.getByLabelText('AI Draft Prompt')).toHaveValue('keep my grab result');
   });
+
+  it('uses flex display when AI panel is visible and resets imageSubView when switching between distinct image layers', () => {
+    const imgA = makeImageLayer();
+    const imgB: Layer = { ...makeImageLayer(), id: 'img-2', name: 'Subject B' } as Layer;
+
+    const TestShell = ({ selectedLayers }: { selectedLayers: Layer[] }) => {
+      const [utilTab, setUtilTab] = React.useState<AdaptiveUtilityTab | null>(null);
+      return (
+        <AdaptiveToolRail
+          layers={[imgA, imgB]}
+          layerOrder={[imgA.id, imgB.id]}
+          selection={{ layerIds: selectedLayers.map((l) => l.id) }}
+          selectedLayers={selectedLayers}
+          adjustments={{ brightness: 0, contrast: 0, saturation: 0 } as any}
+          layouts={{
+            selectedTemplate: null,
+            compositionState: null,
+            filteredTemplates: [],
+            categoryFilter: 'all',
+            searchQuery: '',
+            setCategoryFilter: jest.fn(),
+            setSearchQuery: jest.fn(),
+            selectTemplate: jest.fn(),
+            clearTemplate: jest.fn(),
+            fillSlot: jest.fn(),
+            clearSlot: jest.fn(),
+            fillTextSlot: jest.fn(),
+            clearTextSlot: jest.fn(),
+            isComplete: () => false,
+            getMissingSlots: () => [],
+          } as any}
+          isLayersStripOpen={false}
+          onToggleLayersStrip={jest.fn()}
+          onCollapseRail={jest.fn()}
+          suggestedPanels={[]}
+          onDismissSuggestedPanels={jest.fn()}
+          activeUtilityTab={utilTab}
+          onSelectUtilityTab={setUtilTab}
+          onLayerSelect={jest.fn()}
+          onLayerVisibilityToggle={jest.fn()}
+          onLayerLockToggle={jest.fn()}
+          onLayerReorder={jest.fn()}
+          onLayerDelete={jest.fn()}
+          onLayerDuplicate={jest.fn()}
+          onLayerUpdate={jest.fn()}
+          onAddLayer={jest.fn()}
+          onGroupLayers={jest.fn()}
+          onMergeLayers={jest.fn()}
+          onAddImageLayer={() => 'img-new'}
+          onAddTextLayer={() => 'txt-new'}
+          onStartBatch={jest.fn()}
+          onEndBatch={jest.fn()}
+          onActivateSmartSelect={jest.fn()}
+          onFrameSelect={jest.fn()}
+          onApplyLayoutToEditor={jest.fn()}
+          onUpdateAdjustments={jest.fn()}
+          onAddScrim={jest.fn()}
+          onAddCallout={jest.fn()}
+          onAddBuiltinLogo={jest.fn()}
+          onUploadLogoFile={jest.fn()}
+        />
+      );
+    };
+
+    const { rerender, container } = render(<TestShell selectedLayers={[imgA]} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Quick AI' }));
+    const aiWrapper = container.querySelector('.ai-tab-content') as HTMLElement;
+    expect(aiWrapper.style.display).toBe('flex');
+    expect(screen.getByRole('tab', { name: 'Quick AI' })).toHaveAttribute('aria-selected', 'true');
+
+    // Switching to another distinct image layer resets imageSubView to 'props'
+    rerender(<TestShell selectedLayers={[imgB]} />);
+    expect(screen.getByRole('tab', { name: /Transform/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Quick AI' })).toHaveAttribute('aria-selected', 'false');
+    expect(aiWrapper.style.display).toBe('none');
+  });
 });
