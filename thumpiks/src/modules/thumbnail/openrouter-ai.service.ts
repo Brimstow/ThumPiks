@@ -2416,9 +2416,7 @@ Rules:
   }
 
   /**
-   * Fast best-effort human face/head bounding-box detection for deterministic
-   * overlay collision avoidance. Reuses Gemini native box_2d (0..1000) and
-   * flat strict JSON schema without custom temperature. Never throws.
+   * Backwards-compatible wrapper returning only detected face boxes.
    */
   async detectFaceRegions(
     imageBase64: string,
@@ -2432,9 +2430,36 @@ Rules:
       confidence: number;
     }>
   > {
+    const result = await this.detectFaceRegionsResult(imageBase64, timeoutMs);
+    return result.faces;
+  }
+
+  /**
+   * Fast best-effort human face/head bounding-box detection for deterministic
+   * overlay collision avoidance. Reuses Gemini native box_2d (0..1000) and
+   * flat strict JSON schema without custom temperature. Distinguishes a clean
+   * empty result (`ok: true, faces: []`) from failures (`ok: false, faces: []`).
+   * Never throws.
+   */
+  async detectFaceRegionsResult(
+    imageBase64: string,
+    timeoutMs = 6_000
+  ): Promise<
+    | {
+        ok: true;
+        faces: Array<{
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          confidence: number;
+        }>;
+      }
+    | { ok: false; faces: [] }
+  > {
     if (!this.apiKey) {
       logger.warn('[detectFaceRegions] OpenRouter API key not configured');
-      return [];
+      return { ok: false, faces: [] };
     }
 
     const model =
@@ -2519,7 +2544,7 @@ Rules:
           model,
           errorPreview: errText.slice(0, 300),
         });
-        return [];
+        return { ok: false, faces: [] };
       }
 
       const data = (await res.json()) as OpenRouterChatResponse & {
@@ -2527,7 +2552,7 @@ Rules:
       };
       if (data.error) {
         logger.warn('[detectFaceRegions] HTTP 200 provider error', { model });
-        return [];
+        return { ok: false, faces: [] };
       }
 
       const rawContent =
@@ -2558,10 +2583,10 @@ Rules:
         logger.warn('[detectFaceRegions] Zod validation failed', {
           issues: parsed.error.issues.slice(0, 3),
         });
-        return [];
+        return { ok: false, faces: [] };
       }
 
-      return parsed.data.faces
+      const faces = parsed.data.faces
         .filter(f => {
           if (f.confidence < 0.45) return false;
           if (f.ymax <= f.ymin || f.xmax <= f.xmin) return false;
@@ -2583,11 +2608,12 @@ Rules:
         })
         .sort((a, b) => b.width * b.height - a.width * a.height)
         .slice(0, 4);
+      return { ok: true, faces };
     } catch (err) {
       logger.warn('[detectFaceRegions] Failed', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return [];
+      return { ok: false, faces: [] };
     } finally {
       clearTimeout(timeoutId);
     }

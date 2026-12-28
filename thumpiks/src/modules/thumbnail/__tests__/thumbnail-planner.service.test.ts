@@ -320,6 +320,12 @@ describe('thumbnail-planner.service', () => {
     expect(nh).not.toBe('4K HDR');
     expect(nh).not.toBe('NO TEXT');
     expect(nh).not.toBe('NO LOGO');
+
+    // 4 fallback variants on a prompt with 2 hooks produce 4 distinct headlines
+    const twoHooks = [0, 1, 2, 3].map(i =>
+      extractFallbackHeadline(dogfoodPrompt, i)
+    );
+    expect(new Set(twoHooks).size).toBe(4);
   });
 
   it('places defaultAssetSlotForLane inside the non-subject lane for all 4 lanes', async () => {

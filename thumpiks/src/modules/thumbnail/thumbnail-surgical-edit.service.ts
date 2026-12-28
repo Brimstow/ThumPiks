@@ -34,6 +34,7 @@ import {
 } from './model-tiers.config';
 import { openRouterService } from './thumbnail.shared';
 import {
+  detectImageMimeFromBuffer,
   isAllowedRedirectImageUrl,
   isDataUri,
   normalizeThumbnailImageUrl,
@@ -149,7 +150,9 @@ export interface SurgicalEditDeps {
     tier: ModelTierId;
   }) => Promise<string>;
   renderPreview?: typeof renderLayeredPreviewPng;
-  detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
+  detectFaces?: (
+    imageBase64: string
+  ) => Promise<BoxRect[] | { ok: boolean; faces: BoxRect[] }>;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
   idempotencyStore?: ApiIdempotencyStore<SurgicalEditResult>;
@@ -945,7 +948,8 @@ export async function performSurgicalEdit(
         };
       }
 
-      const plateDataUri = `data:image/png;base64,${initialPlateBuffer.toString('base64')}`;
+      const plateMime = detectImageMimeFromBuffer(initialPlateBuffer);
+      const plateDataUri = `data:${plateMime};base64,${initialPlateBuffer.toString('base64')}`;
       const surgicalPrompt = buildSurgicalPixelPrompt(
         validated.scope,
         validated.prompt!
@@ -990,17 +994,27 @@ export async function performSurgicalEdit(
       inMemoryPlateBuffer = cleanEditedBuffer;
 
       // Refresh best-effort face bounding boxes for the newly edited plate.
-      // Preserve prior faceBoxes when detector returns [] (timeout / HTTP error).
+      // Clear stale boxes when detector succeeds with [] (removed face);
+      // preserve prior boxes when detector fails (`ok: false` or throw).
       try {
         const detector =
-          deps.detectFaces ?? (b64 => openRouterService.detectFaceRegions(b64));
-        const faces = await detector(
-          `data:image/png;base64,${cleanEditedBuffer.toString('base64')}`
+          deps.detectFaces ??
+          (b64 => openRouterService.detectFaceRegionsResult(b64));
+        const editedMime = detectImageMimeFromBuffer(cleanEditedBuffer);
+        const rawDetection = await detector(
+          `data:${editedMime};base64,${cleanEditedBuffer.toString('base64')}`
         );
-        const sanitized = sanitizeFaceBoxList(faces);
-        if (sanitized.length > 0) {
+        const detectionResult = Array.isArray(rawDetection)
+          ? { ok: true, faces: rawDetection }
+          : rawDetection;
+        if (detectionResult?.ok === true) {
+          const sanitized = sanitizeFaceBoxList(detectionResult.faces);
           storedFaceBoxes = sanitized;
-          manifest.faceBoxes = storedFaceBoxes;
+          if (sanitized.length > 0) {
+            manifest.faceBoxes = storedFaceBoxes;
+          } else {
+            delete manifest.faceBoxes;
+          }
         }
       } catch (faceErr) {
         logger.warn('Surgical edit face refresh failed; keeping prior boxes', {

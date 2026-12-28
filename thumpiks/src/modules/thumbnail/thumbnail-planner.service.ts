@@ -532,11 +532,8 @@ export function extractFallbackHeadline(
   }
 
   const idx = Math.abs(Math.floor(variantIndex));
-  if (hooks.length >= 2) {
-    return hooks[idx % hooks.length]!;
-  }
-  if (hooks.length === 1 && idx % 4 === 0) {
-    return hooks[0]!;
+  if (idx < hooks.length) {
+    return hooks[idx]!;
   }
 
   // 3. Fallback: strip framing/meta-prompt stopwords and take 2-3 content words
@@ -554,16 +551,22 @@ export function extractFallbackHeadline(
       return !HEADLINE_META_STOPWORDS.has(lower);
     });
 
+  const usedHooks = new Set(hooks);
+  const pickDistinct = (candidate: string, fallback: string): string => {
+    if (!usedHooks.has(candidate)) return candidate;
+    if (!usedHooks.has(fallback)) return fallback;
+    return DEFAULT_FALLBACK_HOOKS.find(h => !usedHooks.has(h)) ?? candidate;
+  };
+
   if (contentWords.length === 0) {
-    return DEFAULT_FALLBACK_HOOKS[idx % DEFAULT_FALLBACK_HOOKS.length]!;
+    return pickDistinct(
+      DEFAULT_FALLBACK_HOOKS[idx % DEFAULT_FALLBACK_HOOKS.length]!,
+      'NO WAY'
+    );
   }
 
-  const onlyHook = hooks.length === 1 ? hooks[0] : undefined;
-  const pickDistinct = (candidate: string, fallback: string): string =>
-    onlyHook && candidate === onlyHook ? fallback : candidate;
-
   const core = contentWords.slice(0, 2).join(' ').toUpperCase().slice(0, 34);
-  if (idx % 4 === 0) return core;
+  if (idx % 4 === 0) return pickDistinct(core, 'THE TRUTH');
   if (idx % 4 === 1) {
     const alt = contentWords.slice(2, 4).join(' ').toUpperCase().slice(0, 34);
     if (alt) return pickDistinct(alt, 'THE TRUTH');

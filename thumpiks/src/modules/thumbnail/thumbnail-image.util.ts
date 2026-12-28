@@ -68,6 +68,15 @@ export function normalizeThumbnailImageUrl(
   return resolved;
 }
 
+export function detectImageMimeFromBuffer(
+  buffer: Buffer
+): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' {
+  if (matchesMagicBytes('image/jpeg', buffer)) return 'image/jpeg';
+  if (matchesMagicBytes('image/webp', buffer)) return 'image/webp';
+  if (matchesMagicBytes('image/gif', buffer)) return 'image/gif';
+  return 'image/png';
+}
+
 function matchesMagicBytes(mimeType: string, buffer: Buffer): boolean {
   if (mimeType === 'image/png') {
     return (

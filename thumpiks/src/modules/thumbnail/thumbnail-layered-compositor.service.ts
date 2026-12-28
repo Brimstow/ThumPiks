@@ -272,15 +272,28 @@ export function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
       CANVAS_MARGIN,
       SAFE_ZONE_DURATION_Y - clamped.height - 16
     );
-    const candidate = { ...clamped, y: newY };
-    if (!overlapsDurationSafeZone(candidate)) {
-      return candidate;
+    const upCandidate = { ...clamped, y: newY };
+    if (!overlapsDurationSafeZone(upCandidate)) {
+      return upCandidate;
     }
     const newX = Math.max(
       CANVAS_MARGIN,
       SAFE_ZONE_DURATION_X - clamped.width - 16
     );
-    return { ...clamped, x: newX };
+    const leftCandidate = { ...clamped, x: newX };
+    if (!overlapsDurationSafeZone(leftCandidate)) {
+      return leftCandidate;
+    }
+    const safeZone: BoxRect = {
+      x: SAFE_ZONE_DURATION_X,
+      y: SAFE_ZONE_DURATION_Y,
+      width: CANVAS_WIDTH - SAFE_ZONE_DURATION_X,
+      height: CANVAS_HEIGHT - SAFE_ZONE_DURATION_Y,
+    };
+    return intersectionArea(upCandidate, safeZone) <=
+      intersectionArea(leftCandidate, safeZone)
+      ? upCandidate
+      : leftCandidate;
   }
   return clamped;
 }
@@ -939,79 +952,211 @@ export function reflowOverlaySiblings(
       ? existingLogoRect.width / existingLogoRect.height
       : 1);
 
-  const shouldAvoidFacesForHeadline =
-    opts.pinnedLayerId === 'bg-plate' ||
-    (opts.pinnedLayerId === 'headline-text' && opts.allowFaceReflow === true);
+  const coreFaces = sanitizeFaceBoxList(opts.faceBoxes);
+  const paddedFaces = coreFaces.map(padFaceBox);
+  const hasConflict = (rect: BoxRect, obstacles: BoxRect[]): boolean =>
+    overlapsDurationSafeZone(rect) ||
+    obstacles.some(o => rectsOverlap(rect, o, MIN_SIBLING_GAP)) ||
+    paddedFaces.some(f => rectsOverlap(rect, f));
 
-  const pinHeadline = shouldAvoidFacesForHeadline
-    ? undefined
-    : opts.pinnedLayerId === 'headline-text' && Boolean(headlineLayer)
-      ? compactTextBoxForLane(opts.lane, Boolean(shotLayer))
-      : existingHeadlineRect && headlineLayer
-        ? {
-            rect: existingHeadlineRect,
-            align:
-              (headlineLayer.textAlign as 'left' | 'center' | 'right') ??
-              textBoxForLane(opts.lane).align,
-          }
-        : undefined;
+  let effectiveLane: TextLane = paramsOrFallbackLane(opts.lane);
+  const obstacles: BoxRect[] = [];
+  let settledHeadlineRect: BoxRect | undefined;
+  let settledHeadlineAlign: 'left' | 'center' | 'right' | undefined;
+  let headlineMoved = false;
 
-  const resolved = resolveOverlayLayout({
-    lane: opts.lane,
-    hasHeadline: Boolean(headlineLayer),
-    hasScreenshot: Boolean(shotLayer),
-    screenshotAspectRatio: shotAspect,
-    hasLogo: Boolean(logoLayer),
-    logoAspectRatio: logoAspect,
-    faceBoxes: opts.faceBoxes,
-    ...(pinHeadline
-      ? {
-          pinnedHeadlineRect: pinHeadline.rect,
-          pinnedHeadlineAlign: pinHeadline.align,
+  // 1. Headline (stay put on unrelated edits or non-colliding bg-plate refreshes)
+  if (headlineLayer) {
+    if (opts.pinnedLayerId === 'headline-text') {
+      const shouldAvoidFaces = opts.allowFaceReflow === true;
+      const pinHeadline = shouldAvoidFaces
+        ? undefined
+        : compactTextBoxForLane(opts.lane, Boolean(shotLayer));
+      const resolvedHeadline = resolveOverlayLayout({
+        lane: opts.lane,
+        hasHeadline: true,
+        hasScreenshot: Boolean(shotLayer),
+        screenshotAspectRatio: shotAspect,
+        hasLogo: false,
+        faceBoxes: coreFaces,
+        ...(pinHeadline
+          ? {
+              pinnedHeadlineRect: pinHeadline.rect,
+              pinnedHeadlineAlign: pinHeadline.align,
+            }
+          : {}),
+      });
+      effectiveLane = resolvedHeadline.effectiveLane;
+      settledHeadlineRect = resolvedHeadline.headlineRect;
+      settledHeadlineAlign = resolvedHeadline.headlineAlign;
+      if (settledHeadlineRect) {
+        headlineMoved =
+          !existingHeadlineRect ||
+          Math.round(existingHeadlineRect.x) !==
+            Math.round(settledHeadlineRect.x) ||
+          Math.round(existingHeadlineRect.y) !==
+            Math.round(settledHeadlineRect.y) ||
+          Math.round(existingHeadlineRect.width) !==
+            Math.round(settledHeadlineRect.width) ||
+          Math.round(existingHeadlineRect.height) !==
+            Math.round(settledHeadlineRect.height);
+        applyRectToLayer(headlineLayer, settledHeadlineRect);
+        if (settledHeadlineAlign) {
+          headlineLayer.textAlign = settledHeadlineAlign;
         }
-      : {}),
-  });
-
-  if (headlineLayer && resolved.headlineRect) {
-    const headlineChanged =
-      !existingHeadlineRect ||
-      Math.round(existingHeadlineRect.x) !==
-        Math.round(resolved.headlineRect.x) ||
-      Math.round(existingHeadlineRect.y) !==
-        Math.round(resolved.headlineRect.y) ||
-      Math.round(existingHeadlineRect.width) !==
-        Math.round(resolved.headlineRect.width) ||
-      Math.round(existingHeadlineRect.height) !==
-        Math.round(resolved.headlineRect.height);
-    applyRectToLayer(headlineLayer, resolved.headlineRect);
-    if (resolved.headlineAlign) {
-      headlineLayer.textAlign = resolved.headlineAlign;
-    }
-    const content = String(headlineLayer.content ?? '');
-    if (
-      content &&
-      (opts.pinnedLayerId === 'headline-text' || headlineChanged)
+        const content = String(headlineLayer.content ?? '');
+        if (content) {
+          headlineLayer.fontSize = computeHeadlineFontSize(
+            content,
+            effectiveLane,
+            settledHeadlineRect
+          );
+        }
+      }
+    } else if (
+      opts.pinnedLayerId === 'bg-plate' &&
+      (!existingHeadlineRect || hasConflict(existingHeadlineRect, []))
     ) {
-      headlineLayer.fontSize = computeHeadlineFontSize(
-        content,
-        resolved.effectiveLane,
-        resolved.headlineRect
-      );
+      const resolvedHeadline = resolveOverlayLayout({
+        lane: opts.lane,
+        hasHeadline: true,
+        hasScreenshot: Boolean(shotLayer),
+        screenshotAspectRatio: shotAspect,
+        hasLogo: false,
+        faceBoxes: coreFaces,
+      });
+      effectiveLane = resolvedHeadline.effectiveLane;
+      settledHeadlineRect = resolvedHeadline.headlineRect;
+      settledHeadlineAlign = resolvedHeadline.headlineAlign;
+      if (settledHeadlineRect) {
+        headlineMoved = true;
+        applyRectToLayer(headlineLayer, settledHeadlineRect);
+        if (settledHeadlineAlign) {
+          headlineLayer.textAlign = settledHeadlineAlign;
+        }
+        const content = String(headlineLayer.content ?? '');
+        if (content) {
+          headlineLayer.fontSize = computeHeadlineFontSize(
+            content,
+            effectiveLane,
+            settledHeadlineRect
+          );
+        }
+      }
+    } else if (existingHeadlineRect) {
+      settledHeadlineRect = existingHeadlineRect;
+      settledHeadlineAlign =
+        (headlineLayer.textAlign as 'left' | 'center' | 'right') ??
+        textBoxForLane(opts.lane).align;
+    }
+
+    if (settledHeadlineRect) {
+      obstacles.push(settledHeadlineRect);
     }
   }
 
-  if (shotLayer && resolved.screenshotRect) {
-    applyRectToLayer(shotLayer, resolved.screenshotRect);
+  // 2. Screenshot card — stay put if unedited and collision-free
+  if (shotLayer) {
+    if (
+      opts.pinnedLayerId !== 'screenshot-card' &&
+      existingShotRect &&
+      !hasConflict(existingShotRect, obstacles)
+    ) {
+      obstacles.push(existingShotRect);
+    } else {
+      const resolvedShot = resolveOverlayLayout({
+        lane: effectiveLane,
+        hasHeadline: Boolean(settledHeadlineRect),
+        hasScreenshot: true,
+        screenshotAspectRatio: shotAspect,
+        hasLogo: false,
+        faceBoxes: coreFaces,
+        ...(settledHeadlineRect
+          ? {
+              pinnedHeadlineRect: settledHeadlineRect,
+              pinnedHeadlineAlign: settledHeadlineAlign,
+            }
+          : {}),
+      });
+      if (resolvedShot.screenshotRect) {
+        applyRectToLayer(shotLayer, resolvedShot.screenshotRect);
+        obstacles.push(resolvedShot.screenshotRect);
+      }
+    }
   }
 
-  if (logoLayer && resolved.logoRect) {
-    applyRectToLayer(logoLayer, resolved.logoRect);
+  // 3. Brand logo — stay put if unedited and collision-free
+  if (logoLayer) {
+    if (
+      opts.pinnedLayerId !== 'brand-logo' &&
+      existingLogoRect &&
+      !hasConflict(existingLogoRect, obstacles)
+    ) {
+      obstacles.push(existingLogoRect);
+    } else {
+      const safeLogoAspect = Math.max(0.4, Math.min(4, logoAspect));
+      let bestLogo: { rect: BoxRect; penalty: number; idx: number } | null =
+        null;
+      for (const scale of [1.0, 0.8]) {
+        const maxDim = Math.round(128 * scale);
+        const width =
+          safeLogoAspect >= 1 ? maxDim : Math.round(maxDim * safeLogoAspect);
+        const height =
+          safeLogoAspect >= 1 ? Math.round(maxDim / safeLogoAspect) : maxDim;
+        const candidates = buildLogoCandidates(effectiveLane, width, height);
+        for (let i = 0; i < candidates.length; i += 1) {
+          const cand = candidates[i]!;
+          if (overlapsDurationSafeZone(cand)) continue;
+          if (obstacles.some(o => rectsOverlap(cand, o, MIN_SIBLING_GAP))) {
+            continue;
+          }
+          const penalty =
+            paddedFaces.length > 0
+              ? facePenalty(cand, coreFaces, paddedFaces)
+              : 0;
+          if (
+            !bestLogo ||
+            penalty < bestLogo.penalty ||
+            (penalty === bestLogo.penalty && i < bestLogo.idx)
+          ) {
+            bestLogo = { rect: cand, penalty, idx: i };
+            if (penalty === 0 && i === 0) break;
+          }
+        }
+        if (bestLogo?.penalty === 0) break;
+      }
+
+      const nextLogoRect = bestLogo
+        ? bestLogo.rect
+        : (() => {
+            const fallbacks = buildLogoCandidates(
+              effectiveLane,
+              safeLogoAspect >= 1 ? 80 : Math.round(80 * safeLogoAspect),
+              safeLogoAspect >= 1 ? Math.round(80 / safeLogoAspect) : 80
+            );
+            let bestFb = fallbacks[0]!;
+            let bestOv = Infinity;
+            for (const fb of fallbacks) {
+              const ov =
+                obstacles.reduce((acc, o) => acc + intersectionArea(fb, o), 0) +
+                (paddedFaces.length > 0
+                  ? facePenalty(fb, coreFaces, paddedFaces)
+                  : 0);
+              if (ov < bestOv) {
+                bestOv = ov;
+                bestFb = fb;
+              }
+            }
+            return clampRectOutOfDurationCorner(bestFb);
+          })();
+      applyRectToLayer(logoLayer, nextLogoRect);
+    }
   }
 
   if (
     scrimLayer?.scrimConfig &&
     (opts.pinnedLayerId === 'headline-text' ||
-      opts.pinnedLayerId === 'bg-plate')
+      (opts.pinnedLayerId === 'bg-plate' && headlineMoved))
   ) {
     const dirMap: Record<TextLane, 'left' | 'right' | 'top' | 'bottom'> = {
       'left-third': 'left',
@@ -1021,11 +1166,15 @@ export function reflowOverlaySiblings(
     };
     scrimLayer.scrimConfig = {
       ...scrimLayer.scrimConfig,
-      direction: dirMap[resolved.effectiveLane],
+      direction: dirMap[effectiveLane],
     };
   }
 
-  return { effectiveLane: resolved.effectiveLane };
+  return { effectiveLane };
+}
+
+function paramsOrFallbackLane(lane: TextLane): TextLane {
+  return lane;
 }
 
 function computeHeadlineFontSize(

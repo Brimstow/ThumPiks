@@ -850,5 +850,30 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
         await service.detectFaceRegions('data:image/png;base64,AAAA')
       ).toEqual([]);
     });
+
+    it('distinguishes clean empty detection (ok: true) from errors (ok: false) in detectFaceRegionsResult', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({
+          choices: [{ message: { content: JSON.stringify({ faces: [] }) } }],
+        })
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: true, faces: [] });
+
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({ error: { message: 'boom' } }, 200)
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: false, faces: [] });
+
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({ error: '502' }, 502)
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: false, faces: [] });
+    });
   });
 });

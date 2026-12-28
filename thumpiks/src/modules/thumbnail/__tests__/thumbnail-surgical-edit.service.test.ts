@@ -1263,7 +1263,7 @@ describe('thumbnail-surgical-edit.service', () => {
     expect((res.body.warnings as string[])[0]).toMatch(/2\.5:1/);
   });
 
-  it('preserves existing manifest.faceBoxes when pixel-edit detectFaces returns []', async () => {
+  it('preserves manifest.faceBoxes on detector failure (ok: false), clears on clean empty (ok: true), and sniffs JPEG MIME', async () => {
     const existingFaces = [{ x: 300, y: 110, width: 280, height: 320 }];
     mockFindFirst.mockResolvedValueOnce({
       id: 't-keep-faces',
@@ -1292,21 +1292,206 @@ describe('thumbnail-surgical-edit.service', () => {
       balanceAfter: 40,
     });
 
-    const res = await performSurgicalEdit(
+    const jpegBuf = await sharp({
+      create: {
+        width: 128,
+        height: 72,
+        channels: 3,
+        background: { r: 20, g: 40, b: 80 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    const jpegUri = `data:image/jpeg;base64,${jpegBuf.toString('base64')}`;
+    let seenDataUri = '';
+
+    const resFail = await performSurgicalEdit(
       'u1',
       't-keep-faces',
       { scope: 'relight', prompt: 'warm rim light' },
       {
-        editBasePlate: async () => sampleUri,
-        detectFaces: async () => [],
+        editBasePlate: async () => jpegUri,
+        detectFaces: async uri => {
+          seenDataUri = uri;
+          return { ok: false, faces: [] };
+        },
       }
     );
 
-    expect(res.statusCode).toBe(200);
-    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
-    expect(updateArg.data.parameters.generationManifest.faceBoxes).toEqual(
+    expect(resFail.statusCode).toBe(200);
+    expect(seenDataUri.startsWith('data:image/jpeg;base64,')).toBe(true);
+    const updateFail = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateFail.data.parameters.generationManifest.faceBoxes).toEqual(
       existingFaces
     );
+
+    // Clean empty detection ({ ok: true, faces: [] }) clears removed face boxes
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-clear-faces',
+      title: 'Clear Faces',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'HI',
+          faceBoxes: existingFaces,
+        },
+      },
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-clear-faces',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 40,
+      balanceAfter: 30,
+    });
+    const resClear = await performSurgicalEdit(
+      'u1',
+      't-clear-faces',
+      { scope: 'bg', prompt: 'empty studio wall' },
+      {
+        editBasePlate: async () => sampleUri,
+        detectFaces: async () => ({ ok: true, faces: [] }),
+      }
+    );
+    expect(resClear.statusCode).toBe(200);
+    const updateClear = mockUpdateMany.mock.calls[1]?.[0];
+    expect(
+      updateClear.data.parameters.generationManifest.faceBoxes
+    ).toBeUndefined();
+  });
+
+  it('keeps untouched non-overlapping Studio-dragged screenshot-card pinned when editing logo', async () => {
+    const customShotTransform = {
+      x: 612,
+      y: 290,
+      width: 340,
+      height: 210,
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+      skewX: 0,
+      skewY: 0,
+    };
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-stay-put',
+      title: 'Stay Put',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'HI',
+        },
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              src: sampleUri,
+              originalWidth: 1280,
+              originalHeight: 720,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              content: 'HI',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 420,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+            },
+            {
+              id: 'screenshot-card',
+              name: 'UI Screenshot',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              src: sampleUri,
+              originalWidth: 340,
+              originalHeight: 210,
+              transform: customShotTransform,
+              effects: [],
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'screenshot-card', 'headline-text'],
+        },
+      },
+    });
+
+    const logoRes = await performSurgicalEdit('u1', 't-stay-put', {
+      scope: 'logo',
+      asset: sampleUri,
+    });
+    expect(logoRes.statusCode).toBe(200);
+    const doc = logoRes.body.canvasDocument as {
+      layers: Array<{ id: string; transform: typeof customShotTransform }>;
+    };
+    const shotAfter = doc.layers.find(
+      l => l.id === 'screenshot-card'
+    )!.transform;
+    expect(shotAfter).toEqual(customShotTransform);
   });
 
   it('preserves face avoidance on text-only edit without --lane and clears stale manifest flags on remove', async () => {

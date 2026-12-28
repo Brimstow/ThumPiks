@@ -158,21 +158,22 @@ export async function runEdit(
   );
 
   const { warnings: _rawServerWarnings, ...resRest } = res.data;
-  const warnings: string[] = [];
+  const serverWarnings: string[] = [];
   if (Array.isArray(_rawServerWarnings)) {
     for (const w of _rawServerWarnings) {
       if (typeof w === 'string' && w.trim()) {
-        warnings.push(redactSecrets(w.trim()));
+        serverWarnings.push(redactSecrets(w.trim()));
       }
     }
   }
+  const warnings = [...serverWarnings];
   const data: SurgicalEditResponse & {
     idempotencyKey: string;
     localPath?: string;
     downloadError?: string;
   } = {
     ...resRest,
-    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(serverWarnings.length > 0 ? { warnings: serverWarnings } : {}),
     idempotencyKey,
   };
 

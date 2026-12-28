@@ -1185,5 +1185,31 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
     assert.equal(redJson.data.warnings.length, 1);
     assert.doesNotMatch(edRed.stdout, new RegExp(fakeSk));
     assert.match(redJson.warnings[0], /\[REDACTED\]/);
+
+    // Verify edit PNG download failure appends to top-level warnings without mutating data.warnings
+    handler = (req, res) => {
+      if (req.url === '/api/thumbnails/v1/surgical-edit' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'v1',
+            scope: 'screenshot',
+            creditsCharged: 0,
+            warnings: ['Server warning'],
+          })
+        );
+        return;
+      }
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'export failed' }));
+    };
+    const edDlFail = await execCli(
+      ['edit', 'v1', '--scope', 'screenshot', '--remove', '--out', path.join(tmpDir, 'dl-fail.png'), '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(edDlFail.exitCode, EXIT_CODES.OK);
+    const dlFailJson = JSON.parse(edDlFail.stdout);
+    assert.equal(dlFailJson.warnings.length, 2);
+    assert.equal(dlFailJson.data.warnings.length, 1);
   });
 });
