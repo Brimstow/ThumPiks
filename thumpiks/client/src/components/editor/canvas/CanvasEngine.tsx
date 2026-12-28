@@ -1559,11 +1559,22 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     files.forEach(f => onImageDrop(f));
   };
 
+  const handleInlineEditKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key !== 'Escape' || isImeComposing(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onTextEditEnd?.();
+    },
+    [onTextEditEnd]
+  );
+
   return (
     <div
       className="canvas-container"
       role="application"
       aria-label="Thumbnail canvas workspace"
+      tabIndex={-1}
       onDragOver={handleFileDragOver}
       onDrop={handleFileDrop}
     >
@@ -1687,9 +1698,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
                       onChange={e => onTextContentChange?.(editLayer.id, e.target.value)}
                       onBlur={() => onTextEditEnd?.()}
                       onMouseDown={e => e.stopPropagation()}
-                      onKeyDown={e => {
-                        if (e.key === 'Escape') onTextEditEnd?.();
-                      }}
+                      onKeyDown={handleInlineEditKeyDown}
                       style={{
                         width: '100%',
                         background: 'rgba(255, 255, 255, 0.06)',
@@ -1758,9 +1767,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
                     value={editLayer.content}
                     onChange={e => onTextContentChange?.(editLayer.id, e.target.value)}
                     onBlur={() => onTextEditEnd?.()}
-                    onKeyDown={e => {
-                      if (e.key === 'Escape') onTextEditEnd?.();
-                    }}
+                    onKeyDown={handleInlineEditKeyDown}
                     onMouseDown={e => {
                       // Inner typing zone: stop propagation so drag doesn't start
                       e.stopPropagation();

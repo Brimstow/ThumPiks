@@ -57,6 +57,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [screenshot, setScreenshot] = useState<PreparedImageAsset | null>(null);
   const [inspireImage, setInspireImage] = useState<PreparedImageAsset | null>(null);
   const [inspireUrl, setInspireUrl] = useState('');
+  const [draftInspireUrl, setDraftInspireUrl] = useState('');
   const [showInspirePopover, setShowInspirePopover] = useState(false);
   const [assetError, setAssetError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -64,6 +65,8 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const inspireBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pointerDownOnBackdropRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const faceInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -92,6 +95,12 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     e.stopPropagation();
     if (showInspirePopover) {
       setShowInspirePopover(false);
+      setDraftInspireUrl(inspireUrl);
+      if (inspireBtnRef.current?.isConnected) {
+        inspireBtnRef.current.focus();
+      } else {
+        dialogRef.current?.focus();
+      }
     } else {
       onClose();
     }
@@ -139,6 +148,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         const prepared = await prepareImageAsset(files[0], 'inspire');
         setInspireImage(prepared);
         setInspireUrl('');
+        setDraftInspireUrl('');
         setShowInspirePopover(false);
       }
     } catch (err) {
@@ -147,7 +157,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   };
 
   const handleApplyInspireUrl = () => {
-    const trimmed = inspireUrl.trim();
+    const trimmed = draftInspireUrl.trim();
     if (!trimmed) return;
     if (!isYouTubeUrl(trimmed)) {
       setAssetError('Enter a valid YouTube URL (youtube.com/watch, youtu.be, or shorts).');
@@ -155,6 +165,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     }
     setAssetError(null);
     setInspireImage(null);
+    setInspireUrl(trimmed);
     setShowInspirePopover(false);
   };
 
@@ -198,8 +209,18 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     <div
       className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
       role="presentation"
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onMouseDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        const startedOnBackdrop = pointerDownOnBackdropRef.current;
+        pointerDownOnBackdropRef.current = false;
+        if (startedOnBackdrop && e.target === e.currentTarget && !isGenerating) {
+          onClose();
+        }
       }}
       onKeyDown={handleDialogKeyDown}
     >
@@ -357,6 +378,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                       onClick={() => {
                         setInspireImage(null);
                         setInspireUrl('');
+                        setDraftInspireUrl('');
                       }}
                       className="hover:text-red-400"
                     >
@@ -433,9 +455,18 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
               </button>
 
               <button
+                ref={inspireBtnRef}
                 type="button"
                 aria-expanded={showInspirePopover}
-                onClick={() => setShowInspirePopover(prev => !prev)}
+                onClick={() =>
+                  setShowInspirePopover(prev => {
+                    const next = !prev;
+                    if (next) {
+                      setDraftInspireUrl(inspireUrl);
+                    }
+                    return next;
+                  })
+                }
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
               >
                 <Link2 className="w-3.5 h-3.5" />
@@ -472,8 +503,8 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 <div className="flex gap-2">
                   <input
                     type="url"
-                    value={inspireUrl}
-                    onChange={e => setInspireUrl(e.target.value)}
+                    value={draftInspireUrl}
+                    onChange={e => setDraftInspireUrl(e.target.value)}
                     placeholder="https://youtu.be/... (layout DNA only)"
                     aria-label="YouTube inspiration URL"
                     className={`flex-1 px-2.5 py-1.5 text-xs rounded-md border ${

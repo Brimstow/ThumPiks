@@ -113,7 +113,8 @@ describe('keyboardGuards', () => {
   });
 
   describe('isReservedEditorShortcut', () => {
-    it('returns true only for bare Shift+L (no ctrl/meta/alt)', () => {
+    it('returns true for bare Shift+L and unmodified single-letter editor tool shortcut keys', () => {
+      // Shift+L reserved for Layers mini-strip
       expect(
         isReservedEditorShortcut(
           new KeyboardEvent('keydown', { key: 'L', shiftKey: true })
@@ -124,11 +125,42 @@ describe('keyboardGuards', () => {
           new KeyboardEvent('keydown', { key: 'l', shiftKey: true })
         )
       ).toBe(true);
+
+      // Unmodified tool shortcut keys yield to useEditorKeyboardShortcuts
+      const toolKeys = ['v', 'w', 'm', 'b', 'e', 'p', 'k', 'j', 'r', 'o', 'g', 'l', 't', 'i', 'f', 'c', 'h', 'z'];
+      for (const key of toolKeys) {
+        expect(
+          isReservedEditorShortcut(
+            new KeyboardEvent('keydown', { key, shiftKey: false })
+          )
+        ).toBe(true);
+      }
+
+      // Uppercase Shift+<letter> (except Shift+L) allows typing capital letters to start text edit
       expect(
         isReservedEditorShortcut(
-          new KeyboardEvent('keydown', { key: 'l', shiftKey: false })
+          new KeyboardEvent('keydown', { key: 'H', shiftKey: true })
         )
       ).toBe(false);
+      expect(
+        isReservedEditorShortcut(
+          new KeyboardEvent('keydown', { key: 'A', shiftKey: true })
+        )
+      ).toBe(false);
+
+      // Non-tool single letters remain printable
+      expect(
+        isReservedEditorShortcut(
+          new KeyboardEvent('keydown', { key: 'a', shiftKey: false })
+        )
+      ).toBe(false);
+      expect(
+        isReservedEditorShortcut(
+          new KeyboardEvent('keydown', { key: 'q', shiftKey: false })
+        )
+      ).toBe(false);
+
+      // Modifiers are never reserved plain shortcuts
       expect(
         isReservedEditorShortcut(
           new KeyboardEvent('keydown', { key: 'L', shiftKey: true, ctrlKey: true })
@@ -146,7 +178,12 @@ describe('keyboardGuards', () => {
       ).toBe(false);
       expect(
         isReservedEditorShortcut(
-          new KeyboardEvent('keydown', { key: 'K', shiftKey: true })
+          new KeyboardEvent('keydown', { key: 'b', ctrlKey: true })
+        )
+      ).toBe(false);
+      expect(
+        isReservedEditorShortcut(
+          new KeyboardEvent('keydown', { key: 'b', altKey: true })
         )
       ).toBe(false);
     });

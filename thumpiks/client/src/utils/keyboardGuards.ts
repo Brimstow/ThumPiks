@@ -32,6 +32,24 @@ export function isImeComposing(e: KeyboardEvent | React.KeyboardEvent): boolean 
   return Boolean(native.isComposing || e.keyCode === 229 || native.keyCode === 229);
 }
 
+export const EDITOR_TOOL_SHORTCUT_LIST = [
+  'v', 'w', 'm', 'b', 'e', 'p', 'k', 'j', 'r', 'o', 'g', 'l', 't', 'i', 'f', 'c', 'h', 'z',
+] as const;
+
+export type EditorToolShortcutKey = (typeof EDITOR_TOOL_SHORTCUT_LIST)[number];
+
+export const EDITOR_TOOL_SHORTCUT_KEYS: ReadonlySet<string> = new Set(
+  EDITOR_TOOL_SHORTCUT_LIST
+);
+
+export function isToolShortcutKey(key: string): key is EditorToolShortcutKey {
+  return EDITOR_TOOL_SHORTCUT_KEYS.has(key);
+}
+
 export function isReservedEditorShortcut(e: KeyboardEvent): boolean {
-  return !e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'l';
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  const key = e.key.toLowerCase();
+  if (e.shiftKey && key === 'l') return true;
+  if (!e.shiftKey && isToolShortcutKey(key)) return true;
+  return false;
 }

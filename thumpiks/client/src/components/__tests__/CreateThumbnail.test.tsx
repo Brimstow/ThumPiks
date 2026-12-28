@@ -77,6 +77,17 @@ describe('CreateThumbnail progressive-disclosure UI', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Attach' }));
     expect(screen.getByRole('alert')).toHaveTextContent(/valid YouTube URL/i);
+    // Must NOT render a fake Inspire YT chip from a rejected URL
+    expect(screen.queryByText('Inspire YT')).not.toBeInTheDocument();
+
+    // Closing popover and pasting a valid YouTube URL in prompt MUST auto-attach
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'Create New Thumbnail' }), {
+      key: 'Escape',
+    });
+    fireEvent.change(screen.getByLabelText(/Thumbnail Prompt/i), {
+      target: { value: 'Check out https://youtu.be/dQw4w9WgXcQ' },
+    });
+    expect(screen.getByText('Inspire YT')).toBeInTheDocument();
   });
 
   it('exposes accessible dialog semantics, focuses prompt on open, labels Inspire URL input, layers Escape, and restores focus on close', () => {
@@ -103,22 +114,64 @@ describe('CreateThumbnail progressive-disclosure UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Inspire/i }));
     expect(screen.getByLabelText('YouTube inspiration URL')).toBeInTheDocument();
 
-    // First Escape closes Inspire popover only
+    // First Escape closes Inspire popover and returns focus to Inspire button
+    const inspireBtn = screen.getByRole('button', { name: /Inspire/i });
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(screen.queryByLabelText('YouTube inspiration URL')).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+    expect(inspireBtn).toHaveFocus();
 
     // Second Escape closes the dialog
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Backdrop click closes dialog
-    fireEvent.click(dialog.parentElement!);
+    // Backdrop click that started AND ended on backdrop closes dialog
+    const backdrop = dialog.parentElement!;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
     expect(onClose).toHaveBeenCalledTimes(2);
 
     unmount();
     expect(opener).toHaveFocus();
     opener.remove();
+  });
+
+  it('ignores backdrop click when drag started inside the modal or while generating', async () => {
+    const onClose = jest.fn();
+    let resolveCreate!: () => void;
+    const onCreate = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        })
+    );
+
+    render(
+      <CreateThumbnail
+        onClose={onClose}
+        onCreate={onCreate}
+        projects={[{ id: 'proj-1', name: 'Test Project' }]}
+      />
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Create New Thumbnail' });
+    const backdrop = dialog.parentElement!;
+    const promptInput = screen.getByLabelText(/Thumbnail Prompt/i);
+
+    // Drag selection starting in textarea and ending on backdrop must NOT close
+    fireEvent.mouseDown(promptInput);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Backdrop click while isGenerating must NOT close
+    fireEvent.change(promptInput, { target: { value: 'Keep open' } });
+    fireEvent.click(screen.getByRole('button', { name: /Generate 3 Bets/i }));
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveCreate();
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
   });
 
   it('traps Tab/Shift+Tab focus inside dialog, toggles aria-expanded on Inspire, and guards disconnected focus restore', () => {

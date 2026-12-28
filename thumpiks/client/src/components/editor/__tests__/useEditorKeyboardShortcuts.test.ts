@@ -95,4 +95,56 @@ describe('useEditorKeyboardShortcuts', () => {
     );
     expect(onToggleLayersStrip).toHaveBeenCalledTimes(1);
   });
+
+  it('blocks plain single-letter tool shortcuts when an interactive control is focused, while preserving Shift+L and Ctrl/Meta shortcuts', () => {
+    const { dispatch, onToggleLayersStrip } = setup();
+
+    const btn = document.createElement('button');
+    document.body.appendChild(btn);
+    btn.focus();
+
+    // Plain single-letter tool shortcut blocked
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true, cancelable: true }));
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // Shift+L still works
+    btn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'L', shiftKey: true, bubbles: true, cancelable: true })
+    );
+    expect(onToggleLayersStrip).toHaveBeenCalledTimes(1);
+
+    // Ctrl+Z still works
+    btn.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
+    );
+    expect(dispatch).toHaveBeenCalledWith({ type: 'UNDO' });
+  });
+
+  it('blocks Delete, Backspace, and F11 when an interactive control is focused', () => {
+    const { dispatch, setIsFullCanvas } = setup();
+
+    const btn = document.createElement('button');
+    document.body.appendChild(btn);
+    btn.focus();
+
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11', bubbles: true, cancelable: true }));
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(setIsFullCanvas).not.toHaveBeenCalled();
+  });
+
+  it('does not trigger tool shortcuts when Alt is held (Alt+F, Alt+H)', () => {
+    const { dispatch } = setup();
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'f', altKey: true, bubbles: true, cancelable: true })
+    );
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'h', altKey: true, bubbles: true, cancelable: true })
+    );
+
+    expect(dispatch).not.toHaveBeenCalled();
+  });
 });

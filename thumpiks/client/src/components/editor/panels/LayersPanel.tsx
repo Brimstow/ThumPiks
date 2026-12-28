@@ -464,7 +464,14 @@ const LayersPanel: React.FC<LayersPanelProps> = ({
                       type="button"
                       className="layer-item__select"
                       aria-pressed={isSelected}
-                      onClick={(e) => onLayerSelect(layer.id, e.shiftKey || e.ctrlKey || e.metaKey)}
+                      onClick={(e) => {
+                        onLayerSelect(layer.id, e.shiftKey || e.ctrlKey || e.metaKey);
+                        if (e.detail > 0) {
+                          document
+                            .querySelector<HTMLElement>('.canvas-container[role="application"]')
+                            ?.focus({ preventScroll: true });
+                        }
+                      }}
                     >
                       <span className="layer-item__thumbnail">
                         {getLayerIcon(layer.type)}

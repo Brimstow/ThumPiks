@@ -146,4 +146,29 @@ describe('LayersPanel WCAG 2.1 AA accessibility', () => {
     fireEvent.click(screen.getByRole('button', { name: /Headline\s*text/i }));
     expect(props.onLayerSelect).toHaveBeenCalledWith('layer-1', false);
   });
+
+  it('hands focus to canvas workspace on pointer click (detail > 0) and retains focus on keyboard activation (detail === 0)', () => {
+    const workspace = document.createElement('div');
+    workspace.className = 'canvas-container';
+    workspace.setAttribute('role', 'application');
+    workspace.setAttribute('tabindex', '-1');
+    document.body.appendChild(workspace);
+
+    try {
+      const props = renderLayersPanel();
+      const selectBtn = screen.getByRole('button', { name: /Headline\s*text/i });
+
+      // Keyboard activation (detail: 0) keeps focus on the layer select button
+      selectBtn.focus();
+      fireEvent.click(selectBtn, { detail: 0 });
+      expect(props.onLayerSelect).toHaveBeenCalledWith('layer-1', false);
+      expect(selectBtn).toHaveFocus();
+
+      // Pointer click (detail: 1) hands focus to the canvas workspace
+      fireEvent.click(selectBtn, { detail: 1 });
+      expect(workspace).toHaveFocus();
+    } finally {
+      workspace.remove();
+    }
+  });
 });

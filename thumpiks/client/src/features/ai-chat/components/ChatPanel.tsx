@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useMemo } from 'react';
+import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { ChatMessage } from './ChatMessage';
 import { ChatInput } from './ChatInput';
 import Tooltip from '../../../components/ui/Tooltip';
@@ -93,11 +93,30 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   dragHandleProps,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const prevStreamingRef = useRef(isStreaming);
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  // Announce streaming transitions once instead of per-token screen-reader spam
+  useEffect(() => {
+    const wasStreaming = prevStreamingRef.current;
+    if (!wasStreaming && isStreaming) {
+      setLiveAnnouncement('Assistant is responding');
+    } else if (wasStreaming && !isStreaming) {
+      const latestAssistant = [...messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && !m.isStreaming);
+      const text = latestAssistant?.content.trim() ?? '';
+      setLiveAnnouncement(
+        text ? `Assistant replied: ${text.slice(0, 300)}` : 'Response complete'
+      );
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming, messages]);
 
   const suggestions = useMemo(
     () => getSuggestions(selectedLayers),
@@ -116,34 +135,50 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     return rest;
   }, [dragHandleProps]);
 
+  const liveRegion = (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      className="sr-only"
+    >
+      {liveAnnouncement}
+    </div>
+  );
+
   if (isCollapsed) {
     return (
-      <div className="chat-section chat-section--collapsed">
-        <Tooltip
-          content="Multi-turn AI conversation — chat back and forth, ask follow-ups, and refine results with full context."
-          side="top"
-          sideOffset={8}
-        >
-          <button
-            className="chat-section__toggle"
-            onClick={onToggleCollapse}
-            type="button"
+      <>
+        {liveRegion}
+        <div className="chat-section chat-section--collapsed">
+          <Tooltip
+            content="Multi-turn AI conversation — chat back and forth, ask follow-ups, and refine results with full context."
+            side="top"
+            sideOffset={8}
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
-              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
-            </svg>
-            <span>AI Chat</span>
-            {unreadCount > 0 && (
-              <span className="chat-section__badge">{unreadCount}</span>
-            )}
-          </button>
-        </Tooltip>
-      </div>
+            <button
+              className="chat-section__toggle"
+              onClick={onToggleCollapse}
+              type="button"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
+                <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+              </svg>
+              <span>AI Chat</span>
+              {unreadCount > 0 && (
+                <span className="chat-section__badge">{unreadCount}</span>
+              )}
+            </button>
+          </Tooltip>
+        </div>
+      </>
     );
   }
 
   return (
-    <div className={`chat-section${dockMode === 'floating' ? ' chat-section--floating' : ''}`}>
+    <>
+      {liveRegion}
+      <div className={`chat-section${dockMode === 'floating' ? ' chat-section--floating' : ''}`}>
       <div className="chat-section__header">
         {dragHandleProps ? (
           <>
@@ -259,8 +294,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       <div
         className="chat-section__messages"
         role="log"
-        aria-live="polite"
-        aria-relevant="additions text"
+        aria-live="off"
+        aria-busy={isStreaming}
         aria-label="AI Chat messages"
       >
         {messages.length === 0 && (
@@ -289,6 +324,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         suggestions={suggestions}
         onUpload={onUpload}
       />
-    </div>
+      </div>
+    </>
   );
 };
