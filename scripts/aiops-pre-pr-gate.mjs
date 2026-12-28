@@ -138,6 +138,141 @@ function resolveQodoInvocation() {
   return 'qodo';
 }
 
+const CLOSED_QODO_STATUSES = new Set([
+  'implemented',
+  'full_implementation',
+  'dismissed',
+  'detected_after_merge',
+  'outdated',
+]);
+
+function extractJsonObject(stdout) {
+  if (typeof stdout !== 'string') return null;
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+    // Fall through to line-by-line scan for mixed log + JSON stdout
+  }
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if ('findings' in parsed || 'finding_state' in parsed) {
+          return parsed;
+        }
+      }
+    } catch {
+      // continue scanning
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses `qodo review --json` stdout and tallies open findings by action_level.
+ * Supports both flat `findings[]` and `finding_state.{introduced,still_open}` shapes.
+ */
+export function parseQodoReviewOutput(stdout) {
+  const payload = extractJsonObject(stdout);
+  if (!payload) {
+    return { ok: false, blocking: 0, recommended: 0, informational: 0, previews: [] };
+  }
+  if (!Array.isArray(payload.findings) && !payload.finding_state) {
+    return { ok: false, blocking: 0, recommended: 0, informational: 0, previews: [] };
+  }
+
+  const state =
+    payload.finding_state && typeof payload.finding_state === 'object'
+      ? payload.finding_state
+      : null;
+
+  const closedIds = new Set();
+  for (const bucketName of ['resolved', 'dismissed']) {
+    const bucket = state?.[bucketName];
+    if (!Array.isArray(bucket)) continue;
+    for (const item of bucket) {
+      if (typeof item === 'string') closedIds.add(item);
+      else if (item && typeof item === 'object' && typeof item.id === 'string') {
+        closedIds.add(item.id);
+      }
+    }
+  }
+
+  const byId = new Map();
+  const candidates = [];
+  if (Array.isArray(payload.findings)) {
+    for (const f of payload.findings) {
+      if (!f || typeof f !== 'object') continue;
+      if (typeof f.id === 'string') byId.set(f.id, f);
+      candidates.push(f);
+    }
+  }
+
+  let openList = candidates;
+  if (state && (Array.isArray(state.introduced) || Array.isArray(state.still_open))) {
+    const seen = new Set();
+    openList = [];
+    for (const bucketName of ['introduced', 'still_open']) {
+      const bucket = state[bucketName];
+      if (!Array.isArray(bucket)) continue;
+      for (const item of bucket) {
+        const obj =
+          typeof item === 'string'
+            ? byId.get(item)
+            : item && typeof item === 'object'
+              ? item
+              : null;
+        if (!obj) continue;
+        const key = typeof obj.id === 'string' ? obj.id : JSON.stringify(obj);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        openList.push(obj);
+      }
+    }
+  }
+
+  let blocking = 0;
+  let recommended = 0;
+  let informational = 0;
+  const previews = [];
+
+  for (const f of openList) {
+    if (typeof f.id === 'string' && closedIds.has(f.id)) continue;
+    const attr =
+      typeof f.attribution_status === 'string'
+        ? f.attribution_status.trim().toLowerCase()
+        : '';
+    if (attr && CLOSED_QODO_STATUSES.has(attr)) continue;
+
+    const level =
+      typeof f.action_level === 'string'
+        ? f.action_level.trim().toLowerCase()
+        : 'informational';
+
+    if (level === 'action_required') blocking += 1;
+    else if (level === 'remediation_recommended') recommended += 1;
+    else informational += 1;
+
+    if (previews.length < 5 && (level === 'action_required' || level === 'remediation_recommended')) {
+      const loc = f.location?.file_path
+        ? ` (${f.location.file_path}${f.location.start_line ? `:${f.location.start_line}` : ''})`
+        : '';
+      const title = typeof f.title === 'string' && f.title.trim() ? f.title.trim() : 'Untitled finding';
+      previews.push(`[${level}] ${title}${loc}`);
+    }
+  }
+
+  return { ok: true, blocking, recommended, informational, previews };
+}
+
 function parseAuditCriticalCount(stdout) {
   if (typeof stdout !== 'string' || stdout.trim().length === 0) {
     return { ok: false, critical: 0, high: 0 };
@@ -299,9 +434,41 @@ export async function runGate({
     await execStep({
       name: 'qodo_review',
       cmd: resolveQodoInvocation(),
-      args: ['review', '--target', opts.target],
+      args: ['review', '--target', opts.target, '--json'],
       stepCwd: cwd,
       optional: !opts.strictQodo,
+      onResult: result => {
+        if (result.code !== 0) {
+          return {
+            status: 'fail',
+            detail: (result.stderr || result.stdout || '').trim().slice(0, 240),
+          };
+        }
+        const parsed = parseQodoReviewOutput(result.stdout);
+        if (!parsed.ok) {
+          return { status: 'pass', detail: 'ok' };
+        }
+        const summary = parsed.previews.length > 0 ? ` | ${parsed.previews.slice(0, 3).join('; ')}` : '';
+        if (parsed.blocking > 0) {
+          return {
+            status: 'fail',
+            detail: `action_required=${parsed.blocking}, remediation_recommended=${parsed.recommended}, informational=${parsed.informational}${summary}`,
+          };
+        }
+        if (parsed.recommended > 0) {
+          return {
+            status: opts.strictQodo ? 'fail' : 'warn',
+            detail: `action_required=0, remediation_recommended=${parsed.recommended}, informational=${parsed.informational}${summary}`,
+          };
+        }
+        if (parsed.informational > 0) {
+          return {
+            status: 'pass',
+            detail: `clean blocking (informational=${parsed.informational})`,
+          };
+        }
+        return { status: 'pass', detail: 'clean (0 open findings)' };
+      },
     });
   }
 
