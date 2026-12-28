@@ -42,7 +42,10 @@ interface UseChatConversationOptions {
   getCanvasScreenshot?: () => string | null;
   platformPreset?: PlatformPresetContext;
   onActions?: (actions: EditorAction[], messageId: string) => void;
-  onSuggestedPanels?: (panels: NonNullable<ActionsEventData['suggestedPanels']>) => void;
+  onSuggestedPanels?: (
+    panels: NonNullable<ActionsEventData['suggestedPanels']>,
+    capturedSelectionKey?: string,
+  ) => void;
 }
 
 export function useChatConversation({
@@ -106,6 +109,11 @@ export function useChatConversation({
         .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
 
       const canvasContext = getCanvasContext();
+      const capturedSelectionKey = canvasContext.layers
+        .filter((l) => l.selected)
+        .map((l) => l.id)
+        .join(',');
+      let sawActions = false;
       const canvasScreenshot = getCanvasScreenshot?.() ?? undefined;
 
       await streamChat(
@@ -127,9 +135,8 @@ export function useChatConversation({
           },
 
           onActions: (actions, summary, needsAutoTarget, autoTargetQuery, suggestedPanels) => {
-            if (suggestedPanels && suggestedPanels.length > 0) {
-              onSuggestedPanels?.(suggestedPanels);
-            }
+            sawActions = true;
+            onSuggestedPanels?.(suggestedPanels ?? [], capturedSelectionKey);
             const previewEnabled = localStorage.getItem('ai-chat-preview-actions') === 'true';
             const actionResults: ActionResult[] = actions.map((a) => ({
               action: a.action,
@@ -152,6 +159,9 @@ export function useChatConversation({
           },
 
           onDone: () => {
+            if (!sawActions) {
+              onSuggestedPanels?.([], capturedSelectionKey);
+            }
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId

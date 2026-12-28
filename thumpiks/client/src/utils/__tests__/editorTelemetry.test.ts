@@ -2,6 +2,8 @@ import {
   recordBreadcrumb,
   getBreadcrumbsForTest,
   reportClientEvent,
+  reportLayoutSwitched,
+  setStudioSnapshotProvider,
   initGlobalClientTelemetry,
   __resetTelemetryForTests,
 } from '../editorTelemetry';
@@ -136,5 +138,30 @@ describe('editorTelemetry', () => {
       immediate: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('isolates layout_switched UX budget from crash budget and merges fresh mode overrides', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    setStudioSnapshotProvider(() => ({
+      editorMode: 'pro',
+      railMode: 'adaptive',
+      chatMode: 'floating',
+    }));
+
+    // 15 layout toggles cap at separate UX limit (10)
+    for (let i = 0; i < 15; i += 1) {
+      reportLayoutSwitched('rail', 'adaptive', 'classic', { railMode: 'classic' });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+    const firstBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(firstBody.events[0].stateSnapshot.railMode).toBe('classic');
+
+    // Real crash still emits because it uses its own 25-event fault budget
+    reportClientEvent({
+      kind: 'react_crash',
+      message: 'Crash after toggles',
+      immediate: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(11);
   });
 });

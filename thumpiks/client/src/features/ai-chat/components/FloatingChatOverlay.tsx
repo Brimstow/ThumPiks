@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { ChatPanel } from './ChatPanel';
 import { useDraggableFloatingBar } from '../../../components/editor/hooks/useDraggableFloatingBar';
 import type { ChatMessage as ChatMessageType, PlatformPresetContext } from '../types';
@@ -21,10 +21,28 @@ interface FloatingChatOverlayProps {
   defaultOpen?: boolean;
 }
 
+const MODAL_OPEN_SELECTOR =
+  '[role="dialog"][aria-modal="true"], dialog[open], .ai-command-bar-overlay, .editor-dialog-overlay';
+
+function isEditableOutsideOverlay(overlay: HTMLElement | null): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return false;
+  if (overlay?.contains(active)) return false;
+  const tag = active.tagName.toLowerCase();
+  return (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    active.isContentEditable ||
+    active.getAttribute('contenteditable') === 'true'
+  );
+}
+
 /**
  * Frosted 88%-opaque draggable floating AI Chat pill & overlay card.
  * - Collapsed by default so canvas stays unobstructed.
- * - Escape collapses the expanded card without clearing canvas layer selection.
+ * - Scoped Escape handling: yields to IME composition, defaultPrevented
+ *   handlers, open modals/command bar, and editable inputs outside chat.
+ * - Tracks seen assistant messages so unread badge clears after reading.
  * - Solid opaque fallback under `prefers-reduced-transparency: reduce`.
  */
 export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
@@ -44,6 +62,25 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const overlayRef = useRef<HTMLDivElement>(null);
+  const pillBtnRef = useRef<HTMLButtonElement>(null);
+
+  const assistantCount = useMemo(
+    () => messages.filter(m => m.role === 'assistant').length,
+    [messages]
+  );
+  const [seenAssistantCount, setSeenAssistantCount] = useState(() =>
+    defaultOpen ? assistantCount : 0
+  );
+
+  useEffect(() => {
+    if (isOpen) {
+      setSeenAssistantCount(assistantCount);
+    } else if (assistantCount < seenAssistantCount) {
+      setSeenAssistantCount(assistantCount);
+    }
+  }, [isOpen, assistantCount, seenAssistantCount]);
+
+  const unreadCount = isOpen ? 0 : Math.max(0, assistantCount - seenAssistantCount);
 
   const { pos, isDragging, handleProps } = useDraggableFloatingBar({
     storageKey: 'thumpiks_floating_ai_chat_pos',
@@ -54,25 +91,43 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
     enabled: true,
   });
 
-  // Escape collapses the expanded chat overlay without clearing canvas layer selection
+  const closeOverlay = useCallback((restoreFocus = false) => {
+    setIsOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        pillBtnRef.current?.focus();
+      });
+    }
+  }, []);
+
+  // Bubble-phase fallback Escape handler: yields to IME, defaultPrevented,
+  // active modals/command bars, and editable fields outside the chat overlay.
   useEffect(() => {
     if (!isOpen || isDragging) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setIsOpen(false);
-      }
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector(MODAL_OPEN_SELECTOR)) return;
+      if (isEditableOutsideOverlay(overlayRef.current)) return;
+      e.preventDefault();
+      closeOverlay(overlayRef.current?.contains(document.activeElement) ?? false);
     };
-    window.addEventListener('keydown', onKeyDown, { capture: true });
-    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
-  }, [isOpen, isDragging]);
+    window.addEventListener('keydown', onKeyDown, false);
+    return () => window.removeEventListener('keydown', onKeyDown, false);
+  }, [isOpen, isDragging, closeOverlay]);
 
-  const unreadCount = useMemo(() => {
-    if (isOpen) return 0;
-    return messages.filter(m => m.role === 'assistant').length;
-  }, [messages, isOpen]);
+  const handleCardKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      closeOverlay(true);
+    },
+    [closeOverlay]
+  );
 
   const resolvedPos = pos ?? { x: 16, y: 16 };
 
@@ -109,6 +164,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
             </svg>
           </div>
           <button
+            ref={pillBtnRef}
             type="button"
             className="floating-chat-pill__btn"
             onClick={() => setIsOpen(true)}
@@ -120,12 +176,19 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
             </svg>
             <span>AI Chat</span>
             {unreadCount > 0 && (
-              <span className="chat-section__badge">{unreadCount}</span>
+              <span className="chat-section__badge" data-testid="floating-chat-unread">
+                {unreadCount}
+              </span>
             )}
           </button>
         </div>
       ) : (
-        <div className="floating-chat-card" role="dialog" aria-label="AI Chat">
+        <div role="presentation" onKeyDown={handleCardKeyDown} style={{ width: '100%', height: '100%' }}>
+        <div
+          className="floating-chat-card"
+          role="dialog"
+          aria-label="AI Chat"
+        >
           <ChatPanel
             messages={messages}
             isStreaming={isStreaming}
@@ -135,7 +198,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
             selectedLayers={selectedLayers}
             platformPreset={platformPreset}
             isCollapsed={false}
-            onToggleCollapse={() => setIsOpen(false)}
+            onToggleCollapse={() => closeOverlay(true)}
             onUpload={onUpload}
             onConfirmActions={onConfirmActions}
             onDismissActions={onDismissActions}
@@ -143,6 +206,7 @@ export const FloatingChatOverlay: React.FC<FloatingChatOverlayProps> = ({
             onToggleDockMode={onToggleDockMode}
             dragHandleProps={handleProps}
           />
+        </div>
         </div>
       )}
     </div>

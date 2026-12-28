@@ -1222,32 +1222,58 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     updateActionResult: (...args) => updateActionResultRef.current?.(...args),
   });
   
-  const applySuggestedPanels = useCallback((panels?: AdaptivePanelId[]) => {
-    if (!panels || panels.length === 0) return;
-    setSuggestedPanels(panels);
-    const first = panels[0];
-    if (first === 'image-ai') {
-      setAdaptiveUtilityTab('ai');
-    } else if (first === 'adjust') {
-      setAdaptiveUtilityTab('adjust');
-    } else if (first === 'layouts') {
-      setAdaptiveUtilityTab('layouts');
-    } else if (first === 'video') {
-      setAdaptiveUtilityTab('video');
-    } else if (first === 'layers') {
-      setIsLayersStripOpen(true);
-    } else {
-      setAdaptiveUtilityTab(null);
-    }
-  }, [setIsLayersStripOpen]);
+  const suggestionSeqRef = useRef(0);
+  const selectionKey = state.selection.layerIds.join(',');
+  const selectionKeyRef = useRef(selectionKey);
+  selectionKeyRef.current = selectionKey;
+
+  useEffect(() => {
+    setSuggestedPanels([]);
+  }, [selectionKey]);
+
+  const applySuggestedPanels = useCallback(
+    (panels?: AdaptivePanelId[], capturedSelection?: string) => {
+      if (
+        capturedSelection !== undefined &&
+        capturedSelection !== selectionKeyRef.current
+      ) {
+        return;
+      }
+      if (!panels || panels.length === 0) {
+        setSuggestedPanels([]);
+        return;
+      }
+      setSuggestedPanels(panels);
+      const first = panels[0];
+      if (first === 'image-ai') {
+        setAdaptiveUtilityTab('ai');
+      } else if (first === 'layers') {
+        setIsLayersStripOpen(true);
+      } else {
+        setAdaptiveUtilityTab(null);
+      }
+    },
+    [setIsLayersStripOpen]
+  );
 
   const handleParseCommandWithHints = useCallback(async (prompt: string) => {
+    const reqSeq = ++suggestionSeqRef.current;
+    const capturedSelection = selectionKeyRef.current;
     const result = await commandExecutor.parseCommand(prompt);
-    if (result.suggestedPanels && result.suggestedPanels.length > 0) {
+    if (
+      reqSeq === suggestionSeqRef.current &&
+      selectionKeyRef.current === capturedSelection
+    ) {
       applySuggestedPanels(result.suggestedPanels);
     }
     return result;
   }, [commandExecutor, applySuggestedPanels]);
+
+  const handleDockChat = useCallback(() => {
+    setIsPanelCollapsed(false);
+    setIsChatCollapsed(false);
+    setChatMode('docked');
+  }, [setChatMode]);
 
   const chatConversation = useChatConversation({
     getCanvasContext: commandExecutor.buildContext,
@@ -1758,7 +1784,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               onUpload={handleChatUpload}
               onConfirmActions={chatConversation.confirmActions}
               onDismissActions={chatConversation.dismissActions}
-              onToggleDockMode={() => setChatMode('docked')}
+              onToggleDockMode={handleDockChat}
             />
           )}
 

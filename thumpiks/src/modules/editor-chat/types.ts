@@ -1,10 +1,11 @@
 import type {
+  AdaptivePanelId,
   EditorAction,
   CanvasContext,
 } from '../editor-command/action-catalog';
 
 // Re-export for convenience
-export type { EditorAction, CanvasContext };
+export type { AdaptivePanelId, EditorAction, CanvasContext };
 
 /** Platform preset context passed from the frontend */
 export interface PlatformPresetContext {
@@ -41,6 +42,7 @@ export interface ChatStreamActionsData {
   summary: string;
   needsAutoTarget: boolean;
   autoTargetQuery?: string;
+  suggestedPanels?: AdaptivePanelId[];
 }
 
 export interface ChatStreamDoneData {

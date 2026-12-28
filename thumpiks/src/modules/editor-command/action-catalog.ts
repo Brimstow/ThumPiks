@@ -46,15 +46,7 @@ export interface EditorAction {
   params: Record<string, unknown>;
 }
 
-export type AdaptivePanelId =
-  | 'text'
-  | 'image-ai'
-  | 'shape-callout'
-  | 'scrim'
-  | 'adjust'
-  | 'layers'
-  | 'layouts'
-  | 'video';
+export type AdaptivePanelId = 'text' | 'image-ai' | 'layer-props' | 'layers';
 
 /** The full structured response from the LLM */
 export interface EditorCommandResult {
@@ -84,11 +76,11 @@ const ACTION_TO_ADAPTIVE_PANEL: Record<string, AdaptivePanelId> = {
   analyzeImage: 'image-ai',
   vision: 'image-ai',
   visionSearch: 'image-ai',
-  adjustImage: 'adjust',
-  addEffect: 'adjust',
-  removeEffect: 'adjust',
-  addShape: 'shape-callout',
-  recolorLayer: 'shape-callout',
+  adjustImage: 'layer-props',
+  addEffect: 'layer-props',
+  removeEffect: 'layer-props',
+  addShape: 'layer-props',
+  recolorLayer: 'layer-props',
   deleteLayer: 'layers',
   duplicateLayer: 'layers',
   reorderLayer: 'layers',

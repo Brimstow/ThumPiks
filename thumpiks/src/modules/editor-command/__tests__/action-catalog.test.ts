@@ -340,16 +340,17 @@ describe('action-catalog', () => {
   });
 
   describe('deriveSuggestedPanels()', () => {
-    it('maps actions to deduplicated Adaptive panel IDs capped at 3 in first-seen order', () => {
+    it('maps actions to deduplicated Adaptive panel IDs (layer-props for adjust/effects) capped at 3', () => {
       expect(
         deriveSuggestedPanels([
           { action: 'updateText' },
           { action: 'addText' },
           { action: 'removeBackground' },
           { action: 'adjustImage' },
+          { action: 'addEffect' },
           { action: 'moveLayer' },
         ])
-      ).toEqual(['text', 'image-ai', 'adjust']);
+      ).toEqual(['text', 'image-ai', 'layer-props']);
     });
 
     it('ignores unknown actions and returns empty array', () => {

@@ -21,7 +21,19 @@ jest.mock('../panels/PropertiesPanel', () => ({
 }));
 jest.mock('../panels/AIToolsPanel', () => ({
   __esModule: true,
-  default: () => <div data-testid="mock-ai-panel">AI Tools Body</div>,
+  default: () => {
+    const [note, setNote] = React.useState('');
+    return (
+      <div data-testid="mock-ai-panel">
+        AI Tools Body
+        <input
+          aria-label="AI Draft Prompt"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+        />
+      </div>
+    );
+  },
 }));
 jest.mock('../panels/AdjustmentsPanel', () => ({
   __esModule: true,
@@ -125,12 +137,12 @@ describe('AdaptiveToolRail & useRailLayout', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Classic rail' }));
     expect(screen.getByTestId('rail-mode')).toHaveTextContent('classic');
     expect(window.localStorage.getItem(RAIL_MODE_STORAGE_KEY)).toBe('classic');
-    expect(mockReportLayoutSwitched).toHaveBeenCalledWith('rail', 'adaptive', 'classic');
+    expect(mockReportLayoutSwitched).toHaveBeenCalledWith('rail', 'adaptive', 'classic', { railMode: 'classic' });
 
     fireEvent.click(screen.getByRole('button', { name: /Toggle Chat/i }));
     expect(screen.getByTestId('chat-mode')).toHaveTextContent('docked');
     expect(window.localStorage.getItem(CHAT_MODE_STORAGE_KEY)).toBe('docked');
-    expect(mockReportLayoutSwitched).toHaveBeenCalledWith('chat', 'floating', 'docked');
+    expect(mockReportLayoutSwitched).toHaveBeenCalledWith('chat', 'floating', 'docked', { chatMode: 'docked' });
   });
 
   it('shows context labels, collapsible Layers mini-strip, utility escape hatch, and AI suggestions', () => {
@@ -207,7 +219,7 @@ describe('AdaptiveToolRail & useRailLayout', () => {
     const { rerender } = render(
       <TestShell
         selectedLayers={[makeTextLayer()]}
-        suggestedPanels={['image-ai', 'adjust']}
+        suggestedPanels={['image-ai', 'layer-props']}
       />
     );
 
@@ -218,24 +230,29 @@ describe('AdaptiveToolRail & useRailLayout', () => {
     fireEvent.click(screen.getByRole('button', { name: /layers/i }));
     expect(screen.queryByTestId('mock-layers-panel')).not.toBeInTheDocument();
 
-    // Click AI suggested chip -> opens AI panel
+    // Click AI suggested chip -> opens AI panel & keeps state across selection/tab switches
     fireEvent.click(screen.getByRole('button', { name: 'Image AI' }));
-    expect(screen.getByTestId('mock-ai-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-ai-panel')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('AI Draft Prompt'), {
+      target: { value: 'keep my grab result' },
+    });
 
-    // Escape hatch back to context
+    // Escape hatch back to context hides AI panel via display:none without unmounting
     fireEvent.click(screen.getByRole('button', { name: /Back to Headline \/ Text/i }));
     expect(screen.getByTestId('mock-properties-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-ai-panel')).not.toBeVisible();
 
     // Utility escape hatch opens Video / Adjust / Layouts
     const utilityNav = screen.getByRole('navigation', { name: 'Utility panels' });
     fireEvent.click(within(utilityNav).getByRole('button', { name: 'Adjust' }));
     expect(screen.getByTestId('mock-adjust-panel')).toBeInTheDocument();
 
-    // Rerender with image layer -> shows Image / Subject subtoggle
+    // Rerender with image layer -> shows Image / Subject subtoggle & preserves AI state
     fireEvent.click(within(utilityNav).getByRole('button', { name: 'Adjust' }));
     rerender(<TestShell selectedLayers={[makeImageLayer()]} />);
     expect(screen.getByText('Image / Subject')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: 'Quick AI' }));
-    expect(screen.getByTestId('mock-ai-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-ai-panel')).toBeVisible();
+    expect(screen.getByLabelText('AI Draft Prompt')).toHaveValue('keep my grab result');
   });
 });

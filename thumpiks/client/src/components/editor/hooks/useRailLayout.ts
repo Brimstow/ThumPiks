@@ -54,7 +54,7 @@ export function useRailLayout() {
     railModeRef.current = next;
     setRailModeState(next);
     writeStorage(RAIL_MODE_STORAGE_KEY, next);
-    reportLayoutSwitched('rail', prev, next);
+    reportLayoutSwitched('rail', prev, next, { railMode: next });
   }, []);
 
   const setChatMode = useCallback((next: ChatDockMode) => {
@@ -63,7 +63,7 @@ export function useRailLayout() {
     chatModeRef.current = next;
     setChatModeState(next);
     writeStorage(CHAT_MODE_STORAGE_KEY, next);
-    reportLayoutSwitched('chat', prev, next);
+    reportLayoutSwitched('chat', prev, next, { chatMode: next });
   }, []);
 
   const setIsLayersStripOpen = useCallback((next: boolean) => {

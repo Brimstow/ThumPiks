@@ -17,16 +17,9 @@ import type {
 } from '../types/editor.types';
 import type { ExtractedFrame } from '../../../services/video';
 import type { useLayouts } from '../../../features/composition-templates';
+import type { AdaptivePanelId } from '../types/adaptivePanel.types';
 
-export type AdaptivePanelId =
-  | 'text'
-  | 'image-ai'
-  | 'shape-callout'
-  | 'scrim'
-  | 'adjust'
-  | 'layers'
-  | 'layouts'
-  | 'video';
+export type { AdaptivePanelId };
 
 export type AdaptiveUtilityTab = 'video' | 'ai' | 'layouts' | 'adjust';
 
@@ -75,12 +68,8 @@ interface AdaptiveToolRailProps {
 const SUGGESTION_LABELS: Record<AdaptivePanelId, string> = {
   text: 'Text',
   'image-ai': 'Image AI',
-  'shape-callout': 'Shape / Callout',
-  scrim: 'Scrim',
-  adjust: 'Adjust',
+  'layer-props': 'Layer Props',
   layers: 'Layers',
-  layouts: 'Layouts',
-  video: 'Video',
 };
 
 function getContextLabel(selectedLayers: Layer[]): string {
@@ -156,21 +145,14 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
       onSelectUtilityTab('ai');
       return;
     }
-    if (panelId === 'adjust') {
-      onSelectUtilityTab('adjust');
-      return;
-    }
-    if (panelId === 'layouts') {
-      onSelectUtilityTab('layouts');
-      return;
-    }
-    if (panelId === 'video') {
-      onSelectUtilityTab('video');
-      return;
-    }
-    // 'text' | 'shape-callout' | 'scrim' -> return to context PropertiesPanel
+    // 'text' | 'layer-props' -> return to context PropertiesPanel
+    setImageSubView('props');
     onSelectUtilityTab(null);
   };
+
+  const showAiPanel =
+    activeUtilityTab === 'ai' ||
+    (!activeUtilityTab && isSingleImageSelected && imageSubView === 'ai');
 
   const renderUtilityContent = () => {
     if (activeUtilityTab === 'video') {
@@ -179,22 +161,6 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
           onFrameSelect={onFrameSelect}
           onAddToCanvas={onAddImageLayer}
         />
-      );
-    }
-    if (activeUtilityTab === 'ai') {
-      return (
-        <div className="ai-tab-content">
-          <AIToolsPanel
-            selectedLayers={selectedLayers}
-            onAddImageLayer={onAddImageLayer}
-            onAddTextLayer={onAddTextLayer}
-            onAddStyledTextLayer={onAddStyledTextLayer}
-            onUpdateLayer={onLayerUpdate}
-            onStartBatch={onStartBatch}
-            onEndBatch={onEndBatch}
-            onActivateSmartSelect={onActivateSmartSelect}
-          />
-        </div>
       );
     }
     if (activeUtilityTab === 'layouts') {
@@ -386,20 +352,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
               </div>
             )}
 
-            {isSingleImageSelected && imageSubView === 'ai' ? (
-              <div className="ai-tab-content">
-                <AIToolsPanel
-                  selectedLayers={selectedLayers}
-                  onAddImageLayer={onAddImageLayer}
-                  onAddTextLayer={onAddTextLayer}
-                  onAddStyledTextLayer={onAddStyledTextLayer}
-                  onUpdateLayer={onLayerUpdate}
-                  onStartBatch={onStartBatch}
-                  onEndBatch={onEndBatch}
-                  onActivateSmartSelect={onActivateSmartSelect}
-                />
-              </div>
-            ) : (
+            {!(isSingleImageSelected && imageSubView === 'ai') && (
               <div className="properties-panel">
                 <PropertiesPanel
                   selectedLayers={selectedLayers}
@@ -432,6 +385,24 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
             )}
           </>
         )}
+
+        {/* Single persistent AIToolsPanel mount so decompose/grab results & in-flight jobs survive selection/tab switches */}
+        <div
+          className="ai-tab-content"
+          style={{ display: showAiPanel ? 'block' : 'none' }}
+          aria-hidden={!showAiPanel}
+        >
+          <AIToolsPanel
+            selectedLayers={selectedLayers}
+            onAddImageLayer={onAddImageLayer}
+            onAddTextLayer={onAddTextLayer}
+            onAddStyledTextLayer={onAddStyledTextLayer}
+            onUpdateLayer={onLayerUpdate}
+            onStartBatch={onStartBatch}
+            onEndBatch={onEndBatch}
+            onActivateSmartSelect={onActivateSmartSelect}
+          />
+        </div>
       </div>
 
       {/* Utility Escape Hatch Bar */}

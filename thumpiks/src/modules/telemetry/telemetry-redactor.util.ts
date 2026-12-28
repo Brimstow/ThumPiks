@@ -337,6 +337,12 @@ export function sanitizeStateSnapshot(
   if (s.editorMode === 'simple' || s.editorMode === 'pro') {
     out.editorMode = s.editorMode;
   }
+  if (s.railMode === 'adaptive' || s.railMode === 'classic') {
+    out.railMode = s.railMode;
+  }
+  if (s.chatMode === 'floating' || s.chatMode === 'docked') {
+    out.chatMode = s.chatMode;
+  }
   if (s.buildSha !== undefined) {
     out.buildSha =
       s.buildSha === null ? null : redactTelemetryString(s.buildSha, 64);

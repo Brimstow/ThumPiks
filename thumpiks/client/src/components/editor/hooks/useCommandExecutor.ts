@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { authPost, createAIToolAbortController } from '../../../utils/api';
 import type { Layer, TextLayer, ImageLayer, ShapeLayer, LayerEffect } from '../types/editor.types';
+import type { AdaptivePanelId } from '../types/adaptivePanel.types';
 
 // ============================================================================
 // AI Command Executor Hook
@@ -31,7 +32,7 @@ export interface EditorCommandResult {
   summary: string;
   needsAutoTarget: boolean;
   autoTargetQuery?: string;
-  suggestedPanels?: Array<'text' | 'image-ai' | 'shape-callout' | 'scrim' | 'adjust' | 'layers' | 'layouts' | 'video'>;
+  suggestedPanels?: AdaptivePanelId[];
 }
 
 /** Layer context sent to the backend for LLM awareness */

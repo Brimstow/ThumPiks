@@ -39,17 +39,19 @@ export function useEditorKeyboardShortcuts({
 
       const isMod = e.ctrlKey || e.metaKey;
 
-      // Adaptive rail: Shift+L toggles pinned Layers mini-strip (preserves L = Line tool)
+      // Adaptive rail: Shift+L toggles pinned Layers mini-strip without starting inline text edit
       if (!isMod && e.shiftKey && e.key.toLowerCase() === 'l') {
         if (onToggleLayersStrip) {
           e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
           onToggleLayersStrip();
           return;
         }
       }
 
-      // Tool shortcuts
-      if (!isMod && !e.shiftKey) {
+      // Tool shortcuts (allows Shift+<tool> as before; Shift+L falls through here in Classic mode)
+      if (!isMod) {
         const toolMap: Record<string, ToolType> = {
           'v': 'select',
           'w': 'smart-select',
@@ -193,6 +195,7 @@ export function useEditorKeyboardShortcuts({
 
       // Other shortcuts
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         clearSelection();
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
