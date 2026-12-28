@@ -187,7 +187,9 @@ export async function runGenerate(
     );
   }
 
-  output.info(`Generating ${options.variants} thumbnail variant(s) (${options.tier})...`);
+  if (!output.jsonMode) {
+    output.info(`Generating ${options.variants} thumbnail variant(s) (${options.tier})...`);
+  }
 
   const res = await client.requestJson<GenerateVariantsResponse>(
     '/api/thumbnails/generate-variants',

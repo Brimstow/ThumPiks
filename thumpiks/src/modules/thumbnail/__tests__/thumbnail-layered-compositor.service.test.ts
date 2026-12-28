@@ -176,4 +176,30 @@ describe('thumbnail-layered-compositor.service', () => {
       }
     }
   });
+
+  it('skips callout SVG rendering when saved transform contains non-numeric injection payloads', () => {
+    const doc = buildLayeredCanvasDocument({
+      bet: sampleBet,
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    doc.layers.push({
+      id: 'callout-shape',
+      type: 'shape',
+      opacity: 100,
+      calloutStyle: 'arrow-bold',
+      stroke: '#EF4444',
+      fill: '#EF4444',
+      transform: {
+        x: '10" onload="alert(1)',
+        y: 100,
+        width: 200,
+        height: 120,
+      },
+    } as unknown as (typeof doc.layers)[number]);
+
+    const svg = buildLayeredOverlaySvg(doc);
+    expect(svg).not.toContain('onload');
+    expect(svg).not.toContain('<polygon');
+    expect(svg).not.toContain('<line ');
+  });
 });
