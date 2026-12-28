@@ -19,8 +19,10 @@ import {
   resolveSafeScrimColor,
   SAFE_ZONE_DURATION_X,
   SAFE_ZONE_DURATION_Y,
+  scrimOpacityAtHeadlineFarEdge,
   scrimSpecForLane,
   TEXT_PRESET_STYLES,
+  textBoxForLane,
 } from '../thumbnail-layered-compositor.service';
 import { CanvasDocumentSchema } from '../types';
 
@@ -540,5 +542,102 @@ describe('thumbnail-layered-compositor.service', () => {
 
     const svg = buildLayeredOverlaySvg(doc);
     expect(svg).toContain('fill="#121212"');
+  });
+
+  it('keeps headline far edges inside high-opacity scrim plateau across all 4 lanes and expands coverage when shifted', () => {
+    for (const lane of [
+      'left-third',
+      'right-third',
+      'top-band',
+      'bottom-band',
+    ] as const) {
+      const scrim = scrimSpecForLane({ ...sampleBet, textLane: lane });
+      const { rect } = textBoxForLane(lane);
+      const alphaEdge = scrimOpacityAtHeadlineFarEdge(scrim, rect);
+      expect(alphaEdge).toBeGreaterThanOrEqual(0.66);
+    }
+
+    const leftScrim = scrimSpecForLane({
+      ...sampleBet,
+      textLane: 'left-third',
+    });
+    expect(
+      scrimOpacityAtHeadlineFarEdge(leftScrim, {
+        x: 700,
+        y: 120,
+        width: 400,
+        height: 200,
+      })
+    ).toBe(0);
+
+    // Face on the left forces headline right/farther out -> scrim expands to keep >= 0.65 opacity
+    const shiftedDoc = buildLayeredCanvasDocument({
+      bet: { ...sampleBet, textLane: 'left-third' },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      faceBoxes: [{ x: 40, y: 80, width: 420, height: 500 }],
+    });
+    const scrimLayer = shiftedDoc.layers.find(
+      l => (l as { id?: string }).id === 'adaptive-scrim'
+    ) as {
+      scrimConfig: {
+        direction: 'left' | 'right' | 'top' | 'bottom';
+        color: string;
+        opacity: number;
+        coverage: number;
+        targetContrast: number;
+      };
+    };
+    const headlineLayer = shiftedDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { transform: { x: number; y: number; width: number; height: number } };
+    expect(
+      scrimOpacityAtHeadlineFarEdge(
+        scrimLayer.scrimConfig,
+        headlineLayer.transform
+      )
+    ).toBeGreaterThanOrEqual(0.65);
+  });
+
+  it('rejects fills passing only at peak scrim opacity when fading-edge opacity is low, and renders 3-stop scrim + opaque marker pill', () => {
+    // At peak opacity 0.85, #38BDF8 passes >= 3.0:1 against blended white scrim,
+    // but at low fading-edge opacity 0.25 it fails and must fall back to #FFFFFF.
+    const peakAccepted = resolveHighContrastHeadlineFill({
+      candidatePrimary: '#38BDF8',
+      candidateAccent: '#FFFFFF',
+      presetFill: '#FACC15',
+      strokeColor: '#0F172A',
+      scrimColor: '#090B10',
+      scrimOpacity: 0.85,
+    });
+    expect(peakAccepted).toBe('#38BDF8');
+
+    const fadedRejected = resolveHighContrastHeadlineFill({
+      candidatePrimary: '#38BDF8',
+      candidateAccent: '#FACC15',
+      presetFill: '#FFFFFF',
+      strokeColor: '#0F172A',
+      scrimColor: '#090B10',
+      scrimOpacity: 0.25,
+    });
+    expect(fadedRejected).toBe('#FFFFFF');
+
+    const markerDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textPreset: 'marker',
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#E11D48',
+          scrimColor: '#090B10',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const svg = buildLayeredOverlaySvg(markerDoc);
+    // 3-stop directional scrim gradient with mid-stop
+    const stopMatches = svg.match(/<stop\s/g) ?? [];
+    expect(stopMatches).toHaveLength(3);
+    expect(svg).toContain('fill="#E11D48" fill-opacity="1"');
+    expect(svg).not.toContain('fill-opacity="0.92"');
   });
 });

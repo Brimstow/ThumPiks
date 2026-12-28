@@ -183,10 +183,24 @@ function extractJsonObject(stdout) {
 export function parseQodoReviewOutput(stdout) {
   const payload = extractJsonObject(stdout);
   if (!payload) {
-    return { ok: false, blocking: 0, recommended: 0, informational: 0, previews: [] };
+    return {
+      ok: false,
+      blocking: 0,
+      recommended: 0,
+      informational: 0,
+      previews: [],
+      findings: [],
+    };
   }
   if (!Array.isArray(payload.findings) && !payload.finding_state) {
-    return { ok: false, blocking: 0, recommended: 0, informational: 0, previews: [] };
+    return {
+      ok: false,
+      blocking: 0,
+      recommended: 0,
+      informational: 0,
+      previews: [],
+      findings: [],
+    };
   }
 
   const state =
@@ -243,6 +257,7 @@ export function parseQodoReviewOutput(stdout) {
   let recommended = 0;
   let informational = 0;
   const previews = [];
+  const findings = [];
 
   for (const f of openList) {
     if (typeof f.id === 'string' && closedIds.has(f.id)) continue;
@@ -261,16 +276,56 @@ export function parseQodoReviewOutput(stdout) {
     else if (level === 'remediation_recommended') recommended += 1;
     else informational += 1;
 
-    if (previews.length < 5 && (level === 'action_required' || level === 'remediation_recommended')) {
-      const loc = f.location?.file_path
-        ? ` (${f.location.file_path}${f.location.start_line ? `:${f.location.start_line}` : ''})`
+    const title =
+      typeof f.title === 'string' && f.title.trim()
+        ? f.title.trim()
+        : 'Untitled finding';
+    const location =
+      f.location && typeof f.location === 'object'
+        ? {
+            file_path:
+              typeof f.location.file_path === 'string'
+                ? f.location.file_path
+                : null,
+            start_line:
+              typeof f.location.start_line === 'number'
+                ? f.location.start_line
+                : null,
+            end_line:
+              typeof f.location.end_line === 'number'
+                ? f.location.end_line
+                : null,
+          }
+        : null;
+    const citations = Array.isArray(f.evidence?.citations)
+      ? f.evidence.citations
+          .map(c => (c && typeof c.source === 'string' ? c.source : null))
+          .filter(Boolean)
+      : [];
+
+    findings.push({
+      id: typeof f.id === 'string' ? f.id : null,
+      action_level: level,
+      category: typeof f.category === 'string' ? f.category : null,
+      title,
+      description:
+        typeof f.description === 'string' ? f.description.trim() : '',
+      location,
+      citations,
+    });
+
+    if (
+      previews.length < 10 &&
+      (level === 'action_required' || level === 'remediation_recommended')
+    ) {
+      const loc = location?.file_path
+        ? ` (${location.file_path}${location.start_line ? `:${location.start_line}` : ''})`
         : '';
-      const title = typeof f.title === 'string' && f.title.trim() ? f.title.trim() : 'Untitled finding';
       previews.push(`[${level}] ${title}${loc}`);
     }
   }
 
-  return { ok: true, blocking, recommended, informational, previews };
+  return { ok: true, blocking, recommended, informational, previews, findings };
 }
 
 function parseAuditCriticalCount(stdout) {
@@ -335,7 +390,15 @@ export async function runGate({
             status: result.code === 0 ? 'pass' : 'fail',
             detail: result.code === 0 ? 'ok' : (result.stderr || result.stdout || '').trim().slice(0, 240),
           };
-      steps.push({ name, status: evaluated.status, durationMs, detail: evaluated.detail });
+      steps.push({
+        name,
+        status: evaluated.status,
+        durationMs,
+        detail: evaluated.detail,
+        ...(Array.isArray(evaluated.findings) && evaluated.findings.length > 0
+          ? { findings: evaluated.findings }
+          : {}),
+      });
     } catch (err) {
       const durationMs = Date.now() - start;
       if (optional && err?.code === 'ENOENT') {
@@ -448,23 +511,29 @@ export async function runGate({
         if (!parsed.ok) {
           return { status: 'pass', detail: 'ok' };
         }
-        const summary = parsed.previews.length > 0 ? ` | ${parsed.previews.slice(0, 3).join('; ')}` : '';
+        const summary =
+          parsed.previews.length > 0
+            ? ` | ${parsed.previews.slice(0, 10).join('; ')}`
+            : '';
         if (parsed.blocking > 0) {
           return {
             status: 'fail',
             detail: `action_required=${parsed.blocking}, remediation_recommended=${parsed.recommended}, informational=${parsed.informational}${summary}`,
+            findings: parsed.findings,
           };
         }
         if (parsed.recommended > 0) {
           return {
             status: opts.strictQodo ? 'fail' : 'warn',
             detail: `action_required=0, remediation_recommended=${parsed.recommended}, informational=${parsed.informational}${summary}`,
+            findings: parsed.findings,
           };
         }
         if (parsed.informational > 0) {
           return {
             status: 'pass',
             detail: `clean blocking (informational=${parsed.informational})`,
+            findings: parsed.findings,
           };
         }
         return { status: 'pass', detail: 'clean (0 open findings)' };
@@ -483,19 +552,55 @@ export async function runGate({
   };
 }
 
-function renderMarkdown(report) {
+function escapeMarkdownText(value) {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/([\\`*_[\]<>|#])/g, '\\$1')
+    .trim();
+}
+
+export function renderMarkdown(report) {
   const rows = report.steps
-    .map(s => `| \`${s.name}\` | ${s.status.toUpperCase()} | ${s.durationMs}ms | ${s.detail || ''} |`)
+    .map(
+      s =>
+        `| \`${s.name}\` | ${s.status.toUpperCase()} | ${s.durationMs}ms | ${escapeMarkdownText(s.detail || '')} |`
+    )
     .join('\n');
-  return [
+  const lines = [
     `## AIOps Pre-PR Gate: ${report.status.toUpperCase()}`,
     '',
-    `- **Target:** \`${report.target}\``,
+    `- **Target:** \`${escapeMarkdownText(report.target)}\``,
     '',
     '| Step | Status | Duration | Details |',
     '| --- | --- | --- | --- |',
     rows,
-  ].join('\n');
+  ];
+  const qodoStep = report.steps.find(s => s.name === 'qodo_review');
+  if (Array.isArray(qodoStep?.findings) && qodoStep.findings.length > 0) {
+    lines.push('', '### Qodo Findings', '');
+    for (const f of qodoStep.findings) {
+      const range =
+        f.location?.start_line != null
+          ? f.location.end_line != null &&
+            f.location.end_line !== f.location.start_line
+            ? `:${f.location.start_line}-${f.location.end_line}`
+            : `:${f.location.start_line}`
+          : '';
+      const loc = f.location?.file_path
+        ? ` (\`${escapeMarkdownText(f.location.file_path)}${range}\`)`
+        : '';
+      lines.push(
+        `- **[${escapeMarkdownText(f.action_level)}]** ${escapeMarkdownText(f.title)}${loc}`
+      );
+      if (f.description) lines.push(`  - ${escapeMarkdownText(f.description)}`);
+      if (Array.isArray(f.citations) && f.citations.length > 0) {
+        lines.push(
+          `  - Citations: ${f.citations.map(c => `\`${escapeMarkdownText(c)}\``).join(', ')}`
+        );
+      }
+    }
+  }
+  return lines.join('\n');
 }
 
 async function main() {

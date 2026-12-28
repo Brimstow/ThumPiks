@@ -8,6 +8,7 @@ import {
   validateGitRef,
   parseArgs,
   parseQodoReviewOutput,
+  renderMarkdown,
   runGate,
 } from '../aiops-pre-pr-gate.mjs';
 
@@ -341,5 +342,169 @@ describe('runGate', () => {
     });
     assert.equal(strictRes.exitCode, 1);
     assert.equal(strictRes.report.status, 'fail');
+  });
+
+  it('preserves full description, location, citations, and informational findings without truncation', async () => {
+    const qodoPayload = JSON.stringify({
+      findings: [
+        {
+          id: 'f-1',
+          action_level: 'remediation_recommended',
+          category: 'Correctness',
+          title: 'Finding 1',
+          description: 'Detailed explanation 1 about fading gradient edge.',
+          location: {
+            file_path: 'thumpiks/src/a.ts',
+            start_line: 10,
+            end_line: 15,
+          },
+          evidence: {
+            citations: [{ source: 'thumpiks/src/a.ts[10-15]' }],
+          },
+        },
+        {
+          id: 'f-2',
+          action_level: 'remediation_recommended',
+          title: 'Finding 2',
+          description: 'Detailed explanation 2.',
+          location: { file_path: 'thumpiks/src/b.ts', start_line: 20 },
+        },
+        {
+          id: 'f-3',
+          action_level: 'remediation_recommended',
+          title: 'Finding 3',
+          description: 'Detailed explanation 3.',
+        },
+        {
+          id: 'f-4',
+          action_level: 'remediation_recommended',
+          title: 'Finding 4',
+          description: 'Detailed explanation 4 (must not be dropped past 3).',
+        },
+        {
+          id: 'f-info',
+          action_level: 'informational',
+          title: 'Marker pill opacity',
+          description: 'Pill renders at 0.92 opacity instead of 1.0.',
+          location: { file_path: 'thumpiks/src/c.ts', start_line: 99 },
+          evidence: {
+            citations: [{ source: 'thumpiks/src/c.ts[95-102]' }],
+          },
+        },
+      ],
+    });
+
+    const parsed = parseQodoReviewOutput(qodoPayload);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.recommended, 4);
+    assert.equal(parsed.informational, 1);
+    assert.equal(parsed.findings.length, 5);
+    assert.equal(
+      parsed.findings[0].description,
+      'Detailed explanation 1 about fading gradient edge.'
+    );
+    assert.deepEqual(parsed.findings[0].location, {
+      file_path: 'thumpiks/src/a.ts',
+      start_line: 10,
+      end_line: 15,
+    });
+    assert.deepEqual(parsed.findings[0].citations, ['thumpiks/src/a.ts[10-15]']);
+    assert.equal(parsed.findings[3].title, 'Finding 4');
+    assert.equal(parsed.findings[4].action_level, 'informational');
+
+    const runInfoOnly = async (cmd, args) => {
+      if (args.includes('audit')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            metadata: { vulnerabilities: { critical: 0, high: 0 } },
+          }),
+          stderr: '',
+        };
+      }
+      if (String(cmd).toLowerCase().includes('qodo')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            findings: [
+              {
+                id: 'f-info',
+                action_level: 'informational',
+                title: 'Marker pill opacity',
+                description: 'Pill renders at 0.92 opacity.',
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 0, stdout: 'ok', stderr: '' };
+    };
+    const infoRes = await runGate({
+      argv: ['--target', 'staging'],
+      runCommand: runInfoOnly,
+      cwd: 'B:\\tmp\\thumpiks-main',
+    });
+    const infoStep = infoRes.report.steps.find(s => s.name === 'qodo_review');
+    assert.equal(infoStep.status, 'pass');
+    assert.equal(infoStep.findings.length, 1);
+    assert.equal(
+      infoStep.findings[0].description,
+      'Pill renders at 0.92 opacity.'
+    );
+
+    const runClean = async (cmd, args) => {
+      if (args.includes('audit')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            metadata: { vulnerabilities: { critical: 0, high: 0 } },
+          }),
+          stderr: '',
+        };
+      }
+      if (String(cmd).toLowerCase().includes('qodo')) {
+        return { code: 0, stdout: JSON.stringify({ findings: [] }), stderr: '' };
+      }
+      return { code: 0, stdout: 'ok', stderr: '' };
+    };
+    const cleanRes = await runGate({
+      argv: ['--target', 'staging'],
+      runCommand: runClean,
+      cwd: 'B:\\tmp\\thumpiks-main',
+    });
+    const cleanStep = cleanRes.report.steps.find(s => s.name === 'qodo_review');
+    assert.equal(cleanStep.status, 'pass');
+    assert.equal('findings' in cleanStep, false);
+
+    const md = renderMarkdown({
+      status: 'fail',
+      target: 'staging',
+      steps: [
+        {
+          name: 'qodo_review',
+          status: 'fail',
+          durationMs: 100,
+          detail: 'action_required=1 | [a|b]',
+          findings: [
+            {
+              action_level: 'action_required',
+              title: 'Bad\n# Injected Heading',
+              description: 'Line1\n- forged item with `code` and <tag>',
+              location: {
+                file_path: 'src/a.ts',
+                start_line: 10,
+                end_line: 12,
+              },
+              citations: ['src/a.ts[10-12]'],
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(md.includes('\n# Injected Heading'), false);
+    assert.equal(md.includes('\n- forged item'), false);
+    assert.match(md, /\\# Injected Heading/);
+    assert.match(md, /\\<tag\\>/);
   });
 });

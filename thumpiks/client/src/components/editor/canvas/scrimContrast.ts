@@ -153,7 +153,7 @@ export function renderScrimLayer(
   const maxAlpha = Math.max(0, Math.min(1, cfg.opacity));
   const cov = Math.max(0.2, Math.min(1, cfg.coverage || 0.55));
   const solid = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${maxAlpha})`;
-  const mid = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${maxAlpha * 0.65})`;
+  const mid = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${maxAlpha * 0.78})`;
   const clear = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`;
 
   if (cfg.direction === 'radial') {
@@ -186,7 +186,7 @@ export function renderScrimLayer(
       break;
   }
   grad.addColorStop(0, solid);
-  grad.addColorStop(0.55, mid);
+  grad.addColorStop(0.7, mid);
   grad.addColorStop(1, clear);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);

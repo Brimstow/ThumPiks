@@ -154,7 +154,11 @@ const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const MAX_DARK_SCRIM_LUMINANCE = 0.06;
 const MIN_HEADLINE_CONTRAST_RATIO = 4.5;
 const MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST = 3.0;
-const DEFAULT_SCRIM_OPACITY = 0.72;
+const DEFAULT_SCRIM_OPACITY = 0.85;
+export const SCRIM_MID_STOP_RATIO = 0.7;
+export const SCRIM_MID_OPACITY_FACTOR = 0.78;
+const SCRIM_FAR_EDGE_COVERAGE_DIVISOR = 0.68;
+const MAX_SCRIM_COVERAGE = 0.95;
 
 /**
  * W3C WCAG 2.1 (errata) / 2.2 relative luminance for a 6-digit `#RRGGBB` color.
@@ -230,10 +234,62 @@ function blendScrimOverWhite(scrimHex: string, opacity: number): string {
 }
 
 /**
+ * Compute the normalized distance `[0, 1]` from the scrim's origin edge to the
+ * headline bounding box's farthest edge along the gradient axis.
+ */
+function headlineFarEdgeFraction(
+  direction: ScrimSpec['direction'],
+  rect: BoxRect
+): number {
+  let frac = 0;
+  switch (direction) {
+    case 'left':
+      frac = (rect.x + rect.width) / CANVAS_WIDTH;
+      break;
+    case 'right':
+      frac = (CANVAS_WIDTH - rect.x) / CANVAS_WIDTH;
+      break;
+    case 'top':
+      frac = (rect.y + rect.height) / CANVAS_HEIGHT;
+      break;
+    case 'bottom':
+      frac = (CANVAS_HEIGHT - rect.y) / CANVAS_HEIGHT;
+      break;
+  }
+  return Math.max(0, Math.min(1, frac));
+}
+
+/**
+ * Evaluate the effective scrim alpha at the headline box's farthest edge along
+ * the 3-stop gradient (`0 -> opacity`, `0.70*cov -> 0.78*opacity`, `cov -> 0`).
+ */
+export function scrimOpacityAtHeadlineFarEdge(
+  scrim: ScrimSpec,
+  rect: BoxRect
+): number {
+  const cov = Math.max(0.2, Math.min(1, scrim.coverage));
+  const opacity = Math.max(0, Math.min(1, scrim.opacity));
+  const farFrac = headlineFarEdgeFraction(scrim.direction, rect);
+  const u = farFrac / cov;
+  if (u <= 0) return opacity;
+  if (u >= 1) return 0;
+  if (u <= SCRIM_MID_STOP_RATIO) {
+    return (
+      opacity *
+      (1 - (1 - SCRIM_MID_OPACITY_FACTOR) * (u / SCRIM_MID_STOP_RATIO))
+    );
+  }
+  return (
+    opacity * SCRIM_MID_OPACITY_FACTOR * ((1 - u) / (1 - SCRIM_MID_STOP_RATIO))
+  );
+}
+
+/**
  * Deterministically select a readable headline text fill achieving >= 4.5:1
  * WCAG contrast against the outer stroke, dark scrim, and optional highlight
- * pill, plus >= 3.0:1 (WCAG large-text AA) against the worst-case white photo
- * blended beneath the translucent scrim.
+ * pill, plus >= 3.0:1 (WCAG large-text AA) against a worst-case white photo
+ * blended beneath `scrimOpacity` (which callers should evaluate at the
+ * headline box's fading edge via `scrimOpacityAtHeadlineFarEdge`).
  */
 export function resolveHighContrastHeadlineFill(
   options: ResolveHeadlineFillOptions
@@ -294,32 +350,32 @@ export function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
       return {
         direction: 'left',
         color,
-        opacity: 0.72,
-        coverage: 0.52,
+        opacity: 0.85,
+        coverage: 0.62,
         targetContrast: 7.0,
       };
     case 'right-third':
       return {
         direction: 'right',
         color,
-        opacity: 0.72,
-        coverage: 0.52,
+        opacity: 0.85,
+        coverage: 0.62,
         targetContrast: 7.0,
       };
     case 'top-band':
       return {
         direction: 'top',
         color,
-        opacity: 0.7,
-        coverage: 0.44,
+        opacity: 0.85,
+        coverage: 0.54,
         targetContrast: 7.0,
       };
     case 'bottom-band':
       return {
         direction: 'bottom',
         color,
-        opacity: 0.76,
-        coverage: 0.46,
+        opacity: 0.85,
+        coverage: 0.56,
         targetContrast: 7.0,
       };
   }
@@ -1589,6 +1645,17 @@ export function buildLayeredCanvasDocument(
   const scrim = scrimSpecForLane({ ...bet, textLane: effectiveLane });
   const textRect = layout.headlineRect!;
   const align = layout.headlineAlign!;
+  const farFrac = headlineFarEdgeFraction(scrim.direction, textRect);
+  if (farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR > scrim.coverage) {
+    scrim.coverage = Math.min(
+      MAX_SCRIM_COVERAGE,
+      Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
+    );
+  }
+  const headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(
+    scrim,
+    textRect
+  );
 
   const layers: Prisma.InputJsonObject[] = [];
   const layerOrder: string[] = [];
@@ -1692,7 +1759,7 @@ export function buildLayeredCanvasDocument(
     presetFill: preset.fill,
     strokeColor: preset.stroke,
     scrimColor: scrim.color,
-    scrimOpacity: scrim.opacity,
+    scrimOpacity: headlineEdgeScrimOpacity,
     highlightBg: preset.highlightBg,
   });
 
@@ -1801,9 +1868,12 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
           : sc.direction === 'top'
             ? 'x1="0%" y1="0%" x2="0%" y2="100%"'
             : 'x1="0%" y1="100%" x2="0%" y2="0%"';
+    const midPct = Math.round(covPct * SCRIM_MID_STOP_RATIO);
+    const midOpacity = safeOpacity * SCRIM_MID_OPACITY_FACTOR;
     parts.push(
       `<defs><linearGradient id="scrim" ${coords}>` +
         `<stop offset="0%" stop-color="${safeColor}" stop-opacity="${safeOpacity.toFixed(2)}" />` +
+        `<stop offset="${midPct}%" stop-color="${safeColor}" stop-opacity="${midOpacity.toFixed(2)}" />` +
         `<stop offset="${covPct}%" stop-color="${safeColor}" stop-opacity="0" />` +
         `</linearGradient></defs>` +
         `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="url(#scrim)" />`
@@ -1856,7 +1926,7 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
         const boxH = blockHeight + pad * 2;
         const boxY = Math.max(12, firstBaselineY - fontSize * 0.88 - pad);
         parts.push(
-          `<rect x="${Math.max(12, tx - pad)}" y="${boxY}" width="${Math.min(CANVAS_WIDTH - 24, tw + pad * 2)}" height="${boxH}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="0.92" />`
+          `<rect x="${Math.max(12, tx - pad)}" y="${boxY}" width="${Math.min(CANVAS_WIDTH - 24, tw + pad * 2)}" height="${boxH}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="1" />`
         );
       }
 
