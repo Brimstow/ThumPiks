@@ -6,6 +6,7 @@ export const TELEMETRY_KINDS = [
   'unhandled_rejection',
   'tool_error',
   'hydration_anomaly',
+  'layout_switched',
 ] as const;
 
 export const TELEMETRY_SEVERITIES = ['error', 'warn', 'info'] as const;
@@ -44,6 +45,8 @@ export const stateSnapshotSchema = z
     isModified: z.boolean().optional(),
     activeTool: z.string().max(64).optional(),
     editorMode: z.enum(['simple', 'pro']).optional(),
+    railMode: z.enum(['adaptive', 'classic']).optional(),
+    chatMode: z.enum(['floating', 'docked']).optional(),
     viewportW: z.number().int().min(0).max(20_000).optional(),
     viewportH: z.number().int().min(0).max(20_000).optional(),
     buildSha: z.string().max(64).nullable().optional(),

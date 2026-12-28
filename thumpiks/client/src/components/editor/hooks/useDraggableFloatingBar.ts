@@ -10,7 +10,7 @@ export interface UseDraggableFloatingBarOptions {
   storageKey: string;
   containerRef?: React.RefObject<HTMLDivElement | null>;
   toolbarRef: React.RefObject<HTMLDivElement | null>;
-  defaultAnchor: 'below-canvas' | 'above-canvas';
+  defaultAnchor: 'below-canvas' | 'above-canvas' | 'bottom-right';
   recomputeDeps: unknown[];
   enabled: boolean;
 }
@@ -147,6 +147,10 @@ export function useDraggableFloatingBar({
         : null;
     const canvasRect = canvasWrapper ? canvasWrapper.getBoundingClientRect() : null;
     const hasCanvasRect = Boolean(canvasRect && canvasRect.width > 0 && canvasRect.height > 0);
+
+    if (defaultAnchor === 'bottom-right') {
+      return clampPos(maxX, maxY);
+    }
 
     if (!hasCanvasRect || !canvasRect) {
       return defaultAnchor === 'below-canvas'

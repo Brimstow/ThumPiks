@@ -873,6 +873,8 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     if (!selectedLayer || selectedLayer.type !== 'text') return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Yield to shortcuts/overlays that already handled this key (e.g. Shift+L)
+      if (e.defaultPrevented) return;
       // Ignore modifier-only keys, navigation, and shortcuts
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock',

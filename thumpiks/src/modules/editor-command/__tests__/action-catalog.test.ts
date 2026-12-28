@@ -1,5 +1,6 @@
 import {
   buildContextMessage,
+  deriveSuggestedPanels,
   ACTION_CATALOG,
   TARGETING_RULES,
   type CanvasContext,
@@ -7,7 +8,13 @@ import {
 } from '../action-catalog';
 
 // Helper to create a layer with all required spatial fields
-function makeLayer(overrides: Partial<LayerContext> & { id: string; type: LayerContext['type']; name: string }): LayerContext {
+function makeLayer(
+  overrides: Partial<LayerContext> & {
+    id: string;
+    type: LayerContext['type'];
+    name: string;
+  }
+): LayerContext {
   return {
     visible: true,
     locked: false,
@@ -55,7 +62,17 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'BG', x: 50, y: 100, width: 800, height: 600 })],
+        layers: [
+          makeLayer({
+            id: 'l1',
+            type: 'image',
+            name: 'BG',
+            x: 50,
+            y: 100,
+            width: 800,
+            height: 600,
+          }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -67,7 +84,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'text', name: 'Title', selected: true })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'text', name: 'Title', selected: true }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -78,7 +97,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'BG', locked: true })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'image', name: 'BG', locked: true }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -89,7 +110,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'BG', visible: false })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'image', name: 'BG', visible: false }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -124,7 +147,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'shape', name: 'Box', color: '#00FF00' })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'shape', name: 'Box', color: '#00FF00' }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -135,7 +160,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'BG', rotation: 45 })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'image', name: 'BG', rotation: 45 }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -146,7 +173,9 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'BG', opacity: 0.5 })],
+        layers: [
+          makeLayer({ id: 'l1', type: 'image', name: 'BG', opacity: 0.5 }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -157,7 +186,14 @@ describe('action-catalog', () => {
       const ctx: CanvasContext = {
         width: 1920,
         height: 1080,
-        layers: [makeLayer({ id: 'l1', type: 'image', name: 'Overlay', blendMode: 'multiply' })],
+        layers: [
+          makeLayer({
+            id: 'l1',
+            type: 'image',
+            name: 'Overlay',
+            blendMode: 'multiply',
+          }),
+        ],
       };
       const msg = buildContextMessage(ctx);
 
@@ -169,9 +205,27 @@ describe('action-catalog', () => {
         width: 1920,
         height: 1080,
         layers: [
-          makeLayer({ id: 'l1', type: 'image', name: 'Background', locked: true }),
-          makeLayer({ id: 'l2', type: 'text', name: 'Title', selected: true, text: 'EPIC', fontSize: 48, color: '#FFF' }),
-          makeLayer({ id: 'l3', type: 'shape', name: 'Arrow', color: '#FF0000' }),
+          makeLayer({
+            id: 'l1',
+            type: 'image',
+            name: 'Background',
+            locked: true,
+          }),
+          makeLayer({
+            id: 'l2',
+            type: 'text',
+            name: 'Title',
+            selected: true,
+            text: 'EPIC',
+            fontSize: 48,
+            color: '#FFF',
+          }),
+          makeLayer({
+            id: 'l3',
+            type: 'shape',
+            name: 'Arrow',
+            color: '#FF0000',
+          }),
         ],
       };
       const msg = buildContextMessage(ctx);
@@ -216,7 +270,14 @@ describe('action-catalog', () => {
   // ==========================================================================
   describe('Phase 1: shape enum alignment', () => {
     it('ACTION_CATALOG lists all 6 valid shape types', () => {
-      const validShapes = ['rectangle', 'ellipse', 'polygon', 'star', 'line', 'arrow'];
+      const validShapes = [
+        'rectangle',
+        'ellipse',
+        'polygon',
+        'star',
+        'line',
+        'arrow',
+      ];
       for (const shape of validShapes) {
         expect(ACTION_CATALOG).toContain(shape);
       }
@@ -249,7 +310,13 @@ describe('action-catalog', () => {
 
     it('describes cropLayer with region presets', () => {
       expect(ACTION_CATALOG).toContain('cropLayer');
-      const regions = ['top-half', 'bottom-half', 'left-half', 'right-half', 'center'];
+      const regions = [
+        'top-half',
+        'bottom-half',
+        'left-half',
+        'right-half',
+        'center',
+      ];
       for (const region of regions) {
         expect(ACTION_CATALOG).toContain(region);
       }
@@ -266,7 +333,28 @@ describe('action-catalog', () => {
     });
 
     it('analyzeImage description mentions suggestions', () => {
-      expect(ACTION_CATALOG).toMatch(/analyzeImage.*suggestions|Analyze.*image/i);
+      expect(ACTION_CATALOG).toMatch(
+        /analyzeImage.*suggestions|Analyze.*image/i
+      );
+    });
+  });
+
+  describe('deriveSuggestedPanels()', () => {
+    it('maps actions to deduplicated Adaptive panel IDs (layer-props for adjust/effects) capped at 3', () => {
+      expect(
+        deriveSuggestedPanels([
+          { action: 'updateText' },
+          { action: 'addText' },
+          { action: 'removeBackground' },
+          { action: 'adjustImage' },
+          { action: 'addEffect' },
+          { action: 'moveLayer' },
+        ])
+      ).toEqual(['text', 'image-ai', 'layer-props']);
+    });
+
+    it('ignores unknown actions and returns empty array', () => {
+      expect(deriveSuggestedPanels([{ action: 'unknownOp' }])).toEqual([]);
     });
   });
 });

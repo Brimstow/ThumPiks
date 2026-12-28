@@ -303,4 +303,57 @@ describe('telemetry.routes', () => {
     expect(deleted).toBe(3);
     expect(mockDeleteMany).toHaveBeenCalledTimes(2);
   });
+
+  it('accepts layout_switched events, persists railMode/chatMode in stateSnapshot, and excludes them from topFingerprints', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .send({
+        events: [
+          {
+            kind: 'layout_switched',
+            severity: 'info',
+            action: 'rail:adaptive_to_classic',
+            message: 'Switched rail layout from adaptive to classic',
+            stateSnapshot: {
+              editorMode: 'pro',
+              railMode: 'classic',
+              chatMode: 'floating',
+            },
+          },
+        ],
+      });
+
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ success: true, accepted: 1 });
+    const saved = mockCreateMany.mock.calls[0][0].data[0];
+    expect(saved.stateSnapshot).toEqual({
+      editorMode: 'pro',
+      railMode: 'classic',
+      chatMode: 'floating',
+    });
+
+    mockQueryRaw
+      .mockResolvedValueOnce([
+        {
+          reactCrashes: 0,
+          windowErrors: 0,
+          unhandledRejections: 0,
+          toolErrors: 0,
+          hydrationAnomalies: 0,
+          distinctSessions: 0,
+          distinctUsers: 0,
+        },
+      ])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const summaryRes = await request(app)
+      .get('/api/telemetry/summary?windowHours=24')
+      .set('X-Canary-Token', 'test-canary-secret-token');
+    expect(summaryRes.status).toBe(200);
+    // Verify topFingerprints SQL excludes layout_switched UX telemetry
+    const topFpSql = String(mockQueryRaw.mock.calls[1][0].join(' '));
+    expect(topFpSql).toContain('layout_switched');
+  });
 });

@@ -162,6 +162,8 @@ export async function ingestClientEvents(
       bucket.kind === 'unhandled_rejection'
     ) {
       logger.error('Client telemetry crash/error recorded', undefined, meta);
+    } else if (bucket.kind === 'layout_switched') {
+      logger.info('Client telemetry UX event recorded', meta);
     } else {
       logger.warn('Client telemetry tool/hydration event recorded', meta);
     }
@@ -254,7 +256,7 @@ export async function getTelemetrySummary(
         MAX("createdAt") AS "lastSeenAt",
         (ARRAY_AGG("buildSha" ORDER BY "createdAt" DESC))[1] AS "latestBuildSha"
       FROM "ClientTelemetryEvent"
-      WHERE "createdAt" >= ${since}
+      WHERE "createdAt" >= ${since} AND "kind" <> 'layout_switched'
       GROUP BY "fingerprint"
       ORDER BY COUNT(*) DESC, MAX("createdAt") DESC
       LIMIT ${query.limit}

@@ -46,6 +46,8 @@ export interface EditorAction {
   params: Record<string, unknown>;
 }
 
+export type AdaptivePanelId = 'text' | 'image-ai' | 'layer-props' | 'layers';
+
 /** The full structured response from the LLM */
 export interface EditorCommandResult {
   actions: EditorAction[];
@@ -55,6 +57,60 @@ export interface EditorCommandResult {
   needsAutoTarget: boolean;
   /** If auto-target needed, what object to look for */
   autoTargetQuery?: string;
+  /** Recommended Adaptive Tool Rail micro-panels derived from actions (max 3) */
+  suggestedPanels?: AdaptivePanelId[];
+}
+
+const ACTION_TO_ADAPTIVE_PANEL: Record<string, AdaptivePanelId> = {
+  addText: 'text',
+  updateText: 'text',
+  aiText: 'text',
+  removeBackground: 'image-ai',
+  enhance: 'image-ai',
+  upscale: 'image-ai',
+  inpaint: 'image-ai',
+  generate: 'image-ai',
+  faceSwap: 'image-ai',
+  decompose: 'image-ai',
+  expand: 'image-ai',
+  analyzeImage: 'image-ai',
+  vision: 'image-ai',
+  visionSearch: 'image-ai',
+  adjustImage: 'layer-props',
+  addEffect: 'layer-props',
+  removeEffect: 'layer-props',
+  addShape: 'layer-props',
+  recolorLayer: 'layer-props',
+  deleteLayer: 'layers',
+  duplicateLayer: 'layers',
+  reorderLayer: 'layers',
+  resizeLayer: 'layers',
+  moveLayer: 'layers',
+  rotateLayer: 'layers',
+  selectLayer: 'layers',
+  groupLayers: 'layers',
+  ungroupLayers: 'layers',
+  cropLayer: 'layers',
+};
+
+/**
+ * Pure helper mapping parsed editor actions to deduplicated Adaptive Tool Rail
+ * micro-panel IDs (in first-seen order, capped at 3).
+ */
+export function deriveSuggestedPanels(
+  actions: ReadonlyArray<{ action: string }>
+): AdaptivePanelId[] {
+  const seen = new Set<AdaptivePanelId>();
+  const ordered: AdaptivePanelId[] = [];
+  for (const item of actions) {
+    const panel = ACTION_TO_ADAPTIVE_PANEL[item.action];
+    if (panel && !seen.has(panel)) {
+      seen.add(panel);
+      ordered.push(panel);
+      if (ordered.length >= 3) break;
+    }
+  }
+  return ordered;
 }
 
 /** Layer context sent from the frontend */
@@ -195,8 +251,10 @@ export function buildContextMessage(ctx: CanvasContext): string {
     if (flags) info += ` (${flags})`;
     info += ` pos=(${layer.x},${layer.y}) size=${layer.width}x${layer.height}`;
     if (layer.rotation) info += ` rot=${layer.rotation}deg`;
-    if (layer.opacity < 1) info += ` opacity=${Math.round(layer.opacity * 100)}%`;
-    if (layer.blendMode && layer.blendMode !== 'normal') info += ` blend=${layer.blendMode}`;
+    if (layer.opacity < 1)
+      info += ` opacity=${Math.round(layer.opacity * 100)}%`;
+    if (layer.blendMode && layer.blendMode !== 'normal')
+      info += ` blend=${layer.blendMode}`;
     if (layer.type === 'text' && layer.text) {
       info += ` text="${layer.text}" font=${layer.font || 'default'} size=${layer.fontSize || 24} color=${layer.color || '#FFFFFF'}`;
     }

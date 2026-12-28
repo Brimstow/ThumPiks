@@ -1,6 +1,10 @@
 import fetch from 'node-fetch';
 import { deductCredits } from '../credit/credit.service';
-import { TARGETING_RULES, buildContextMessage } from './action-catalog';
+import {
+  TARGETING_RULES,
+  buildContextMessage,
+  deriveSuggestedPanels,
+} from './action-catalog';
 import { EDITOR_TOOLS, buildToolsSystemPrompt } from './tool-definitions';
 import type {
   EditorActionType,
@@ -169,6 +173,7 @@ export class EditorCommandService {
       actions,
       summary: actions.map(a => a.description).join('; '),
       needsAutoTarget: false,
+      suggestedPanels: deriveSuggestedPanels(actions),
     };
   }
 }

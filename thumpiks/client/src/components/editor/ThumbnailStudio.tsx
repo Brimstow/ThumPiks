@@ -49,8 +49,19 @@ import {
   useTemplateDragDropContext,
 } from '../../features/drag-drop';
 import { EditorModeToggle, useEditorMode } from '../../features/editor-mode';
-import { ChatPanel, useChatConversation, useChatActions } from '../../features/ai-chat';
+import {
+  ChatPanel,
+  FloatingChatOverlay,
+  useChatConversation,
+  useChatActions,
+} from '../../features/ai-chat';
 import type { PlatformPresetContext } from '../../features/ai-chat';
+import { useRailLayout, type RailMode, type ChatDockMode } from './hooks/useRailLayout';
+import RailModeToggle from './components/RailModeToggle';
+import AdaptiveToolRail, {
+  type AdaptivePanelId,
+  type AdaptiveUtilityTab,
+} from './panels/AdaptiveToolRail';
 import type { 
   ThumbnailStudioProps, 
   ToolType, 
@@ -144,13 +155,28 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   // Editor mode (Simple/Pro toggle)
   const { isSimpleMode } = useEditorMode();
 
+  // Dual Tool Rail (Adaptive / Classic) & AI Chat layout (Floating / Docked)
+  const {
+    railMode,
+    setRailMode,
+    chatMode,
+    setChatMode,
+    isLayersStripOpen,
+    setIsLayersStripOpen,
+    toggleLayersStrip,
+  } = useRailLayout();
+  const [adaptiveUtilityTab, setAdaptiveUtilityTab] = useState<AdaptiveUtilityTab | null>(null);
+  const [suggestedPanels, setSuggestedPanels] = useState<AdaptivePanelId[]>([]);
+
   // Register lightweight structural snapshot provider for crash/tool telemetry (zero extra re-renders)
   const telemetrySnapshotRef = useRef<{
     thumbnailId?: string;
     state: typeof state;
     isSimpleMode: boolean;
-  }>({ thumbnailId, state, isSimpleMode });
-  telemetrySnapshotRef.current = { thumbnailId, state, isSimpleMode };
+    railMode: RailMode;
+    chatMode: ChatDockMode;
+  }>({ thumbnailId, state, isSimpleMode, railMode, chatMode });
+  telemetrySnapshotRef.current = { thumbnailId, state, isSimpleMode, railMode, chatMode };
 
   useEffect(() => {
     setStudioSnapshotProvider(() => {
@@ -170,6 +196,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         isModified: snap.state.isModified,
         activeTool: snap.state.activeTool,
         editorMode: snap.isSimpleMode ? 'simple' : 'pro',
+        railMode: snap.railMode,
+        chatMode: snap.chatMode,
         viewportW: typeof window !== 'undefined' ? window.innerWidth : undefined,
         viewportH: typeof window !== 'undefined' ? window.innerHeight : undefined,
       };
@@ -999,6 +1027,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     handleExport,
     handleClearCanvas,
     setIsFullCanvas,
+    onToggleLayersStrip: railMode === 'adaptive' ? toggleLayersStrip : undefined,
   });
 
   // Video frame handler
@@ -1193,6 +1222,59 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     updateActionResult: (...args) => updateActionResultRef.current?.(...args),
   });
   
+  const suggestionSeqRef = useRef(0);
+  const selectionKey = state.selection.layerIds.join(',');
+  const selectionKeyRef = useRef(selectionKey);
+  selectionKeyRef.current = selectionKey;
+
+  useEffect(() => {
+    setSuggestedPanels([]);
+  }, [selectionKey]);
+
+  const applySuggestedPanels = useCallback(
+    (panels?: AdaptivePanelId[], capturedSelection?: string) => {
+      if (
+        capturedSelection !== undefined &&
+        capturedSelection !== selectionKeyRef.current
+      ) {
+        return;
+      }
+      if (!panels || panels.length === 0) {
+        setSuggestedPanels([]);
+        return;
+      }
+      setSuggestedPanels(panels);
+      const first = panels[0];
+      if (first === 'image-ai') {
+        setAdaptiveUtilityTab('ai');
+      } else if (first === 'layers') {
+        setIsLayersStripOpen(true);
+      } else {
+        setAdaptiveUtilityTab(null);
+      }
+    },
+    [setIsLayersStripOpen]
+  );
+
+  const handleParseCommandWithHints = useCallback(async (prompt: string) => {
+    const reqSeq = ++suggestionSeqRef.current;
+    const capturedSelection = selectionKeyRef.current;
+    const result = await commandExecutor.parseCommand(prompt);
+    if (
+      reqSeq === suggestionSeqRef.current &&
+      selectionKeyRef.current === capturedSelection
+    ) {
+      applySuggestedPanels(result.suggestedPanels);
+    }
+    return result;
+  }, [commandExecutor, applySuggestedPanels]);
+
+  const handleDockChat = useCallback(() => {
+    setIsPanelCollapsed(false);
+    setIsChatCollapsed(false);
+    setChatMode('docked');
+  }, [setChatMode]);
+
   const chatConversation = useChatConversation({
     getCanvasContext: commandExecutor.buildContext,
     getCanvasScreenshot,
@@ -1200,6 +1282,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     onActions: (actions, messageId) => {
       chatActionsHook.executeActions(actions, messageId);
     },
+    onSuggestedPanels: applySuggestedPanels,
   });
   
   // Keep ref in sync with chatConversation's updateActionResult
@@ -1368,6 +1451,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           </button>
           <div className="editor-toolbar__divider" />
           <EditorModeToggle />
+          <RailModeToggle railMode={railMode} onChange={setRailMode} />
         </div>
 
         <div className="editor-toolbar__center">
@@ -1686,6 +1770,24 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             </button>
           </Tooltip>
 
+          {/* Frosted 88%-opaque draggable floating AI Chat pill (collapsed by default) */}
+          {chatMode === 'floating' && (
+            <FloatingChatOverlay
+              canvasContainerRef={canvasContainerRef}
+              messages={chatConversation.messages}
+              isStreaming={chatConversation.isStreaming}
+              onSend={chatConversation.sendMessage}
+              onStop={chatConversation.stopStreaming}
+              onClear={chatConversation.clearMessages}
+              selectedLayers={selectedLayers}
+              platformPreset={platformPreset as PlatformPresetContext | undefined}
+              onUpload={handleChatUpload}
+              onConfirmActions={chatConversation.confirmActions}
+              onDismissActions={chatConversation.dismissActions}
+              onToggleDockMode={handleDockChat}
+            />
+          )}
+
           {/* Smart Select Tool - AI-powered object selection */}
           <SmartSelectTool
             enabled={state.activeTool === 'smart-select'}
@@ -1894,6 +1996,47 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           <aside className={`panels-container ${isPanelCollapsed ? 'panels-container--collapsed' : ''}`}>
             {!isPanelCollapsed && (
               <>
+                {railMode === 'adaptive' ? (
+                  <AdaptiveToolRail
+                    layers={state.layers}
+                    layerOrder={state.layerOrder}
+                    selection={state.selection}
+                    selectedLayers={selectedLayers}
+                    adjustments={state.adjustments}
+                    layouts={layouts}
+                    isLayersStripOpen={isLayersStripOpen}
+                    onToggleLayersStrip={toggleLayersStrip}
+                    onCollapseRail={() => setIsPanelCollapsed(true)}
+                    suggestedPanels={suggestedPanels}
+                    onDismissSuggestedPanels={() => setSuggestedPanels([])}
+                    activeUtilityTab={adaptiveUtilityTab}
+                    onSelectUtilityTab={setAdaptiveUtilityTab}
+                    onLayerSelect={selectLayer}
+                    onLayerVisibilityToggle={handleLayerVisibilityToggle}
+                    onLayerLockToggle={handleLayerLockToggle}
+                    onLayerReorder={handleLayerReorder}
+                    onLayerDelete={handleLayerDelete}
+                    onLayerDuplicate={handleLayerDuplicate}
+                    onLayerUpdate={handleLayerUpdate}
+                    onAddLayer={handleAddLayer}
+                    onGroupLayers={handleGroupLayers}
+                    onMergeLayers={handleMergeLayers}
+                    onAddImageLayer={addImageLayer}
+                    onAddTextLayer={addTextLayer}
+                    onAddStyledTextLayer={addStyledTextLayer}
+                    onStartBatch={startBatch}
+                    onEndBatch={endBatch}
+                    onActivateSmartSelect={() => dispatch({ type: 'SET_TOOL', tool: 'smart-select' })}
+                    onFrameSelect={handleVideoFrameSelect}
+                    onApplyLayoutToEditor={handleApplyLayoutToEditor}
+                    onUpdateAdjustments={updateAdjustments}
+                    onAddScrim={handleAddScrim}
+                    onAddCallout={handleAddCallout}
+                    onAddBuiltinLogo={handleAddBuiltinLogo}
+                    onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}
+                  />
+                ) : (
+                  <>
                 {/* Panel tabs */}
                 <div className="panels-tabs">
                   <button
@@ -2065,28 +2208,36 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     </div>
                   )}
                 </div>
+                  </>
+                )}
 
-                {/* Draggable divider between tab content and chat */}
-                <div
-                  className="chat-divider"
-                  onDoubleClick={toggleChatCollapsed}
-                  title="Double-click to toggle chat"
-                />
+                {chatMode === 'docked' && (
+                  <>
+                    {/* Draggable divider between tab content and chat */}
+                    <div
+                      className="chat-divider"
+                      onDoubleClick={toggleChatCollapsed}
+                      title="Double-click to toggle chat"
+                    />
 
-                {/* AI Chat Section */}
-                <ChatPanel
-                  messages={chatConversation.messages}
-                  isStreaming={chatConversation.isStreaming}
-                  onSend={chatConversation.sendMessage}
-                  onStop={chatConversation.stopStreaming}
-                  onClear={chatConversation.clearMessages}
-                  selectedLayers={selectedLayers}
-                  isCollapsed={isChatCollapsed}
-                  onToggleCollapse={toggleChatCollapsed}
-                  onUpload={handleChatUpload}
-                  onConfirmActions={chatConversation.confirmActions}
-                  onDismissActions={chatConversation.dismissActions}
-                />
+                    {/* AI Chat Section (docked mode) */}
+                    <ChatPanel
+                      messages={chatConversation.messages}
+                      isStreaming={chatConversation.isStreaming}
+                      onSend={chatConversation.sendMessage}
+                      onStop={chatConversation.stopStreaming}
+                      onClear={chatConversation.clearMessages}
+                      selectedLayers={selectedLayers}
+                      isCollapsed={isChatCollapsed}
+                      onToggleCollapse={toggleChatCollapsed}
+                      onUpload={handleChatUpload}
+                      onConfirmActions={chatConversation.confirmActions}
+                      onDismissActions={chatConversation.dismissActions}
+                      dockMode="docked"
+                      onToggleDockMode={() => setChatMode('floating')}
+                    />
+                  </>
+                )}
               </>
             )}
 
@@ -2134,16 +2285,30 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       <AICommandBar
         isOpen={isCommandBarOpen}
         onToggle={toggleCommandBar}
-        onParseCommand={commandExecutor.parseCommand}
+        onParseCommand={handleParseCommandWithHints}
         onExecuteAll={commandExecutor.executeAll}
         isLoading={isAILoading}
       />
 
       {/* Clear Canvas Confirmation Dialog */}
       {showClearConfirm && (
-        <div className="editor-dialog-overlay" onClick={() => setShowClearConfirm(false)}>
-          <div className="editor-dialog" onClick={(e) => e.stopPropagation()}>
-            <h3 className="editor-dialog__title">Clear Canvas</h3>
+        <div
+          className="editor-dialog-overlay"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowClearConfirm(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setShowClearConfirm(false);
+          }}
+        >
+          <div
+            className="editor-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="clear-canvas-dialog-title"
+          >
+            <h3 id="clear-canvas-dialog-title" className="editor-dialog__title">Clear Canvas</h3>
             <p className="editor-dialog__message">This will remove all layers and reset the history. Canvas dimensions and settings will be preserved. This action cannot be undone.</p>
             <div className="editor-dialog__actions">
               <button 

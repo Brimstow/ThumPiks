@@ -13,7 +13,8 @@ export type TelemetryKind =
   | 'window_error'
   | 'unhandled_rejection'
   | 'tool_error'
-  | 'hydration_anomaly';
+  | 'hydration_anomaly'
+  | 'layout_switched';
 
 export type TelemetrySeverity = 'error' | 'warn' | 'info';
 
@@ -25,7 +26,8 @@ export type BreadcrumbKind =
   | 'save_doc'
   | 'layer_op'
   | 'zoom_pan'
-  | 'route_nav';
+  | 'route_nav'
+  | 'layout_switch';
 
 export interface TelemetryBreadcrumb {
   ts: number;
@@ -47,6 +49,8 @@ export interface StudioStateSnapshot {
   isModified?: boolean;
   activeTool?: string;
   editorMode?: 'simple' | 'pro';
+  railMode?: 'adaptive' | 'classic';
+  chatMode?: 'floating' | 'docked';
   viewportW?: number;
   viewportH?: number;
   buildSha?: string | null;
@@ -71,6 +75,7 @@ const TELEMETRY_ENDPOINT = '/api/telemetry/client-events';
 const MAX_BREADCRUMBS = 25;
 const MAX_QUEUE_SIZE = 10;
 const MAX_SESSION_EVENTS = 25;
+const MAX_SESSION_UX_EVENTS = 10;
 const MAX_PAYLOAD_BYTES = 32_768;
 const MAX_SEND_RETRIES = 2;
 const MAX_STRING_LEN = 200;
@@ -103,6 +108,7 @@ let breadcrumbs: TelemetryBreadcrumb[] = [];
 let eventQueue: QueuedTelemetryItem[] = [];
 let fingerprintCounts = new Map<string, number>();
 let sessionEmittedCount = 0;
+let sessionUxEmittedCount = 0;
 let snapshotProvider: (() => StudioStateSnapshot | null) | null = null;
 let globalListenersInstalled = false;
 let cleanupListeners: (() => void) | null = null;
@@ -136,7 +142,14 @@ function sanitizeMeta(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function shouldEmitForKey(key: string): boolean {
+function shouldEmitForKey(key: string, isUxEvent = false): boolean {
+  if (isUxEvent) {
+    if (sessionUxEmittedCount >= MAX_SESSION_UX_EVENTS) {
+      return false;
+    }
+    sessionUxEmittedCount += 1;
+    return true;
+  }
   if (sessionEmittedCount >= MAX_SESSION_EVENTS) {
     return false;
   }
@@ -221,6 +234,24 @@ export function recordToolSuccess(action: string, durationMs?: number): void {
   recordBreadcrumb({ kind: 'tool_success', action, status: 200, durationMs });
 }
 
+export function reportLayoutSwitched(
+  target: 'rail' | 'chat',
+  from: string,
+  to: string,
+  snapshotOverrides?: Partial<StudioStateSnapshot>
+): void {
+  const action = `${target}:${from}_to_${to}`;
+  recordBreadcrumb({ kind: 'layout_switch', action });
+  reportClientEvent({
+    kind: 'layout_switched',
+    severity: 'info',
+    action,
+    message: `Switched ${target} layout from ${from} to ${to}`,
+    stateSnapshotOverrides: snapshotOverrides,
+    immediate: true,
+  });
+}
+
 function trySendBeacon(body: string): boolean {
   try {
     if (
@@ -303,6 +334,7 @@ export function reportClientEvent(input: {
   httpStatus?: number;
   message: string;
   stack?: string;
+  stateSnapshotOverrides?: Partial<StudioStateSnapshot>;
   immediate?: boolean;
 }): void {
   try {
@@ -310,12 +342,17 @@ export function reportClientEvent(input: {
     if (!message) return;
 
     const action = input.action ? sanitizeClientString(input.action, 64) : undefined;
+    const isUxEvent = input.kind === 'layout_switched';
     const dedupeKey = `${input.kind}|${action ?? ''}|${message.slice(0, 120)}`;
-    if (!shouldEmitForKey(dedupeKey)) {
+    if (!shouldEmitForKey(dedupeKey, isUxEvent)) {
       return;
     }
 
-    const stateSnapshot = readSnapshot();
+    const baseSnapshot = readSnapshot();
+    const stateSnapshot =
+      baseSnapshot || input.stateSnapshotOverrides
+        ? { ...baseSnapshot, ...input.stateSnapshotOverrides }
+        : undefined;
     const route = safeCurrentRoute();
     const event: ClientTelemetryEventPayload = {
       kind: input.kind,
@@ -456,6 +493,7 @@ export function __resetTelemetryForTests(): void {
   eventQueue = [];
   fingerprintCounts = new Map();
   sessionEmittedCount = 0;
+  sessionUxEmittedCount = 0;
   snapshotProvider = null;
   globalListenersInstalled = false;
 }

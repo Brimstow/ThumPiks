@@ -1,4 +1,5 @@
 import type { EditorAction } from '../../components/editor/hooks/useCommandExecutor';
+import type { AdaptivePanelId } from '../../components/editor/types/adaptivePanel.types';
 
 // ============================================================================
 // AI Chat Types — Shared between hooks and components
@@ -61,6 +62,7 @@ export interface ActionsEventData {
   summary: string;
   needsAutoTarget: boolean;
   autoTargetQuery?: string;
+  suggestedPanels?: AdaptivePanelId[];
 }
 
 /** Done event data */

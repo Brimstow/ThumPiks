@@ -13,6 +13,7 @@ interface UseEditorKeyboardShortcutsOptions {
   handleExport: () => void;
   handleClearCanvas: () => void;
   setIsFullCanvas: React.Dispatch<React.SetStateAction<boolean>>;
+  onToggleLayersStrip?: () => void;
 }
 
 export function useEditorKeyboardShortcuts({
@@ -27,6 +28,7 @@ export function useEditorKeyboardShortcuts({
   handleExport,
   handleClearCanvas,
   setIsFullCanvas,
+  onToggleLayersStrip,
 }: UseEditorKeyboardShortcutsOptions) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -37,7 +39,18 @@ export function useEditorKeyboardShortcuts({
 
       const isMod = e.ctrlKey || e.metaKey;
 
-      // Tool shortcuts
+      // Adaptive rail: Shift+L toggles pinned Layers mini-strip without starting inline text edit
+      if (!isMod && e.shiftKey && e.key.toLowerCase() === 'l') {
+        if (onToggleLayersStrip) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          onToggleLayersStrip();
+          return;
+        }
+      }
+
+      // Tool shortcuts (allows Shift+<tool> as before; Shift+L falls through here in Classic mode)
       if (!isMod) {
         const toolMap: Record<string, ToolType> = {
           'v': 'select',
@@ -182,6 +195,7 @@ export function useEditorKeyboardShortcuts({
 
       // Other shortcuts
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         clearSelection();
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -197,5 +211,5 @@ export function useEditorKeyboardShortcuts({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [dispatch, canUndo, canRedo, clearSelection, selectionLayerIds, layers, layerOrder, handleSave, handleExport, handleClearCanvas, setIsFullCanvas]);
+  }, [dispatch, canUndo, canRedo, clearSelection, selectionLayerIds, layers, layerOrder, handleSave, handleExport, handleClearCanvas, setIsFullCanvas, onToggleLayersStrip]);
 }

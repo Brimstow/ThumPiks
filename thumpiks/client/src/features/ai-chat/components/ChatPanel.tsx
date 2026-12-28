@@ -34,6 +34,12 @@ interface ChatPanelProps {
   onConfirmActions?: (messageId: string) => void;
   /** Called when user dismisses pending actions (preview mode) */
   onDismissActions?: (messageId: string) => void;
+  /** Whether chat is rendered floating over the canvas or docked in sidebar */
+  dockMode?: 'floating' | 'docked';
+  /** Toggle between floating overlay pill and docked sidebar section */
+  onToggleDockMode?: () => void;
+  /** Optional drag handle props attached to the header when floating */
+  dragHandleProps?: React.HTMLAttributes<HTMLDivElement>;
 }
 
 /** Generate context-aware suggestion chips based on selected layer type */
@@ -82,6 +88,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onUpload,
   onConfirmActions,
   onDismissActions,
+  dockMode = 'docked',
+  onToggleDockMode,
+  dragHandleProps,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -128,14 +137,34 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   }
 
   return (
-    <div className="chat-section">
-      <div className="chat-section__header">
+    <div className={`chat-section${dockMode === 'floating' ? ' chat-section--floating' : ''}`}>
+      <div
+        className={`chat-section__header${dragHandleProps ? ' chat-section__header--draggable' : ''}`}
+        {...dragHandleProps}
+      >
         <Tooltip
           content="Multi-turn AI conversation — chat back and forth, ask follow-ups, and refine results with full context."
           side="bottom"
           sideOffset={8}
         >
           <div className="chat-section__title">
+            {dragHandleProps && (
+              <svg
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                width="11"
+                height="13"
+                aria-hidden="true"
+                className="chat-section__grip"
+              >
+                <circle cx="5" cy="3.5" r="1.25" />
+                <circle cx="11" cy="3.5" r="1.25" />
+                <circle cx="5" cy="8" r="1.25" />
+                <circle cx="11" cy="8" r="1.25" />
+                <circle cx="5" cy="12.5" r="1.25" />
+                <circle cx="11" cy="12.5" r="1.25" />
+              </svg>
+            )}
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
               <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
             </svg>
@@ -143,7 +172,32 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             <span className="chat-section__subtitle">Multi-turn conversation</span>
           </div>
         </Tooltip>
-        <div className="chat-section__actions">
+        <div
+          className="chat-section__actions"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {onToggleDockMode && (
+            <button
+              className="chat-section__btn"
+              onClick={onToggleDockMode}
+              type="button"
+              title={dockMode === 'floating' ? 'Dock AI Chat to sidebar' : 'Float AI Chat over canvas'}
+              aria-label={dockMode === 'floating' ? 'Dock AI Chat to sidebar' : 'Float AI Chat over canvas'}
+            >
+              {dockMode === 'floating' ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="15" y1="3" x2="15" y2="21" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14">
+                  <polyline points="15 3 21 3 21 9" />
+                  <line x1="10" y1="14" x2="21" y2="3" />
+                  <rect x="3" y="9" width="12" height="12" rx="2" />
+                </svg>
+              )}
+            </button>
+          )}
           {messages.length > 0 && (
             <button
               className="chat-section__btn"
