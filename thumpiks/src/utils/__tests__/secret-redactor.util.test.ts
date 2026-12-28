@@ -182,6 +182,40 @@ describe('secret-redactor.util', () => {
     expect(outClosed).toBe('"[REDACTED_DATA_URI]"\n'.repeat(2000));
   });
 
+  it('eliminates O(n^2) scans for unclosed url(), SVG closers, missing commas, and repeated unclosed quotes', () => {
+    // 1. url(data:a/b,x\n with zero ')'
+    const manyUnclosedUrl = 'url(data:a/b,x\n'.repeat(2000);
+    const tUrl = performance.now();
+    const outUrl = redactDataUris(manyUnclosedUrl);
+    expect(performance.now() - tUrl).toBeLessThan(50);
+    expect(outUrl).toBe('url([REDACTED_DATA_URI]\n'.repeat(2000));
+
+    // 2. data:image/svg+xml;utf8,x\n with zero SVG closers
+    const manyUnclosedSvg = 'data:image/svg+xml;utf8,x\n'.repeat(2000);
+    const tSvg = performance.now();
+    const outSvg = redactDataUris(manyUnclosedSvg);
+    expect(performance.now() - tSvg).toBeLessThan(50);
+    expect(outSvg).toBe('[REDACTED_DATA_URI]\n'.repeat(2000));
+
+    // 3. 'data:foo ' with zero commas
+    const manyNoComma = 'data:foo '.repeat(5000);
+    const tComma = performance.now();
+    const outComma = redactDataUris(manyNoComma);
+    expect(performance.now() - tComma).toBeLessThan(50);
+    expect(outComma).toBe(manyNoComma);
+
+    // 4. Repeated unclosed single-quoted URIs with no closing quote anywhere (escaped quotes inside)
+    // Wait: two unescaped ' pair across lines, so construct unclosed quote with escaped \' before data:
+    // Every opening ' has no unescaped closing ' before EOF when subsequent ones are preceded by \
+    const manyUnclosedQuote =
+      `'data:a/b,x\\${"\\'".repeat(0)}\n` + "\\'data:a/b,x\n".repeat(2000);
+    const tQuote = performance.now();
+    const outQuote = redactDataUris(manyUnclosedQuote);
+    expect(performance.now() - tQuote).toBeLessThan(50);
+    expect(outQuote).not.toContain('data:a/b,x');
+    expect(outQuote).toContain('[REDACTED_DATA_URI]');
+  });
+
   it('handles delimiter-aware forgiving-base64 bridging, quoted/url() contexts, and unclosed SVG line boundaries', () => {
     // Forgiving-base64 bridging
     expect(redactDataUris('data:image/png;base64,AAAA BBBB')).toBe(

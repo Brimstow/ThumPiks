@@ -158,22 +158,18 @@ function findBlankLine(input: string, from: number): number {
   return -1;
 }
 
-function findEarliestSvgClose(
-  lower: string,
-  from: number,
-  closers: readonly string[]
-): { idx: number; len: number } | null {
-  let bestIdx = -1;
-  let bestLen = 0;
-  for (let i = 0; i < closers.length; i += 1) {
-    const token = closers[i];
-    const idx = lower.indexOf(token, from);
-    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
-      bestIdx = idx;
-      bestLen = token.length;
-    }
-  }
-  return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+function createMonotonicFinder(
+  haystack: string
+): (needle: string, from: number) => number {
+  const cache = new Map<string, number>();
+  return (needle: string, from: number): number => {
+    const cached = cache.get(needle);
+    if (cached === -1) return -1;
+    if (cached !== undefined && cached >= from) return cached;
+    const found = haystack.indexOf(needle, from);
+    cache.set(needle, found);
+    return found;
+  };
 }
 
 function findUnescapedChar(
@@ -342,6 +338,8 @@ function redactDataUris(input: string): string {
   if (matchIdx === -1) return input;
 
   let out = '';
+  const findLower = createMonotonicFinder(lower);
+  const findInput = createMonotonicFinder(input);
   let cachedBlankIdx = -1;
   const getNextBlankBound = (from: number): number => {
     if (cachedBlankIdx === input.length) {
@@ -353,8 +351,55 @@ function redactDataUris(input: string): string {
     }
     return cachedBlankIdx;
   };
+  let cachedNewlineIdx = -2;
+  const getNextNewline = (from: number): number => {
+    if (cachedNewlineIdx === -1) return -1;
+    if (cachedNewlineIdx >= from) return cachedNewlineIdx;
+    cachedNewlineIdx = findNextNewline(input, from);
+    return cachedNewlineIdx;
+  };
+  const findEarliestCachedSvgClose = (
+    from: number
+  ): { idx: number; len: number } | null => {
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (let i = 0; i < SVG_CLOSERS.length; i += 1) {
+      const token = SVG_CLOSERS[i];
+      const idx = findLower(token, from);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestLen = token.length;
+      }
+    }
+    return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+  };
+  const quoteCloserCache = new Map<string, { idx: number; scannedTo: number }>();
+  const findCachedQuotedCloser = (
+    closerCode: number,
+    escaped: boolean,
+    from: number,
+    bound: number
+  ): number => {
+    const key = `${closerCode}:${escaped ? 'e' : 'u'}`;
+    const entry = quoteCloserCache.get(key);
+    if (entry) {
+      if (entry.idx >= from && entry.idx < bound) return entry.idx;
+      if (entry.idx !== -1 && entry.idx >= bound) return -1;
+      if (entry.idx === -1 && entry.scannedTo >= bound) return -1;
+    }
+    const found = escaped
+      ? findJsonEscapedCloser(input, closerCode, from, bound)
+      : findUnescapedChar(input, closerCode, from, bound);
+    quoteCloserCache.set(
+      key,
+      found !== -1
+        ? { idx: found, scannedTo: found + 1 }
+        : { idx: -1, scannedTo: Math.max(entry?.scannedTo ?? 0, bound) }
+    );
+    return found;
+  };
   while (matchIdx !== -1) {
-    const commaIdx = lower.indexOf(',', matchIdx);
+    const commaIdx = findLower(',', matchIdx);
     if (commaIdx === -1) break;
     if (commaIdx - matchIdx > DATA_URI_HEADER_WINDOW) {
       out += input.slice(pos, matchIdx + 5);
@@ -390,23 +435,22 @@ function redactDataUris(input: string): string {
       const closeIdx =
         closer === ')'
           ? (() => {
-              const idx = input.indexOf(')', payloadStart);
+              const idx = findInput(')', payloadStart);
               return idx !== -1 && idx < bound ? idx : -1;
             })()
-          : isEscapedIndex(input, matchIdx - 1)
-            ? findJsonEscapedCloser(input, closerCode, payloadStart, bound)
-            : findUnescapedChar(input, closerCode, payloadStart, bound);
+          : findCachedQuotedCloser(
+              closerCode,
+              isEscapedIndex(input, matchIdx - 1),
+              payloadStart,
+              bound
+            );
 
       if (closeIdx !== -1) {
         end = closeIdx;
       } else {
-        const nlIdx = findNextNewline(input, payloadStart);
+        const nlIdx = getNextNewline(payloadStart);
         if (isSvg) {
-          const svgClose = findEarliestSvgClose(
-            lower,
-            payloadStart,
-            SVG_CLOSERS
-          );
+          const svgClose = findEarliestCachedSvgClose(payloadStart);
           if (svgClose && svgClose.idx < bound) {
             end = svgClose.idx + svgClose.len;
           } else {
@@ -434,11 +478,11 @@ function redactDataUris(input: string): string {
         cursor += 1;
       }
       const blankBound = getNextBlankBound(cursor);
-      const svgClose = findEarliestSvgClose(lower, cursor, SVG_CLOSERS);
+      const svgClose = findEarliestCachedSvgClose(cursor);
       if (svgClose && svgClose.idx < blankBound) {
         end = svgClose.idx + svgClose.len;
       } else {
-        const nlIdx = findNextNewline(input, cursor);
+        const nlIdx = getNextNewline(cursor);
         end = nlIdx === -1 ? input.length : nlIdx;
       }
     } else {
@@ -748,6 +792,20 @@ function enqueueItem(
   }
 }
 
+/**
+ * Merges failed retryable UX events ahead of queued newer events with tail-drop
+ * retention up to `maxSize` so failed retries are preserved while bounded
+ * `MAX_RETRY_ATTEMPTS` prevents poison-pill retry loops.
+ */
+export function mergeUxRequeue(
+  retryable: QueuedTelemetryItem[],
+  existing: QueuedTelemetryItem[],
+  maxSize: number = MAX_UX_QUEUE_SIZE
+): QueuedTelemetryItem[] {
+  const merged = [...retryable, ...existing];
+  return merged.length > maxSize ? merged.slice(0, maxSize) : merged;
+}
+
 function requeueItems(
   queueKind: TelemetryQueueKind,
   items: QueuedTelemetryItem[]
@@ -758,14 +816,7 @@ function requeueItems(
   if (retryable.length === 0) return;
 
   if (queueKind === 'ux') {
-    // Keep failed UX retries at the front when room exists, and retain the newest
-    // MAX_UX_QUEUE_SIZE events on overflow so latest layout state wins while bounded
-    // MAX_RETRY_ATTEMPTS prevents poison-pill retry loops.
-    const merged = [...retryable, ...uxQueue];
-    uxQueue =
-      merged.length > MAX_UX_QUEUE_SIZE
-        ? merged.slice(-MAX_UX_QUEUE_SIZE)
-        : merged;
+    uxQueue = mergeUxRequeue(retryable, uxQueue, MAX_UX_QUEUE_SIZE);
     return;
   }
 

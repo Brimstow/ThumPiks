@@ -2,6 +2,7 @@ import {
   recordBreadcrumb,
   getBreadcrumbsForTest,
   getQueueSizesForTest,
+  mergeUxRequeue,
   reportClientEvent,
   reportLayoutSwitched,
   setStudioSnapshotProvider,
@@ -416,6 +417,52 @@ describe('editorTelemetry', () => {
     expect(manyBody.events[0].message).toContain('"[REDACTED_DATA_URI]');
   });
 
+  it('client eliminates O(n^2) scans for unclosed url(), SVG closers, missing commas, and repeated unclosed quotes', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    const inputs = [
+      {
+        action: 'unclosed-url',
+        message: 'url(data:a/b,x\n'.repeat(2000),
+        expectedSub: 'url([REDACTED_DATA_URI]\n',
+        forbidden: 'data:a/b,x',
+      },
+      {
+        action: 'unclosed-svg',
+        message: 'data:image/svg+xml;utf8,x\n'.repeat(2000),
+        expectedSub: '[REDACTED_DATA_URI]\n',
+        forbidden: 'data:image/svg+xml;utf8,x',
+      },
+      {
+        action: 'no-comma',
+        message: 'data:foo '.repeat(5000),
+        expectedSub: 'data:foo ',
+        forbidden: null as string | null,
+      },
+      {
+        action: 'unclosed-quote',
+        message: `'data:a/b,x\n` + "\\'data:a/b,x\n".repeat(2000),
+        expectedSub: '[REDACTED_DATA_URI]',
+        forbidden: 'data:a/b,x',
+      },
+    ];
+
+    inputs.forEach(({ action, message, expectedSub, forbidden }, idx) => {
+      const start = performance.now();
+      reportClientEvent({
+        kind: 'tool_error',
+        action,
+        message,
+        immediate: true,
+      });
+      expect(performance.now() - start).toBeLessThan(50);
+      const body = JSON.parse(fetchMock.mock.calls[idx][1].body);
+      expect(body.events[0].message).toContain(expectedSub);
+      if (forbidden) {
+        expect(body.events[0].message).not.toContain(forbidden);
+      }
+    });
+  });
+
   it('client redactDataUris matches server delimiter-aware base64 bridging, quoted/url(), and unclosed SVG line boundaries', () => {
     const fetchMock = global.fetch as jest.Mock;
     const parityCases = [
@@ -515,28 +562,64 @@ describe('editorTelemetry', () => {
     expect(truncEvent.stack).toContain('finalCrashFrame (editor.ts:77:9)');
   });
 
-  it('uxQueue keeps newest items on overflow and drops poison-pill events cleanly after MAX_RETRY_ATTEMPTS (2)', async () => {
-    const fetchMock = jest.fn().mockRejectedValue(new TypeError('offline'));
-    global.fetch = fetchMock as unknown as typeof fetch;
+  it('uxQueue preserves retryable failed events at the front on overflow and expires them cleanly after MAX_RETRY_ATTEMPTS (2)', async () => {
+    // 1. Direct overflow verification: tail-drop preserves failed retryable items at the front
+    const retryable = [
+      { payload: { kind: 'layout_switched' as const, severity: 'info' as const, message: 'retry-0' }, retries: 1 },
+      { payload: { kind: 'layout_switched' as const, severity: 'info' as const, message: 'retry-1' }, retries: 1 },
+    ];
+    const newer = Array.from({ length: 10 }, (_, i) => ({
+      payload: { kind: 'layout_switched' as const, severity: 'info' as const, message: `newer-${i}` },
+      retries: 0,
+    }));
+    const merged = mergeUxRequeue(retryable, newer, 10);
+    expect(merged).toHaveLength(10);
+    expect(merged[0].payload.message).toBe('retry-0');
+    expect(merged[1].payload.message).toBe('retry-1');
+    expect(merged[9].payload.message).toBe('newer-7');
 
-    // Enqueue 12 offline UX events with immediate: false -> auto-flush at 10, keep newest 10 on overflow
-    for (let i = 0; i < 12; i += 1) {
+    // 2. End-to-end: in-flight UX failure stays at front ahead of newer events queued during flight
+    let rejectInFlight!: (err: Error) => void;
+    const deferredFetch = jest.fn().mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectInFlight = reject; })
+    );
+    global.fetch = deferredFetch as unknown as typeof fetch;
+
+    reportClientEvent({
+      kind: 'layout_switched',
+      severity: 'info',
+      action: 'ux-first',
+      message: 'first-failed-ux',
+      immediate: false,
+    });
+    flushTelemetry('async');
+    expect(deferredFetch).toHaveBeenCalledTimes(1);
+
+    // Queue 9 newer UX events (total 10 = MAX_SESSION_UX_EVENTS) while first batch is in flight
+    for (let i = 0; i < 9; i += 1) {
       reportClientEvent({
         kind: 'layout_switched',
         severity: 'info',
-        action: `ux-overflow-${i}`,
-        message: `toggle-${i}`,
+        action: `ux-newer-${i}`,
+        message: `newer-${i}`,
         immediate: false,
       });
-      await Promise.resolve();
-      await Promise.resolve();
     }
-    expect(getQueueSizesForTest().ux).toBeLessThanOrEqual(10);
+    rejectInFlight(new TypeError('offline'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().ux).toBe(10);
 
-    // Reset and test single poison-pill UX event drops after initial + 2 retries = 3 total attempts
+    // Next flush drains failed event FIRST at index 0
+    deferredFetch.mockResolvedValueOnce({ ok: true });
+    flushTelemetry('async');
+    const retryBatch = JSON.parse(deferredFetch.mock.calls[1][1].body).events;
+    expect(retryBatch).toHaveLength(10);
+    expect(retryBatch[0].message).toBe('first-failed-ux');
+
+    // 3. Poison-pill UX event expires cleanly after initial + 2 retries = 3 attempts; newer event flushes normally
     __resetTelemetryForTests();
-    fetchMock.mockReset();
-    fetchMock.mockRejectedValue(new TypeError('offline'));
+    const fetchMock = jest.fn().mockRejectedValue(new TypeError('offline'));
     global.fetch = fetchMock as unknown as typeof fetch;
 
     reportClientEvent({
@@ -566,5 +649,20 @@ describe('editorTelemetry', () => {
     await Promise.resolve();
     expect(getQueueSizesForTest().ux).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Subsequent newer event flushes cleanly without being blocked by the expired poison pill
+    fetchMock.mockResolvedValueOnce({ ok: true });
+    reportClientEvent({
+      kind: 'layout_switched',
+      severity: 'info',
+      action: 'healthy-after-drop',
+      message: 'fresh-ux-event',
+      immediate: false,
+    });
+    flushTelemetry('async');
+    expect(getQueueSizesForTest().ux).toBe(0);
+    const healthyBatch = JSON.parse(fetchMock.mock.calls[3][1].body).events;
+    expect(healthyBatch).toHaveLength(1);
+    expect(healthyBatch[0].message).toBe('fresh-ux-event');
   });
 });

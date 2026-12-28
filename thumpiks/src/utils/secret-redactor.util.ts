@@ -79,22 +79,22 @@ function findBlankLine(input: string, from: number): number {
   return -1;
 }
 
-function findEarliestSvgClose(
-  lower: string,
-  from: number,
-  closers: readonly string[]
-): { idx: number; len: number } | null {
-  let bestIdx = -1;
-  let bestLen = 0;
-  for (let i = 0; i < closers.length; i += 1) {
-    const token = closers[i]!;
-    const idx = lower.indexOf(token, from);
-    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
-      bestIdx = idx;
-      bestLen = token.length;
+function createMonotonicFinder(
+  haystack: string
+): (needle: string, from: number) => number {
+  const cache = new Map<string, number>();
+  return (needle: string, from: number): number => {
+    const cached = cache.get(needle);
+    if (cached === -1) {
+      return -1;
     }
-  }
-  return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+    if (cached !== undefined && cached >= from) {
+      return cached;
+    }
+    const found = haystack.indexOf(needle, from);
+    cache.set(needle, found);
+    return found;
+  };
 }
 
 function findUnescapedChar(
@@ -278,6 +278,8 @@ export function redactDataUris(input: string): string {
   }
 
   let out = '';
+  const findLower = createMonotonicFinder(lower);
+  const findInput = createMonotonicFinder(input);
   let cachedBlankIdx = -1;
   const getNextBlankBound = (from: number): number => {
     if (cachedBlankIdx === input.length) {
@@ -289,8 +291,68 @@ export function redactDataUris(input: string): string {
     }
     return cachedBlankIdx;
   };
+  let cachedNewlineIdx = -2;
+  const getNextNewline = (from: number): number => {
+    if (cachedNewlineIdx === -1) {
+      return -1;
+    }
+    if (cachedNewlineIdx >= from) {
+      return cachedNewlineIdx;
+    }
+    cachedNewlineIdx = findNextNewline(input, from);
+    return cachedNewlineIdx;
+  };
+  const findEarliestCachedSvgClose = (
+    from: number
+  ): { idx: number; len: number } | null => {
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (let i = 0; i < SVG_CLOSERS.length; i += 1) {
+      const token = SVG_CLOSERS[i]!;
+      const idx = findLower(token, from);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestLen = token.length;
+      }
+    }
+    return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
+  };
+  const quoteCloserCache = new Map<
+    string,
+    { idx: number; scannedTo: number }
+  >();
+  const findCachedQuotedCloser = (
+    closerCode: number,
+    escaped: boolean,
+    from: number,
+    bound: number
+  ): number => {
+    const key = `${closerCode}:${escaped ? 'e' : 'u'}`;
+    const entry = quoteCloserCache.get(key);
+    if (entry) {
+      if (entry.idx >= from && entry.idx < bound) {
+        return entry.idx;
+      }
+      if (entry.idx !== -1 && entry.idx >= bound) {
+        return -1;
+      }
+      if (entry.idx === -1 && entry.scannedTo >= bound) {
+        return -1;
+      }
+    }
+    const found = escaped
+      ? findJsonEscapedCloser(input, closerCode, from, bound)
+      : findUnescapedChar(input, closerCode, from, bound);
+    quoteCloserCache.set(
+      key,
+      found !== -1
+        ? { idx: found, scannedTo: found + 1 }
+        : { idx: -1, scannedTo: Math.max(entry?.scannedTo ?? 0, bound) }
+    );
+    return found;
+  };
   while (matchIdx !== -1) {
-    const commaIdx = lower.indexOf(',', matchIdx);
+    const commaIdx = findLower(',', matchIdx);
     if (commaIdx === -1) {
       break;
     }
@@ -328,23 +390,22 @@ export function redactDataUris(input: string): string {
       const closeIdx =
         closer === ')'
           ? (() => {
-              const idx = input.indexOf(')', payloadStart);
+              const idx = findInput(')', payloadStart);
               return idx !== -1 && idx < bound ? idx : -1;
             })()
-          : isEscapedIndex(input, matchIdx - 1)
-            ? findJsonEscapedCloser(input, closerCode, payloadStart, bound)
-            : findUnescapedChar(input, closerCode, payloadStart, bound);
+          : findCachedQuotedCloser(
+              closerCode,
+              isEscapedIndex(input, matchIdx - 1),
+              payloadStart,
+              bound
+            );
 
       if (closeIdx !== -1) {
         end = closeIdx;
       } else {
-        const nlIdx = findNextNewline(input, payloadStart);
+        const nlIdx = getNextNewline(payloadStart);
         if (isSvg) {
-          const svgClose = findEarliestSvgClose(
-            lower,
-            payloadStart,
-            SVG_CLOSERS
-          );
+          const svgClose = findEarliestCachedSvgClose(payloadStart);
           if (svgClose && svgClose.idx < bound) {
             end = svgClose.idx + svgClose.len;
           } else {
@@ -372,11 +433,11 @@ export function redactDataUris(input: string): string {
         cursor += 1;
       }
       const blankBound = getNextBlankBound(cursor);
-      const svgClose = findEarliestSvgClose(lower, cursor, SVG_CLOSERS);
+      const svgClose = findEarliestCachedSvgClose(cursor);
       if (svgClose && svgClose.idx < blankBound) {
         end = svgClose.idx + svgClose.len;
       } else {
-        const nlIdx = findNextNewline(input, cursor);
+        const nlIdx = getNextNewline(cursor);
         end = nlIdx === -1 ? input.length : nlIdx;
       }
     } else {
