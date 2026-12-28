@@ -10,6 +10,7 @@
 import React, { useMemo, useCallback, useRef } from 'react';
 import { useModelTiers } from '../../../features/ai-tools';
 import { useDraggableFloatingBar } from '../hooks/useDraggableFloatingBar';
+import { STUDIO_Z_INDEX } from '../constants/zIndex';
 import type { Layer, ImageLayer, TextLayer, ShapeLayer, QuickAction, QuickActionType } from '../types/editor.types';
 
 // ============================================
@@ -248,7 +249,7 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
         left: 0,
         top: 0,
         transform: `translate3d(${dragPos.x}px, ${dragPos.y}px, 0)`,
-        zIndex: 1000,
+        zIndex: STUDIO_Z_INDEX.CONTEXTUAL_TOOLBAR,
       };
     }
     if (!layerBounds) {
@@ -262,7 +263,7 @@ const ContextualToolbar: React.FC<ContextualToolbarProps> = ({
       left: `${x}px`,
       top: `${y}px`,
       transform: 'translateX(-50%)',
-      zIndex: 1000,
+      zIndex: STUDIO_Z_INDEX.CONTEXTUAL_TOOLBAR,
     };
   }, [dragPos, layerBounds]);
 

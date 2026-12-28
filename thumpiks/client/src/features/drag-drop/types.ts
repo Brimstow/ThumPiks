@@ -131,6 +131,8 @@ export interface LayerSortableListProps {
   layerOrder: string[];
   /** Callback when reorder completes */
   onReorder: (fromIndex: number, toIndex: number) => void;
+  /** Accessible label for the list container */
+  ariaLabel?: string;
   /** Layer items */
   children: React.ReactNode;
 }
@@ -140,7 +142,7 @@ export interface LayerSortableListProps {
  */
 export interface DragHandleProps {
   /** Whether this handle's item is currently being dragged */
-  isDragging: boolean;
+  isDragging?: boolean;
   /** Optional aria-label override */
   ariaLabel?: string;
 }

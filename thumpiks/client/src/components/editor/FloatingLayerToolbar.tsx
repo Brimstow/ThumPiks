@@ -9,6 +9,7 @@ import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { useBackendAI, BackendAIOperation } from '../../hooks/useBackendAI';
 import { useModelTiers } from '../../features/ai-tools';
 import { useDraggableFloatingBar } from './hooks/useDraggableFloatingBar';
+import { STUDIO_Z_INDEX } from './constants/zIndex';
 import type { Layer, ImageLayer } from './types/editor.types';
 import Tooltip from '../ui/Tooltip';
 
@@ -213,7 +214,7 @@ export const FloatingLayerToolbar: React.FC<FloatingLayerToolbarProps> = ({
         left: 0,
         top: 0,
         transform: `translate3d(${resolvedPos.x}px, ${resolvedPos.y}px, 0)`,
-        zIndex: 200,
+        zIndex: STUDIO_Z_INDEX.FLOATING_TOOLBAR,
       }}
     >
       <div

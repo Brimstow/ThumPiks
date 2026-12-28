@@ -26,6 +26,7 @@ const GripIcon: React.FC<{ className?: string }> = ({ className }) => (
     strokeWidth="2"
     strokeLinecap="round" 
     strokeLinejoin="round"
+    aria-hidden="true"
     className={className}
     style={{ width: '16px', height: '16px' }}
   >
@@ -70,6 +71,7 @@ export const DragHandle: React.FC<DragHandleProps> = ({
       aria-grabbed={isDragging}
       aria-describedby="drag-instructions"
       className={`drag-handle ${isDragging ? 'drag-handle--active' : ''}`}
+      onClick={(e) => e.stopPropagation()}
       style={{
         display: 'flex',
         alignItems: 'center',

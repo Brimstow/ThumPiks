@@ -1,5 +1,34 @@
 import { useEffect } from 'react';
 import type { ToolType } from '../types/editor.types';
+import {
+  isAnyModalOpen,
+  isEditableElement,
+  isImeComposing,
+  isInteractiveControl,
+  isToolShortcutKey,
+  type EditorToolShortcutKey,
+} from '../../../utils/keyboardGuards';
+
+export const TOOL_SHORTCUT_MAP: Record<EditorToolShortcutKey, ToolType> = {
+  v: 'select',
+  w: 'smart-select',
+  m: 'move',
+  b: 'brush',
+  e: 'eraser',
+  p: 'pen',
+  k: 'clone',
+  j: 'gradient',
+  r: 'rectangle',
+  o: 'ellipse',
+  g: 'polygon',
+  l: 'line',
+  t: 'text',
+  i: 'eyedropper',
+  f: 'fill',
+  c: 'crop',
+  h: 'hand',
+  z: 'zoom',
+};
 
 interface UseEditorKeyboardShortcutsOptions {
   dispatch: (action: any) => void;
@@ -32,15 +61,18 @@ export function useEditorKeyboardShortcuts({
 }: UseEditorKeyboardShortcutsOptions) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Prevent shortcuts when typing in inputs
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      // Prevent shortcuts during IME composition, inside editable elements, or behind open modals
+      if (isImeComposing(e)) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
         return;
       }
+      if (isAnyModalOpen()) return;
 
       const isMod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
 
       // Adaptive rail: Shift+L toggles pinned Layers mini-strip without starting inline text edit
-      if (!isMod && e.shiftKey && e.key.toLowerCase() === 'l') {
+      if (!isMod && !e.altKey && e.shiftKey && key === 'l') {
         if (onToggleLayersStrip) {
           e.preventDefault();
           e.stopPropagation();
@@ -50,31 +82,15 @@ export function useEditorKeyboardShortcuts({
         }
       }
 
-      // Tool shortcuts (allows Shift+<tool> as before; Shift+L falls through here in Classic mode)
-      if (!isMod) {
-        const toolMap: Record<string, ToolType> = {
-          'v': 'select',
-          'w': 'smart-select',
-          'm': 'move',
-          'b': 'brush',
-          'e': 'eraser',
-          'p': 'pen',
-          'k': 'clone',
-          'j': 'gradient',
-          'r': 'rectangle',
-          'o': 'ellipse',
-          'g': 'polygon',
-          'l': 'line',
-          't': 'text',
-          'i': 'eyedropper',
-          'f': 'fill',
-          'c': 'crop',
-          'h': 'hand',
-          'z': 'zoom',
-        };
+      const activeIsInteractive =
+        isInteractiveControl(e.target) || isInteractiveControl(document.activeElement);
 
-        if (toolMap[e.key.toLowerCase()]) {
-          dispatch({ type: 'SET_TOOL', tool: toolMap[e.key.toLowerCase()] });
+      // Tool shortcuts (exclude Ctrl/Meta/Alt; allows Shift+<tool> as before)
+      if (!isMod && !e.altKey) {
+        if (e.defaultPrevented) return;
+        if (activeIsInteractive) return;
+        if (isToolShortcutKey(key)) {
+          dispatch({ type: 'SET_TOOL', tool: TOOL_SHORTCUT_MAP[key] });
           return;
         }
       }
@@ -199,11 +215,13 @@ export function useEditorKeyboardShortcuts({
         clearSelection();
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (activeIsInteractive) return;
         selectionLayerIds.forEach(id => {
           dispatch({ type: 'REMOVE_LAYER', layerId: id });
         });
       }
       if (e.key === 'F11') {
+        if (activeIsInteractive) return;
         e.preventDefault();
         setIsFullCanvas(prev => !prev);
       }

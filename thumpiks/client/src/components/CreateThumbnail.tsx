@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ImagePlus, Layers, Link2, Monitor, Sparkles, User, X } from 'lucide-react';
 import {
   extractFirstYouTubeUrl,
@@ -7,6 +7,8 @@ import {
   type ClientAssetRole,
   type PreparedImageAsset,
 } from '../utils/assetImagePrep';
+import { isImeComposing } from '../utils/keyboardGuards';
+import { trapFocusKeyDown } from '../utils/focusTrap';
 
 export type GenerationTierChoice = 'flash' | 'standard' | 'pro';
 
@@ -55,14 +57,54 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [screenshot, setScreenshot] = useState<PreparedImageAsset | null>(null);
   const [inspireImage, setInspireImage] = useState<PreparedImageAsset | null>(null);
   const [inspireUrl, setInspireUrl] = useState('');
+  const [draftInspireUrl, setDraftInspireUrl] = useState('');
   const [showInspirePopover, setShowInspirePopover] = useState(false);
   const [assetError, setAssetError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const inspireBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pointerDownOnBackdropRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const faceInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const screenshotInputRef = useRef<HTMLInputElement | null>(null);
   const inspireInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    (promptRef.current ?? dialogRef.current)?.focus();
+    return () => {
+      if (previousFocusRef.current?.isConnected) {
+        previousFocusRef.current.focus();
+      }
+    };
+  }, []);
+
+  const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') {
+      trapFocusKeyDown(e, dialogRef.current);
+      return;
+    }
+    if (e.key !== 'Escape') return;
+    if (e.defaultPrevented || isImeComposing(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (showInspirePopover) {
+      setShowInspirePopover(false);
+      setDraftInspireUrl(inspireUrl);
+      if (inspireBtnRef.current?.isConnected) {
+        inspireBtnRef.current.focus();
+      } else {
+        dialogRef.current?.focus();
+      }
+    } else {
+      onClose();
+    }
+  };
 
   const isDark = document.documentElement.classList.contains('dark');
   const theme = isDark ? 'dark' : 'light';
@@ -106,6 +148,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         const prepared = await prepareImageAsset(files[0], 'inspire');
         setInspireImage(prepared);
         setInspireUrl('');
+        setDraftInspireUrl('');
         setShowInspirePopover(false);
       }
     } catch (err) {
@@ -114,7 +157,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   };
 
   const handleApplyInspireUrl = () => {
-    const trimmed = inspireUrl.trim();
+    const trimmed = draftInspireUrl.trim();
     if (!trimmed) return;
     if (!isYouTubeUrl(trimmed)) {
       setAssetError('Enter a valid YouTube URL (youtube.com/watch, youtu.be, or shorts).');
@@ -122,6 +165,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     }
     setAssetError(null);
     setInspireImage(null);
+    setInspireUrl(trimmed);
     setShowInspirePopover(false);
   };
 
@@ -150,7 +194,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       });
     } catch (error) {
       console.error('Error creating thumbnail:', error);
-      alert('Failed to create thumbnail. Please try again.');
+      setAssetError('Failed to create thumbnail. Please try again.');
     } finally {
       setIsGenerating(false);
     }
@@ -162,14 +206,37 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       : 'border-gray-300 bg-gray-100 text-gray-800 hover:bg-gray-200';
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
+    <div
+      className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
+      role="presentation"
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onMouseDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = pointerDownOnBackdropRef.current;
+        pointerDownOnBackdropRef.current = false;
+        if (startedOnBackdrop && e.target === e.currentTarget && !isGenerating) {
+          onClose();
+        }
+      }}
+      onKeyDown={handleDialogKeyDown}
+    >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         className={`${
           theme === 'dark' ? 'bg-gray-800 border border-gray-700' : 'bg-white'
         } rounded-xl shadow-xl w-full max-w-lg overflow-hidden`}
       >
         <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex justify-between items-center">
           <h3
+            id={titleId}
             className={`text-lg font-semibold ${
               theme === 'dark' ? 'text-white' : 'text-gray-900'
             }`}
@@ -180,7 +247,11 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="p-1.5 rounded-md text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700"
+            className={`p-1.5 rounded-md ${
+              theme === 'dark'
+                ? 'text-gray-300 hover:bg-gray-700'
+                : 'text-gray-600 hover:bg-gray-100'
+            }`}
           >
             <X className="h-5 w-5" />
           </button>
@@ -199,6 +270,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 Thumbnail Prompt
               </label>
               <textarea
+                ref={promptRef}
                 id="prompt"
                 value={prompt}
                 onChange={e => handlePromptChange(e.target.value)}
@@ -212,7 +284,11 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 rows={3}
                 required
               />
-              <div className="mt-1 flex justify-between text-xs text-gray-500 dark:text-gray-400">
+              <div
+                className={`mt-1 flex justify-between text-xs ${
+                  theme === 'dark' ? 'text-gray-300' : 'text-gray-600'
+                }`}
+              >
                 <span>Paste a YouTube URL to auto-attach as Inspire</span>
                 <span>{prompt.length}/1000</span>
               </div>
@@ -302,6 +378,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                       onClick={() => {
                         setInspireImage(null);
                         setInspireUrl('');
+                        setDraftInspireUrl('');
                       }}
                       className="hover:text-red-400"
                     >
@@ -378,8 +455,18 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
               </button>
 
               <button
+                ref={inspireBtnRef}
                 type="button"
-                onClick={() => setShowInspirePopover(prev => !prev)}
+                aria-expanded={showInspirePopover}
+                onClick={() =>
+                  setShowInspirePopover(prev => {
+                    const next = !prev;
+                    if (next) {
+                      setDraftInspireUrl(inspireUrl);
+                    }
+                    return next;
+                  })
+                }
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
               >
                 <Link2 className="w-3.5 h-3.5" />
@@ -393,7 +480,9 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 onClick={() => setLayered(prev => !prev)}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
                   layered
-                    ? 'border-indigo-500 bg-indigo-600/20 text-indigo-700 dark:text-indigo-200'
+                    ? theme === 'dark'
+                      ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100'
+                      : 'border-indigo-500 bg-indigo-50 text-indigo-700'
                     : chipClass
                 }`}
               >
@@ -414,9 +503,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 <div className="flex gap-2">
                   <input
                     type="url"
-                    value={inspireUrl}
-                    onChange={e => setInspireUrl(e.target.value)}
+                    value={draftInspireUrl}
+                    onChange={e => setDraftInspireUrl(e.target.value)}
                     placeholder="https://youtu.be/... (layout DNA only)"
+                    aria-label="YouTube inspiration URL"
                     className={`flex-1 px-2.5 py-1.5 text-xs rounded-md border ${
                       theme === 'dark'
                         ? 'bg-gray-800 border-gray-600 text-white'
@@ -434,7 +524,9 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 <button
                   type="button"
                   onClick={() => inspireInputRef.current?.click()}
-                  className="text-xs text-indigo-600 dark:text-indigo-300 hover:underline"
+                  className={`text-xs hover:underline ${
+                    theme === 'dark' ? 'text-indigo-300' : 'text-indigo-700'
+                  }`}
                 >
                   Or upload a reference image instead
                 </button>
@@ -586,7 +678,11 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
           </div>
 
           <div className="p-4 border-t border-gray-200 dark:border-gray-700 flex justify-between items-center gap-3">
-            <span className="text-xs text-gray-500 dark:text-gray-400">
+            <span
+              className={`text-xs ${
+                theme === 'dark' ? 'text-gray-300' : 'text-gray-600'
+              }`}
+            >
               {layered ? 'Planner included (0 extra credits)' : 'Direct raw render'}
             </span>
             <div className="flex space-x-2">

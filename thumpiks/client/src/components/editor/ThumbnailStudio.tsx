@@ -216,6 +216,40 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [showFeedMock, setShowFeedMock] = useState(false);
   const [feedMockPreview, setFeedMockPreview] = useState<string | null>(null);
+  const clearCancelBtnRef = useRef<HTMLButtonElement>(null);
+  const clearDialogPrevFocusRef = useRef<HTMLElement | null>(null);
+
+  const openPanelTab = useCallback(
+    (tab: PanelTab) => {
+      setIsPanelCollapsed(false);
+      setActiveTab(tab);
+      if (railMode === 'adaptive') {
+        if (tab === 'layers') {
+          setIsLayersStripOpen(true);
+        } else if (tab === 'properties') {
+          setAdaptiveUtilityTab(null);
+        } else {
+          setAdaptiveUtilityTab(tab);
+        }
+      }
+    },
+    [railMode, setIsLayersStripOpen]
+  );
+
+  // Focus Cancel button when Clear Canvas dialog opens, restore previous focus on close
+  useEffect(() => {
+    if (showClearConfirm) {
+      clearDialogPrevFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      clearCancelBtnRef.current?.focus();
+      return;
+    }
+    if (clearDialogPrevFocusRef.current) {
+      const prev = clearDialogPrevFocusRef.current;
+      clearDialogPrevFocusRef.current = null;
+      prev.focus();
+    }
+  }, [showClearConfirm]);
 
   // Drag-off-canvas removal overlay state
   const [templateDragOutsideInfo, setTemplateDragOutsideInfo] = useState<{ groupId: string; layerCount: number } | null>(null);
@@ -822,11 +856,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         },
       };
       dispatch({ type: 'ADD_LAYER', layer });
-      setActiveTab('properties');
+      openPanelTab('properties');
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Failed to load image');
     }
-  }, [state.canvas.width, state.canvas.height, dispatch]);
+  }, [state.canvas.width, state.canvas.height, dispatch, openPanelTab]);
 
   // Global Ctrl+V clipboard paste (Safari-safe synchronous File extraction)
   useEffect(() => {
@@ -877,8 +911,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       calloutStyle: style,
     };
     dispatch({ type: 'ADD_LAYER', layer });
-    setActiveTab('properties');
-  }, [state.canvas.width, state.canvas.height, dispatch]);
+    openPanelTab('properties');
+  }, [state.canvas.width, state.canvas.height, dispatch, openPanelTab]);
 
   const handleAddBuiltinLogo = useCallback((logoId: string) => {
     const logo = BUILTIN_LOGOS.find((l) => l.id === logoId);
@@ -945,8 +979,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
       }
     }
-    setActiveTab('properties');
-  }, [state.canvas.width, state.canvas.height, state.layerOrder, dispatch]);
+    openPanelTab('properties');
+  }, [state.canvas.width, state.canvas.height, state.layerOrder, dispatch, openPanelTab]);
 
   const handleOpenFeedMock = useCallback(() => {
     const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
@@ -1061,7 +1095,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     
     try {
       // Switch to AI tab and set the appropriate AI tool tab
-      setActiveTab('ai');
+      openPanelTab('ai');
       
       // Map contextual actions to AI tool tabs
       const actionToTabMap: Record<QuickActionType, string> = {
@@ -1107,7 +1141,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         return next;
       });
     }
-  }, [selectedLayers]);
+  }, [selectedLayers, openPanelTab, dispatch]);
 
   // Calculate selected layer bounds for contextual toolbar positioning
   const selectedLayerBounds = useMemo(() => {
@@ -1246,14 +1280,14 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       setSuggestedPanels(panels);
       const first = panels[0];
       if (first === 'image-ai') {
-        setAdaptiveUtilityTab('ai');
+        openPanelTab('ai');
       } else if (first === 'layers') {
-        setIsLayersStripOpen(true);
+        openPanelTab('layers');
       } else {
-        setAdaptiveUtilityTab(null);
+        openPanelTab('properties');
       }
     },
-    [setIsLayersStripOpen]
+    [openPanelTab]
   );
 
   const handleParseCommandWithHints = useCallback(async (prompt: string) => {
@@ -1541,6 +1575,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             value={exportFormat}
             onChange={(e) => setExportFormat(e.target.value as 'png' | 'jpg' | 'webp')}
             className="editor-toolbar__select"
+            aria-label="Export format"
             title={isYouTubeMode ? 'YouTube requires JPG for best compatibility (auto-selected)' : 'Export format'}
           >
             <option value="png">PNG</option>
@@ -1568,6 +1603,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                 value={exportQuality}
                 onChange={(e) => setExportQuality(parseInt(e.target.value))}
                 className="editor-toolbar__quality-slider"
+                aria-label="Export quality"
                 title={isYouTubeMode ? 'Quality (auto-adjusts to stay under 2MB)' : 'Quality'}
               />
             </div>
@@ -1983,7 +2019,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         {/* Toggle panel button (visible when collapsed or in fullscreen) */}
         {(isPanelCollapsed || isFullCanvas) && !isFullCanvas && (
           <button
+            type="button"
             className="toggle-panels-btn"
+            aria-label="Expand right panel"
+            title="Expand panel"
             onClick={() => setIsPanelCollapsed(false)}
             style={{ right: 0 }}
           >
@@ -2082,6 +2121,9 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     Props
                   </button>
                   <button
+                    type="button"
+                    aria-label="Collapse panel"
+                    title="Collapse panel"
                     onClick={() => setIsPanelCollapsed(true)}
                     style={{
                       width: 32,
@@ -2311,13 +2353,16 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             <h3 id="clear-canvas-dialog-title" className="editor-dialog__title">Clear Canvas</h3>
             <p className="editor-dialog__message">This will remove all layers and reset the history. Canvas dimensions and settings will be preserved. This action cannot be undone.</p>
             <div className="editor-dialog__actions">
-              <button 
+              <button
+                ref={clearCancelBtnRef}
+                type="button"
                 className="editor-btn"
                 onClick={() => setShowClearConfirm(false)}
               >
                 Cancel
               </button>
-              <button 
+              <button
+                type="button"
                 className="editor-btn editor-btn--danger"
                 onClick={confirmClearCanvas}
               >

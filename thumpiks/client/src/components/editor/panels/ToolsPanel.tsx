@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { ChevronDown } from 'lucide-react';
 import type { ToolType, ToolSettings } from '../types/editor.types';
@@ -221,13 +221,9 @@ const ESSENTIAL_TOOL_IDS: Set<string> = new Set([
   'select', 'move', 'text', 'crop', 'rectangle', 'hand',
 ]);
 
-// Shape tools lookup for flyout
-const shapeTools: ToolItem[] = [
-  { id: 'rectangle', icon: <Icons.Rectangle />, label: 'Rectangle', shortcut: 'R' },
-  { id: 'ellipse', icon: <Icons.Ellipse />, label: 'Ellipse', shortcut: 'O' },
-  { id: 'polygon', icon: <Icons.Polygon />, label: 'Polygon', shortcut: 'G' },
-  { id: 'line', icon: <Icons.Line />, label: 'Line', shortcut: 'L' },
-];
+// Hoisted flat list and derived shape tools lookup (single source of truth)
+const ALL_TOOLS: ToolItem[] = toolGroups.flatMap((g) => g.tools);
+const SHAPE_TOOLS: ToolItem[] = ALL_TOOLS.filter((t) => SHAPE_TOOL_IDS.includes(t.id));
 
 // ShapesFlyout component for Simple mode
 interface ShapesFlyoutProps {
@@ -240,7 +236,7 @@ const ShapesFlyout: React.FC<ShapesFlyoutProps> = ({ activeTool, onToolSelect })
   const isShapeActive = SHAPE_TOOL_IDS.includes(activeTool);
   
   // Get the active shape's icon, or default to Shapes icon
-  const activeShapeTool = shapeTools.find(t => t.id === activeTool);
+  const activeShapeTool = SHAPE_TOOLS.find(t => t.id === activeTool);
   const ActiveIcon: React.FC = activeShapeTool ? () => <>{activeShapeTool.icon}</> : Icons.Shapes;
 
   const handleSelect = (toolId: ToolType) => {
@@ -252,13 +248,14 @@ const ShapesFlyout: React.FC<ShapesFlyoutProps> = ({ activeTool, onToolSelect })
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
         <button
+          type="button"
           className={`tool-button tool-button--flyout ${isShapeActive ? 'tool-button--active' : ''}`}
           title="Shapes (R)"
           aria-label="Shapes (R)"
         >
           <ActiveIcon />
           <ChevronDown className="tool-button__chevron" size={10} />
-          <span className="tool-button__tooltip">
+          <span className="tool-button__tooltip" aria-hidden="true">
             Shapes
             <span className="tool-button__shortcut">R</span>
           </span>
@@ -272,9 +269,10 @@ const ShapesFlyout: React.FC<ShapesFlyoutProps> = ({ activeTool, onToolSelect })
           align="start"
         >
           <div className="shapes-flyout__grid">
-            {shapeTools.map((tool) => (
+            {SHAPE_TOOLS.map((tool) => (
               <button
                 key={tool.id}
+                type="button"
                 className={`shapes-flyout__item ${activeTool === tool.id ? 'shapes-flyout__item--active' : ''}`}
                 onClick={() => handleSelect(tool.id)}
                 title={`${tool.label} (${tool.shortcut})`}
@@ -300,6 +298,7 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
   // Editor mode from store
   const editorMode = useEditorStore(selectEditorMode);
   const isSimpleMode = editorMode === 'simple';
+  const settingsId = useId();
 
   // Progressive disclosure state
   const [toolsExpanded, setToolsExpanded] = useState(() => getDisclosurePref('editor.toolsExpanded'));
@@ -312,36 +311,23 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
     });
   };
 
-  // Flatten all tools, split into essential/advanced
-  const allTools = toolGroups.flatMap((g) => g.tools);
-  
-  // In Simple mode, filter to only simple mode tools (shapes handled via flyout)
-  const getFilteredTools = () => {
-    if (isSimpleMode) {
-      // Simple mode: only essential tools, no shape tools (handled by flyout)
-      return allTools.filter((t) => 
-        SIMPLE_MODE_TOOL_IDS.has(t.id) && !SHAPE_TOOL_IDS.includes(t.id)
-      );
-    }
-    // Pro mode: show all tools normally
-    return allTools;
-  };
+  // In Simple mode, show SIMPLE_MODE_TOOL_IDS (includes eraser; shapes handled via flyout).
+  // In Pro mode, show ESSENTIAL_TOOL_IDS (includes rectangle) and put the rest in drawerTools.
+  const essentialTools = isSimpleMode
+    ? ALL_TOOLS.filter((t) => SIMPLE_MODE_TOOL_IDS.has(t.id) && !SHAPE_TOOL_IDS.includes(t.id))
+    : ALL_TOOLS.filter((t) => ESSENTIAL_TOOL_IDS.has(t.id));
+  const drawerTools = isSimpleMode
+    ? []
+    : ALL_TOOLS.filter((t) => !ESSENTIAL_TOOL_IDS.has(t.id));
 
-  const filteredTools = getFilteredTools();
-  const essentialTools = filteredTools.filter((t) => ESSENTIAL_TOOL_IDS.has(t.id) && !SHAPE_TOOL_IDS.includes(t.id));
-  const advancedTools = filteredTools.filter((t) => !ESSENTIAL_TOOL_IDS.has(t.id) && !SHAPE_TOOL_IDS.includes(t.id));
-  
-  // Shape tools shown individually only in Pro mode
-  const individualShapeTools = isSimpleMode ? [] : allTools.filter((t) => SHAPE_TOOL_IDS.includes(t.id));
-
-  // Auto-expand if an advanced tool is active
+  // Auto-expand drawer when any drawer tool (including ellipse/polygon/line) is active
   useEffect(() => {
-    const isAdvancedActive = advancedTools.some((t) => t.id === activeTool);
-    if (isAdvancedActive && !toolsExpanded) {
+    const isDrawerActive = drawerTools.some((t) => t.id === activeTool);
+    if (isDrawerActive && !toolsExpanded) {
       setToolsExpanded(true);
       setDisclosurePref('editor.toolsExpanded', true);
     }
-  }, [activeTool, advancedTools, toolsExpanded]);
+  }, [activeTool, drawerTools, toolsExpanded]);
 
   // Determine if a drawing tool is active
   const isDrawingTool = activeTool === 'brush' || activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'clone';
@@ -432,13 +418,14 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
   const renderToolButton = (tool: ToolItem) => (
     <Tooltip key={tool.id} content={`${tool.label} (${tool.shortcut})`} side="right">
     <button
+      type="button"
       className={`tool-button ${activeTool === tool.id ? 'tool-button--active' : ''}`}
       onClick={() => onToolSelect(tool.id)}
       title={`${tool.label} (${tool.shortcut})`}
       aria-label={`${tool.label} (${tool.shortcut})`}
     >
       {tool.icon}
-      <span className="tool-button__tooltip">
+      <span className="tool-button__tooltip" aria-hidden="true">
         {tool.label}
         <span className="tool-button__shortcut">{tool.shortcut}</span>
       </span>
@@ -457,14 +444,17 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
         )}
       </div>
 
-      {/* "More Tools" toggle — only show in Pro mode or if there are advanced tools */}
-      {!isSimpleMode && advancedTools.length > 0 && (
+      {/* "More Tools" toggle — only show in Pro mode when there are drawer tools */}
+      {!isSimpleMode && drawerTools.length > 0 && (
         <>
           <button
+            type="button"
             className="tools-panel__more-toggle"
             onClick={toggleToolsExpanded}
             aria-expanded={toolsExpanded}
-            title={toolsExpanded ? 'Hide advanced tools' : `Show ${advancedTools.length + individualShapeTools.length} more tools`}
+            aria-controls="tools-panel-advanced"
+            aria-label={toolsExpanded ? 'Hide more tools' : `Show ${drawerTools.length} more tools`}
+            title={toolsExpanded ? 'Hide more tools' : `Show ${drawerTools.length} more tools`}
           >
             <svg
               viewBox="0 0 24 24"
@@ -473,23 +463,25 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
+              aria-hidden="true"
               className={`tools-panel__more-chevron ${toolsExpanded ? 'tools-panel__more-chevron--open' : ''}`}
             >
               <polyline points="6 9 12 15 18 9" />
             </svg>
             {!toolsExpanded && (
-              <span className="tools-panel__more-badge">{advancedTools.length + individualShapeTools.length}</span>
+              <span className="tools-panel__more-badge" aria-hidden="true">{drawerTools.length}</span>
             )}
           </button>
 
-          {/* Advanced Tools — collapsible */}
-          <div
-            className={`tools-panel__advanced ${toolsExpanded ? 'tools-panel__advanced--open' : ''}`}
-          >
-            {/* Individual shape tools in Pro mode */}
-            {individualShapeTools.map(renderToolButton)}
-            {advancedTools.map(renderToolButton)}
-          </div>
+          {/* Advanced Tools — conditionally mounted to avoid hidden focusable tab stops */}
+          {toolsExpanded && (
+            <div
+              id="tools-panel-advanced"
+              className="tools-panel__advanced tools-panel__advanced--open"
+            >
+              {drawerTools.map(renderToolButton)}
+            </div>
+          )}
         </>
       )}
 
@@ -499,9 +491,10 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
           {/* Color Picker */}
           {activeTool !== 'eraser' && (
             <div className="tools-panel__setting-row">
-              <label className="tools-panel__label">Color</label>
+              <label className="tools-panel__label" htmlFor={`${settingsId}-color`}>Color</label>
               <div className="tools-panel__color-wrapper">
                 <input
+                  id={`${settingsId}-color`}
                   type="color"
                   value={currentColor}
                   onChange={(e) => handleColorChange(e.target.value)}
@@ -518,8 +511,9 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
 
           {/* Size Slider */}
           <div className="tools-panel__setting-row">
-            <label className="tools-panel__label">Size</label>
+            <label className="tools-panel__label" htmlFor={`${settingsId}-size`}>Size</label>
             <input
+              id={`${settingsId}-size`}
               type="range"
               min="1"
               max="100"
@@ -533,8 +527,9 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
           {/* Opacity Slider (for drawing tools only) */}
           {isDrawingTool && (
             <div className="tools-panel__setting-row">
-              <label className="tools-panel__label">Opacity</label>
+              <label className="tools-panel__label" htmlFor={`${settingsId}-opacity`}>Opacity</label>
               <input
+                id={`${settingsId}-opacity`}
                 type="range"
                 min="1"
                 max="100"
@@ -549,9 +544,10 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
           {/* Shape-specific: Stroke Color */}
           {isShapeTool && (
             <div className="tools-panel__setting-row">
-              <label className="tools-panel__label">Stroke</label>
+              <label className="tools-panel__label" htmlFor={`${settingsId}-stroke`}>Stroke</label>
               <div className="tools-panel__color-wrapper">
                 <input
+                  id={`${settingsId}-stroke`}
                   type="color"
                   value={toolSettings.shape.stroke}
                   onChange={(e) => onSettingsChange({

@@ -8,6 +8,7 @@ import {
   useLocation,
 } from 'react-router-dom';
 import { Provider as TooltipProvider } from '@radix-ui/react-tooltip';
+import { MotionConfig } from 'framer-motion';
 import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import ThumPiksLanding from './components/ThumPiksLanding';
@@ -215,6 +216,7 @@ function App() {
   return (
     <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <ScrollManager />
+      <MotionConfig reducedMotion="user">
       <TooltipProvider delayDuration={300}>
       <ThemeProvider>
         <AuthProvider>
@@ -460,6 +462,7 @@ function App() {
         </AuthProvider>
       </ThemeProvider>
       </TooltipProvider>
+      </MotionConfig>
     </Router>
   );
 }

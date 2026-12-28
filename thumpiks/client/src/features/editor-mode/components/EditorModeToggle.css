@@ -36,12 +36,12 @@
 }
 
 .editor-mode-toggle__option--active {
-  background: #3b82f6;
+  background: var(--editor-accent-bg, #1d4ed8);
   color: #ffffff;
 }
 
 .editor-mode-toggle__option--active:hover {
-  background: #2563eb;
+  background: var(--editor-accent-bg-hover, #1e40af);
   color: #ffffff;
 }
 
