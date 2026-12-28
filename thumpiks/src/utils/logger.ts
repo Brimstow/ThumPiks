@@ -165,54 +165,86 @@ class Logger {
 
   private formatMessage(
     level: string,
-    message: string,
-    context?: LogContext
+    safeMessage: string,
+    safeContext?: LogContext
   ): string {
     const timestamp = this.getTimestamp();
-    const safeMessage = redactApiKeys(message);
-    const contextStr = context
-      ? ` | Context: ${JSON.stringify(redactLogValue(context))}`
+    const contextStr = safeContext
+      ? ` | Context: ${JSON.stringify(safeContext)}`
       : '';
     return `[${timestamp}] ${level.toUpperCase()}: ${safeMessage}${contextStr}`;
   }
 
   private logToWinston(
     level: string,
+    safeMessage: string,
+    safeContext?: LogContext,
+    safeError?: { message: string; stack?: string | undefined }
+  ) {
+    const {
+      message: contextMessage,
+      level: ignoredLevel,
+      ...restContext
+    } = safeContext ?? {};
+    void ignoredLevel;
+    winstonLogger.log({
+      ...restContext,
+      ...(contextMessage !== undefined ? { contextMessage } : {}),
+      ...(safeError && { error: safeError }),
+      level,
+      message: safeMessage,
+    });
+  }
+
+  private emit(
+    level: 'info' | 'warn' | 'error' | 'debug',
     message: string,
     context?: LogContext,
-    error?: Error
-  ) {
-    if (isProductionLike() || process.env.AXIOM_TOKEN) {
-      const safeContext = context
-        ? (redactLogValue(context) as LogContext)
-        : undefined;
-      const {
-        message: contextMessage,
-        level: ignoredLevel,
-        ...restContext
-      } = safeContext ?? {};
-      void ignoredLevel;
-      winstonLogger.log({
-        ...restContext,
-        ...(contextMessage !== undefined ? { contextMessage } : {}),
-        ...(error && {
-          error: {
-            message: redactApiKeys(error.message),
-            stack: error.stack ? redactApiKeys(error.stack) : undefined,
-          },
-        }),
-        level,
-        message: redactApiKeys(message),
-      });
+    error?: Error,
+    consoleFn?: (formatted: string) => void
+  ): void {
+    const shouldWinston =
+      isProductionLike() || Boolean(process.env.AXIOM_TOKEN);
+    const shouldConsole = Boolean(consoleFn);
+    if (!shouldConsole && !shouldWinston) {
+      return;
+    }
+
+    const enriched = this.enrichContext(context);
+    const safeMessage = redactApiKeys(message);
+    const safeContext = enriched
+      ? (redactLogValue(enriched) as LogContext)
+      : undefined;
+    const safeError = error
+      ? {
+          message: redactApiKeys(error.message),
+          stack: error.stack ? redactApiKeys(error.stack) : undefined,
+        }
+      : undefined;
+
+    if (shouldConsole && consoleFn) {
+      const consoleContext = safeError
+        ? {
+            message: safeError.message,
+            stack: safeError.stack,
+            ...safeContext,
+          }
+        : safeContext;
+      consoleFn(this.formatMessage(level, safeMessage, consoleContext));
+    }
+    if (shouldWinston) {
+      this.logToWinston(level, safeMessage, safeContext, safeError);
     }
   }
 
   info(message: string, context?: LogContext): void {
-    const enriched = this.enrichContext(context);
-    if (!isProductionLike()) {
-      console.log(this.formatMessage('info', message, enriched));
-    }
-    this.logToWinston('info', message, enriched);
+    this.emit(
+      'info',
+      message,
+      context,
+      undefined,
+      !isProductionLike() ? console.log : undefined
+    );
   }
 
   warn(
@@ -221,48 +253,33 @@ class Logger {
     context?: LogContext
   ): void {
     const isErrorObj = errorOrContext instanceof Error;
-    const enriched = this.enrichContext(
-      isErrorObj ? context : (errorOrContext as LogContext | undefined)
-    );
-    if (!isProductionLike()) {
-      const warnInfo = isErrorObj
-        ? {
-            message: (errorOrContext as Error).message,
-            stack: (errorOrContext as Error).stack,
-            ...enriched,
-          }
-        : enriched;
-      console.warn(this.formatMessage('warn', message, warnInfo));
-    }
-    this.logToWinston(
+    this.emit(
       'warn',
       message,
-      enriched,
-      isErrorObj ? (errorOrContext as Error) : undefined
+      isErrorObj ? context : (errorOrContext as LogContext | undefined),
+      isErrorObj ? (errorOrContext as Error) : undefined,
+      !isProductionLike() ? console.warn : undefined
     );
   }
 
   error(message: string, error?: Error, context?: LogContext): void {
-    const enriched = this.enrichContext(context);
-    if (!isProductionLike()) {
-      const errorInfo = error
-        ? {
-            message: error.message,
-            stack: error.stack,
-            ...enriched,
-          }
-        : enriched;
-      console.error(this.formatMessage('error', message, errorInfo));
-    }
-    this.logToWinston('error', message, enriched, error);
+    this.emit(
+      'error',
+      message,
+      context,
+      error,
+      !isProductionLike() ? console.error : undefined
+    );
   }
 
   debug(message: string, context?: LogContext): void {
-    const enriched = this.enrichContext(context);
-    if (!isProductionLike() && isDevelopmentEnv()) {
-      console.debug(this.formatMessage('debug', message, enriched));
-    }
-    this.logToWinston('debug', message, enriched);
+    this.emit(
+      'debug',
+      message,
+      context,
+      undefined,
+      !isProductionLike() && isDevelopmentEnv() ? console.debug : undefined
+    );
   }
 
   // Security-specific logging methods

@@ -124,4 +124,30 @@ describe('logger secret redaction integration', () => {
     expect(payload.error.stack).not.toContain('secretReplicate');
     expect(payload.error.stack).not.toContain('hf_secretToken');
   });
+
+  it('redacts each field once per log call and preserves tail stack frames via head+tail truncation', () => {
+    const secretRedactor =
+      require('../secret-redactor.util') as typeof import('../secret-redactor.util');
+    const spyRedact = jest.spyOn(secretRedactor, 'redactSecretString');
+    const consoleSpy = jest.spyOn(console, 'error').mockImplementation();
+
+    const { logger } = require('../logger') as typeof import('../logger');
+    const longStack = `Error: boom\n${'    at fillerFrame (x.ts:1:1)\n'.repeat(800)}    at finalCrashSite (studio.ts:123:4)`;
+    const err = new Error('msg with tpk_live_1234567890');
+    err.stack = longStack;
+
+    logger.error('top-level error message', err, { requestId: 'req-1' });
+
+    expect(consoleSpy).toHaveBeenCalledTimes(1);
+    const out = consoleSpy.mock.calls[0]![0] as string;
+    expect(out).not.toContain('tpk_live_1234567890');
+    expect(out).toContain('[REDACTED_API_KEY]');
+    expect(out).toContain('[TRUNCATED ');
+    expect(out).toContain('finalCrashSite (studio.ts:123:4)');
+
+    // 1 message + 1 error.message + 1 error.stack = 3 top-level calls
+    // (redactSecretsInValue invokes redactSecretString internally once per context string, not redundantly)
+    expect(spyRedact).toHaveBeenCalledTimes(3);
+    spyRedact.mockRestore();
+  });
 });

@@ -401,5 +401,170 @@ describe('editorTelemetry', () => {
     expect(performance.now() - start).toBeLessThan(50);
     const lastBody = JSON.parse(fetchMock.mock.calls[cases.length][1].body);
     expect(lastBody.events[0].message).toBe('[REDACTED_DATA_URI]');
+
+    // 2,000 repeated quoted data URIs with no blank lines stay O(n) (< 50ms)
+    const startMany = performance.now();
+    reportClientEvent({
+      kind: 'tool_error',
+      action: 'many-quoted-uris',
+      message: '"data:a/b,x\n'.repeat(2000),
+      immediate: true,
+    });
+    expect(performance.now() - startMany).toBeLessThan(50);
+    const manyBody = JSON.parse(fetchMock.mock.calls[cases.length + 1][1].body);
+    expect(manyBody.events[0].message).not.toContain('data:a/b,x');
+    expect(manyBody.events[0].message).toContain('"[REDACTED_DATA_URI]');
+  });
+
+  it('client redactDataUris matches server delimiter-aware base64 bridging, quoted/url(), and unclosed SVG line boundaries', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    const parityCases = [
+      { input: 'data:image/png;base64,AAAA BBBB', expected: '[REDACTED_DATA_URI]' },
+      { input: 'data:image/png;base64,AAAA== after', expected: '[REDACTED_DATA_URI] after' },
+      { input: 'data:image/png;base64,AAAA key=val', expected: '[REDACTED_DATA_URI] key=val' },
+      {
+        input: 'url("data:image/png;base64,AAAA BBBB") trailing',
+        expected: 'url("[REDACTED_DATA_URI]") trailing',
+      },
+      {
+        input: 'err=data:image/svg+xml;utf8,<svg>unclosed\n    at render (app.ts:42:1)',
+        expected: 'err=[REDACTED_DATA_URI]\n    at render (app.ts:42:1)',
+      },
+    ];
+
+    parityCases.forEach(({ input, expected }, idx) => {
+      reportClientEvent({
+        kind: 'tool_error',
+        action: `parity-${idx}`,
+        message: input,
+        immediate: true,
+      });
+      const body = JSON.parse(fetchMock.mock.calls[idx][1].body);
+      expect(body.events[0].message).toBe(expected);
+    });
+  });
+
+  it('client handles JSON escaped quotes, leading newlines, multiline quoted URIs, plain English words after base64, and head+tail truncation', () => {
+    const fetchMock = global.fetch as jest.Mock;
+    const adversarialCases = [
+      {
+        input:
+          '{"src":"data:image/svg+xml;utf8,<svg width=\\"100\\"><text>SECRET</text></svg>"}',
+        expected: '{"src":"[REDACTED_DATA_URI]"}',
+      },
+      {
+        input: 'data:image/png;base64,\niVBORw0KGgoAAAANSUhEUgAA',
+        expected: '[REDACTED_DATA_URI]',
+      },
+      {
+        input: 'data:image/svg+xml;utf8,\n<svg>SECRET_TOKEN',
+        expected: '[REDACTED_DATA_URI]',
+      },
+      {
+        input: 'msg="data:image/png;base64,AAAA\nBBBB"',
+        expected: 'msg="[REDACTED_DATA_URI]"',
+      },
+      {
+        input: 'msg="data:image/png;base64,AAAA\n\nunrelated log line',
+        expected: 'msg="[REDACTED_DATA_URI]\n\nunrelated log line',
+      },
+      {
+        input: 'img=data:image/png;base64,iVBORw0KGgo Failed to decode',
+        expected: 'img=[REDACTED_DATA_URI] Failed to decode',
+      },
+      {
+        input: 'img=data:image/png;base64,iVBORw0KGgo\nSomething went wrong',
+        expected: 'img=[REDACTED_DATA_URI]\nSomething went wrong',
+      },
+      {
+        input: 'data:image/png;base64,iVBORw0KGgo AAAANSUhEUgAA',
+        expected: '[REDACTED_DATA_URI]',
+      },
+    ];
+
+    adversarialCases.forEach(({ input, expected }, idx) => {
+      reportClientEvent({
+        kind: 'tool_error',
+        action: `adv-${idx}`,
+        message: input,
+        immediate: true,
+      });
+      const body = JSON.parse(fetchMock.mock.calls[idx][1].body);
+      expect(body.events[0].message).toBe(expected);
+    });
+
+    // Head+tail truncation preserves tail stack frames and includes [TRUNCATED marker
+    const longMsg = `HEAD_MSG ${'x'.repeat(2500)} TAIL_MSG_END`;
+    const longStack = `Error: boom\n${'    at filler (a.ts:1:1)\n'.repeat(400)}    at finalCrashFrame (editor.ts:77:9)`;
+    reportClientEvent({
+      kind: 'react_crash',
+      action: 'head-tail-test',
+      message: longMsg,
+      stack: longStack,
+      immediate: true,
+    });
+    const truncEvent = JSON.parse(
+      fetchMock.mock.calls[adversarialCases.length][1].body
+    ).events[0];
+    expect(truncEvent.message.length).toBeLessThanOrEqual(2000);
+    expect(truncEvent.message).toContain('[TRUNCATED ');
+    expect(truncEvent.message).toContain('HEAD_MSG');
+    expect(truncEvent.message).toContain('TAIL_MSG_END');
+    expect(truncEvent.stack.length).toBeLessThanOrEqual(8000);
+    expect(truncEvent.stack).toContain('[TRUNCATED ');
+    expect(truncEvent.stack).toContain('finalCrashFrame (editor.ts:77:9)');
+  });
+
+  it('uxQueue keeps newest items on overflow and drops poison-pill events cleanly after MAX_RETRY_ATTEMPTS (2)', async () => {
+    const fetchMock = jest.fn().mockRejectedValue(new TypeError('offline'));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    // Enqueue 12 offline UX events with immediate: false -> auto-flush at 10, keep newest 10 on overflow
+    for (let i = 0; i < 12; i += 1) {
+      reportClientEvent({
+        kind: 'layout_switched',
+        severity: 'info',
+        action: `ux-overflow-${i}`,
+        message: `toggle-${i}`,
+        immediate: false,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(getQueueSizesForTest().ux).toBeLessThanOrEqual(10);
+
+    // Reset and test single poison-pill UX event drops after initial + 2 retries = 3 total attempts
+    __resetTelemetryForTests();
+    fetchMock.mockReset();
+    fetchMock.mockRejectedValue(new TypeError('offline'));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    reportClientEvent({
+      kind: 'layout_switched',
+      severity: 'info',
+      action: 'poison-pill',
+      message: 'stuck-ux-event',
+      immediate: false,
+    });
+    expect(getQueueSizesForTest().ux).toBe(1);
+
+    // Attempt 1 (retries 0 -> re-queued with retries=1)
+    flushTelemetry('async');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().ux).toBe(1);
+
+    // Attempt 2 (retries 1 -> re-queued with retries=2)
+    flushTelemetry('async');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().ux).toBe(1);
+
+    // Attempt 3 (retries 2 === MAX_RETRY_ATTEMPTS -> dropped cleanly!)
+    flushTelemetry('async');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getQueueSizesForTest().ux).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

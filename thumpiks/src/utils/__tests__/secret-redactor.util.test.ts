@@ -1,7 +1,6 @@
 import {
   DEFAULT_LOG_REDACT_MAX_LEN,
   TPK_API_KEY_RE,
-  DATA_SVG_URI_RE,
   DATA_URI_RE,
   BLOB_URL_RE,
   URL_CREDS_RE,
@@ -15,16 +14,17 @@ import {
   QUERY_ONLY_SENSITIVE_PARAM_RE,
   EMAIL_RE,
   stripControlChars,
+  redactDataUris,
   redactSecretString,
   redactSecretsInValue,
 } from '../secret-redactor.util';
 
 describe('secret-redactor.util', () => {
-  it('exports DEFAULT_LOG_REDACT_MAX_LEN as 16384 and expected regexes', () => {
+  it('exports DEFAULT_LOG_REDACT_MAX_LEN as 16384 and expected exports (no unused DATA_SVG_URI_RE)', () => {
     expect(DEFAULT_LOG_REDACT_MAX_LEN).toBe(16_384);
+    expect(typeof redactDataUris).toBe('function');
     for (const re of [
       TPK_API_KEY_RE,
-      DATA_SVG_URI_RE,
       DATA_URI_RE,
       BLOB_URL_RE,
       URL_CREDS_RE,
@@ -166,6 +166,151 @@ describe('secret-redactor.util', () => {
     const outHuge = redactSecretString(hugeUnclosed, { maxLen: 16_384 });
     expect(performance.now() - start).toBeLessThan(50);
     expect(outHuge).toBe('[REDACTED_DATA_URI]');
+
+    // 2,000 repeated quoted data URIs with no blank lines must stay O(n) (< 50ms)
+    const manyQuoted = '"data:a/b,x\n'.repeat(2000);
+    const startMany = performance.now();
+    const outMany = redactDataUris(manyQuoted);
+    expect(performance.now() - startMany).toBeLessThan(50);
+    expect(outMany).not.toContain('data:a/b,x');
+    expect(outMany).toContain('"[REDACTED_DATA_URI]');
+
+    const manyClosed = '"data:a/b,x"\n'.repeat(2000);
+    const startClosed = performance.now();
+    const outClosed = redactDataUris(manyClosed);
+    expect(performance.now() - startClosed).toBeLessThan(50);
+    expect(outClosed).toBe('"[REDACTED_DATA_URI]"\n'.repeat(2000));
+  });
+
+  it('handles delimiter-aware forgiving-base64 bridging, quoted/url() contexts, and unclosed SVG line boundaries', () => {
+    // Forgiving-base64 bridging
+    expect(redactDataUris('data:image/png;base64,AAAA BBBB')).toBe(
+      '[REDACTED_DATA_URI]'
+    );
+    expect(redactDataUris('data:image/png;base64,AAAA\nBBBB')).toBe(
+      '[REDACTED_DATA_URI]'
+    );
+    expect(redactDataUris('data:image/png;base64,AAAA\n\nBBBB')).toBe(
+      '[REDACTED_DATA_URI]\n\nBBBB'
+    );
+    expect(redactDataUris('data:image/png;base64,AAAA== after')).toBe(
+      '[REDACTED_DATA_URI] after'
+    );
+    expect(redactDataUris('data:image/png;base64,AAAA key=val')).toBe(
+      '[REDACTED_DATA_URI] key=val'
+    );
+
+    // Quoted / url(...) context
+    expect(
+      redactDataUris('url("data:image/png;base64,AAAA BBBB") trailing')
+    ).toBe('url("[REDACTED_DATA_URI]") trailing');
+    expect(
+      redactDataUris('url(data:image/png;base64,AAAA BBBB) trailing')
+    ).toBe('url([REDACTED_DATA_URI]) trailing');
+    expect(
+      redactDataUris('msg="data:image/png;base64,AAAA\nnext diagnostic line')
+    ).toBe('msg="[REDACTED_DATA_URI]\nnext diagnostic line');
+
+    // Unclosed SVG MUST NOT erase subsequent diagnostic/stack lines
+    expect(
+      redactDataUris(
+        'err=data:image/svg+xml;utf8,<svg width="100">unclosed\n    at render (app.ts:42:1)'
+      )
+    ).toBe('err=[REDACTED_DATA_URI]\n    at render (app.ts:42:1)');
+    expect(
+      redactDataUris(
+        'err=data:image/svg+xml;utf8,<svg>unclosed\n\ndiagnostic kept'
+      )
+    ).toBe('err=[REDACTED_DATA_URI]\n\ndiagnostic kept');
+  });
+
+  it('handles JSON escaped quotes, leading newlines, multiline quoted URIs, and preserves plain English words after base64', () => {
+    // 1. Escaped quotes inside JSON strings must NOT terminate data URI early
+    const jsonEscaped =
+      '{"src":"data:image/svg+xml;utf8,<svg width=\\"100\\"><text>SECRET</text></svg>"}';
+    expect(redactDataUris(jsonEscaped)).toBe('{"src":"[REDACTED_DATA_URI]"}');
+    expect(redactDataUris(jsonEscaped)).not.toContain('SECRET');
+
+    // Double backslash before closing quote DOES terminate (no runaway consumption)
+    const doubleBackslashEnd =
+      '{"src":"data:image/svg+xml;utf8,<svg>a\\\\"} next=kept';
+    expect(redactDataUris(doubleBackslashEnd)).toBe(
+      '{"src":"[REDACTED_DATA_URI]"} next=kept'
+    );
+
+    // Doubly-JSON-stringified escaped outer quotes
+    const doubleStringified =
+      '{\\"src\\":\\"data:image/svg+xml;utf8,<svg width=\\\\\\"100\\\\\\"><text>SECRET2</text></svg>\\"} after';
+    const outDouble = redactDataUris(doubleStringified);
+    expect(outDouble).not.toContain('SECRET2');
+    expect(outDouble).toContain('after');
+
+    // 2. Leading newline after comma and multiline quoted URIs
+    expect(
+      redactDataUris('data:image/png;base64,\niVBORw0KGgoAAAANSUhEUgAA')
+    ).toBe('[REDACTED_DATA_URI]');
+    expect(redactDataUris('data:image/svg+xml;utf8,\n<svg>SECRET_TOKEN')).toBe(
+      '[REDACTED_DATA_URI]'
+    );
+    expect(redactDataUris('msg="data:image/png;base64,AAAA\nBBBB"')).toBe(
+      'msg="[REDACTED_DATA_URI]"'
+    );
+    expect(
+      redactDataUris('msg="data:image/png;base64,AAAA\n\nunrelated log line')
+    ).toBe('msg="[REDACTED_DATA_URI]\n\nunrelated log line');
+    expect(
+      redactDataUris(
+        'msg="data:image/png;base64,AAAA\n\nunrelated "quoted" word'
+      )
+    ).toBe('msg="[REDACTED_DATA_URI]\n\nunrelated "quoted" word');
+
+    // 3. Plain English diagnostic words after unquoted base64 are NOT swallowed
+    expect(
+      redactDataUris('img=data:image/png;base64,iVBORw0KGgo Failed to decode')
+    ).toBe('img=[REDACTED_DATA_URI] Failed to decode');
+    expect(
+      redactDataUris(
+        'img=data:image/png;base64,iVBORw0KGgo\nSomething went wrong'
+      )
+    ).toBe('img=[REDACTED_DATA_URI]\nSomething went wrong');
+    expect(
+      redactDataUris('img=data:image/png;base64,iVBORw0KGgo ERROR invalid')
+    ).toBe('img=[REDACTED_DATA_URI] ERROR invalid');
+    // Real spaced/wrapped base64 still fully redacted
+    expect(
+      redactDataUris('data:image/png;base64,iVBORw0KGgo AAAANSUhEUgAA')
+    ).toBe('[REDACTED_DATA_URI]');
+    expect(
+      redactDataUris('data:image/png;base64,iVBORw0KGgo\nAAAANSUhEUgAA')
+    ).toBe('[REDACTED_DATA_URI]');
+  });
+
+  it('redacts 50 KiB base64 data URI before head+tail slicing and preserves tail stack frames with truncation marker', () => {
+    const hugeBase64 = `prefix data:image/png;base64,${'A'.repeat(50_000)} tail=keep`;
+    const outB64 = redactSecretString(hugeBase64, { maxLen: 200 });
+    expect(outB64).toBe('prefix [REDACTED_DATA_URI] tail=keep');
+    expect(outB64).not.toContain('AAAAAAAAAA');
+
+    const head = 'HEAD_CONTEXT '.repeat(30);
+    const tail = '\n    at criticalCrashFrame (editor.ts:99:7)';
+    const longErr = `${head}${'m'.repeat(1000)}${tail}`;
+    const outTrunc = redactSecretString(longErr, {
+      maxLen: 300,
+      preserveNewlines: true,
+    });
+    expect(outTrunc.length).toBeLessThanOrEqual(300);
+    expect(outTrunc).toMatch(/\.\.\.\[TRUNCATED \d+ chars\]\.\.\./);
+    expect(outTrunc).toContain('HEAD_CONTEXT');
+    expect(outTrunc).toContain('criticalCrashFrame (editor.ts:99:7)');
+  });
+
+  it('fast-path handles short strings while still redacting short emails/kv secrets', () => {
+    expect(redactSecretString('ok')).toBe('ok');
+    expect(redactSecretString('404')).toBe('404');
+    expect(redactSecretString('a@b.co', { redactEmails: true })).toBe(
+      '[REDACTED_EMAIL]'
+    );
+    expect(redactSecretString('pwd=x')).toBe('pwd=[REDACTED]');
   });
 
   it('scopes query-only params to ? and & so prose like code=INVALID_TIER is preserved', () => {

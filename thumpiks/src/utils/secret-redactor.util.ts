@@ -5,24 +5,35 @@
 
 export const DEFAULT_LOG_REDACT_MAX_LEN = 16_384;
 
-export const TPK_API_KEY_RE = /\btpk_[A-Za-z0-9_-]{8,}\b/g;
+const DATA_URI_HEADER_WINDOW = 128;
+const DATA_URI_FAST_RE = /data:/i;
+const DATA_URI_HEADER_RE =
+  /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)(?:;[a-z0-9.+-]+(?:=[a-z0-9.+-]+)?){0,4}$/i;
+const BASE64_CONTINUATION_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
-export const DATA_SVG_URI_RE =
-  /data:image\/svg\+xml(?:;[a-z0-9.=+-]+)*,(?:\s*<svg[\s\S]*?(?:<\/svg>|$)|\s*%3[cC]svg[\s\S]*?(?:%3[cC](?:%2[fF]|\/)svg%3[eE]|["')\s]|$)|[A-Za-z0-9+/=_%.,:~-]+)/gi;
+const BLOB_URL_FAST_RE = /blob:/i;
+const BEARER_FAST_RE = /bearer/i;
+const SECRET_TOKEN_FAST_RE =
+  /tpk_|_live_|_test_|whsec_|gh[pousr]_|github_pat_|polar_oat_|fal_sk_|re_|r8_|gsk_|hf_|sk-|AKIA|AIza/;
 
-const SVG_HEADER_PREFIX = 'data:image/svg+xml';
-const SVG_HEADER_WINDOW = 128;
-const SVG_DATA_HEADER_RE =
-  /^data:image\/svg\+xml(?:;[a-z0-9.+-]+(?:=[a-z0-9.+-]+)?){0,4}$/i;
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
 
-function isBase64PayloadChar(code: number): boolean {
+function isBase64Char(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
     (code >= 97 && code <= 122) ||
     (code >= 48 && code <= 57) ||
     code === 43 || // +
     code === 47 || // /
-    code === 61 || // =
+    code === 61 // =
+  );
+}
+
+function isUnquotedDataUriChar(code: number): boolean {
+  return (
+    isBase64Char(code) ||
     code === 95 || // _
     code === 37 || // %
     code === 46 || // .
@@ -31,6 +42,41 @@ function isBase64PayloadChar(code: number): boolean {
     code === 126 || // ~
     code === 45 // -
   );
+}
+
+function findNextNewline(input: string, from: number): number {
+  for (let i = from; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findBlankLine(input: string, from: number): number {
+  for (let i = from; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      let j = i + 1;
+      if (code === 13 && input.charCodeAt(j) === 10) {
+        j += 1;
+      }
+      while (
+        j < input.length &&
+        (input.charCodeAt(j) === 32 || input.charCodeAt(j) === 9)
+      ) {
+        j += 1;
+      }
+      if (
+        j < input.length &&
+        (input.charCodeAt(j) === 10 || input.charCodeAt(j) === 13)
+      ) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 function findEarliestSvgClose(
@@ -51,105 +97,344 @@ function findEarliestSvgClose(
   return bestIdx === -1 ? null : { idx: bestIdx, len: bestLen };
 }
 
+function findUnescapedChar(
+  input: string,
+  targetCode: number,
+  start: number,
+  limit: number = input.length
+): number {
+  let backslashes = 0;
+  for (let i = start; i < limit; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 92 /* '\\' */) {
+      backslashes += 1;
+      continue;
+    }
+    if (code === targetCode && backslashes % 2 === 0) {
+      return i;
+    }
+    backslashes = 0;
+  }
+  return -1;
+}
+
+function findJsonEscapedCloser(
+  input: string,
+  targetCode: number,
+  start: number,
+  limit: number = input.length
+): number {
+  let backslashes = 0;
+  for (let i = start; i < limit; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 92 /* '\\' */) {
+      backslashes += 1;
+      continue;
+    }
+    if (code === targetCode && backslashes === 1) {
+      return i - 1;
+    }
+    backslashes = 0;
+  }
+  return -1;
+}
+
+function isEscapedIndex(input: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let i = idx - 1; i >= 0 && input.charCodeAt(i) === 92; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function looksLikeBase64Continuation(token: string): boolean {
+  if (!BASE64_CONTINUATION_RE.test(token)) {
+    return false;
+  }
+  if (token.endsWith('=')) {
+    return true;
+  }
+  if (token.length < 4) {
+    return false;
+  }
+  if (token.length >= 24) {
+    return true;
+  }
+
+  let hasDigitOrSymbol = false;
+  let hasUpper = false;
+  let hasLower = false;
+  let internalUpper = false;
+
+  for (let i = 0; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    if ((code >= 48 && code <= 57) || code === 43 || code === 47) {
+      hasDigitOrSymbol = true;
+      break;
+    }
+    if (code >= 65 && code <= 90) {
+      hasUpper = true;
+      if (i > 0) {
+        internalUpper = true;
+      }
+    } else if (code >= 97 && code <= 122) {
+      hasLower = true;
+    }
+  }
+
+  if (hasDigitOrSymbol) {
+    return true;
+  }
+  // Mixed case with internal uppercase (e.g. iVBORw0KGgo, AAAANSUhEUgAA)
+  // rejects Titlecase English words ("Failed", "Something", "Error", "Invalid")
+  if (hasUpper && hasLower && internalUpper) {
+    return true;
+  }
+  // All-uppercase base64 quanta (e.g. AAAA, BBBB, PHN2) — rejects words like ERROR/FAILED
+  return hasUpper && !hasLower && token.length % 4 === 0;
+}
+
+function consumeForgivingBase64(input: string, start: number): number {
+  let end = start;
+  while (end < input.length) {
+    const chunkStart = end;
+    while (end < input.length && isBase64Char(input.charCodeAt(end))) {
+      end += 1;
+    }
+    if (end === chunkStart) {
+      break;
+    }
+    // Padding '=' terminates a base64 stream — never bridge past it
+    if (input.charCodeAt(end - 1) === 61) {
+      break;
+    }
+
+    // Bridge single horizontal whitespace run or single \r?\n (never \n\n)
+    let wsEnd = end;
+    let sawNewline = false;
+    while (wsEnd < input.length) {
+      const code = input.charCodeAt(wsEnd);
+      if (code === 32 || code === 9) {
+        wsEnd += 1;
+        continue;
+      }
+      if (code === 10 || code === 13) {
+        if (sawNewline) {
+          wsEnd = end;
+          break;
+        }
+        sawNewline = true;
+        wsEnd += 1;
+        if (code === 13 && input.charCodeAt(wsEnd) === 10) {
+          wsEnd += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    if (wsEnd === end) {
+      break;
+    }
+
+    let tokEnd = wsEnd;
+    while (
+      tokEnd < input.length &&
+      !isAsciiWhitespace(input.charCodeAt(tokEnd))
+    ) {
+      tokEnd += 1;
+    }
+    if (tokEnd === wsEnd) {
+      break;
+    }
+
+    const nextToken = input.slice(wsEnd, tokEnd);
+    if (!looksLikeBase64Continuation(nextToken)) {
+      break;
+    }
+
+    end = wsEnd;
+  }
+  return end;
+}
+
+const SVG_CLOSERS: readonly string[] = ['</svg>', '%3c%2fsvg%3e', '%3c/svg%3e'];
+
 /**
- * Deterministic linear O(n) scanner for `data:image/svg+xml` URIs.
- * Handles raw `<svg>`, percent-encoded `%3Csvg` (including literal spaces/quotes),
- * XML prologs, base64 payloads, and pre-truncated inputs without backtracking.
+ * Unified linear O(n) delimiter-aware scanner for all `data:` URIs.
+ * Handles quoted/`url(...)` contexts (including JSON-escaped `\"` quotes),
+ * WHATWG forgiving-base64 wrapping, raw & percent-encoded SVGs, leading
+ * newlines after `,`, and unclosed inputs without erasing diagnostics.
  */
-export function redactSvgDataUris(input: string): string {
+export function redactDataUris(input: string): string {
+  if (!DATA_URI_FAST_RE.test(input)) {
+    return input;
+  }
+
   const lower = input.toLowerCase();
   let pos = 0;
-  let matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+  let matchIdx = lower.indexOf('data:', pos);
   if (matchIdx === -1) {
     return input;
   }
 
   let out = '';
+  let cachedBlankIdx = -1;
+  const getNextBlankBound = (from: number): number => {
+    if (cachedBlankIdx === input.length) {
+      return input.length;
+    }
+    if (cachedBlankIdx < from) {
+      const found = findBlankLine(input, from);
+      cachedBlankIdx = found === -1 ? input.length : found;
+    }
+    return cachedBlankIdx;
+  };
   while (matchIdx !== -1) {
     const commaIdx = lower.indexOf(',', matchIdx);
     if (commaIdx === -1) {
       break;
     }
-    if (commaIdx - matchIdx > SVG_HEADER_WINDOW) {
-      out += input.slice(pos, matchIdx + SVG_HEADER_PREFIX.length);
-      pos = matchIdx + SVG_HEADER_PREFIX.length;
-      matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+    if (commaIdx - matchIdx > DATA_URI_HEADER_WINDOW) {
+      out += input.slice(pos, matchIdx + 5);
+      pos = matchIdx + 5;
+      matchIdx = lower.indexOf('data:', pos);
       continue;
     }
 
     const header = lower.slice(matchIdx, commaIdx);
-    if (!SVG_DATA_HEADER_RE.test(header)) {
-      out += input.slice(pos, matchIdx + SVG_HEADER_PREFIX.length);
-      pos = matchIdx + SVG_HEADER_PREFIX.length;
-      matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+    const headerMatch = DATA_URI_HEADER_RE.exec(header);
+    if (!headerMatch) {
+      out += input.slice(pos, matchIdx + 5);
+      pos = matchIdx + 5;
+      matchIdx = lower.indexOf('data:', pos);
       continue;
     }
 
+    const mime = headerMatch[1] ?? '';
+    const isSvg = mime === 'image/svg+xml';
+    const isBase64 = header.includes(';base64');
+    const prevChar = matchIdx > 0 ? input.charAt(matchIdx - 1) : '';
+    const isQuotedOrUrl =
+      prevChar === '"' || prevChar === "'" || prevChar === '(';
+
     out += input.slice(pos, matchIdx);
-    let cursor = commaIdx + 1;
+    const payloadStart = commaIdx + 1;
+    let end = payloadStart;
 
-    while (
-      cursor < input.length &&
-      (input.charCodeAt(cursor) === 32 ||
-        input.charCodeAt(cursor) === 9 ||
-        input.charCodeAt(cursor) === 10 ||
-        input.charCodeAt(cursor) === 13)
-    ) {
-      cursor += 1;
-    }
+    if (isQuotedOrUrl) {
+      const bound = getNextBlankBound(payloadStart);
+      const closer = prevChar === '(' ? ')' : prevChar;
+      const closerCode = closer.charCodeAt(0);
+      const closeIdx =
+        closer === ')'
+          ? (() => {
+              const idx = input.indexOf(')', payloadStart);
+              return idx !== -1 && idx < bound ? idx : -1;
+            })()
+          : isEscapedIndex(input, matchIdx - 1)
+            ? findJsonEscapedCloser(input, closerCode, payloadStart, bound)
+            : findUnescapedChar(input, closerCode, payloadStart, bound);
 
-    let end = cursor;
-    if (header.includes(';base64')) {
-      while (end < input.length && isBase64PayloadChar(input.charCodeAt(end))) {
-        end += 1;
-      }
-    } else if (lower.startsWith('<svg', cursor)) {
-      const closeIdx = lower.indexOf('</svg>', cursor);
-      end = closeIdx === -1 ? input.length : closeIdx + '</svg>'.length;
-    } else if (lower.startsWith('%3csvg', cursor)) {
-      const close = findEarliestSvgClose(lower, cursor, [
-        '%3c%2fsvg%3e',
-        '%3c/svg%3e',
-      ]);
-      end = close ? close.idx + close.len : input.length;
-    } else {
-      const nlIdx = lower.indexOf('\n', cursor);
-      const svgIdx = lower.indexOf('<svg', cursor);
-      if (svgIdx !== -1 && (nlIdx === -1 || svgIdx < nlIdx)) {
-        const closeIdx = lower.indexOf('</svg>', cursor);
-        end = closeIdx === -1 ? input.length : closeIdx + '</svg>'.length;
+      if (closeIdx !== -1) {
+        end = closeIdx;
       } else {
-        const close = findEarliestSvgClose(lower, cursor, [
-          '</svg>',
-          '%3c%2fsvg%3e',
-          '%3c/svg%3e',
-        ]);
-        if (close) {
-          end = close.idx + close.len;
-        } else if (
-          lower.startsWith('<', cursor) ||
-          lower.startsWith('%3c', cursor)
-        ) {
-          end = nlIdx === -1 ? input.length : nlIdx;
-        } else {
-          while (
-            end < input.length &&
-            isBase64PayloadChar(input.charCodeAt(end))
-          ) {
-            end += 1;
+        const nlIdx = findNextNewline(input, payloadStart);
+        if (isSvg) {
+          const svgClose = findEarliestSvgClose(
+            lower,
+            payloadStart,
+            SVG_CLOSERS
+          );
+          if (svgClose && svgClose.idx < bound) {
+            end = svgClose.idx + svgClose.len;
+          } else {
+            end = nlIdx === -1 ? input.length : nlIdx;
           }
+        } else {
+          end = nlIdx === -1 ? input.length : nlIdx;
         }
+      }
+    } else if (isBase64) {
+      let cursor = payloadStart;
+      while (
+        cursor < input.length &&
+        isAsciiWhitespace(input.charCodeAt(cursor))
+      ) {
+        cursor += 1;
+      }
+      end = consumeForgivingBase64(input, cursor);
+    } else if (isSvg) {
+      let cursor = payloadStart;
+      while (
+        cursor < input.length &&
+        isAsciiWhitespace(input.charCodeAt(cursor))
+      ) {
+        cursor += 1;
+      }
+      const blankBound = getNextBlankBound(cursor);
+      const svgClose = findEarliestSvgClose(lower, cursor, SVG_CLOSERS);
+      if (svgClose && svgClose.idx < blankBound) {
+        end = svgClose.idx + svgClose.len;
+      } else {
+        const nlIdx = findNextNewline(input, cursor);
+        end = nlIdx === -1 ? input.length : nlIdx;
+      }
+    } else {
+      while (
+        end < input.length &&
+        isUnquotedDataUriChar(input.charCodeAt(end))
+      ) {
+        end += 1;
       }
     }
 
     out += '[REDACTED_DATA_URI]';
     pos = end;
-    matchIdx = lower.indexOf(SVG_HEADER_PREFIX, pos);
+    matchIdx = lower.indexOf('data:', pos);
   }
 
   out += input.slice(pos);
   return out;
 }
+
+/**
+ * Head+tail truncation preserving ~75% head and ~25% tail with an explicit marker.
+ * Guarantees returned string length is strictly <= maxLen.
+ */
+export function truncateHeadTail(input: string, maxLen: number): string {
+  if (input.length <= maxLen) {
+    return input;
+  }
+  const makeMarker = (omitted: number) =>
+    `\n...[TRUNCATED ${omitted} chars]...\n`;
+  let omitted = input.length - maxLen;
+  let marker = makeMarker(omitted);
+  if (marker.length >= maxLen) {
+    return input.slice(0, maxLen);
+  }
+
+  let available = maxLen - marker.length;
+  let headLen = Math.floor(available * 0.75);
+  let tailLen = available - headLen;
+  omitted = input.length - headLen - tailLen;
+  marker = makeMarker(omitted);
+
+  // Re-adjust once if marker digit count grew
+  while (headLen + marker.length + tailLen > maxLen && available > 0) {
+    available = maxLen - marker.length;
+    if (available <= 0) {
+      return input.slice(0, maxLen);
+    }
+    headLen = Math.floor(available * 0.75);
+    tailLen = available - headLen;
+    omitted = input.length - headLen - tailLen;
+    marker = makeMarker(omitted);
+  }
+
+  return `${input.slice(0, headLen)}${marker}${tailLen > 0 ? input.slice(input.length - tailLen) : ''}`;
+}
+
+export const TPK_API_KEY_RE = /\btpk_[A-Za-z0-9_-]{8,}\b/g;
 
 export const DATA_URI_RE =
   /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*,[A-Za-z0-9+/=_%.,:~-]+/gi;
@@ -240,7 +525,10 @@ export function stripControlChars(
 }
 
 /**
- * Truncates raw input BEFORE running any regex so adversarial inputs cannot trigger ReDoS.
+ * Linear-time secret redactor:
+ * 1. Runs `redactDataUris()` BEFORE head+tail truncation so large data URIs never leak tail bytes.
+ * 2. Applies head+tail truncation with an explicit marker before running regexes (ReDoS guard).
+ * 3. Uses cheap fast-path guards so routine log strings bypass unused regex passes.
  */
 export function redactSecretString(
   input: unknown,
@@ -257,58 +545,82 @@ export function redactSecretString(
       ? Math.floor(options.maxLen)
       : DEFAULT_LOG_REDACT_MAX_LEN;
 
-  // Truncate raw input FIRST (ReDoS guard)
   let text = String(input);
+  if (text.length < 8 && !text.includes('@') && !text.includes('=')) {
+    const clean = options.stripControl
+      ? stripControlChars(text, Boolean(options.preserveNewlines))
+      : text;
+    return clean.length > limit ? truncateHeadTail(clean, limit) : clean;
+  }
+
+  // Run unified data URI scanner BEFORE truncation so 50 KiB base64 URIs cannot leak tail bytes
+  if (DATA_URI_FAST_RE.test(text)) {
+    text = redactDataUris(text);
+  }
+
+  // Head+tail truncation BEFORE regex passes (ReDoS guard, preserves tail stack frames)
   if (text.length > limit) {
-    text = text.slice(0, limit);
+    text = truncateHeadTail(text, limit);
   }
 
   if (options.stripControl) {
     text = stripControlChars(text, Boolean(options.preserveNewlines));
   }
 
-  // Inline SVG / generic data URIs and blob URLs
-  text = redactSvgDataUris(text);
-  text = text.replace(DATA_URI_RE, '[REDACTED_DATA_URI]');
-  text = text.replace(BLOB_URL_RE, '[REDACTED_BLOB_URL]');
+  if (BLOB_URL_FAST_RE.test(text)) {
+    text = text.replace(BLOB_URL_RE, '[REDACTED_BLOB_URL]');
+  }
 
-  // URL credentials (https://user:pass@host)
-  text = text.replace(URL_CREDS_RE, '$1[REDACTED]@');
+  if (text.includes('://')) {
+    text = text.replace(URL_CREDS_RE, '$1[REDACTED]@');
+  }
 
   // Known API keys & JWTs run BEFORE generic Bearer/header scrubbers so
   // specific placeholders like [REDACTED_API_KEY] and [REDACTED_JWT] are preserved.
-  text = text.replace(TPK_API_KEY_RE, '[REDACTED_API_KEY]');
-  text = text.replace(PROVIDER_PREFIX_KEY_RE, '$1_[REDACTED]');
-  text = text.replace(SK_DASH_KEY_RE, 'sk-[REDACTED]');
-  text = text.replace(AWS_KEY_RE, 'AKIA[REDACTED]');
-  text = text.replace(GOOGLE_API_KEY_RE, 'AIza[REDACTED]');
-  text = text.replace(JWT_RE, '[REDACTED_JWT]');
+  if (SECRET_TOKEN_FAST_RE.test(text)) {
+    text = text.replace(TPK_API_KEY_RE, '[REDACTED_API_KEY]');
+    text = text.replace(PROVIDER_PREFIX_KEY_RE, '$1_[REDACTED]');
+    text = text.replace(SK_DASH_KEY_RE, 'sk-[REDACTED]');
+    text = text.replace(AWS_KEY_RE, 'AKIA[REDACTED]');
+    text = text.replace(GOOGLE_API_KEY_RE, 'AIza[REDACTED]');
+  }
+  if (text.includes('eyJ')) {
+    text = text.replace(JWT_RE, '[REDACTED_JWT]');
+  }
 
-  // Escaped JSON, double-quoted JSON, and single-quoted object secrets
-  text = text.replace(ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2');
-  text = text.replace(DOUBLE_QUOTED_JSON_SECRET_RE, '$1[REDACTED]$2');
-  text = text.replace(SINGLE_QUOTED_OBJ_SECRET_RE, '$1[REDACTED]$2');
+  if (text.includes(':')) {
+    if (text.includes('\\"')) {
+      text = text.replace(ESCAPED_JSON_SECRET_RE, '$1[REDACTED]$2');
+    }
+    if (text.includes('"')) {
+      text = text.replace(DOUBLE_QUOTED_JSON_SECRET_RE, '$1[REDACTED]$2');
+      text = text.replace(QUOTED_SENSITIVE_HEADER_RE, '$1: "[REDACTED]"');
+      text = text.replace(QUOTED_COOKIE_HEADER_RE, '$1: "[REDACTED]"');
+    }
+    if (text.includes("'")) {
+      text = text.replace(SINGLE_QUOTED_OBJ_SECRET_RE, '$1[REDACTED]$2');
+    }
+    text = text.replace(UNQUOTED_SENSITIVE_HEADER_RE, '$1: [REDACTED]');
+    text = text.replace(UNQUOTED_COOKIE_HEADER_RE, '$1: [REDACTED]');
+  }
 
-  // Sensitive HTTP header values (quoted or unquoted)
-  text = text.replace(QUOTED_SENSITIVE_HEADER_RE, '$1: "[REDACTED]"');
-  text = text.replace(UNQUOTED_SENSITIVE_HEADER_RE, '$1: [REDACTED]');
-  text = text.replace(QUOTED_COOKIE_HEADER_RE, '$1: "[REDACTED]"');
-  text = text.replace(UNQUOTED_COOKIE_HEADER_RE, '$1: [REDACTED]');
+  if (BEARER_FAST_RE.test(text)) {
+    text = text.replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]');
+  }
 
-  // Remaining opaque Bearer tokens (require >=8 chars so prose is preserved)
-  text = text.replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]');
+  if (text.includes('=')) {
+    text = text.replace(ALWAYS_SENSITIVE_KV_RE, '$1=[REDACTED]');
+    if (text.includes('?') || text.includes('&')) {
+      text = text.replace(QUERY_ONLY_SENSITIVE_PARAM_RE, '$1[REDACTED]');
+    }
+  }
 
-  // Sensitive key=value pairs and ? / & scoped query parameters
-  text = text.replace(ALWAYS_SENSITIVE_KV_RE, '$1=[REDACTED]');
-  text = text.replace(QUERY_ONLY_SENSITIVE_PARAM_RE, '$1[REDACTED]');
-
-  // Optional email scrubbing (fast '@' pre-check prevents unnecessary scans)
   if (options.redactEmails !== false && text.includes('@')) {
     text = text.replace(EMAIL_RE, '[REDACTED_EMAIL]');
   }
 
   if (text.length > limit) {
-    return text.slice(0, limit);
+    return truncateHeadTail(text, limit);
   }
   return text;
 }
