@@ -153,12 +153,12 @@ async function setupRoutes(page: Page) {
   });
 }
 
-test('editor opens landscape and portrait thumbnails fully with full-height viewport and auto-fit zoom', async ({ page }) => {
+test('editor opens landscape and portrait thumbnails fully with full-height viewport and auto-fit zoom', { tag: '@ci-mocked' }, async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 960 });
   await setupRoutes(page);
 
   // 1) Landscape 1280x720
-  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'networkidle' });
+  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'domcontentloaded' });
   await expect(page.getByText('1280 × 720')).toBeVisible({ timeout: 15000 });
   await expect(page.getByText('Background')).toBeVisible();
   await page.waitForTimeout(400);
@@ -182,7 +182,7 @@ test('editor opens landscape and portrait thumbnails fully with full-height view
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '01-landscape-1280x720.png') });
 
   // 2) Portrait 1080x1920
-  await page.goto(`${BASE_URL}/studio/portrait-1`, { waitUntil: 'networkidle' });
+  await page.goto(`${BASE_URL}/studio/portrait-1`, { waitUntil: 'domcontentloaded' });
   await expect(page.getByText('1080 × 1920')).toBeVisible({ timeout: 15000 });
   await page.waitForTimeout(400);
 
@@ -200,11 +200,11 @@ test('editor opens landscape and portrait thumbnails fully with full-height view
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-portrait-1080x1920.png') });
 });
 
-test('both floating toolbars sit clear of canvas/Ask AI, drag smoothly, and snap back on double-click', async ({ page }) => {
+test('both floating toolbars sit clear of canvas/Ask AI, drag smoothly, and snap back on double-click', { tag: '@ci-mocked' }, async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 960 });
   await setupRoutes(page);
 
-  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'networkidle' });
+  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'domcontentloaded' });
   await expect(page.getByText('1280 × 720')).toBeVisible({ timeout: 15000 });
   await expect(page.getByText('Background')).toBeVisible();
   await page.waitForTimeout(400);
@@ -269,4 +269,18 @@ test('both floating toolbars sit clear of canvas/Ask AI, drag smoothly, and snap
   await page.waitForTimeout(200);
   const resetTop = (await page.locator('.contextual-toolbar').boundingBox())!.y;
   expect(Math.abs(resetTop - beforeTop)).toBeLessThan(4);
+});
+
+test('TC-A28: switching between documents enforces documentId store isolation', { tag: '@ci-mocked' }, async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 960 });
+  await setupRoutes(page);
+
+  await page.goto(`${BASE_URL}/studio/landscape-1`, { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('1280 × 720')).toBeVisible({ timeout: 15000 });
+  await page.getByText('Background').first().click();
+
+  // Navigate to portrait-1 -> must hydrate cleanly with 1080x1920 and zero stale landscape state
+  await page.goto(`${BASE_URL}/studio/portrait-1`, { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('1080 × 1920')).toBeVisible({ timeout: 15000 });
+  await expect(page.getByText('1280 × 720')).toBeHidden();
 });

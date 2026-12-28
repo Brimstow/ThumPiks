@@ -141,7 +141,7 @@ async function adminDelete(request: APIRequestContext, url: string, token: strin
 /** Login via the login page UI. */
 async function loginUI(page: Page, creds = TEST_USER) {
   await page.goto(`${BASE_URL}/login`);
-  await page.waitForLoadState('networkidle');
+  await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('h2:has-text("Sign in")', { timeout: 15_000 });
 
   await page.getByRole('textbox', { name: /username or email/i }).fill(creds.username);

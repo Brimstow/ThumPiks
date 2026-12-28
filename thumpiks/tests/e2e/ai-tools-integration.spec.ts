@@ -37,7 +37,7 @@ const LLM_TEST_USER = {
 
 async function loginUser(page: Page, credentials = TEST_USER) {
   await page.goto(`${BASE_URL}/login`);
-  await page.waitForLoadState('networkidle');
+  await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('text=Sign in to your account', { timeout: 10000 });
 
   const emailInput = page.locator('input[placeholder*="email"], input[name="email"]').first();
@@ -54,16 +54,16 @@ async function loginUser(page: Page, credentials = TEST_USER) {
 
 async function navigateToEditor(page: Page) {
   await page.goto(`${BASE_URL}/dashboard/editor`);
-  await page.waitForLoadState('networkidle');
+  await page.waitForLoadState('domcontentloaded');
   await page.waitForSelector('h1:has-text("Thumbnail Studio")', { timeout: 15000 });
 }
 
 async function navigateToEditorWithThumbnail(page: Page) {
   // Go to My Thumbnails first to find a thumbnail to edit
   await page.click('button:has-text("My Thumbnails")');
-  await page.waitForLoadState('networkidle');
+  await page.waitForLoadState('domcontentloaded');
 
-  const thumbnailCard = page.locator('.thumbnail-card, [data-testid="thumbnail-card"]').first();
+  const thumbnailCard = page.locator('.thumbnail-card, [data-testid="thumbnail-card"], a[href*="/dashboard/editor/"], a[href*="/studio/"]').first();
   const hasThumbnails = await thumbnailCard.isVisible({ timeout: 5000 }).catch(() => false);
 
   if (hasThumbnails) {

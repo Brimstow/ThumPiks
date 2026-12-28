@@ -97,6 +97,35 @@ export default defineConfig({
         headless: true,
       },
     },
+
+    // Track A: Deterministic route-mocked CI-safe suite (0 AI credits)
+    {
+      name: 'ci-mocked',
+      grepInvert: /@staging-smoke/,
+      retries: process.env.CI ? 1 : 0,
+      use: {
+        ...devices['Desktop Chrome'],
+        headless: true,
+        baseURL: process.env.BASE_URL || 'http://localhost:8556',
+        trace: 'on-first-retry',
+      },
+    },
+
+    // Track B: Live Staging E2E smoke suite (Netlify + Railway Staging)
+    {
+      name: 'staging-smoke',
+      grep: /@staging-smoke/,
+      retries: 0,
+      timeout: 90 * 1000,
+      use: {
+        ...devices['Desktop Chrome'],
+        headless: true,
+        baseURL:
+          process.env.STAGING_BASE_URL ||
+          'https://staging--thumbnail-maker-studio.netlify.app',
+        trace: 'retain-on-failure',
+      },
+    },
   ],
   
   // Run local dev server before starting tests

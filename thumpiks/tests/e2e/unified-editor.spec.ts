@@ -122,7 +122,7 @@ test.describe('Unified Editor E2E Flow', () => {
       await navigateToMyThumbnails(page);
       
       // Wait for thumbnail grid to load
-      await page.waitForSelector('.thumbnail-card, [data-testid="thumbnail-card"]', { timeout: 10000 });
+      await page.waitForSelector('.thumbnail-card, [data-testid="thumbnail-card"], a[href*="/dashboard/editor/"], a[href*="/studio/"]', { timeout: 10000 });
       console.log('  ✓ Thumbnail grid loaded');
       
       // Take screenshot
@@ -137,7 +137,7 @@ test.describe('Unified Editor E2E Flow', () => {
       console.log('\n✏️ STEP 2: Opening editor for thumbnail...');
       
       // Hover over the first thumbnail card to reveal Edit button
-      const firstCard = page.locator('.thumbnail-card, [data-testid="thumbnail-card"]').first();
+      const firstCard = page.locator('.thumbnail-card, [data-testid="thumbnail-card"], a[href*="/dashboard/editor/"], a[href*="/studio/"]').first();
       await firstCard.hover();
       await page.waitForTimeout(500);
       
@@ -339,10 +339,10 @@ test.describe('Unified Editor E2E Flow', () => {
       await navigateToMyThumbnails(page);
       
       // Wait for thumbnails to load
-      await page.waitForSelector('.thumbnail-card', { timeout: 10000 });
+      await page.waitForSelector('.thumbnail-card, [data-testid="thumbnail-card"], a[href*="/dashboard/editor/"], a[href*="/studio/"]', { timeout: 10000 });
       
       // Get first thumbnail card's edit link
-      const firstCard = page.locator('.thumbnail-card').first();
+      const firstCard = page.locator('.thumbnail-card, [data-testid="thumbnail-card"], a[href*="/dashboard/editor/"], a[href*="/studio/"]').first();
       await firstCard.hover();
       
       // Find the thumbnail ID from data attribute or href

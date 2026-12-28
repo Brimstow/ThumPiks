@@ -1,4 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
+import { mockBaseApiRoutes, seedEditorStorage } from './helpers/e2e-utils';
 
 /**
  * E2E Test Suite: Canvas Editor Tools
@@ -66,14 +67,29 @@ async function expectActiveTool(page: Page, toolId: string) {
   await expect(btn).toHaveClass(/tool-button--active/);
 }
 
-test.describe('Canvas Editor Tools - E2E', () => {
+test.describe('Canvas Editor Tools - E2E', { tag: '@ci-mocked' }, () => {
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await page.goto(`${BASE_URL}/test-studio`);
+    await mockBaseApiRoutes(page, { authenticated: true });
+    await seedEditorStorage(page, {
+      railMode: 'classic',
+      chatMode: 'docked',
+      chatCollapsed: true,
+      editorMode: 'pro',
+    });
+    await page.goto(`${BASE_URL}/test-studio`, { waitUntil: 'domcontentloaded' });
     // Wait for editor to fully load
     await page.waitForSelector('h1:has-text("Thumbnail Studio")', { timeout: 15000 });
     await page.waitForSelector('.canvas-container', { timeout: 10000 });
     await page.waitForSelector('.tools-panel', { timeout: 10000 });
+    // Expand More Tools drawer when collapsed so conditional PR #45/WS3 drawer tools are mounted
+    const moreToggle = page.locator('.tools-panel__more-toggle');
+    if (
+      (await moreToggle.isVisible().catch(() => false)) &&
+      (await moreToggle.getAttribute('aria-expanded')) === 'false'
+    ) {
+      await moreToggle.click();
+    }
   });
 
   // =========================================================================
@@ -601,19 +617,19 @@ test.describe('Canvas Editor Tools - E2E', () => {
   // =========================================================================
   test.describe('Suite 10: View Controls', () => {
     test('heatmap toggle button present', async ({ page }) => {
-      const btn = page.locator('.view-control-btn:has-text("Heatmap")');
+      const btn = page.getByRole('button', { name: 'Heatmap', exact: true });
       await expect(btn).toBeVisible();
       console.log('  ✓ Heatmap toggle visible');
     });
 
     test('platform preview toggle present', async ({ page }) => {
-      const btn = page.locator('.view-control-btn:has-text("Platform")');
+      const btn = page.getByRole('button', { name: 'Platform', exact: true });
       await expect(btn).toBeVisible();
       console.log('  ✓ Platform preview toggle visible');
     });
 
     test('smart guides toggle present', async ({ page }) => {
-      const btn = page.locator('.view-control-btn:has-text("Guides")');
+      const btn = page.getByRole('button', { name: 'Guides', exact: true });
       await expect(btn).toBeVisible();
       console.log('  ✓ Smart guides toggle visible');
     });

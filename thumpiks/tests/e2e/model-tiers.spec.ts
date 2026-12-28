@@ -55,7 +55,7 @@ test.describe('Model Tier UI', () => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
 
     // Wait for page to load
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Should see AI tools section
     await expect(page.locator('text=AI Image Generation')).toBeVisible({ timeout: 10000 });
@@ -63,7 +63,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector appears for Generate tool', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Generate tool
     await page.click('text=AI Image Generation');
@@ -79,7 +79,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector appears for Inpaint tool', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Inpaint tool
     await page.click('text=AI Inpainting');
@@ -90,7 +90,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector appears for Face Swap tool', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Face Swap tool
     await page.click('text=Face Swap');
@@ -101,7 +101,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector appears for Upscale tool', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Upscale tool (may be named differently)
     await page.click('text=Upscale').catch(() => page.click('text=AI Upscale'));
@@ -112,7 +112,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector does NOT appear for Background Removal', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Background Removal tool
     await page.click('text=Background Removal');
@@ -126,7 +126,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier selector does NOT appear for Enhance tool', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Enhance tool
     await page.click('text=Enhance').catch(() => page.click('text=Image Enhancement'));
@@ -140,7 +140,7 @@ test.describe('Model Tier UI', () => {
 
   test('Switching tiers updates selection', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Generate tool
     await page.click('text=AI Image Generation');
@@ -165,7 +165,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier shows model attribution (Intel Inside)', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Generate tool
     await page.click('text=AI Image Generation');
@@ -183,7 +183,7 @@ test.describe('Model Tier UI', () => {
 
   test('Tier credits are displayed', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Generate tool
     await page.click('text=AI Image Generation');
@@ -205,7 +205,7 @@ test.describe('Model Tier API Integration', () => {
 
   test('Generate request includes tier parameter', async ({ page }) => {
     await page.goto(`${BASE_URL}/dashboard/ai-tools`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Generate tool
     await page.click('text=AI Image Generation');

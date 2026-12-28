@@ -98,7 +98,22 @@ async function setupWithSeededLayer(page: Page) {
       return;
     }
     if (url.includes('/api/thumbnails/ai/models')) {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ configured: true, tiers: {}, flatTools: {}, tieredToolIds: [] }) });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          configured: true,
+          tiers: {},
+          flatTools: {
+            decompose: { toolId: 'decompose', credits: 14, modelLabel: 'Smart Decompose', estimatedTime: '~12s' },
+            'decompose-multi': { toolId: 'decompose-multi', credits: 16, modelLabel: 'Multi Decompose', estimatedTime: '~15s' },
+            'decompose-full': { toolId: 'decompose-full', credits: 18, modelLabel: 'Full Decompose', estimatedTime: '~16s' },
+            'magic-grab': { toolId: 'magic-grab', credits: 12, modelLabel: 'Magic Grab', estimatedTime: '~10s' },
+            'grab-text': { toolId: 'grab-text', credits: 10, modelLabel: 'Grab Text', estimatedTime: '~9s' },
+          },
+          tieredToolIds: [],
+        }),
+      });
       return;
     }
     if (url.includes('/api/thumbnails/ai/decompose')) {
@@ -302,7 +317,7 @@ async function readEditorLayers(page: Page) {
   });
 }
 
-test.describe('PR 2 — 3-Tier Smart Decompose / Magic Grab / Grab Text', () => {
+test.describe('PR 2 — 3-Tier Smart Decompose / Magic Grab / Grab Text', { tag: '@ci-mocked' }, () => {
   test('Tier 1 Decompose + Multi-Object + Text, Tier 2 Magic Grab, Tier 3 Grab Text & Single Undo', async ({
     page,
   }) => {
