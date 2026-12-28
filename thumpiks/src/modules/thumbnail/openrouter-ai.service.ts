@@ -271,12 +271,19 @@ export class OpenRouterAIService {
    * @param prompt Text prompt for image generation
    * @param model Specific model to use (must support image output)
    * @param style Style of the image (bold, minimalist, dramatic, cinematic, professional, creative, gaming)
+   * @param options Optional generation overrides (reference images, text-free plate mode, aspect/size)
    * @returns Array of image URLs (base64 data URLs)
    */
   async generateImages(
     prompt: string,
     model: string = this.defaultImageModel,
-    style: string = 'default'
+    style: string = 'default',
+    options?: {
+      referenceImages?: string[] | undefined;
+      textFree?: boolean | undefined;
+      aspectRatio?: string | undefined;
+      imageSize?: '1K' | '2K' | '4K' | undefined;
+    }
   ): Promise<string[]> {
     if (!this.apiKey) {
       throw new Error('OpenRouter API key not configured');
@@ -287,16 +294,39 @@ export class OpenRouterAIService {
     }
 
     // Apply style modifications to prompt
-    const styledPrompt = this.applyStyle(prompt, style);
+    const styledPrompt = this.applyStyle(prompt, style, {
+      textFree: options?.textFree,
+    });
 
     // Use 16:9 aspect ratio for thumbnails by default
-    const aspectRatio = OpenRouterAIService.ASPECT_RATIOS.LANDSCAPE_16_9;
+    const aspectRatio =
+      options?.aspectRatio || OpenRouterAIService.ASPECT_RATIOS.LANDSCAPE_16_9;
+
+    const refs = options?.referenceImages?.filter(Boolean);
+    if (refs && refs.length > 0) {
+      if (OpenRouterAIService.usesDedicatedImagesEndpoint(model)) {
+        return await this.executeDedicatedImageRequest(
+          styledPrompt,
+          model,
+          aspectRatio,
+          options?.imageSize,
+          refs,
+          'generate'
+        );
+      }
+      return await this.callImageAPIWithMultipleImages(
+        refs,
+        styledPrompt,
+        model,
+        'generate'
+      );
+    }
 
     return await this.callImageAPI(
       styledPrompt,
       model,
       aspectRatio,
-      undefined,
+      options?.imageSize,
       'generate'
     );
   }
@@ -335,26 +365,36 @@ export class OpenRouterAIService {
   /**
    * Apply style modifications to prompt for OpenRouter image models
    */
-  private applyStyle(prompt: string, style: string): string {
+  private applyStyle(
+    prompt: string,
+    style: string,
+    options?: { textFree?: boolean | undefined }
+  ): string {
+    const textFree = Boolean(options?.textFree);
+    const suffix = textFree
+      ? ' No text, no letters, no numbers, no readable UI labels, no captions, no watermark.'
+      : '';
     switch (style.toLowerCase()) {
       case 'bold':
-        return `Generate an image: Bold, eye-catching design with high contrast and vibrant colors. ${prompt}. Make it visually striking with a clear focal point.`;
+        return `Generate an image: Bold, eye-catching design with high contrast and vibrant colors. ${prompt}. Make it visually striking with a clear focal point.${suffix}`;
       case 'minimalist':
-        return `Generate an image: Minimalist design with clean lines and simple elements. ${prompt}. Keep it elegant and uncluttered.`;
+        return `Generate an image: Minimalist design with clean lines and simple elements. ${prompt}. Keep it elegant and uncluttered.${suffix}`;
       case 'dramatic':
-        return `Generate an image: Dramatic style with strong lighting and high contrast. ${prompt}. Give it a cinematic, impactful feel.`;
+        return `Generate an image: Dramatic style with strong lighting and high contrast. ${prompt}. Give it a cinematic, impactful feel.${suffix}`;
       case 'cinematic':
-        return `Generate an image: Cinematic style with movie poster quality, professional photography, dramatic composition and lighting. ${prompt}. Make it look like a high-budget film frame.`;
+        return `Generate an image: Cinematic style with movie poster quality, professional photography, dramatic composition and lighting. ${prompt}. Make it look like a high-budget film frame.${suffix}`;
       case 'professional':
-        return `Generate an image: Professional, corporate style with clean design, business-like aesthetic, trustworthy and polished look. ${prompt}. Keep it sophisticated and credible.`;
+        return `Generate an image: Professional, corporate style with clean design, business-like aesthetic, trustworthy and polished look. ${prompt}. Keep it sophisticated and credible.${suffix}`;
       case 'creative':
-        return `Generate an image: Creative, artistic style with unique perspective, artistic flair and imaginative design. ${prompt}. Make it eye-catching with creative visual elements.`;
+        return `Generate an image: Creative, artistic style with unique perspective, artistic flair and imaginative design. ${prompt}. Make it eye-catching with creative visual elements.${suffix}`;
       case 'gaming':
-        return `Generate an image: Gaming-style with energetic, action-packed visuals, vibrant neon colors and gaming aesthetic. ${prompt}. Make it exciting and dynamic like a game thumbnail.`;
+        return `Generate an image: Gaming-style with energetic, action-packed visuals, vibrant neon colors and gaming aesthetic. ${prompt}. Make it exciting and dynamic like a game thumbnail.${suffix}`;
       case 'thumbnail':
-        return `Generate a YouTube thumbnail image: ${prompt}. Make it eye-catching with bold colors, high contrast, clear text, suitable for a video thumbnail.`;
+        return textFree
+          ? `Generate a YouTube thumbnail background plate: ${prompt}. Make it eye-catching with bold colors and high contrast, leaving clean negative space.${suffix}`
+          : `Generate a YouTube thumbnail image: ${prompt}. Make it eye-catching with bold colors, high contrast, clear text, suitable for a video thumbnail.`;
       default:
-        return `Generate an image: ${prompt}`;
+        return `Generate an image: ${prompt}${suffix}`;
     }
   }
 

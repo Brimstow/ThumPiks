@@ -1,7 +1,9 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Video, Layers, Wand2, FileText, Link2, UploadCloud, MonitorPlay, Smartphone, Instagram, Maximize2, Plus, Trash2, Save } from 'lucide-react';
-import CreateThumbnail from '../components/CreateThumbnail';
+import CreateThumbnail, {
+  type CreateThumbnailLayeredOptions,
+} from '../components/CreateThumbnail';
 import { authPost, createAIToolAbortController } from '../utils/api';
 
 interface AspectRatioPreset {
@@ -34,6 +36,17 @@ const CreatePlusPage: React.FC = () => {
   const [savedPresets, setSavedPresets] = useState<CustomPreset[]>([]);
   const [showCustomPresetInput, setShowCustomPresetInput] = useState(false);
   const [showInstagramOptions, setShowInstagramOptions] = useState(false);
+  const [generatedBets, setGeneratedBets] = useState<
+    Array<{
+      id: string;
+      title: string;
+      imageUrl: string;
+      studioPath: string;
+      archetype?: string;
+      textLane?: string;
+      headline?: string;
+    }>
+  >([]);
   const [selectedInstagramRatio, setSelectedInstagramRatio] = useState<'1:1' | '4:5' | '16:9'>('1:1');
 
   // Instagram sub-options
@@ -147,14 +160,41 @@ const CreatePlusPage: React.FC = () => {
     return { platform: 'Custom', width: customWidth, height: customHeight, name: 'Custom' };
   }, [selectedPreset, customWidth, customHeight, platformPresets, savedPresets]);
 
-  // AI prompt thumbnail creation handler
-  const handleAiPromptCreate = useCallback(async (prompt: string, style: string, projectId: string) => {
+  // AI prompt thumbnail creation handler (Editor PR 3: layered 3-bet pipeline)
+  const handleAiPromptCreate = useCallback(async (
+    prompt: string,
+    style: string,
+    projectId: string,
+    options?: CreateThumbnailLayeredOptions
+  ) => {
     setShowAiPromptModal(false);
     setIsGenerating(true);
     try {
-      // JJ: Per-tool AbortController with timeout (55s for generate)
       const { controller, timeoutId } = createAIToolAbortController('generate');
-      const response = await authPost('/api/thumbnails/ai/generate', { prompt, style, tier: 'standard' }, { signal: controller.signal });
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `gen-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const isUuidProject =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId);
+
+      const response = await authPost(
+        '/api/thumbnails/generate-variants',
+        {
+          prompt,
+          style,
+          variants: options?.variants ?? 1,
+          tier: options?.tier ?? 'standard',
+          layered: options?.layered ?? true,
+          ...(isUuidProject ? { projectId } : {}),
+          ...(options?.headline ? { headline: options.headline } : {}),
+          ...(options?.assets ? { assets: options.assets } : {}),
+        },
+        {
+          signal: controller.signal,
+          headers: { 'Idempotency-Key': idempotencyKey },
+        }
+      );
       clearTimeout(timeoutId);
 
       if (response.status === 402) {
@@ -170,21 +210,19 @@ const CreatePlusPage: React.FC = () => {
       }
 
       const data = await response.json();
+      const createdVariants = Array.isArray(data.variants) ? data.variants : [];
 
-      if (!data.success || !data.images || data.images.length === 0) {
+      if (createdVariants.length === 0) {
         throw new Error('No images generated');
       }
 
-      // Navigate to editor with the generated image
-      navigate('/dashboard/editor', {
-        state: {
-          initialImage: data.images[0],
-          projectId,
-          prompt,
-          style,
-          platformPreset: getSelectedPlatformPreset(),
-        },
-      });
+      if (createdVariants.length === 1) {
+        const first = createdVariants[0];
+        navigate(first.studioPath || `/dashboard/editor/${first.id}`);
+        return;
+      }
+
+      setGeneratedBets(createdVariants);
     } catch (error) {
       console.error('AI generation error:', error);
       alert(error instanceof Error ? error.message : 'Failed to generate thumbnail');
@@ -377,8 +415,9 @@ const CreatePlusPage: React.FC = () => {
                   <h3 className="text-base font-semibold text-slate-200 mb-4">Create Custom Preset</h3>
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                     <div>
-                      <label className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Width (px)</label>
+                      <label htmlFor="custom-preset-width" className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Width (px)</label>
                       <input
+                        id="custom-preset-width"
                         type="number"
                         value={customWidth}
                         onChange={(e) => setCustomWidth(Number(e.target.value))}
@@ -386,8 +425,9 @@ const CreatePlusPage: React.FC = () => {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Height (px)</label>
+                      <label htmlFor="custom-preset-height" className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Height (px)</label>
                       <input
+                        id="custom-preset-height"
                         type="number"
                         value={customHeight}
                         onChange={(e) => setCustomHeight(Number(e.target.value))}
@@ -395,8 +435,9 @@ const CreatePlusPage: React.FC = () => {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Preset Name</label>
+                      <label htmlFor="custom-preset-name" className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wide">Preset Name</label>
                       <input
+                        id="custom-preset-name"
                         type="text"
                         value={customPresetName}
                         onChange={(e) => setCustomPresetName(e.target.value)}
@@ -553,6 +594,73 @@ const CreatePlusPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* 3-Bet Layered Variant Picker Modal */}
+      {generatedBets.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-4xl rounded-2xl bg-slate-900 border border-slate-700 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Choose a Click Bet to Edit</h2>
+                <p className="text-xs text-slate-400">
+                  Each variant opens in Studio with editable text, scrim, and real-asset layers.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGeneratedBets([])}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {generatedBets.map(bet => (
+                <div
+                  key={bet.id}
+                  className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex flex-col"
+                >
+                  <img
+                    src={bet.imageUrl}
+                    alt={bet.title}
+                    className="w-full aspect-video object-cover bg-slate-800"
+                  />
+                  <div className="p-3 flex flex-col gap-2 flex-1 justify-between">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap gap-1.5">
+                        {bet.archetype && (
+                          <span className="px-2 py-0.5 rounded-full text-xs bg-indigo-500/20 text-indigo-200 border border-indigo-500/30">
+                            {bet.archetype}
+                          </span>
+                        )}
+                        {bet.textLane && (
+                          <span className="px-2 py-0.5 rounded-full text-xs bg-slate-800 text-slate-300 border border-slate-700">
+                            {bet.textLane}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-300 truncate" title={bet.title}>
+                        {bet.headline || bet.title}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const dest = bet.studioPath || `/dashboard/editor/${bet.id}`;
+                        setGeneratedBets([]);
+                        navigate(dest);
+                      }}
+                      className="w-full py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
+                    >
+                      Open in Studio
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* AI Prompt Modal */}
       {showAiPromptModal && (

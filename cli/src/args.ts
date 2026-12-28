@@ -55,6 +55,12 @@ export type ParsedCommand =
         brandKit?: boolean | string;
         outDir?: string;
         idempotencyKey?: string;
+        faces?: string[];
+        logo?: string;
+        screenshot?: string;
+        inspire?: string;
+        headline?: string;
+        flat?: boolean;
       };
     }
   | {
@@ -104,10 +110,17 @@ Commands:
   auth status                            Show active auth source, user, and scopes
   auth logout [--force]                  Revoke current CLI key and clear local creds
   brand-kits list                        List your brand kit settings
-  generate --prompt <text> [options]     Generate 1..4 thumbnail variants
+  generate --prompt <text> [options]     Generate 1..4 thumbnail variants (layered by default)
+    --prompt <text>                      1..1000 character concept or video brief
     --variants <1-4>                     Number of variants (default: 1)
     --tier <flash|standard|pro>          Model quality tier (default: standard)
     --style <style>                      Optional preset (${VALID_STYLES.join(', ')})
+    --headline <text>                    Optional headline override (max 80 chars)
+    --face <path>                        Subject face reference (repeatable, max 3)
+    --logo <path>                        Crisp brand logo PNG/JPG/WebP/SVG (max 5 MiB)
+    --screenshot <path>                  Crisp UI screenshot PNG/JPG/WebP (max 5 MiB)
+    --inspire <yt-url|path>              Inspiration YouTube URL or image (planner only)
+    --flat                               Opt out of layered mode (direct raw render)
     --project-id <id>                    Target project ID
     --brand-kit [id]                     Apply default brand kit or specific ID
     --no-brand-kit                       Explicitly disable brand kit enrichment
@@ -405,6 +418,55 @@ function parsePositiveInt(
   return n;
 }
 
+function extractFaceFlags(args: string[]): {
+  faces: string[];
+  remaining: string[];
+} {
+  const faces: string[] = [];
+  const remaining: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      remaining.push(...args.slice(i));
+      break;
+    }
+    if (arg.startsWith('--face=')) {
+      const val = arg.slice('--face='.length).trim();
+      if (!val) {
+        throw new CliError('`--face` requires a non-empty file path.', {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      faces.push(val);
+      continue;
+    }
+    if (arg === '--face') {
+      const next = args[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new CliError('`--face` requires a file path value.', {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      faces.push(next.trim());
+      i += 1;
+      continue;
+    }
+    remaining.push(arg);
+  }
+
+  if (faces.length > 3) {
+    throw new CliError('At most 3 `--face` reference images are allowed.', {
+      code: 'INVALID_ARGUMENTS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+
+  return { faces, remaining };
+}
+
 function extractBrandKitFlag(args: string[]): {
   brandKit?: boolean | string;
   remaining: string[];
@@ -570,7 +632,8 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
 
   if (primary === 'generate') {
     const rawSubArgs = dropLeadingPositionals(restAfterGlobal, 1);
-    const { brandKit, remaining } = extractBrandKitFlag(rawSubArgs);
+    const { brandKit, remaining: afterBrand } = extractBrandKitFlag(rawSubArgs);
+    const { faces, remaining } = extractFaceFlags(afterBrand);
     const sub = parseStrict(remaining, {
       prompt: { type: 'string' },
       variants: { type: 'string' },
@@ -579,6 +642,11 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       'project-id': { type: 'string' },
       out: { type: 'string' },
       'idempotency-key': { type: 'string' },
+      logo: { type: 'string' },
+      screenshot: { type: 'string' },
+      inspire: { type: 'string' },
+      headline: { type: 'string' },
+      flat: { type: 'boolean' },
     } as const);
 
     if (sub.positionals.length > 0) {
@@ -617,6 +685,19 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       );
     }
 
+    const headline = getStringFlag(sub.values, 'headline')?.trim();
+    if (headline && headline.length > 80) {
+      throw new CliError('`--headline` must be at most 80 characters.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+
+    const logo = getStringFlag(sub.values, 'logo')?.trim();
+    const screenshot = getStringFlag(sub.values, 'screenshot')?.trim();
+    const inspire = getStringFlag(sub.values, 'inspire')?.trim();
+    const flat = getBoolFlag(sub.values, 'flat');
+
     return {
       kind: 'command',
       command: 'generate',
@@ -636,6 +717,12 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(getStringFlag(sub.values, 'idempotency-key')
           ? { idempotencyKey: getStringFlag(sub.values, 'idempotency-key') }
           : {}),
+        ...(faces.length > 0 ? { faces } : {}),
+        ...(logo ? { logo } : {}),
+        ...(screenshot ? { screenshot } : {}),
+        ...(inspire ? { inspire } : {}),
+        ...(headline ? { headline } : {}),
+        ...(flat ? { flat: true } : {}),
       },
     };
   }

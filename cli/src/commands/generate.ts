@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -6,7 +7,7 @@ import {
   type GenerationTier,
   type ThumbnailStyle,
 } from '../constants.js';
-import { redactSecrets } from '../errors.js';
+import { CliError, redactSecrets } from '../errors.js';
 import { preflightOutputPath, writeFileAtomic } from '../fs-atomic.js';
 import type { ThumPiksHttpClient } from '../http.js';
 import type { OutputWriter } from '../output.js';
@@ -20,6 +21,12 @@ export interface GenerateOptions {
   brandKit?: boolean | string;
   outDir?: string;
   idempotencyKey?: string;
+  faces?: string[];
+  logo?: string;
+  screenshot?: string;
+  inspire?: string;
+  headline?: string;
+  flat?: boolean;
 }
 
 interface GeneratedVariant {
@@ -30,6 +37,10 @@ interface GeneratedVariant {
   exportUrl?: string;
   studioPath?: string;
   studioUrl?: string;
+  layered?: boolean;
+  archetype?: string;
+  textLane?: string;
+  headline?: string;
   localPath?: string;
   downloadError?: string;
 }
@@ -39,6 +50,8 @@ interface GenerateVariantsResponse {
   projectId?: string;
   projectUrl?: string;
   brandKitApplied?: boolean;
+  plannerFallback?: boolean;
+  plannerModel?: string;
   requested?: number;
   succeeded?: number;
   failed?: number;
@@ -50,8 +63,77 @@ interface GenerateVariantsResponse {
   errors?: Array<{ index: number; message: string }>;
 }
 
+const MAX_LOCAL_ASSET_BYTES = 5 * 1024 * 1024;
+
 function sanitizeFileToken(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'variant';
+}
+
+function mimeFromExtension(filePath: string, role: 'face' | 'logo' | 'screenshot' | 'inspire'): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.svg') {
+    if (role !== 'logo') {
+      throw new CliError(
+        `SVG files are only supported for --logo (got "${filePath}" for --${role}).`,
+        { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    return 'image/svg+xml';
+  }
+  throw new CliError(
+    `Unsupported image extension "${ext || '(none)'}" for --${role}. Use .png, .jpg, .webp${role === 'logo' ? ', or .svg' : ''}.`,
+    { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+  );
+}
+
+async function resolveAssetInput(
+  raw: string,
+  role: 'face' | 'logo' | 'screenshot' | 'inspire'
+): Promise<string> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (role === 'inspire') {
+      // Server validates strictly to YouTube ID + i.ytimg.com (zero SSRF)
+      return trimmed;
+    }
+    throw new CliError(
+      `--${role} must be a local file path (remote URLs are only accepted on --inspire for YouTube links).`,
+      { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+    );
+  }
+
+  const resolved = path.resolve(trimmed);
+  let stat;
+  try {
+    stat = await fs.stat(resolved);
+  } catch {
+    throw new CliError(`Asset file not found for --${role}: "${trimmed}".`, {
+      code: 'ASSET_NOT_FOUND',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  if (!stat.isFile()) {
+    throw new CliError(`Asset path for --${role} is not a file: "${trimmed}".`, {
+      code: 'INVALID_ASSETS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  if (stat.size === 0 || stat.size > MAX_LOCAL_ASSET_BYTES) {
+    throw new CliError(
+      `Asset file for --${role} must be between 1 byte and 5 MiB (got ${stat.size} bytes).`,
+      { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+    );
+  }
+
+  const mime = mimeFromExtension(resolved, role);
+  const buf = await fs.readFile(resolved);
+  return `data:${mime};base64,${buf.toString('base64')}`;
 }
 
 export async function runGenerate(
@@ -64,14 +146,36 @@ export async function runGenerate(
     ? await preflightOutputPath(options.outDir, 'dir')
     : undefined;
 
+  // Resolve and validate typed reference assets BEFORE spending credits
+  const assets: Record<string, unknown> = {};
+  if (options.faces && options.faces.length > 0) {
+    const faceUris: string[] = [];
+    for (const facePath of options.faces) {
+      faceUris.push(await resolveAssetInput(facePath, 'face'));
+    }
+    assets.faces = faceUris;
+  }
+  if (options.logo) {
+    assets.logo = await resolveAssetInput(options.logo, 'logo');
+  }
+  if (options.screenshot) {
+    assets.screenshot = await resolveAssetInput(options.screenshot, 'screenshot');
+  }
+  if (options.inspire) {
+    assets.inspire = await resolveAssetInput(options.inspire, 'inspire');
+  }
+
   const idempotencyKey = options.idempotencyKey?.trim() || randomUUID();
   const payload: Record<string, unknown> = {
     prompt: options.prompt,
     variants: options.variants,
     tier: options.tier,
+    layered: !options.flat,
     ...(options.style ? { style: options.style } : {}),
     ...(options.projectId ? { projectId: options.projectId } : {}),
     ...(options.brandKit !== undefined ? { brandKit: options.brandKit } : {}),
+    ...(options.headline ? { headline: options.headline } : {}),
+    ...(Object.keys(assets).length > 0 ? { assets } : {}),
   };
 
   output.info(`Generating ${options.variants} thumbnail variant(s) (${options.tier})...`);
@@ -96,6 +200,9 @@ export async function runGenerate(
   }
   if (data.refundPending) {
     warnings.push('A partial credit refund is pending settlement.');
+  }
+  if (data.plannerFallback) {
+    warnings.push('Planner fell back to deterministic bet layout for this batch.');
   }
 
   const variants: GeneratedVariant[] = Array.isArray(data.variants)

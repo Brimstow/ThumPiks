@@ -877,4 +877,55 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
       assert.equal(parsed.error.details.idempotencyKey, `idem-${label}`);
     }
   });
+
+  it('sends layered=true by default, layered=false with --flat, encodes local --logo, and passes YouTube --inspire URL', async () => {
+    const tok = syntheticToken('test', 'p');
+    const logoPath = path.join(tmpDir, 'logo-test.png');
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+    await fs.writeFile(logoPath, pngBytes);
+
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    handler = (_req, res) => {
+      if (capturedPostBody) {
+        seenPayloads.push(capturedPostBody);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'completed',
+          projectId: 'p1',
+          variants: [{ id: 'v1', title: 'Bet 1', projectId: 'p1', studioPath: '/dashboard/editor/v1' }],
+        })
+      );
+    };
+
+    const layeredRes = await execCli(
+      [
+        'generate',
+        '--prompt',
+        'Layered test',
+        '--logo',
+        logoPath,
+        '--inspire',
+        'https://youtu.be/dQw4w9WgXcQ',
+        '--json',
+      ],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(layeredRes.exitCode, EXIT_CODES.OK);
+    assert.equal(seenPayloads[0]?.layered, true);
+    const assets = seenPayloads[0]?.assets as { logo?: string; inspire?: string };
+    assert.equal(
+      assets?.logo,
+      `data:image/png;base64,${pngBytes.toString('base64')}`
+    );
+    assert.equal(assets?.inspire, 'https://youtu.be/dQw4w9WgXcQ');
+
+    const flatRes = await execCli(
+      ['generate', '--prompt', 'Flat test', '--flat', '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(flatRes.exitCode, EXIT_CODES.OK);
+    assert.equal(seenPayloads[1]?.layered, false);
+  });
 });

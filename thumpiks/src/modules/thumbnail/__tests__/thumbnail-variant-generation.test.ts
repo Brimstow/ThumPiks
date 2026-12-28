@@ -1,3 +1,5 @@
+jest.mock('sharp', () => jest.requireActual('sharp'));
+
 const mockDeductCreditsWithReceipt = jest.fn();
 const mockRefundCredits = jest.fn();
 const mockRefundPartialCredits = jest.fn();
@@ -85,8 +87,10 @@ jest.mock('../../storage', () => ({
   })),
 }));
 
+import sharp from 'sharp';
 import {
   buildEnrichedPrompt,
+  buildVariantTitle,
   generateThumbnailVariants,
   InMemoryVariantIdempotencyStore,
   PostgresVariantIdempotencyStore,
@@ -960,6 +964,213 @@ describe('thumbnail-variant-generation.service', () => {
       expect(retry.body.creditsCharged).toBe(0);
       expect(retry.body.creditsRefunded).toBe(2);
       expect(mockDeductCreditsWithReceipt).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Editor PR 3 layered generation & typed assets', () => {
+    it('truncates long variant titles on word boundaries instead of mid-word', () => {
+      const longPrompt =
+        'High-contrast cinematic 16:9 YouTube thumbnail featuring a developer reacting';
+      const title = buildVariantTitle(longPrompt, 0, 3);
+      expect(title).toMatch(/ \(1\)$/);
+      const base = title.replace(/ \(1\)$/, '');
+      expect(longPrompt.startsWith(base)).toBe(true);
+      expect(longPrompt[base.length]).toBe(' ');
+    });
+
+    it('persists editable canvasDocument + generationManifest in layered mode and passes only face refs to renderer', async () => {
+      const pngBuf = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 4,
+          background: { r: 20, g: 80, b: 180, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const pngDataUri = `data:image/png;base64,${pngBuf.toString('base64')}`;
+
+      const capturedGenerateCalls: Array<{
+        prompt: string;
+        referenceImages?: string[];
+        textFree?: boolean;
+      }> = [];
+      const mockPlanBets = jest.fn(async () => ({
+        plannerFallback: false,
+        plannerModel: 'openai/gpt-5-nano',
+        bets: [
+          {
+            textLane: 'left-third' as const,
+            archetype: 'emotion-reaction' as const,
+            headline: 'BIG SHIFT',
+            textPreset: 'beast' as const,
+            palette: {
+              primary: '#FACC15',
+              accent: '#EF4444',
+              scrimColor: '#090B10',
+            },
+            scenePrompt:
+              'Expressive studio portrait right side. No text, no watermark.',
+          },
+        ],
+      }));
+      const mockRenderPreview = jest.fn(async () => pngBuf);
+
+      mockGenerateSingle.mockImplementationOnce(
+        async (params: {
+          prompt: string;
+          referenceImages?: string[];
+          textFree?: boolean;
+        }) => {
+          capturedGenerateCalls.push(params);
+          return pngDataUri;
+        }
+      );
+
+      mockStorageUpload.mockReset();
+      mockStorageUpload.mockImplementation(
+        async (_buf: Buffer, opts?: { publicId?: string }) => {
+          const pid = opts?.publicId ?? 'asset';
+          const tag = pid.startsWith('plate-')
+            ? 'plate'
+            : pid.startsWith('logo-')
+              ? 'logo'
+              : pid.startsWith('shot-')
+                ? 'shot'
+                : 'preview';
+          return {
+            secureUrl: `https://res.cloudinary.com/demo/${tag}.png`,
+            publicId: pid,
+          };
+        }
+      );
+
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Why layered thumbnails win',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          headline: 'BIG SHIFT',
+          assets: {
+            faces: [pngDataUri],
+            logo: pngDataUri,
+            screenshot: pngDataUri,
+            inspire: pngDataUri,
+          },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: mockPlanBets,
+          renderPreview: mockRenderPreview,
+          unitCost: 2,
+        }
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.plannerFallback).toBe(false);
+      expect(res.body.variants[0]).toMatchObject({
+        layered: true,
+        archetype: 'emotion-reaction',
+        textLane: 'left-third',
+        headline: 'BIG SHIFT',
+      });
+      // Only face refs go to image renderer (never logo/screenshot/inspire)
+      expect(capturedGenerateCalls[0]?.textFree).toBe(true);
+      expect(capturedGenerateCalls[0]?.referenceImages).toHaveLength(1);
+      expect(mockPlanBets).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hasFaceRefs: true,
+          hasLogo: true,
+          hasScreenshot: true,
+          inspireImageDataUri: expect.stringMatching(
+            /^data:image\/png;base64,/
+          ),
+        })
+      );
+      expect(mockRenderPreview).toHaveBeenCalledTimes(1);
+
+      const savedCall = mockCreateThumbnail.mock.calls[0][0];
+      expect(savedCall.data.parameters.layered).toBe(true);
+      expect(savedCall.data.parameters.canvasDocument.schemaVersion).toBe(1);
+      expect(savedCall.data.parameters.canvasDocument.layers[0].src).toBe(
+        'https://res.cloudinary.com/demo/plate.png'
+      );
+      expect(savedCall.data.parameters.generationManifest.archetype).toBe(
+        'emotion-reaction'
+      );
+    });
+
+    it('rejects invalid assets with 400 INVALID_ASSETS before deducting credits', async () => {
+      mockDeductCreditsWithReceipt.mockClear();
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Test invalid inspire',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          assets: {
+            inspire: 'http://127.0.0.1:8080/internal',
+          },
+        },
+        { generateVariant: mockGenerateSingle, unitCost: 2 }
+      );
+      expect(res.statusCode).toBe(400);
+      expect(res.body.code).toBe('INVALID_ASSETS');
+      expect(mockDeductCreditsWithReceipt).not.toHaveBeenCalled();
+    });
+
+    it('canonicalizes layered flag in Idempotency-Key fingerprint', async () => {
+      const store = new InMemoryVariantIdempotencyStore();
+      mockGenerateSingle.mockResolvedValueOnce(
+        'https://res.cloudinary.com/demo/flat.png'
+      );
+      const first = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Same prompt', variants: 1, tier: 'standard' },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+          idempotencyKey: 'idem-layered-mismatch',
+          idempotencyStore: store,
+        }
+      );
+      expect(first.statusCode).toBe(200);
+
+      // Omitted layered === layered:false -> replay
+      const sameDefault = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Same prompt',
+          variants: 1,
+          tier: 'standard',
+          layered: false,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+          idempotencyKey: 'idem-layered-mismatch',
+          idempotencyStore: store,
+        }
+      );
+      expect(sameDefault.replayed).toBe(true);
+
+      // layered:true -> mismatch 422
+      const mismatch = await generateThumbnailVariants(
+        'user-1',
+        { prompt: 'Same prompt', variants: 1, tier: 'standard', layered: true },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+          idempotencyKey: 'idem-layered-mismatch',
+          idempotencyStore: store,
+        }
+      );
+      expect(mismatch.statusCode).toBe(422);
+      expect(mismatch.body.code).toBe('IDEMPOTENCY_PAYLOAD_MISMATCH');
     });
   });
 });
