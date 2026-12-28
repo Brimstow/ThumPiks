@@ -8,13 +8,19 @@ import {
   buildLayeredOverlaySvg,
   BUNDLED_FONT_FILES,
   escapeXml,
+  hexContrastRatio,
+  hexRelativeLuminance,
   MIN_SIBLING_GAP,
   padFaceBox,
   rectsOverlap,
   renderLayeredPreviewPng,
+  resolveHighContrastHeadlineFill,
   resolveOverlayLayout,
+  resolveSafeScrimColor,
   SAFE_ZONE_DURATION_X,
   SAFE_ZONE_DURATION_Y,
+  scrimSpecForLane,
+  TEXT_PRESET_STYLES,
 } from '../thumbnail-layered-compositor.service';
 import { CanvasDocumentSchema } from '../types';
 
@@ -391,5 +397,148 @@ describe('thumbnail-layered-compositor.service', () => {
     const ink900 = measureInk(900);
     expect(ink700).toBeGreaterThan(ink400 * 1.15);
     expect(ink900).toBeGreaterThan(ink700 * 1.15);
+  });
+
+  it('computes W3C WCAG 2.1/2.2 relative luminance and contrast ratios accurately', () => {
+    expect(hexRelativeLuminance('#000000')).toBeCloseTo(0, 6);
+    expect(hexRelativeLuminance('#FFFFFF')).toBeCloseTo(1, 6);
+    expect(hexContrastRatio('#FFFFFF', '#000000')).toBeCloseTo(21, 4);
+    expect(hexContrastRatio('#121212', '#000000')).toBeLessThan(1.2);
+    expect(hexRelativeLuminance('not-a-hex')).toBeNaN();
+    expect(hexContrastRatio('bad', '#FFFFFF')).toBe(0);
+  });
+
+  it('rejects dark LLM palette.primary values from live staging repros and enforces >= 4.5:1 contrast', () => {
+    // Variant 1 live staging repro: marker pill (#E11D48) + dark primary #121212 + #FFD700 accent
+    const v1Doc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        headline: 'NOT SO FAST',
+        textPreset: 'marker',
+        palette: {
+          primary: '#121212',
+          accent: '#FFD700',
+          scrimColor: '#000000',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const v1Text = v1Doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { fill: string; stroke: string; backgroundColor?: string };
+    expect(v1Text.fill).toBe('#FFFFFF');
+    expect(hexContrastRatio(v1Text.fill, v1Text.stroke)).toBeGreaterThanOrEqual(
+      4.5
+    );
+    expect(hexContrastRatio(v1Text.fill, '#000000')).toBeGreaterThanOrEqual(
+      4.5
+    );
+    expect(
+      hexContrastRatio(v1Text.fill, v1Text.backgroundColor!)
+    ).toBeGreaterThanOrEqual(4.5);
+
+    // Variant 2 live staging repro: clean preset + dark primary #0D0D0D + #FF4500 accent + #1A1A1A scrim
+    const v2Doc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        headline: 'CAUGHT IT',
+        textPreset: 'clean',
+        palette: {
+          primary: '#0D0D0D',
+          accent: '#FF4500',
+          scrimColor: '#1A1A1A',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const v2Text = v2Doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { fill: string; stroke: string };
+    // #0D0D0D fails solid contrast; #FF4500 fails worst-case bright-image blended scrim (< 3.0:1)
+    expect(v2Text.fill).toBe(TEXT_PRESET_STYLES.clean.fill);
+    expect(hexContrastRatio(v2Text.fill, v2Text.stroke)).toBeGreaterThanOrEqual(
+      4.5
+    );
+    expect(hexContrastRatio(v2Text.fill, '#1A1A1A')).toBeGreaterThanOrEqual(
+      4.5
+    );
+
+    // Variant 3 live staging repro: dark primary #1C1C1C + #FF0000 accent + #2F2F2F scrim
+    const v3Fill = resolveHighContrastHeadlineFill({
+      candidatePrimary: '#1C1C1C',
+      candidateAccent: '#FF0000',
+      presetFill: TEXT_PRESET_STYLES.beast.fill,
+      strokeColor: TEXT_PRESET_STYLES.beast.stroke,
+      scrimColor: '#2F2F2F',
+    });
+    expect(v3Fill).toBe(TEXT_PRESET_STYLES.beast.fill);
+    expect(hexContrastRatio(v3Fill, '#2F2F2F')).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('clamps light/pastel scrimColor to dark fallback and guards dark brandContext primaryColor', () => {
+    expect(resolveSafeScrimColor('#F8FAFC')).toBe('#090B10');
+    expect(resolveSafeScrimColor('#FACC15')).toBe('#090B10');
+    expect(resolveSafeScrimColor('#0F172A')).toBe('#0F172A');
+    expect(resolveSafeScrimColor('invalid')).toBe('#090B10');
+
+    const scrim = scrimSpecForLane({
+      ...sampleBet,
+      palette: {
+        primary: '#FACC15',
+        accent: '#EF4444',
+        scrimColor: '#FFFFFF',
+      },
+    });
+    expect(scrim.color).toBe('#090B10');
+
+    // Valid bright palette.primary is preserved untouched
+    const brightDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textPreset: 'clean',
+        palette: {
+          primary: '#38BDF8',
+          accent: '#A3E635',
+          scrimColor: '#070B12',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const brightText = brightDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { fill: string };
+    expect(brightText.fill).toBe('#38BDF8');
+
+    // Dark brand navy cannot produce dark-on-dark headline fill
+    const brandDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textPreset: 'beast',
+        palette: {
+          primary: '#1E1B4B',
+          accent: '#312E81',
+          scrimColor: '#090B10',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const brandText = brandDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { fill: string };
+    expect(brandText.fill).toBe('#FACC15');
+  });
+
+  it('preserves explicit headline-text.fill when building overlay SVG directly for manual Studio edits', () => {
+    const doc = buildLayeredCanvasDocument({
+      bet: sampleBet,
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const textLayer = doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { fill: string };
+    textLayer.fill = '#121212';
+
+    const svg = buildLayeredOverlaySvg(doc);
+    expect(svg).toContain('fill="#121212"');
   });
 });

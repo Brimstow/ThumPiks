@@ -150,8 +150,145 @@ export function escapeXml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const MAX_DARK_SCRIM_LUMINANCE = 0.06;
+const MIN_HEADLINE_CONTRAST_RATIO = 4.5;
+const MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST = 3.0;
+const DEFAULT_SCRIM_OPACITY = 0.72;
+
+/**
+ * W3C WCAG 2.1 (errata) / 2.2 relative luminance for a 6-digit `#RRGGBB` color.
+ * Returns `NaN` for invalid hex strings so callers never treat them as black.
+ */
+export function hexRelativeLuminance(hex: string): number {
+  const trimmed = hex.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) return Number.NaN;
+  const r = parseInt(trimmed.slice(1, 3), 16) / 255;
+  const g = parseInt(trimmed.slice(3, 5), 16) / 255;
+  const b = parseInt(trimmed.slice(5, 7), 16) / 255;
+  const linearize = (c: number): number =>
+    c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b);
+}
+
+/**
+ * W3C WCAG 2.1 / 2.2 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` in `[1, 21]`.
+ * Returns `0` when either input is not a valid `#RRGGBB` hex string.
+ */
+export function hexContrastRatio(hexA: string, hexB: string): number {
+  const lA = hexRelativeLuminance(hexA);
+  const lB = hexRelativeLuminance(hexB);
+  if (Number.isNaN(lA) || Number.isNaN(lB)) return 0;
+  const lighter = Math.max(lA, lB);
+  const darker = Math.min(lA, lB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Ensure directional scrims stay dark (`L <= 0.06`). Rejects light/pastel LLM
+ * outputs so headline text never loses contrast against a washed-out scrim.
+ */
+export function resolveSafeScrimColor(
+  candidate?: string | undefined,
+  fallback = '#090B10'
+): string {
+  const trimmed = candidate?.trim();
+  if (
+    trimmed &&
+    HEX_COLOR_RE.test(trimmed) &&
+    hexRelativeLuminance(trimmed) <= MAX_DARK_SCRIM_LUMINANCE
+  ) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+export interface ResolveHeadlineFillOptions {
+  candidatePrimary?: string | undefined;
+  candidateAccent?: string | undefined;
+  presetFill: string;
+  strokeColor: string;
+  scrimColor: string;
+  scrimOpacity?: number | undefined;
+  highlightBg?: string | undefined;
+}
+
+/**
+ * Blend a translucent `#RRGGBB` scrim over pure white (`#FFFFFF`) to model
+ * worst-case bright photographic backgrounds beneath the headline.
+ */
+function blendScrimOverWhite(scrimHex: string, opacity: number): string {
+  const alpha = Math.max(0, Math.min(1, opacity));
+  const blend = (channel: number): string =>
+    Math.round(channel * alpha + 255 * (1 - alpha))
+      .toString(16)
+      .padStart(2, '0');
+  const r = parseInt(scrimHex.slice(1, 3), 16);
+  const g = parseInt(scrimHex.slice(3, 5), 16);
+  const b = parseInt(scrimHex.slice(5, 7), 16);
+  return `#${blend(r)}${blend(g)}${blend(b)}`;
+}
+
+/**
+ * Deterministically select a readable headline text fill achieving >= 4.5:1
+ * WCAG contrast against the outer stroke, dark scrim, and optional highlight
+ * pill, plus >= 3.0:1 (WCAG large-text AA) against the worst-case white photo
+ * blended beneath the translucent scrim.
+ */
+export function resolveHighContrastHeadlineFill(
+  options: ResolveHeadlineFillOptions
+): string {
+  const stroke = HEX_COLOR_RE.test(options.strokeColor.trim())
+    ? options.strokeColor.trim()
+    : '#0A0A0A';
+  const scrim = resolveSafeScrimColor(options.scrimColor);
+  const blendedScrim = blendScrimOverWhite(
+    scrim,
+    options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY
+  );
+  const pill =
+    options.highlightBg && HEX_COLOR_RE.test(options.highlightBg.trim())
+      ? options.highlightBg.trim()
+      : undefined;
+
+  const candidates = [
+    options.candidatePrimary,
+    options.candidateAccent,
+    options.presetFill,
+    '#FFFFFF',
+    '#FACC15',
+  ];
+
+  for (const raw of candidates) {
+    const candidate = raw?.trim();
+    if (!candidate || !HEX_COLOR_RE.test(candidate)) continue;
+    if (hexContrastRatio(candidate, stroke) < MIN_HEADLINE_CONTRAST_RATIO) {
+      continue;
+    }
+    if (hexContrastRatio(candidate, scrim) < MIN_HEADLINE_CONTRAST_RATIO) {
+      continue;
+    }
+    if (
+      !pill &&
+      hexContrastRatio(candidate, blendedScrim) <
+        MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+    ) {
+      continue;
+    }
+    if (
+      pill &&
+      hexContrastRatio(candidate, pill) < MIN_HEADLINE_CONTRAST_RATIO
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+
+  return '#FFFFFF';
+}
+
 export function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
-  const color = bet.palette.scrimColor || '#090B10';
+  const color = resolveSafeScrimColor(bet.palette.scrimColor, '#090B10');
   switch (bet.textLane) {
     case 'left-third':
       return {
@@ -558,9 +695,7 @@ function buildLogoCandidates(
   );
 }
 
-function buildFaceFreeStrips(
-  faces: BoxRect[]
-): Array<{
+function buildFaceFreeStrips(faces: BoxRect[]): Array<{
   lane: TextLane;
   align: 'left' | 'center' | 'right';
   rect: BoxRect;
@@ -1551,6 +1686,15 @@ export function buildLayeredCanvasDocument(
   // 4. Editable YouTube headline text
   const headline = bet.headline.trim().toUpperCase() || 'WATCH THIS';
   const fontSize = computeHeadlineFontSize(headline, effectiveLane, textRect);
+  const safeFill = resolveHighContrastHeadlineFill({
+    candidatePrimary: bet.palette.primary,
+    candidateAccent: bet.palette.accent,
+    presetFill: preset.fill,
+    strokeColor: preset.stroke,
+    scrimColor: scrim.color,
+    scrimOpacity: scrim.opacity,
+    highlightBg: preset.highlightBg,
+  });
 
   layers.push({
     ...makeBaseLayerFields('headline-text', 'Headline Text', 'text', textRect),
@@ -1561,7 +1705,7 @@ export function buildLayeredCanvasDocument(
     fontStyle: 'normal',
     textAlign: align,
     verticalAlign: 'middle',
-    fill: bet.palette.primary || preset.fill,
+    fill: safeFill,
     stroke: preset.stroke,
     strokeWidth: preset.strokeWidth,
     letterSpacing: -1,
