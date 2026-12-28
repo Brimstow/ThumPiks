@@ -6,6 +6,7 @@ const AI_TOOL_TIMEOUT_MS: Record<string, number> = {
   enhance:    40_000,
   'remove-bg': 35_000,
   generate:   55_000,
+  'generate-variants': 180_000,
   inpaint:    70_000,
   'face-swap': 55_000,
   upscale:    70_000,

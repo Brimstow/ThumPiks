@@ -219,4 +219,54 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
       (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
     );
   });
+
+  it('parses generate typed asset flags (--face repeatable up to 3, --logo, --screenshot, --inspire, --headline, --flat)', () => {
+    const parsed = parseCliArgs([
+      'generate',
+      '--prompt',
+      'Epic AI video',
+      '--variants',
+      '3',
+      '--face',
+      'a.png',
+      '--face',
+      'b.jpg',
+      '--logo',
+      'logo.svg',
+      '--screenshot',
+      'shot.png',
+      '--inspire',
+      'https://youtu.be/dQw4w9WgXcQ',
+      '--headline',
+      'STOP DOING THIS',
+      '--flat',
+    ]);
+    assert.equal(parsed.kind, 'command');
+    if (parsed.kind === 'command' && parsed.command === 'generate') {
+      assert.deepEqual(parsed.options.faces, ['a.png', 'b.jpg']);
+      assert.equal(parsed.options.logo, 'logo.svg');
+      assert.equal(parsed.options.screenshot, 'shot.png');
+      assert.equal(parsed.options.inspire, 'https://youtu.be/dQw4w9WgXcQ');
+      assert.equal(parsed.options.headline, 'STOP DOING THIS');
+      assert.equal(parsed.options.flat, true);
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs([
+          'generate',
+          '--prompt',
+          'Too many faces',
+          '--face',
+          '1.png',
+          '--face',
+          '2.png',
+          '--face',
+          '3.png',
+          '--face',
+          '4.png',
+        ]),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+  });
 });

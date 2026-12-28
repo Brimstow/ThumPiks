@@ -1,0 +1,14 @@
+﻿Bundled Google Fonts — SIL Open Font License 1.1 (OFL-1.1)
+========================================================
+
+The following font files are bundled strictly for deterministic server-side
+thumbnail typography rasterization via @resvg/resvg-js:
+
+- Anton-Regular.ttf (Copyright Vernon Adams, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/anton
+- BebasNeue-Regular.ttf (Copyright Ryoichi Tsunekawa / Dharma Type, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/bebasneue
+- Montserrat-Black.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/montserrat
+
+License text: https://openfontlicense.org/open-font-license-official-text/

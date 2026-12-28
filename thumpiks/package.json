@@ -99,6 +99,7 @@
     "@axiomhq/winston": "^1.4.0",
     "@polar-sh/sdk": "^0.46.4",
     "@prisma/client": "^6.18.0",
+    "@resvg/resvg-js": "^2.6.2",
     "@tensorflow/tfjs-node": "^4.22.0",
     "axios": "^1.12.2",
     "bcryptjs": "^3.0.2",

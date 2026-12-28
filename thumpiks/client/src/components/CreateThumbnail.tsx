@@ -1,11 +1,40 @@
-import React, { useState } from 'react';
-import { useTheme } from '../contexts/ThemeContext';
+import React, { useRef, useState } from 'react';
+import { ImagePlus, Layers, Link2, Monitor, Sparkles, User, X } from 'lucide-react';
+import {
+  extractFirstYouTubeUrl,
+  isYouTubeUrl,
+  prepareImageAsset,
+  type ClientAssetRole,
+  type PreparedImageAsset,
+} from '../utils/assetImagePrep';
+
+export type GenerationTierChoice = 'flash' | 'standard' | 'pro';
+
+export interface CreateThumbnailLayeredOptions {
+  layered: boolean;
+  variants: 1 | 3;
+  tier: GenerationTierChoice;
+  headline?: string;
+  assets?: {
+    faces?: string[];
+    logo?: string;
+    screenshot?: string;
+    inspire?: string;
+  };
+}
 
 interface CreateThumbnailProps {
   onClose: () => void;
-  onCreate: (prompt: string, style: string, projectId: string) => void;
+  onCreate: (
+    prompt: string,
+    style: string,
+    projectId: string,
+    options?: CreateThumbnailLayeredOptions
+  ) => void | Promise<void>;
   projects: { id: string; name: string }[];
 }
+
+const MAX_FACES = 3;
 
 const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   onClose,
@@ -17,17 +46,108 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [projectId, setProjectId] = useState(
     projects.length > 0 ? projects[0].id : ''
   );
+  const [layered, setLayered] = useState(true);
+  const [variants, setVariants] = useState<1 | 3>(3);
+  const [tier, setTier] = useState<GenerationTierChoice>('standard');
+  const [headline, setHeadline] = useState('');
+  const [faces, setFaces] = useState<PreparedImageAsset[]>([]);
+  const [logo, setLogo] = useState<PreparedImageAsset | null>(null);
+  const [screenshot, setScreenshot] = useState<PreparedImageAsset | null>(null);
+  const [inspireImage, setInspireImage] = useState<PreparedImageAsset | null>(null);
+  const [inspireUrl, setInspireUrl] = useState('');
+  const [showInspirePopover, setShowInspirePopover] = useState(false);
+  const [assetError, setAssetError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+
+  const faceInputRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const screenshotInputRef = useRef<HTMLInputElement | null>(null);
+  const inspireInputRef = useRef<HTMLInputElement | null>(null);
+
   const isDark = document.documentElement.classList.contains('dark');
   const theme = isDark ? 'dark' : 'light';
+
+  const hasInspire = Boolean(inspireImage || inspireUrl.trim());
+
+  const handlePromptChange = (val: string) => {
+    setPrompt(val);
+    // Auto-extract pasted YouTube link into the Inspire chip when empty
+    if (!hasInspire) {
+      const yt = extractFirstYouTubeUrl(val);
+      if (yt) {
+        setInspireUrl(yt);
+      }
+    }
+  };
+
+  const handleFilePick = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    role: ClientAssetRole
+  ) => {
+    const files = Array.from(e.target.files ?? []);
+    // Reset so re-picking the same file triggers change again
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setAssetError(null);
+    try {
+      if (role === 'face') {
+        const remaining = MAX_FACES - faces.length;
+        const selected = files.slice(0, remaining);
+        const prepared = await Promise.all(selected.map(f => prepareImageAsset(f, 'face')));
+        setFaces(prev => [...prev, ...prepared].slice(0, MAX_FACES));
+      } else if (role === 'logo') {
+        const prepared = await prepareImageAsset(files[0], 'logo');
+        setLogo(prepared);
+      } else if (role === 'screenshot') {
+        const prepared = await prepareImageAsset(files[0], 'screenshot');
+        setScreenshot(prepared);
+      } else {
+        const prepared = await prepareImageAsset(files[0], 'inspire');
+        setInspireImage(prepared);
+        setInspireUrl('');
+        setShowInspirePopover(false);
+      }
+    } catch (err) {
+      setAssetError(err instanceof Error ? err.message : 'Could not load image asset.');
+    }
+  };
+
+  const handleApplyInspireUrl = () => {
+    const trimmed = inspireUrl.trim();
+    if (!trimmed) return;
+    if (!isYouTubeUrl(trimmed)) {
+      setAssetError('Enter a valid YouTube URL (youtube.com/watch, youtu.be, or shorts).');
+      return;
+    }
+    setAssetError(null);
+    setInspireImage(null);
+    setShowInspirePopover(false);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prompt.trim() || !projectId) return;
 
+    setAssetError(null);
     setIsGenerating(true);
     try {
-      await onCreate(prompt, style, projectId);
+      const assetsPayload: CreateThumbnailLayeredOptions['assets'] = {};
+      if (faces.length > 0) assetsPayload.faces = faces.map(f => f.dataUri);
+      if (logo) assetsPayload.logo = logo.dataUri;
+      if (screenshot) assetsPayload.screenshot = screenshot.dataUri;
+      if (inspireImage) assetsPayload.inspire = inspireImage.dataUri;
+      else if (inspireUrl.trim() && isYouTubeUrl(inspireUrl.trim())) {
+        assetsPayload.inspire = inspireUrl.trim();
+      }
+
+      await onCreate(prompt, style, projectId, {
+        layered,
+        variants,
+        tier,
+        ...(layered && headline.trim() ? { headline: headline.trim() } : {}),
+        ...(Object.keys(assetsPayload).length > 0 ? { assets: assetsPayload } : {}),
+      });
     } catch (error) {
       console.error('Error creating thumbnail:', error);
       alert('Failed to create thumbnail. Please try again.');
@@ -36,93 +156,412 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     }
   };
 
+  const chipClass =
+    theme === 'dark'
+      ? 'border-gray-600 bg-gray-700/80 text-gray-200 hover:bg-gray-600'
+      : 'border-gray-300 bg-gray-100 text-gray-800 hover:bg-gray-200';
+
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
       <div
-        className={`${theme === 'dark' ? 'bg-gray-800' : 'bg-white'} rounded-lg shadow-xl w-full max-w-md`}
+        className={`${
+          theme === 'dark' ? 'bg-gray-800 border border-gray-700' : 'bg-white'
+        } rounded-xl shadow-xl w-full max-w-lg overflow-hidden`}
       >
         <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex justify-between items-center">
           <h3
-            className={`text-lg font-medium ${theme === 'dark' ? 'text-white' : 'text-gray-900'}`}
+            className={`text-lg font-semibold ${
+              theme === 'dark' ? 'text-white' : 'text-gray-900'
+            }`}
           >
             Create New Thumbnail
           </h3>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 rounded-md text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700"
+            aria-label="Close modal"
+            className="p-1.5 rounded-md text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700"
           >
-            <svg
-              className="h-5 w-5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
+            <X className="h-5 w-5" />
           </button>
         </div>
 
         <form onSubmit={handleSubmit}>
-          <div className="p-4 space-y-4">
+          <div className="p-4 space-y-3.5 max-h-[75vh] overflow-y-auto">
+            {/* Prompt Input */}
             <div>
               <label
                 htmlFor="prompt"
-                className={`block text-sm font-medium ${theme === 'dark' ? 'text-gray-300' : 'text-gray-700'} mb-1`}
+                className={`block text-sm font-medium ${
+                  theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                } mb-1`}
               >
                 Thumbnail Prompt
               </label>
               <textarea
                 id="prompt"
                 value={prompt}
-                onChange={e => setPrompt(e.target.value)}
-                placeholder="Describe what you want in your thumbnail..."
+                onChange={e => handlePromptChange(e.target.value)}
+                placeholder="Describe your video or paste a YouTube link for inspiration..."
+                maxLength={1000}
                 className={`w-full px-3 py-2 border ${
                   theme === 'dark'
-                    ? 'border-gray-600 bg-gray-700 text-white'
-                    : 'border-gray-300 bg-white text-gray-900'
-                } rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500`}
+                    ? 'border-gray-600 bg-gray-700 text-white placeholder-gray-400'
+                    : 'border-gray-300 bg-white text-gray-900 placeholder-gray-400'
+                } rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500`}
                 rows={3}
                 required
               />
-              <p
-                className={`mt-1 text-xs ${theme === 'dark' ? 'text-gray-400' : 'text-gray-500'}`}
-              >
-                Be descriptive for better AI-generated results
-              </p>
+              <div className="mt-1 flex justify-between text-xs text-gray-500 dark:text-gray-400">
+                <span>Paste a YouTube URL to auto-attach as Inspire</span>
+                <span>{prompt.length}/1000</span>
+              </div>
             </div>
 
-            <div>
-              <label
-                htmlFor="style"
-                className={`block text-sm font-medium ${theme === 'dark' ? 'text-gray-300' : 'text-gray-700'} mb-1`}
+            {/* Active Attachment Chips */}
+            {(faces.length > 0 || logo || screenshot || hasInspire) && (
+              <div className="flex flex-wrap gap-2" aria-label="Attached assets">
+                {faces.map((f, idx) => (
+                  <span
+                    key={`${f.name}-${idx}`}
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={f.dataUri}
+                      alt={`Face ${idx + 1}`}
+                      className="w-5 h-5 rounded-full object-cover"
+                    />
+                    <span>Face {idx + 1}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove Face ${idx + 1}`}
+                      onClick={() => setFaces(prev => prev.filter((_, i) => i !== idx))}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))}
+                {logo && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={logo.dataUri}
+                      alt="Logo"
+                      className="w-5 h-5 rounded object-contain bg-gray-900/20"
+                    />
+                    <span>Logo</span>
+                    <button
+                      type="button"
+                      aria-label="Remove Logo"
+                      onClick={() => setLogo(null)}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
+                {screenshot && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={screenshot.dataUri}
+                      alt="Screenshot"
+                      className="w-5 h-5 rounded object-cover"
+                    />
+                    <span>Screenshot</span>
+                    <button
+                      type="button"
+                      aria-label="Remove Screenshot"
+                      onClick={() => setScreenshot(null)}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
+                {hasInspire && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-2 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    {inspireImage ? (
+                      <img
+                        src={inspireImage.dataUri}
+                        alt="Inspire"
+                        className="w-5 h-5 rounded object-cover"
+                      />
+                    ) : (
+                      <Link2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>{inspireImage ? 'Inspire img' : 'Inspire YT'}</span>
+                    <button
+                      type="button"
+                      aria-label="Remove Inspire"
+                      onClick={() => {
+                        setInspireImage(null);
+                        setInspireUrl('');
+                      }}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Progressive-Disclosure Typed Asset Pill Row */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Visually hidden accessible file inputs (never display:none per MDN) */}
+              <input
+                ref={faceInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                className="sr-only"
+                aria-label="Upload face reference images"
+                onChange={e => void handleFilePick(e, 'face')}
+              />
+              <input
+                ref={logoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                className="sr-only"
+                aria-label="Upload brand logo"
+                onChange={e => void handleFilePick(e, 'logo')}
+              />
+              <input
+                ref={screenshotInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="sr-only"
+                aria-label="Upload UI screenshot"
+                onChange={e => void handleFilePick(e, 'screenshot')}
+              />
+              <input
+                ref={inspireInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="sr-only"
+                aria-label="Upload inspiration image"
+                onChange={e => void handleFilePick(e, 'inspire')}
+              />
+
+              <button
+                type="button"
+                disabled={faces.length >= MAX_FACES}
+                onClick={() => faceInputRef.current?.click()}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 ${chipClass}`}
               >
-                Style
-              </label>
-              <select
-                id="style"
-                value={style}
-                onChange={e => setStyle(e.target.value)}
-                className={`w-full px-3 py-2 border ${
+                <User className="w-3.5 h-3.5" />
+                Face ({faces.length}/{MAX_FACES})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => logoInputRef.current?.click()}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                Logo
+              </button>
+
+              <button
+                type="button"
+                onClick={() => screenshotInputRef.current?.click()}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+              >
+                <Monitor className="w-3.5 h-3.5" />
+                Screenshot
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowInspirePopover(prev => !prev)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                Inspire
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={layered}
+                onClick={() => setLayered(prev => !prev)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                  layered
+                    ? 'border-indigo-500 bg-indigo-600/20 text-indigo-700 dark:text-indigo-200'
+                    : chipClass
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                {layered ? 'Editable Layers' : 'Baked Flat'}
+              </button>
+            </div>
+
+            {/* Inline Inspire Popover */}
+            {showInspirePopover && (
+              <div
+                className={`p-3 rounded-lg border space-y-2 ${
                   theme === 'dark'
-                    ? 'border-gray-600 bg-gray-700 text-white'
-                    : 'border-gray-300 bg-white text-gray-900'
-                } rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500`}
+                    ? 'bg-gray-900/70 border-gray-600'
+                    : 'bg-gray-50 border-gray-200'
+                }`}
               >
-                <option value="bold">Bold</option>
-                <option value="minimalist">Minimalist</option>
-                <option value="dramatic">Dramatic</option>
-              </select>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={inspireUrl}
+                    onChange={e => setInspireUrl(e.target.value)}
+                    placeholder="https://youtu.be/... (layout DNA only)"
+                    className={`flex-1 px-2.5 py-1.5 text-xs rounded-md border ${
+                      theme === 'dark'
+                        ? 'bg-gray-800 border-gray-600 text-white'
+                        : 'bg-white border-gray-300 text-gray-900'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyInspireUrl}
+                    className="px-2.5 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium"
+                  >
+                    Attach
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => inspireInputRef.current?.click()}
+                  className="text-xs text-indigo-600 dark:text-indigo-300 hover:underline"
+                >
+                  Or upload a reference image instead
+                </button>
+              </div>
+            )}
+
+            {assetError && (
+              <p role="alert" className="text-xs text-red-500 font-medium">
+                {assetError}
+              </p>
+            )}
+
+            {/* Optional Headline Override when Editable Layers is ON */}
+            {layered && (
+              <div>
+                <label
+                  htmlFor="headline-override"
+                  className={`block text-xs font-medium ${
+                    theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                  } mb-1`}
+                >
+                  Headline text (optional — AI plans punchy 2–4 words if blank)
+                </label>
+                <input
+                  id="headline-override"
+                  type="text"
+                  value={headline}
+                  onChange={e => setHeadline(e.target.value)}
+                  maxLength={80}
+                  placeholder="e.g. STOP DOING THIS"
+                  className={`w-full px-3 py-1.5 text-sm border rounded-md ${
+                    theme === 'dark'
+                      ? 'border-gray-600 bg-gray-700 text-white placeholder-gray-400'
+                      : 'border-gray-300 bg-white text-gray-900 placeholder-gray-400'
+                  }`}
+                />
+              </div>
+            )}
+
+            {/* Compact Style / Bets / Tier Row */}
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label
+                  htmlFor="style"
+                  className={`block text-xs font-medium ${
+                    theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                  } mb-1`}
+                >
+                  Style
+                </label>
+                <select
+                  id="style"
+                  value={style}
+                  onChange={e => setStyle(e.target.value)}
+                  className={`w-full px-2 py-1.5 text-xs border ${
+                    theme === 'dark'
+                      ? 'border-gray-600 bg-gray-700 text-white'
+                      : 'border-gray-300 bg-white text-gray-900'
+                  } rounded-md`}
+                >
+                  <option value="bold">Bold</option>
+                  <option value="cinematic">Cinematic</option>
+                  <option value="dramatic">Dramatic</option>
+                  <option value="minimalist">Minimalist</option>
+                  <option value="gaming">Gaming</option>
+                  <option value="creative">Creative</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="variants-count"
+                  className={`block text-xs font-medium ${
+                    theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                  } mb-1`}
+                >
+                  Click Bets
+                </label>
+                <select
+                  id="variants-count"
+                  value={variants}
+                  onChange={e => setVariants(Number(e.target.value) === 1 ? 1 : 3)}
+                  className={`w-full px-2 py-1.5 text-xs border ${
+                    theme === 'dark'
+                      ? 'border-gray-600 bg-gray-700 text-white'
+                      : 'border-gray-300 bg-white text-gray-900'
+                  } rounded-md`}
+                >
+                  <option value={3}>3 distinct bets</option>
+                  <option value={1}>1 single draft</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tier"
+                  className={`block text-xs font-medium ${
+                    theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                  } mb-1`}
+                >
+                  Quality
+                </label>
+                <select
+                  id="tier"
+                  value={tier}
+                  onChange={e =>
+                    setTier(e.target.value as GenerationTierChoice)
+                  }
+                  className={`w-full px-2 py-1.5 text-xs border ${
+                    theme === 'dark'
+                      ? 'border-gray-600 bg-gray-700 text-white'
+                      : 'border-gray-300 bg-white text-gray-900'
+                  } rounded-md`}
+                >
+                  <option value="flash">Flash</option>
+                  <option value="standard">Standard</option>
+                  <option value="pro">Pro</option>
+                </select>
+              </div>
             </div>
 
             <div>
               <label
                 htmlFor="project"
-                className={`block text-sm font-medium ${theme === 'dark' ? 'text-gray-300' : 'text-gray-700'} mb-1`}
+                className={`block text-xs font-medium ${
+                  theme === 'dark' ? 'text-gray-300' : 'text-gray-700'
+                } mb-1`}
               >
                 Project
               </label>
@@ -130,11 +569,11 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 id="project"
                 value={projectId}
                 onChange={e => setProjectId(e.target.value)}
-                className={`w-full px-3 py-2 border ${
+                className={`w-full px-2.5 py-1.5 text-xs border ${
                   theme === 'dark'
                     ? 'border-gray-600 bg-gray-700 text-white'
                     : 'border-gray-300 bg-white text-gray-900'
-                } rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500`}
+                } rounded-md`}
                 required
               >
                 {projects.map(project => (
@@ -146,54 +585,39 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
             </div>
           </div>
 
-          <div className="p-4 border-t border-gray-200 dark:border-gray-700 flex justify-end space-x-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className={`px-4 py-2 border border-gray-300 dark:border-gray-600 text-sm font-medium rounded-md ${
-                theme === 'dark'
-                  ? 'text-gray-300 bg-gray-700 hover:bg-gray-600'
-                  : 'text-gray-700 bg-white hover:bg-gray-50'
-              } focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500`}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={isGenerating || !prompt.trim() || !projectId}
-              className={`px-4 py-2 border border-transparent text-sm font-medium rounded-md text-white ${
-                isGenerating || !prompt.trim() || !projectId
-                  ? 'bg-indigo-400 cursor-not-allowed'
-                  : 'bg-indigo-600 hover:bg-indigo-700'
-              } focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500`}
-            >
-              {isGenerating ? (
-                <>
-                  <svg
-                    className="animate-spin -ml-1 mr-2 h-4 w-4 text-white inline"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                  >
-                    <circle
-                      className="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      strokeWidth="4"
-                    ></circle>
-                    <path
-                      className="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                    ></path>
-                  </svg>
-                  Generating...
-                </>
-              ) : (
-                'Generate Thumbnails'
-              )}
-            </button>
+          <div className="p-4 border-t border-gray-200 dark:border-gray-700 flex justify-between items-center gap-3">
+            <span className="text-xs text-gray-500 dark:text-gray-400">
+              {layered ? 'Planner included (0 extra credits)' : 'Direct raw render'}
+            </span>
+            <div className="flex space-x-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className={`px-3.5 py-2 border border-gray-300 dark:border-gray-600 text-sm font-medium rounded-md ${
+                  theme === 'dark'
+                    ? 'text-gray-300 bg-gray-700 hover:bg-gray-600'
+                    : 'text-gray-700 bg-white hover:bg-gray-50'
+                }`}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isGenerating || !prompt.trim() || !projectId}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-md text-white ${
+                  isGenerating || !prompt.trim() || !projectId
+                    ? 'bg-indigo-400 cursor-not-allowed'
+                    : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
+              >
+                <Sparkles className="w-4 h-4" />
+                {isGenerating
+                  ? 'Generating...'
+                  : variants === 3
+                    ? 'Generate 3 Bets'
+                    : 'Generate'}
+              </button>
+            </div>
           </div>
         </form>
       </div>
