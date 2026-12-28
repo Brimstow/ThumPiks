@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { useChatStreaming } from './useChatStreaming';
 import type {
+  ActionsEventData,
   ChatMessage,
   ActionResult,
   PlatformPresetContext,
@@ -41,6 +42,7 @@ interface UseChatConversationOptions {
   getCanvasScreenshot?: () => string | null;
   platformPreset?: PlatformPresetContext;
   onActions?: (actions: EditorAction[], messageId: string) => void;
+  onSuggestedPanels?: (panels: NonNullable<ActionsEventData['suggestedPanels']>) => void;
 }
 
 export function useChatConversation({
@@ -48,6 +50,7 @@ export function useChatConversation({
   getCanvasScreenshot,
   platformPreset,
   onActions,
+  onSuggestedPanels,
 }: UseChatConversationOptions) {
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     // Show initial system message if we have a platform preset
@@ -123,7 +126,10 @@ export function useChatConversation({
             );
           },
 
-          onActions: (actions, summary, needsAutoTarget, autoTargetQuery) => {
+          onActions: (actions, summary, needsAutoTarget, autoTargetQuery, suggestedPanels) => {
+            if (suggestedPanels && suggestedPanels.length > 0) {
+              onSuggestedPanels?.(suggestedPanels);
+            }
             const previewEnabled = localStorage.getItem('ai-chat-preview-actions') === 'true';
             const actionResults: ActionResult[] = actions.map((a) => ({
               action: a.action,
@@ -175,7 +181,7 @@ export function useChatConversation({
         },
       );
     },
-    [messages, isStreaming, getCanvasContext, getCanvasScreenshot, platformPreset, streamChat, onActions],
+    [messages, isStreaming, getCanvasContext, getCanvasScreenshot, platformPreset, streamChat, onActions, onSuggestedPanels],
   );
 
   /** Update the status of an action result within a message */

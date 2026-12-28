@@ -61,6 +61,7 @@ export interface ActionsEventData {
   summary: string;
   needsAutoTarget: boolean;
   autoTargetQuery?: string;
+  suggestedPanels?: Array<'text' | 'image-ai' | 'shape-callout' | 'scrim' | 'adjust' | 'layers' | 'layouts' | 'video'>;
 }
 
 /** Done event data */

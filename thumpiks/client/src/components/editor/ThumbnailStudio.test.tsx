@@ -127,6 +127,7 @@ jest.mock('../../stores/aiToolsStore', () => ({ useAIToolsStore: () => ({ active
 jest.mock('../../features/editor-mode', () => ({ EditorModeToggle: () => null, useEditorMode: () => ({ isSimpleMode: false, mode: 'edit', setMode: jest.fn() }) }));
 jest.mock('../../features/ai-chat', () => ({
   ChatPanel: () => null,
+  FloatingChatOverlay: () => null,
   useChatConversation: () => ({ messages: [], sendMessage: jest.fn() }),
   useChatActions: () => ({ actions: [] }),
 }));
@@ -166,8 +167,8 @@ describe('ThumbnailStudio', () => {
 
     it('renders panel tabs', () => {
       renderWithProviders(<ThumbnailStudio {...defaultProps} />);
-      // Use getAllByRole since there may be multiple elements, then check specific ones
-      const layersTab = screen.getByRole('button', { name: 'Layers' });
+      // Accessible panel controls exist in Adaptive mode (default) and Classic mode
+      const layersTab = screen.getByRole('button', { name: /layers/i });
       const videoTab = screen.getByRole('button', { name: 'Video' });
       const aiTab = screen.getByRole('button', { name: 'AI' });
       const adjustTab = screen.getByRole('button', { name: 'Adjust' });

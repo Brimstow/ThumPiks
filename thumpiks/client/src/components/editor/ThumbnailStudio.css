@@ -3955,3 +3955,283 @@
   cursor: not-allowed;
   filter: none;
 }
+
+/* ============================================
+   ADAPTIVE TOOL RAIL (Editor PR 4)
+   ============================================ */
+.rail-mode-toggle {
+  margin-left: 4px;
+}
+
+.adaptive-rail {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.adaptive-rail__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 8px 0 12px;
+  background: var(--editor-bg-darkest);
+  border-bottom: 1px solid var(--editor-border-default);
+}
+
+.adaptive-rail__context-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--editor-accent-subtle);
+  color: var(--editor-accent);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  white-space: nowrap;
+}
+
+.adaptive-rail__collapse-btn {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: var(--editor-radius-sm);
+  color: var(--editor-text-secondary);
+  cursor: pointer;
+}
+
+.adaptive-rail__collapse-btn:hover {
+  background: var(--editor-bg-light);
+  color: var(--editor-text-primary);
+}
+
+/* Pinned collapsible Layers mini-strip */
+.adaptive-layers-strip {
+  border-bottom: 1px solid var(--editor-border-default);
+  background: var(--editor-bg-darker);
+  flex-shrink: 0;
+}
+
+.adaptive-layers-strip__toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  background: transparent;
+  border: none;
+  color: var(--editor-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.adaptive-layers-strip__toggle:hover {
+  color: var(--editor-text-primary);
+  background: var(--editor-bg-dark);
+}
+
+.adaptive-layers-strip__count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--editor-bg-medium);
+  color: var(--editor-text-secondary);
+}
+
+.adaptive-layers-strip__hint {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--editor-text-muted);
+}
+
+.adaptive-layers-strip__chevron {
+  display: inline-flex;
+  transition: transform 160ms ease;
+}
+
+.adaptive-layers-strip__chevron--open {
+  transform: rotate(90deg);
+}
+
+.adaptive-layers-strip__body {
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid var(--editor-border-subtle);
+}
+
+/* AI suggested micro-panel chips */
+.adaptive-ai-suggestions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: rgba(59, 130, 246, 0.08);
+  border-bottom: 1px solid var(--editor-border-subtle);
+  flex-shrink: 0;
+}
+
+.adaptive-ai-suggestions__label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.adaptive-ai-suggestions__chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.adaptive-ai-suggestions__chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--editor-accent-subtle);
+  color: var(--editor-accent);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  cursor: pointer;
+}
+
+.adaptive-ai-suggestions__chip:hover {
+  background: var(--editor-accent);
+  color: #fff;
+}
+
+.adaptive-ai-suggestions__dismiss {
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--editor-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.adaptive-rail__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.adaptive-rail__back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 12px;
+  background: var(--editor-bg-dark);
+  border: none;
+  border-bottom: 1px solid var(--editor-border-subtle);
+  color: var(--editor-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.adaptive-rail__back-btn:hover {
+  color: var(--editor-text-primary);
+}
+
+.adaptive-rail__subtoggle {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 4px;
+}
+
+.adaptive-rail__subtab {
+  flex: 1;
+  padding: 5px 8px;
+  border-radius: var(--editor-radius-sm);
+  border: 1px solid var(--editor-border-default);
+  background: var(--editor-bg-dark);
+  color: var(--editor-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.adaptive-rail__subtab--active {
+  background: var(--editor-accent-subtle);
+  border-color: var(--editor-accent);
+  color: var(--editor-accent);
+}
+
+.adaptive-rail__start-grid {
+  padding: 12px;
+  border-top: 1px solid var(--editor-border-subtle);
+}
+
+.adaptive-rail__start-label {
+  display: block;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--editor-text-muted);
+  margin-bottom: 8px;
+}
+
+.adaptive-rail__start-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Utility escape hatch bar */
+.adaptive-utility-bar {
+  display: flex;
+  height: 38px;
+  min-height: 38px;
+  background: var(--editor-bg-darkest);
+  border-top: 1px solid var(--editor-border-default);
+  flex-shrink: 0;
+}
+
+.adaptive-utility-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--editor-border-subtle);
+  color: var(--editor-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--editor-transition-fast), color var(--editor-transition-fast);
+}
+
+.adaptive-utility-btn:last-child {
+  border-right: none;
+}
+
+.adaptive-utility-btn:hover {
+  background: var(--editor-bg-dark);
+  color: var(--editor-text-primary);
+}
+
+.adaptive-utility-btn--active {
+  background: var(--editor-accent-subtle);
+  color: var(--editor-accent);
+}

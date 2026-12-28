@@ -31,6 +31,7 @@ export interface EditorCommandResult {
   summary: string;
   needsAutoTarget: boolean;
   autoTargetQuery?: string;
+  suggestedPanels?: Array<'text' | 'image-ai' | 'shape-callout' | 'scrim' | 'adjust' | 'layers' | 'layouts' | 'video'>;
 }
 
 /** Layer context sent to the backend for LLM awareness */

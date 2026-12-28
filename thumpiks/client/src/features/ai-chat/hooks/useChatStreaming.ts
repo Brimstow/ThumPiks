@@ -16,7 +16,13 @@ import type { EditorAction } from '../../../components/editor/hooks/useCommandEx
 
 interface StreamCallbacks {
   onToken: (content: string) => void;
-  onActions: (actions: EditorAction[], summary: string, needsAutoTarget: boolean, autoTargetQuery?: string) => void;
+  onActions: (
+    actions: EditorAction[],
+    summary: string,
+    needsAutoTarget: boolean,
+    autoTargetQuery?: string,
+    suggestedPanels?: ActionsEventData['suggestedPanels'],
+  ) => void;
   onDone: (creditCost: number) => void;
   onError: (message: string) => void;
 }
@@ -131,6 +137,7 @@ export function useChatStreaming() {
                       actionsData.summary,
                       actionsData.needsAutoTarget,
                       actionsData.autoTargetQuery,
+                      actionsData.suggestedPanels,
                     );
                     break;
                   }

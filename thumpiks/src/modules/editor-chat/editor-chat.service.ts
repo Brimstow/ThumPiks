@@ -2,6 +2,7 @@ import fetch from 'node-fetch';
 import {
   TARGETING_RULES,
   buildContextMessage,
+  deriveSuggestedPanels,
 } from '../editor-command/action-catalog';
 import {
   EDITOR_TOOLS,
@@ -219,6 +220,7 @@ export class EditorChatService {
           actions,
           summary: actions.map(a => a.description).join('; '),
           needsAutoTarget: false,
+          suggestedPanels: deriveSuggestedPanels(actions),
         });
       }
     }

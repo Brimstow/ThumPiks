@@ -303,4 +303,28 @@ describe('telemetry.routes', () => {
     expect(deleted).toBe(3);
     expect(mockDeleteMany).toHaveBeenCalledTimes(2);
   });
+
+  it('accepts layout_switched events with railMode and chatMode in strict stateSnapshot', async () => {
+    const app = buildApp();
+    const res = await request(app)
+      .post('/api/telemetry/client-events')
+      .send({
+        events: [
+          {
+            kind: 'layout_switched',
+            severity: 'info',
+            action: 'rail:adaptive_to_classic',
+            message: 'Switched rail layout from adaptive to classic',
+            stateSnapshot: {
+              editorMode: 'pro',
+              railMode: 'classic',
+              chatMode: 'floating',
+            },
+          },
+        ],
+      });
+
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({ success: true, accepted: 1 });
+  });
 });

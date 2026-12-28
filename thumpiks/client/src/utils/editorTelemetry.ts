@@ -13,7 +13,8 @@ export type TelemetryKind =
   | 'window_error'
   | 'unhandled_rejection'
   | 'tool_error'
-  | 'hydration_anomaly';
+  | 'hydration_anomaly'
+  | 'layout_switched';
 
 export type TelemetrySeverity = 'error' | 'warn' | 'info';
 
@@ -25,7 +26,8 @@ export type BreadcrumbKind =
   | 'save_doc'
   | 'layer_op'
   | 'zoom_pan'
-  | 'route_nav';
+  | 'route_nav'
+  | 'layout_switch';
 
 export interface TelemetryBreadcrumb {
   ts: number;
@@ -47,6 +49,8 @@ export interface StudioStateSnapshot {
   isModified?: boolean;
   activeTool?: string;
   editorMode?: 'simple' | 'pro';
+  railMode?: 'adaptive' | 'classic';
+  chatMode?: 'floating' | 'docked';
   viewportW?: number;
   viewportH?: number;
   buildSha?: string | null;
@@ -219,6 +223,22 @@ export function recordToolStart(action: string): void {
 
 export function recordToolSuccess(action: string, durationMs?: number): void {
   recordBreadcrumb({ kind: 'tool_success', action, status: 200, durationMs });
+}
+
+export function reportLayoutSwitched(
+  target: 'rail' | 'chat',
+  from: string,
+  to: string
+): void {
+  const action = `${target}:${from}_to_${to}`;
+  recordBreadcrumb({ kind: 'layout_switch', action });
+  reportClientEvent({
+    kind: 'layout_switched',
+    severity: 'info',
+    action,
+    message: `Switched ${target} layout from ${from} to ${to}`,
+    immediate: true,
+  });
 }
 
 function trySendBeacon(body: string): boolean {

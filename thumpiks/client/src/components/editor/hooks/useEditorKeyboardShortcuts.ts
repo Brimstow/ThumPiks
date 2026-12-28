@@ -13,6 +13,7 @@ interface UseEditorKeyboardShortcutsOptions {
   handleExport: () => void;
   handleClearCanvas: () => void;
   setIsFullCanvas: React.Dispatch<React.SetStateAction<boolean>>;
+  onToggleLayersStrip?: () => void;
 }
 
 export function useEditorKeyboardShortcuts({
@@ -27,6 +28,7 @@ export function useEditorKeyboardShortcuts({
   handleExport,
   handleClearCanvas,
   setIsFullCanvas,
+  onToggleLayersStrip,
 }: UseEditorKeyboardShortcutsOptions) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -37,8 +39,17 @@ export function useEditorKeyboardShortcuts({
 
       const isMod = e.ctrlKey || e.metaKey;
 
+      // Adaptive rail: Shift+L toggles pinned Layers mini-strip (preserves L = Line tool)
+      if (!isMod && e.shiftKey && e.key.toLowerCase() === 'l') {
+        if (onToggleLayersStrip) {
+          e.preventDefault();
+          onToggleLayersStrip();
+          return;
+        }
+      }
+
       // Tool shortcuts
-      if (!isMod) {
+      if (!isMod && !e.shiftKey) {
         const toolMap: Record<string, ToolType> = {
           'v': 'select',
           'w': 'smart-select',
@@ -197,5 +208,5 @@ export function useEditorKeyboardShortcuts({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [dispatch, canUndo, canRedo, clearSelection, selectionLayerIds, layers, layerOrder, handleSave, handleExport, handleClearCanvas, setIsFullCanvas]);
+  }, [dispatch, canUndo, canRedo, clearSelection, selectionLayerIds, layers, layerOrder, handleSave, handleExport, handleClearCanvas, setIsFullCanvas, onToggleLayersStrip]);
 }
