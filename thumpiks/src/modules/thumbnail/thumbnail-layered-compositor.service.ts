@@ -49,7 +49,7 @@ interface TextPresetStyle {
   hardShadow: { offsetX: number; offsetY: number; color: string };
 }
 
-const TEXT_PRESET_STYLES: Record<TextPresetId, TextPresetStyle> = {
+export const TEXT_PRESET_STYLES: Record<TextPresetId, TextPresetStyle> = {
   beast: {
     fontFamily: 'Anton',
     fill: '#FACC15',
@@ -121,7 +121,7 @@ export function escapeXml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
+export function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
   const color = bet.palette.scrimColor || '#090B10';
   switch (bet.textLane) {
     case 'left-third':
@@ -159,7 +159,7 @@ function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
   }
 }
 
-function textBoxForLane(lane: TextLane): {
+export function textBoxForLane(lane: TextLane): {
   rect: BoxRect;
   align: 'left' | 'center' | 'right';
 } {
@@ -188,7 +188,7 @@ function textBoxForLane(lane: TextLane): {
   }
 }
 
-function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
+export function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
   const right = rect.x + rect.width;
   const bottom = rect.y + rect.height;
   if (right > SAFE_ZONE_DURATION_X && bottom > SAFE_ZONE_DURATION_Y) {
@@ -201,7 +201,10 @@ function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
   return rect;
 }
 
-function computeScreenshotBox(bet: PlannedBet, aspectRatio = 16 / 10): BoxRect {
+export function computeScreenshotBox(
+  bet: PlannedBet,
+  aspectRatio = 16 / 10
+): BoxRect {
   const safeAspect = Math.max(0.5, Math.min(3.0, aspectRatio));
   const slot = bet.assetSlot;
   const maxW = slot
@@ -242,7 +245,7 @@ function computeScreenshotBox(bet: PlannedBet, aspectRatio = 16 / 10): BoxRect {
   return clampRectOutOfDurationCorner({ x: 720, y: 270, width: w, height: h });
 }
 
-function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
+export function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
   const safeAspect = Math.max(0.4, Math.min(4, aspectRatio));
   const maxDim = 128;
   const width = safeAspect >= 1 ? maxDim : Math.round(maxDim * safeAspect);
@@ -254,7 +257,7 @@ function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
   return { x: 44, y: CANVAS_HEIGHT - height - 36, width, height };
 }
 
-function makeBaseLayerFields(
+export function makeBaseLayerFields(
   id: string,
   name: string,
   type: 'image' | 'shape' | 'text',
@@ -591,6 +594,62 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
           `fill="${fill}" stroke="none">${escaped}</text>`
       );
     });
+  }
+
+  // Optional bold YouTube callout layer (arrow / circle / strikethrough / marker-box)
+  const calloutLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'callout-shape'
+  ) as
+    | {
+        calloutStyle?:
+          | 'arrow-bold'
+          | 'circle-highlight'
+          | 'strikethrough'
+          | 'marker-box';
+        stroke?: string;
+        fill?: string;
+        transform?: BoxRect;
+      }
+    | undefined;
+  if (calloutLayer?.calloutStyle && calloutLayer.transform) {
+    const t = calloutLayer.transform;
+    const strokeCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
+      ? calloutLayer.stroke!
+      : '#EF4444';
+    const fillCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
+      ? calloutLayer.fill!
+      : strokeCol;
+    if (calloutLayer.calloutStyle === 'circle-highlight') {
+      const cx = t.x + t.width / 2;
+      const cy = t.y + t.height / 2;
+      parts.push(
+        `<ellipse cx="${cx}" cy="${cy}" rx="${t.width / 2}" ry="${t.height / 2}" fill="none" stroke="#000000" stroke-width="18" />` +
+          `<ellipse cx="${cx}" cy="${cy}" rx="${t.width / 2}" ry="${t.height / 2}" fill="none" stroke="${strokeCol}" stroke-width="10" />`
+      );
+    } else if (calloutLayer.calloutStyle === 'strikethrough') {
+      const y1 = t.y + t.height * 0.25;
+      const y2 = t.y + t.height * 0.75;
+      parts.push(
+        `<line x1="${t.x}" y1="${y2}" x2="${t.x + t.width}" y2="${y1}" stroke="#000000" stroke-width="22" stroke-linecap="round" />` +
+          `<line x1="${t.x}" y1="${y2}" x2="${t.x + t.width}" y2="${y1}" stroke="${strokeCol}" stroke-width="12" stroke-linecap="round" />`
+      );
+    } else if (calloutLayer.calloutStyle === 'marker-box') {
+      parts.push(
+        `<rect x="${t.x}" y="${t.y}" width="${t.width}" height="${t.height}" rx="12" fill="${fillCol}" fill-opacity="0.22" stroke="${strokeCol}" stroke-width="8" />`
+      );
+    } else {
+      // arrow-bold pointing toward bottom-right target inside layer bbox
+      const x1 = t.x + 12;
+      const y1 = t.y + t.height * 0.5;
+      const x2 = t.x + t.width - 28;
+      const y2 = t.y + t.height * 0.5;
+      parts.push(
+        `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#000000" stroke-width="24" stroke-linecap="round" />` +
+          `<polygon points="${x2 - 22},${y2 - 34} ${t.x + t.width},${y2} ${x2 - 22},${y2 + 34}" fill="#000000" />` +
+          `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${strokeCol}" stroke-width="14" stroke-linecap="round" />` +
+          `<polygon points="${x2 - 18},${y2 - 26} ${t.x + t.width - 6},${y2} ${x2 - 18},${y2 + 26}" fill="${strokeCol}" />`
+      );
+    }
   }
 
   parts.push('</svg>');

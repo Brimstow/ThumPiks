@@ -5,6 +5,7 @@ import { shouldAutoOpenBrowser } from '../browser.js';
 import {
   deleteOriginCredentialIfMatching,
   deletePendingLogin,
+  listStoredCredentialOrigins,
   readPendingLogin,
   readStoredOriginCredential,
   resolveActiveCredential,
@@ -575,11 +576,24 @@ export async function runAuthStatus(ctx: AuthCommandContext): Promise<number> {
   });
 
   if (!active) {
+    const otherOrigins = (
+      await listStoredCredentialOrigins({
+        env: ctx.env,
+        platform: ctx.platform,
+      })
+    ).filter(o => o !== ctx.apiOrigin);
+    const hint =
+      otherOrigins.length > 0
+        ? ` Saved credentials exist for: ${otherOrigins.join(', ')}. Pass --api-url <origin> or set THUMPIKS_API_URL.`
+        : '';
     throw new CliError(
-      `Not authenticated for ${ctx.apiOrigin}. Run \`thumpiks auth login\` or set THUMPIKS_API_KEY.`,
+      `Not authenticated for ${ctx.apiOrigin}. Run \`thumpiks auth login\` or set THUMPIKS_API_KEY.${hint}`,
       {
         code: 'AUTH_REQUIRED',
         exitCode: EXIT_CODES.AUTH,
+        ...(otherOrigins.length > 0
+          ? { details: { configuredOrigins: otherOrigins } }
+          : {}),
       }
     );
   }

@@ -94,6 +94,52 @@ export type ParsedCommand =
     }
   | {
       kind: 'command';
+      command: 'edit';
+      global: GlobalFlags;
+      options: {
+        id: string;
+        scope:
+          | 'text'
+          | 'scrim'
+          | 'logo'
+          | 'screenshot'
+          | 'callout'
+          | 'expression'
+          | 'bg'
+          | 'relight';
+        text?: string;
+        preset?: string;
+        lane?: string;
+        scrimOpacity?: number;
+        scrimDirection?: string;
+        scrimColor?: string;
+        asset?: string;
+        remove?: boolean;
+        calloutStyle?: string;
+        color?: string;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        prompt?: string;
+        tier?: GenerationTier;
+        outPath?: string;
+      };
+    }
+  | {
+      kind: 'command';
+      command: 'preview';
+      global: GlobalFlags;
+      options: {
+        id: string;
+        outPath: string;
+        feedMock: boolean;
+        title?: string;
+        duration?: string;
+      };
+    }
+  | {
+      kind: 'command';
       command: 'editor-command';
       global: GlobalFlags;
       options: { prompt: string; contextJson: string };
@@ -130,6 +176,12 @@ Commands:
   projects get <projectId>
   projects create --name <name> [--description <text>] [--parent-id <id>]
   export <thumbnailId> --out <file.png> [--width N] [--height N]
+  edit <thumbnailId> --scope <text|scrim|logo|screenshot|callout|expression|bg|relight> [options]
+    --text <text> | --preset <beast|fire|neon|clean|marker> | --lane <left-third|right-third|top-band|bottom-band>
+    --scrim-opacity <0-1> | --scrim-direction <left|right|top|bottom> | --scrim-color <#RRGGBB>
+    --asset <path> | --remove | --callout-style <arrow-bold|circle-highlight|strikethrough|marker-box>
+    --prompt <text> | --tier <flash|standard|pro> | --out <file.png>
+  preview <thumbnailId> --feed-mock --out <file.png> [--title <text>] [--duration <12:34>]
   editor-command --prompt <text> --context <json>
 
 Global options:
@@ -845,6 +897,165 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         outPath,
         ...(rawW ? { width: parsePositiveInt(rawW, '--width', 256, 3840) } : {}),
         ...(rawH ? { height: parsePositiveInt(rawH, '--height', 256, 3840) } : {}),
+      },
+    };
+  }
+
+  if (primary === 'edit') {
+    const VALID_SCOPES = new Set([
+      'text',
+      'scrim',
+      'logo',
+      'screenshot',
+      'callout',
+      'expression',
+      'bg',
+      'relight',
+    ]);
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 1), {
+      scope: { type: 'string' },
+      text: { type: 'string' },
+      preset: { type: 'string' },
+      lane: { type: 'string' },
+      'scrim-opacity': { type: 'string' },
+      'scrim-direction': { type: 'string' },
+      'scrim-color': { type: 'string' },
+      asset: { type: 'string' },
+      remove: { type: 'boolean' },
+      'callout-style': { type: 'string' },
+      color: { type: 'string' },
+      x: { type: 'string' },
+      y: { type: 'string' },
+      width: { type: 'string' },
+      height: { type: 'string' },
+      prompt: { type: 'string' },
+      tier: { type: 'string' },
+      out: { type: 'string' },
+    } as const);
+
+    const id = sub.positionals[0]?.trim();
+    if (!id || sub.positionals.length > 1) {
+      throw new CliError('`edit` requires exactly one <thumbnailId>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    const scope = getStringFlag(sub.values, 'scope')?.trim().toLowerCase();
+    if (!scope || !VALID_SCOPES.has(scope)) {
+      throw new CliError(
+        '`edit` requires --scope <text|scrim|logo|screenshot|callout|expression|bg|relight>.',
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const parseUnit = (flag: string): number | undefined => {
+      const raw = getStringFlag(sub.values, flag);
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0 || n > 1) {
+        throw new CliError(`--${flag} must be a number between 0 and 1.`, {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      return n;
+    };
+
+    const rawTier = getStringFlag(sub.values, 'tier');
+    if (rawTier && !(VALID_TIERS as readonly string[]).includes(rawTier)) {
+      throw new CliError(
+        `Invalid --tier "${rawTier}". Expected one of: ${VALID_TIERS.join(', ')}.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const scrimOpacity = parseUnit('scrim-opacity');
+    const x = parseUnit('x');
+    const y = parseUnit('y');
+    const width = parseUnit('width');
+    const height = parseUnit('height');
+
+    return {
+      kind: 'command',
+      command: 'edit',
+      global,
+      options: {
+        id,
+        scope: scope as
+          | 'text'
+          | 'scrim'
+          | 'logo'
+          | 'screenshot'
+          | 'callout'
+          | 'expression'
+          | 'bg'
+          | 'relight',
+        ...(getStringFlag(sub.values, 'text') ? { text: getStringFlag(sub.values, 'text') } : {}),
+        ...(getStringFlag(sub.values, 'preset') ? { preset: getStringFlag(sub.values, 'preset') } : {}),
+        ...(getStringFlag(sub.values, 'lane') ? { lane: getStringFlag(sub.values, 'lane') } : {}),
+        ...(scrimOpacity !== undefined ? { scrimOpacity } : {}),
+        ...(getStringFlag(sub.values, 'scrim-direction')
+          ? { scrimDirection: getStringFlag(sub.values, 'scrim-direction') }
+          : {}),
+        ...(getStringFlag(sub.values, 'scrim-color')
+          ? { scrimColor: getStringFlag(sub.values, 'scrim-color') }
+          : {}),
+        ...(getStringFlag(sub.values, 'asset') ? { asset: getStringFlag(sub.values, 'asset') } : {}),
+        ...(getBoolFlag(sub.values, 'remove') ? { remove: true } : {}),
+        ...(getStringFlag(sub.values, 'callout-style')
+          ? { calloutStyle: getStringFlag(sub.values, 'callout-style') }
+          : {}),
+        ...(getStringFlag(sub.values, 'color') ? { color: getStringFlag(sub.values, 'color') } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(getStringFlag(sub.values, 'prompt') ? { prompt: getStringFlag(sub.values, 'prompt') } : {}),
+        ...(rawTier ? { tier: rawTier as GenerationTier } : {}),
+        ...(getStringFlag(sub.values, 'out') ? { outPath: getStringFlag(sub.values, 'out') } : {}),
+      },
+    };
+  }
+
+  if (primary === 'preview') {
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 1), {
+      'feed-mock': { type: 'boolean' },
+      out: { type: 'string' },
+      title: { type: 'string' },
+      duration: { type: 'string' },
+    } as const);
+    const id = sub.positionals[0]?.trim();
+    if (!id || sub.positionals.length > 1) {
+      throw new CliError('`preview` requires exactly one <thumbnailId>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    if (!getBoolFlag(sub.values, 'feed-mock')) {
+      throw new CliError('`preview` currently requires --feed-mock.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    const outPath = getStringFlag(sub.values, 'out')?.trim();
+    if (!outPath) {
+      throw new CliError('`preview` requires --out <file.png>.', {
+        code: 'INVALID_ARGUMENTS',
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    return {
+      kind: 'command',
+      command: 'preview',
+      global,
+      options: {
+        id,
+        outPath,
+        feedMock: true,
+        ...(getStringFlag(sub.values, 'title') ? { title: getStringFlag(sub.values, 'title') } : {}),
+        ...(getStringFlag(sub.values, 'duration')
+          ? { duration: getStringFlag(sub.values, 'duration') }
+          : {}),
       },
     };
   }

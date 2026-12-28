@@ -1,7 +1,10 @@
 import { CLI_VERSION, DEFAULT_API_URL, EXIT_CODES } from './constants.js';
 import { HELP_TEXT, parseCliArgs } from './args.js';
 import { openBrowser as defaultOpenBrowser } from './browser.js';
-import { resolveActiveCredential } from './credentials.js';
+import {
+  listStoredCredentialOrigins,
+  resolveActiveCredential,
+} from './credentials.js';
 import { CliError, isCliError } from './errors.js';
 import { ThumPiksHttpClient } from './http.js';
 import { createOutputWriter } from './output.js';
@@ -19,6 +22,8 @@ import {
   runProjectsList,
 } from './commands/projects.js';
 import { runExport } from './commands/export.js';
+import { runEdit } from './commands/edit.js';
+import { runPreview } from './commands/preview.js';
 import { runEditorCommand } from './commands/editor-command.js';
 
 export interface CliDeps {
@@ -127,11 +132,24 @@ export async function runCli(
     });
 
     if (!active) {
+      const otherOrigins = (
+        await listStoredCredentialOrigins({
+          env: deps.env,
+          platform: deps.platform,
+        })
+      ).filter(o => o !== apiOrigin);
+      const hint =
+        otherOrigins.length > 0
+          ? ` Saved credentials exist for: ${otherOrigins.join(', ')}. Pass --api-url <origin> or set THUMPIKS_API_URL.`
+          : '';
       throw new CliError(
-        `Not authenticated for ${apiOrigin}. Run \`thumpiks auth login\` or set THUMPIKS_API_KEY.`,
+        `Not authenticated for ${apiOrigin}. Run \`thumpiks auth login\` or set THUMPIKS_API_KEY.${hint}`,
         {
           code: 'AUTH_REQUIRED',
           exitCode: EXIT_CODES.AUTH,
+          ...(otherOrigins.length > 0
+            ? { details: { configuredOrigins: otherOrigins } }
+            : {}),
         }
       );
     }
@@ -155,6 +173,10 @@ export async function runCli(
         return await runProjectsCreate(client, output, parsed.options);
       case 'export':
         return await runExport(client, output, parsed.options);
+      case 'edit':
+        return await runEdit(client, output, parsed.options);
+      case 'preview':
+        return await runPreview(client, output, parsed.options);
       case 'editor-command':
         return await runEditorCommand(client, output, parsed.options);
     }

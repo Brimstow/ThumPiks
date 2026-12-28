@@ -269,4 +269,55 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
       (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
     );
   });
+
+  it('parses edit and preview --feed-mock commands cleanly', () => {
+    const ed = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'text',
+      '--text',
+      'STOP NOW',
+      '--preset',
+      'beast',
+      '--lane',
+      'left-third',
+      '--out',
+      'out.png',
+    ]);
+    assert.equal(ed.kind, 'command');
+    if (ed.kind === 'command' && ed.command === 'edit') {
+      assert.equal(ed.options.id, 'thumb-1');
+      assert.equal(ed.options.scope, 'text');
+      assert.equal(ed.options.text, 'STOP NOW');
+      assert.equal(ed.options.preset, 'beast');
+      assert.equal(ed.options.lane, 'left-third');
+      assert.equal(ed.options.outPath, 'out.png');
+    }
+
+    const pv = parseCliArgs([
+      'preview',
+      'thumb-1',
+      '--feed-mock',
+      '--title',
+      'Test Title',
+      '--duration',
+      '10:05',
+      '--out',
+      'mock.png',
+    ]);
+    assert.equal(pv.kind, 'command');
+    if (pv.kind === 'command' && pv.command === 'preview') {
+      assert.equal(pv.options.id, 'thumb-1');
+      assert.equal(pv.options.feedMock, true);
+      assert.equal(pv.options.title, 'Test Title');
+      assert.equal(pv.options.duration, '10:05');
+      assert.equal(pv.options.outPath, 'mock.png');
+    }
+
+    assert.throws(
+      () => parseCliArgs(['preview', 'thumb-1', '--out', 'mock.png']),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+  });
 });

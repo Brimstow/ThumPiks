@@ -441,6 +441,23 @@ export async function deletePendingLogin(
   });
 }
 
+export async function listStoredCredentialOrigins(
+  options: CredentialOptions = {}
+): Promise<string[]> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const filePath = resolveCredentialsPath(env, platform);
+  try {
+    const store = await readCredentialStore(filePath, {
+      platform,
+      onWarn: options.onWarn,
+    });
+    return Object.keys(store.origins);
+  } catch {
+    return [];
+  }
+}
+
 export async function resolveActiveCredential(
   origin: string,
   options: CredentialOptions = {}

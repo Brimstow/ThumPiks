@@ -44,7 +44,8 @@ import {
   authenticateWithScope,
 } from '../../middleware/auth.middleware';
 import { generateVariantsHandler } from './thumbnail-variant-generation.controller';
-import { exportThumbnail } from './thumbnail-export.controller';
+import { exportFeedMock, exportThumbnail } from './thumbnail-export.controller';
+import { surgicalEditHandler } from './thumbnail-surgical-edit.controller';
 import {
   cacheMiddleware,
   invalidateCacheMiddleware,
@@ -95,6 +96,26 @@ router.get(
   '/:id/export',
   authenticateWithScope('thumbnails:read'),
   (req, res) => exportThumbnail(req as unknown as AuthRequest, res)
+);
+
+router.get(
+  '/:id/feed-mock',
+  authenticateWithScope('thumbnails:read'),
+  (req, res) => exportFeedMock(req as unknown as AuthRequest, res)
+);
+
+router.post(
+  '/:id/surgical-edit',
+  authenticateWithScope('thumbnails:generate'),
+  creditGenerationRateLimit,
+  userAiRateLimit,
+  invalidateCacheMiddleware([
+    `api:v1:u:*:/api/thumbnails*`,
+    `thumbnails:user:*`,
+    `thumbnail:*`,
+    CacheKeys.userThumbnails('*'),
+  ]),
+  (req, res) => surgicalEditHandler(req as unknown as AuthRequest, res)
 );
 
 router.get('/:id', authenticateWithScope('thumbnails:read'), (req, res) =>

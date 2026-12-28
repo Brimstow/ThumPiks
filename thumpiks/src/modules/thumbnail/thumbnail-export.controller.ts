@@ -7,6 +7,7 @@ import {
   ExportError,
   exportThumbnailForUser,
 } from './thumbnail-export.service';
+import { exportFeedMockForUser } from './thumbnail-feed-mock.service';
 
 function formatAttachmentDisposition(filename: string): string {
   const safe =
@@ -70,5 +71,52 @@ export async function exportThumbnail(
       { userId: user.id, thumbnailId: id }
     );
     return res.status(500).json({ error: 'Failed to export thumbnail' });
+  }
+}
+
+export async function exportFeedMock(
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> {
+  const user = requireUser(req, res);
+  if (!user) return;
+
+  const id = req.params.id;
+  if (!id || typeof id !== 'string') {
+    return res.status(400).json({ error: 'Thumbnail ID is required' });
+  }
+
+  try {
+    const title =
+      typeof req.query.title === 'string' ? req.query.title : undefined;
+    const duration =
+      typeof req.query.duration === 'string' ? req.query.duration : undefined;
+
+    const mock = await exportFeedMockForUser(user.id, id, { title, duration });
+
+    res.set({
+      'Content-Type': 'image/png',
+      'Content-Disposition': formatAttachmentDisposition(mock.filename),
+      'Content-Length': String(mock.buffer.length),
+      'Cache-Control': 'private, no-store',
+      Vary: 'Authorization, Cookie',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    });
+
+    return res.status(200).send(mock.buffer);
+  } catch (error: unknown) {
+    if (error instanceof ExportError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        code: error.code,
+      });
+    }
+    logger.error(
+      'Error rendering YouTube feed mock',
+      error instanceof Error ? error : new Error(String(error)),
+      { userId: user.id, thumbnailId: id }
+    );
+    return res.status(500).json({ error: 'Failed to render feed mock' });
   }
 }
