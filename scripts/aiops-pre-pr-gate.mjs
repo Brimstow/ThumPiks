@@ -148,7 +148,7 @@ const CLOSED_QODO_STATUSES = new Set([
 
 function extractJsonObject(stdout) {
   if (typeof stdout !== 'string') return null;
-  const trimmed = stdout.trim();
+  const trimmed = stdout.replace(/^\uFEFF/, '').trim();
   if (!trimmed) return null;
   try {
     const direct = JSON.parse(trimmed);
@@ -160,7 +160,7 @@ function extractJsonObject(stdout) {
   }
   const lines = trimmed.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
+    const line = lines[i].replace(/^\uFEFF/, '').trim();
     if (!line.startsWith('{') || !line.endsWith('}')) continue;
     try {
       const parsed = JSON.parse(line);

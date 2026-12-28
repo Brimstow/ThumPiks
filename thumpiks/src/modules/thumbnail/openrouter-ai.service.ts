@@ -2420,7 +2420,7 @@ Rules:
    */
   async detectFaceRegions(
     imageBase64: string,
-    timeoutMs = 6_000
+    timeoutMs = 3_500
   ): Promise<
     Array<{
       x: number;
@@ -2443,7 +2443,7 @@ Rules:
    */
   async detectFaceRegionsResult(
     imageBase64: string,
-    timeoutMs = 6_000
+    timeoutMs = 3_500
   ): Promise<
     | {
         ok: true;

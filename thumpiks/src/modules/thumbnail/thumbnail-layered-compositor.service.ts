@@ -558,6 +558,95 @@ function buildLogoCandidates(
   );
 }
 
+function buildFaceFreeStrips(
+  faces: BoxRect[]
+): Array<{
+  lane: TextLane;
+  align: 'left' | 'center' | 'right';
+  rect: BoxRect;
+}> {
+  if (faces.length === 0) return [];
+  const minX = Math.min(...faces.map(f => f.x));
+  const minY = Math.min(...faces.map(f => f.y));
+  const maxRight = Math.max(...faces.map(f => f.x + f.width));
+  const maxBottom = Math.max(...faces.map(f => f.y + f.height));
+  const gap = 12;
+  const strips: Array<{
+    lane: TextLane;
+    align: 'left' | 'center' | 'right';
+    rect: BoxRect;
+  }> = [];
+
+  const topH = minY - CANVAS_MARGIN - gap;
+  if (topH >= 96) {
+    strips.push({
+      lane: 'top-band',
+      align: 'center',
+      rect: { x: 48, y: CANVAS_MARGIN, width: CANVAS_WIDTH - 96, height: topH },
+    });
+  }
+  const bottomY = maxBottom + gap;
+  const bottomH = CANVAS_HEIGHT - CANVAS_MARGIN - bottomY;
+  if (bottomH >= 96) {
+    strips.push({
+      lane: 'bottom-band',
+      align: 'left',
+      rect: {
+        x: 48,
+        y: bottomY,
+        width: SAFE_ZONE_DURATION_X - 64,
+        height: bottomH,
+      },
+    });
+  }
+  const leftW = minX - CANVAS_MARGIN - gap;
+  if (leftW >= 220) {
+    strips.push({
+      lane: 'left-third',
+      align: 'left',
+      rect: {
+        x: CANVAS_MARGIN,
+        y: 40,
+        width: leftW,
+        height: CANVAS_HEIGHT - 80,
+      },
+    });
+  }
+  const rightX = maxRight + gap;
+  const rightW = CANVAS_WIDTH - CANVAS_MARGIN - rightX;
+  if (rightW >= 220) {
+    strips.push({
+      lane: 'right-third',
+      align: 'right',
+      rect: {
+        x: rightX,
+        y: 40,
+        width: rightW,
+        height: SAFE_ZONE_DURATION_Y - 56,
+      },
+    });
+  }
+  return strips;
+}
+
+function buildLogoStripCandidates(
+  strips: Array<{ rect: BoxRect }>,
+  width: number,
+  height: number
+): BoxRect[] {
+  const out: BoxRect[] = [];
+  for (const s of strips) {
+    const r = s.rect;
+    if (r.width < width || r.height < height) continue;
+    out.push(
+      { x: r.x, y: r.y, width, height },
+      { x: r.x, y: r.y + r.height - height, width, height },
+      { x: r.x + r.width - width, y: r.y, width, height }
+    );
+  }
+  return out.map(r => clampRectOutOfDurationCorner(clampRectToCanvas(r, 16)));
+}
+
 /**
  * Pure deterministic 2D layout & sibling collision solver.
  * Priority: paddedFaceBoxes > headline-text > screenshot-card > brand-logo.
@@ -649,6 +738,56 @@ export function resolveOverlayLayout(
           headlineRect = bestRect;
           headlineAlign = bestAlign;
         }
+
+        // Dynamic face-derived free-strip fallback for close-up / multi-face plates
+        if (facePenalty(headlineRect, coreFaces, paddedFaces) > 0) {
+          const stripGroups = [
+            buildFaceFreeStrips(paddedFaces),
+            buildFaceFreeStrips(coreFaces),
+          ];
+          let foundCleanStrip = false;
+          for (const strips of stripGroups) {
+            let bestStrip: {
+              lane: TextLane;
+              align: 'left' | 'center' | 'right';
+              rect: BoxRect;
+              score: number;
+              area: number;
+            } | null = null;
+            for (const s of strips) {
+              const rect = clampRectOutOfDurationCorner(s.rect);
+              if (overlapsDurationSafeZone(rect)) continue;
+              const score = facePenalty(rect, coreFaces, paddedFaces);
+              const coreOv = totalIntersection(rect, coreFaces);
+              if (coreOv > 0) continue;
+              const area = rect.width * rect.height;
+              if (
+                !bestStrip ||
+                score < bestStrip.score ||
+                (score === bestStrip.score && area > bestStrip.area)
+              ) {
+                bestStrip = {
+                  lane: s.lane,
+                  align: s.align,
+                  rect,
+                  score,
+                  area,
+                };
+              }
+            }
+            if (bestStrip) {
+              effectiveLane = bestStrip.lane;
+              headlineRect = bestStrip.rect;
+              headlineAlign = bestStrip.align;
+              foundCleanStrip = true;
+              break;
+            }
+          }
+          if (!foundCleanStrip && paddedFaces.length > 0) {
+            // Keep whichever lane had the smallest core-face overlap
+            // (handled above via bestLane/bestRect).
+          }
+        }
       }
     }
   }
@@ -660,12 +799,25 @@ export function resolveOverlayLayout(
       0.4,
       Math.min(3.5, params.screenshotAspectRatio ?? 16 / 10)
     );
-    const containers = buildScreenshotContainers(
-      effectiveLane,
-      headlineRect,
-      params.assetSlot
-    );
-    const scales = [1.0, 0.85, 0.72, 0.6, 0.5];
+    const paddedStrips =
+      paddedFaces.length > 0 ? buildFaceFreeStrips(paddedFaces) : [];
+    const coreStrips =
+      coreFaces.length > 0 ? buildFaceFreeStrips(coreFaces) : [];
+    const containers = [
+      ...buildScreenshotContainers(
+        effectiveLane,
+        headlineRect,
+        params.assetSlot
+      ),
+      ...paddedStrips.map(s => s.rect),
+      ...coreStrips.map(s => s.rect),
+    ];
+    const scales =
+      paddedFaces.length > 0
+        ? [1.0, 0.85, 0.72, 0.6, 0.5, 0.4]
+        : [1.0, 0.85, 0.72, 0.6, 0.5];
+    const minW = paddedFaces.length > 0 ? 112 : undefined;
+    const minH = paddedFaces.length > 0 ? 64 : 72;
 
     let bestCandidate: {
       rect: BoxRect;
@@ -677,7 +829,13 @@ export function resolveOverlayLayout(
     for (let ci = 0; ci < containers.length; ci += 1) {
       const container = containers[ci]!;
       for (const scale of scales) {
-        const fitted = fitRectInsideContainer(container, safeAspect, scale);
+        const fitted = fitRectInsideContainer(
+          container,
+          safeAspect,
+          scale,
+          minW,
+          minH
+        );
         if (!fitted) continue;
         if (overlapsDurationSafeZone(fitted)) continue;
         if (
@@ -770,13 +928,23 @@ export function resolveOverlayLayout(
   let logoRect: BoxRect | undefined;
   if (params.hasLogo) {
     const safeAspect = Math.max(0.4, Math.min(4, params.logoAspectRatio ?? 1));
+    const logoFreeStrips =
+      paddedFaces.length > 0
+        ? [
+            ...buildFaceFreeStrips(paddedFaces),
+            ...buildFaceFreeStrips(coreFaces),
+          ]
+        : [];
     let bestLogo: { rect: BoxRect; penalty: number; idx: number } | null = null;
 
-    for (const scale of [1.0, 0.8]) {
+    for (const scale of [1.0, 0.8, 0.65]) {
       const maxDim = Math.round(128 * scale);
       const width = safeAspect >= 1 ? maxDim : Math.round(maxDim * safeAspect);
       const height = safeAspect >= 1 ? Math.round(maxDim / safeAspect) : maxDim;
-      const candidates = buildLogoCandidates(effectiveLane, width, height);
+      const candidates = [
+        ...buildLogoCandidates(effectiveLane, width, height),
+        ...buildLogoStripCandidates(logoFreeStrips, width, height),
+      ];
 
       for (let i = 0; i < candidates.length; i += 1) {
         const cand = candidates[i]!;
@@ -910,6 +1078,7 @@ export interface ReflowOverlaySiblingsOptions {
     | 'bg-plate';
   lane: TextLane;
   faceBoxes?: BoxRect[] | undefined;
+  assetSlot?: AssetSlot | undefined;
   screenshotAspectRatio?: number | undefined;
   logoAspectRatio?: number | undefined;
   allowFaceReflow?: boolean | undefined;
@@ -1071,6 +1240,7 @@ export function reflowOverlaySiblings(
         screenshotAspectRatio: shotAspect,
         hasLogo: false,
         faceBoxes: coreFaces,
+        ...(opts.assetSlot ? { assetSlot: opts.assetSlot } : {}),
         ...(settledHeadlineRect
           ? {
               pinnedHeadlineRect: settledHeadlineRect,

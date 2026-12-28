@@ -1494,6 +1494,105 @@ describe('thumbnail-surgical-edit.service', () => {
     expect(shotAfter).toEqual(customShotTransform);
   });
 
+  it('forwards persisted manifest.assetSlot when replacing screenshot-card', async () => {
+    const slot = { x: 0.04, y: 0.56, width: 0.34, height: 0.36 };
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-slot-keep',
+      title: 'Slot Keep',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'top-band',
+          textPreset: 'beast',
+          headline: 'TOP',
+          assetSlot: slot,
+        },
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              src: sampleUri,
+              originalWidth: 1280,
+              originalHeight: 720,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              content: 'TOP',
+              transform: {
+                x: 80,
+                y: 42,
+                width: 1120,
+                height: 210,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+      },
+    });
+
+    const shotRes = await performSurgicalEdit('u1', 't-slot-keep', {
+      scope: 'screenshot',
+      asset: sampleUri,
+    });
+    expect(shotRes.statusCode).toBe(200);
+    const doc = shotRes.body.canvasDocument as {
+      layers: Array<{
+        id: string;
+        transform: { x: number; y: number; width: number; height: number };
+      }>;
+    };
+    const shotRect = doc.layers.find(
+      l => l.id === 'screenshot-card'
+    )!.transform;
+    expect(shotRect.x).toBe(Math.round(slot.x * 1280));
+    expect(shotRect.y).toBe(Math.round(slot.y * 720));
+  });
+
   it('preserves face avoidance on text-only edit without --lane and clears stale manifest flags on remove', async () => {
     const face = { x: 420, y: 190, width: 320, height: 320 };
     mockFindFirst.mockResolvedValueOnce({

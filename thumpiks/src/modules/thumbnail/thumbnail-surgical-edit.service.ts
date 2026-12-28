@@ -909,6 +909,35 @@ export async function performSurgicalEdit(
       ? (manifest.textPreset as TextPresetId)
       : 'beast';
     let storedFaceBoxes: BoxRect[] = sanitizeFaceBoxList(manifest.faceBoxes);
+    const rawSlot = manifest.assetSlot as
+      | Partial<{ x: number; y: number; width: number; height: number }>
+      | undefined;
+    const storedAssetSlot =
+      rawSlot &&
+      typeof rawSlot === 'object' &&
+      typeof rawSlot.x === 'number' &&
+      typeof rawSlot.y === 'number' &&
+      typeof rawSlot.width === 'number' &&
+      typeof rawSlot.height === 'number' &&
+      Number.isFinite(rawSlot.x) &&
+      Number.isFinite(rawSlot.y) &&
+      Number.isFinite(rawSlot.width) &&
+      Number.isFinite(rawSlot.height) &&
+      rawSlot.x >= 0 &&
+      rawSlot.x <= 1 &&
+      rawSlot.y >= 0 &&
+      rawSlot.y <= 1 &&
+      rawSlot.width > 0 &&
+      rawSlot.width <= 1 &&
+      rawSlot.height > 0 &&
+      rawSlot.height <= 1
+        ? {
+            x: rawSlot.x,
+            y: rawSlot.y,
+            width: rawSlot.width,
+            height: rawSlot.height,
+          }
+        : undefined;
     const pseudoBet: PlannedBet = {
       textLane: validated.lane ?? activeLane,
       archetype: 'emotion-reaction',
@@ -993,35 +1022,70 @@ export async function performSurgicalEdit(
       // Keep the CLEAN edited buffer in memory so the composited preview is watermarked at most ONCE
       inMemoryPlateBuffer = cleanEditedBuffer;
 
-      // Refresh best-effort face bounding boxes for the newly edited plate.
-      // Clear stale boxes when detector succeeds with [] (removed face);
-      // preserve prior boxes when detector fails (`ok: false` or throw).
-      try {
-        const detector =
-          deps.detectFaces ??
-          (b64 => openRouterService.detectFaceRegionsResult(b64));
-        const editedMime = detectImageMimeFromBuffer(cleanEditedBuffer);
-        const rawDetection = await detector(
-          `data:${editedMime};base64,${cleanEditedBuffer.toString('base64')}`
-        );
-        const detectionResult = Array.isArray(rawDetection)
-          ? { ok: true, faces: rawDetection }
-          : rawDetection;
-        if (detectionResult?.ok === true) {
-          const sanitized = sanitizeFaceBoxList(detectionResult.faces);
-          storedFaceBoxes = sanitized;
-          if (sanitized.length > 0) {
-            manifest.faceBoxes = storedFaceBoxes;
-          } else {
-            delete manifest.faceBoxes;
-          }
+      // Run best-effort face detection CONCURRENTLY with plate watermark & upload
+      // so face detection overlaps with storage I/O instead of blocking sequentially.
+      const faceDetectTask = (async () => {
+        try {
+          const detector =
+            deps.detectFaces ??
+            (b64 => openRouterService.detectFaceRegionsResult(b64));
+          const editedMime = detectImageMimeFromBuffer(cleanEditedBuffer);
+          const rawDetection = await detector(
+            `data:${editedMime};base64,${cleanEditedBuffer.toString('base64')}`
+          );
+          return Array.isArray(rawDetection)
+            ? { ok: true, faces: rawDetection }
+            : rawDetection;
+        } catch (faceErr) {
+          logger.warn(
+            'Surgical edit face refresh failed; keeping prior boxes',
+            {
+              userId,
+              thumbnailId,
+              error:
+                faceErr instanceof Error ? faceErr.message : String(faceErr),
+            }
+          );
+          return { ok: false, faces: [] as BoxRect[] };
         }
-      } catch (faceErr) {
-        logger.warn('Surgical edit face refresh failed; keeping prior boxes', {
-          userId,
-          thumbnailId,
-          error: faceErr instanceof Error ? faceErr.message : String(faceErr),
+      })();
+
+      const plateUploadTask = (async () => {
+        const plateWm = await watermarkImageUrls(userId, [editedRaw], {
+          skipCleanOriginalUpload: true,
         });
+        const wmFlag = Boolean(plateWm.watermarked);
+        const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
+        cleanupIds.push(plateWm.displayPublicIds?.[0]);
+        const plateBufNew = await resolveBuffer(plateCandidate);
+        if (!plateBufNew) {
+          throw new Error('Could not load watermarked base plate image');
+        }
+        const plateUpload = isAllowedRedirectImageUrl(plateCandidate)
+          ? { imageUrl: plateCandidate }
+          : await uploadImageBuffer(
+              plateBufNew,
+              `plate-${uuidv4()}`,
+              plateCandidate
+            );
+        cleanupIds.push(plateUpload.publicId);
+        return { plateUpload, wmFlag };
+      })();
+
+      const [{ plateUpload, wmFlag }, detectionResult] = await Promise.all([
+        plateUploadTask,
+        faceDetectTask,
+      ]);
+      nextPlateWatermarked = wmFlag;
+
+      if (detectionResult?.ok === true) {
+        const sanitized = sanitizeFaceBoxList(detectionResult.faces);
+        storedFaceBoxes = sanitized;
+        if (sanitized.length > 0) {
+          manifest.faceBoxes = storedFaceBoxes;
+        } else {
+          delete manifest.faceBoxes;
+        }
       }
 
       if (storedFaceBoxes.length > 0) {
@@ -1029,28 +1093,10 @@ export async function performSurgicalEdit(
           pinnedLayerId: 'bg-plate',
           lane: activeLane,
           faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
         });
         manifest.textLane = effectiveLane;
       }
-
-      const plateWm = await watermarkImageUrls(userId, [editedRaw], {
-        skipCleanOriginalUpload: true,
-      });
-      nextPlateWatermarked = Boolean(plateWm.watermarked);
-      const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
-      cleanupIds.push(plateWm.displayPublicIds?.[0]);
-      const plateBufNew = await resolveBuffer(plateCandidate);
-      if (!plateBufNew) {
-        throw new Error('Could not load watermarked base plate image');
-      }
-      const plateUpload = isAllowedRedirectImageUrl(plateCandidate)
-        ? { imageUrl: plateCandidate }
-        : await uploadImageBuffer(
-            plateBufNew,
-            `plate-${uuidv4()}`,
-            plateCandidate
-          );
-      cleanupIds.push(plateUpload.publicId);
 
       upsertLayer(
         doc,
@@ -1127,6 +1173,7 @@ export async function performSurgicalEdit(
           pinnedLayerId: 'headline-text',
           lane: pseudoBet.textLane,
           faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
           allowFaceReflow: validated.lane === undefined,
         });
         manifest.textLane = effectiveLane;
@@ -1216,6 +1263,7 @@ export async function performSurgicalEdit(
           pinnedLayerId: 'brand-logo',
           lane: pseudoBet.textLane,
           faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
           logoAspectRatio:
             normalizedAsset.height > 0
               ? normalizedAsset.width / normalizedAsset.height
@@ -1279,6 +1327,7 @@ export async function performSurgicalEdit(
           pinnedLayerId: 'screenshot-card',
           lane: pseudoBet.textLane,
           faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
           screenshotAspectRatio: shotAspect,
         });
         manifest.hasScreenshot = true;

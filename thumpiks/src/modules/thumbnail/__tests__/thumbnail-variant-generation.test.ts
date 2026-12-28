@@ -1853,5 +1853,102 @@ describe('thumbnail-variant-generation.service', () => {
           .faceBoxes
       ).toBeUndefined();
     });
+
+    it('persists bet.assetSlot in generationManifest and surfaces warnings/planner metadata on all-failed batches', async () => {
+      const slot = { x: 0.04, y: 0.56, width: 0.34, height: 0.36 };
+      const wideBuf = await sharp({
+        create: {
+          width: 600,
+          height: 150,
+          channels: 4,
+          background: { r: 10, g: 10, b: 20, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const wideUri = `data:image/png;base64,${wideBuf.toString('base64')}`;
+
+      mockCreateThumbnail.mockClear();
+      mockGenerateSingle.mockResolvedValueOnce(wideUri);
+      const okRes = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Persist assetSlot test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: false,
+            plannerModel: 'openai/gpt-4.1-mini',
+            bets: [
+              {
+                textLane: 'top-band' as const,
+                archetype: 'versus-contrast' as const,
+                headline: 'SLOT',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                assetSlot: slot,
+                scenePrompt: 'Split studio. No text, no watermark.',
+              },
+            ],
+          })),
+          detectFaces: jest.fn(async () => []),
+          renderPreview: jest.fn(async () => wideBuf),
+          unitCost: 2,
+        }
+      );
+      expect(okRes.statusCode).toBe(200);
+      expect(
+        mockCreateThumbnail.mock.calls[0][0].data.parameters.generationManifest
+          .assetSlot
+      ).toEqual(slot);
+
+      mockGenerateSingle.mockRejectedValueOnce(new Error('provider down'));
+      const failRes = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'All-failed metadata test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          assets: { screenshot: wideUri },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: true,
+            fallbackReason: 'http_400',
+            plannerModel: 'openai/gpt-4.1-mini',
+            bets: [
+              {
+                textLane: 'top-band' as const,
+                archetype: 'versus-contrast' as const,
+                headline: 'FAIL',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                scenePrompt: 'Split studio. No text, no watermark.',
+              },
+            ],
+          })),
+          unitCost: 2,
+        }
+      );
+      expect(failRes.statusCode).toBe(502);
+      expect(failRes.body.plannerFallback).toBe(true);
+      expect(failRes.body.plannerFallbackReason).toBe('http_400');
+      expect(failRes.body.plannerModel).toBe('openai/gpt-4.1-mini');
+      expect(failRes.body.warnings?.[0]).toMatch(/2\.5:1/);
+    });
   });
 });

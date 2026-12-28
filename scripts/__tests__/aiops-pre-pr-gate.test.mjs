@@ -306,6 +306,10 @@ describe('runGate', () => {
     assert.equal(parsed.blocking, 0);
     assert.equal(parsed.recommended, 0);
     assert.equal(parsed.informational, 1);
+
+    const bomParsed = parseQodoReviewOutput(`\uFEFF${qodoPayload}`);
+    assert.equal(bomParsed.ok, true);
+    assert.equal(bomParsed.informational, 1);
   });
 
   it('skips missing qodo binary (ENOENT) by default and fails with --strict-qodo', async () => {

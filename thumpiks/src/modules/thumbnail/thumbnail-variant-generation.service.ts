@@ -1013,41 +1013,62 @@ async function persistSingleVariant(params: {
           ? params.rawImageUrl
           : cleanPlateDataUri;
 
-      // 2. Watermark the base plate for canvasDocument.layers[0].src WITHOUT
-      //    uploading a redundant clean original or binding it to the cache.
-      const plateWm = await watermarkImageUrls(params.userId, [plateWmInput], {
-        skipCleanOriginalUpload: true,
-      });
-      plateWatermarked = Boolean(plateWm.watermarked);
-      const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
-      cleanupIds.push(plateWm.displayPublicIds?.[0]);
+      // 2. Watermark/upload base plate CONCURRENTLY with best-effort post-plate face detection
+      //    so face detection latency overlaps with storage I/O instead of blocking sequentially.
+      const detectFacesTask: Promise<BoxRect[]> = cleanPlateDataUri
+        ? (async () => {
+            try {
+              const detector =
+                params.detectFaces ??
+                (b64 => openRouterService.detectFaceRegions(b64));
+              const faces = await detector(cleanPlateDataUri);
+              return sanitizeFaceBoxList(faces);
+            } catch (faceErr) {
+              logger.warn(
+                'Post-plate face detection failed; using lane defaults',
+                {
+                  userId: params.userId,
+                  error:
+                    faceErr instanceof Error
+                      ? faceErr.message
+                      : String(faceErr),
+                }
+              );
+              return [];
+            }
+          })()
+        : Promise.resolve([]);
 
-      const plateUpload = await uploadVariantIfNeeded(
-        plateCandidate,
-        `plate-${uuidv4()}`,
-        {
-          preserveInlineFallback:
-            plateWm.watermarked && isDataUri(plateCandidate),
-        }
-      );
+      const uploadPlateTask = (async () => {
+        const plateWm = await watermarkImageUrls(
+          params.userId,
+          [plateWmInput],
+          {
+            skipCleanOriginalUpload: true,
+          }
+        );
+        const wmFlag = Boolean(plateWm.watermarked);
+        const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
+        cleanupIds.push(plateWm.displayPublicIds?.[0]);
+
+        const plateUpload = await uploadVariantIfNeeded(
+          plateCandidate,
+          `plate-${uuidv4()}`,
+          {
+            preserveInlineFallback: wmFlag && isDataUri(plateCandidate),
+          }
+        );
+        cleanupIds.push(plateUpload.publicId);
+        return { plateUpload, wmFlag };
+      })();
+
+      const [{ plateUpload, wmFlag }, facesResult] = await Promise.all([
+        uploadPlateTask,
+        detectFacesTask,
+      ]);
+      plateWatermarked = wmFlag;
       basePlateUrl = plateUpload.imageUrl;
-      cleanupIds.push(plateUpload.publicId);
-
-      // 2b. Fast best-effort post-plate face bounding-box guard (never fails batch)
-      if (cleanPlateDataUri) {
-        try {
-          const detector =
-            params.detectFaces ??
-            (b64 => openRouterService.detectFaceRegions(b64));
-          const faces = await detector(cleanPlateDataUri);
-          detectedFaceBoxes = sanitizeFaceBoxList(faces);
-        } catch (faceErr) {
-          logger.warn('Post-plate face detection failed; using lane defaults', {
-            userId: params.userId,
-            error: faceErr instanceof Error ? faceErr.message : String(faceErr),
-          });
-        }
-      }
+      detectedFaceBoxes = facesResult;
 
       canvasDocument = buildLayeredCanvasDocument({
         bet: params.bet,
@@ -1172,6 +1193,9 @@ async function persistSingleVariant(params: {
               hasLogo: Boolean(params.logoUrl),
               hasScreenshot: Boolean(params.screenshotUrl),
               inspireVideoId: params.inspireVideoId ?? null,
+              ...(params.bet.assetSlot
+                ? { assetSlot: params.bet.assetSlot }
+                : {}),
               ...(detectedFaceBoxes.length > 0
                 ? { faceBoxes: detectedFaceBoxes }
                 : {}),
@@ -1509,8 +1533,16 @@ export async function generateThumbnailVariants(
             failed: validated.variants,
             creditsCharged: refunded ? 0 : totalCost,
             creditsRefunded: refunded ? totalCost : 0,
-            ...(!refunded ? { refundPending: true } : {}),
+            ...(refunded ? {} : { refundPending: true }),
             ...(idempotencyStatus ? { idempotencyStatus } : {}),
+            ...(validated.layered && plannerFallback !== undefined
+              ? {
+                  plannerFallback,
+                  ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
+                  ...(plannerModel ? { plannerModel } : {}),
+                }
+              : {}),
+            ...(warnings.length > 0 ? { warnings } : {}),
             errors: [{ index: 0, message: prepMessage }],
           }
         );
@@ -1663,6 +1695,14 @@ export async function generateThumbnailVariants(
           creditsRefunded: refunded ? totalCost : 0,
           ...(!refunded ? { refundPending: true } : {}),
           ...(idempotencyStatus ? { idempotencyStatus } : {}),
+          ...(validated.layered && plannerFallback !== undefined
+            ? {
+                plannerFallback,
+                ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
+                ...(plannerModel ? { plannerModel } : {}),
+              }
+            : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
           errors,
         }
       );

@@ -322,6 +322,39 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(actualAspect).toBeLessThanOrEqual(0.45);
   });
 
+  it('uses dynamic face-free strips when close-up/multi-face boxes intersect all 4 default lanes', () => {
+    const faces = [
+      { x: 240, y: 170, width: 280, height: 320 },
+      { x: 560, y: 170, width: 280, height: 320 },
+    ];
+    const layout = resolveOverlayLayout({
+      lane: 'top-band',
+      hasHeadline: true,
+      hasScreenshot: true,
+      screenshotAspectRatio: 16 / 10,
+      hasLogo: true,
+      faceBoxes: faces,
+    });
+    for (const face of faces) {
+      expect(rectsOverlap(layout.headlineRect!, face)).toBe(false);
+      expect(rectsOverlap(layout.screenshotRect!, face)).toBe(false);
+      expect(rectsOverlap(layout.logoRect!, face)).toBe(false);
+    }
+    expect(
+      rectsOverlap(
+        layout.headlineRect!,
+        layout.screenshotRect!,
+        MIN_SIBLING_GAP
+      )
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.headlineRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.screenshotRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+  });
+
   it('bundles static non-variable TTF fonts with strictly increasing Montserrat weights (400 < 700 < 900)', () => {
     expect(BUNDLED_FONT_FILES).toHaveLength(5);
     for (const fontPath of BUNDLED_FONT_FILES) {
