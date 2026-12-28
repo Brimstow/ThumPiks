@@ -97,7 +97,7 @@ async function deleteReviewViaBrowser(page: Page) {
 test.describe('Review Page — Sanity', () => {
   test('renders hero section with Creator Reviews heading', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     await expect(page.locator('h1')).toContainText('Creator');
     await expect(page.locator('h1')).toContainText('Reviews');
@@ -106,7 +106,7 @@ test.describe('Review Page — Sanity', () => {
 
   test('displays 4 stat cards with correct labels', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const statCards = page.locator('.grid.grid-cols-2 > div');
     await expect(statCards).toHaveCount(4);
@@ -120,7 +120,7 @@ test.describe('Review Page — Sanity', () => {
 
   test('shows placeholder or real reviews grid section', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Either "Be the First" (no reviews) or "What Creators Are Saying" (has reviews)
     const gridSection = page.locator('section').filter({ hasText: /Be the First|What Creators/ });
@@ -129,7 +129,7 @@ test.describe('Review Page — Sanity', () => {
 
   test('shows Sign In to Review button for unauthenticated visitors', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Two instances exist (hero + bottom CTA); verify at least one is visible
     await expect(page.getByRole('button', { name: /Sign In to Review/i }).first()).toBeVisible();
@@ -137,7 +137,7 @@ test.describe('Review Page — Sanity', () => {
 
   test('Sign In to Review button navigates to login', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     await page.getByRole('button', { name: /Sign In to Review/i }).first().click();
     await page.waitForURL(/\/login/, { timeout: 10000 });
@@ -167,7 +167,7 @@ test.describe('Review Page — Sanity', () => {
 
   test('footer contains copyright notice', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     await expect(page.locator('footer')).toContainText('ThumPiks LLC');
   });
@@ -181,7 +181,7 @@ test.describe('Review Creation', () => {
     await loginUser(page);
     await deleteReviewViaBrowser(page);
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
   });
 
   test('shows Write a Review button when user has no review', async ({ page }) => {
@@ -234,7 +234,7 @@ test.describe('Review Flow — Full Journey', () => {
 
   test('write → see pending → edit → delete cycle', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Write
     await page.getByPlaceholder('Sum up your experience in a few words').fill('Initial Review');
@@ -266,7 +266,7 @@ test.describe('Review Flow — Full Journey', () => {
   });
 
   test('dashboard sidebar contains Leave a Review link that navigates to /reviews', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/dashboard/create');
     await page.waitForLoadState('domcontentloaded');
 
     const sidebarReviewBtn = page.locator('nav button[aria-label="Leave a Review"]');
@@ -278,7 +278,7 @@ test.describe('Review Flow — Full Journey', () => {
   test('dashboard home shows review prompt card and navigates to /reviews', async ({ page }) => {
     // Ensure review prompt is not dismissed for this session
     await page.evaluate(() => sessionStorage.removeItem('reviewPromptDismissed'));
-    await page.goto('/dashboard');
+    await page.goto('/dashboard/create');
     await page.waitForLoadState('domcontentloaded');
 
     await expect(page.getByText('Enjoying ThumPiks?')).toBeVisible({ timeout: 5000 });
@@ -292,7 +292,7 @@ test.describe('Review Flow — Full Journey', () => {
 
   test('review prompt card dismisses and stays hidden', async ({ page }) => {
     await page.evaluate(() => sessionStorage.removeItem('reviewPromptDismissed'));
-    await page.goto('/dashboard');
+    await page.goto('/dashboard/create');
     await page.waitForLoadState('domcontentloaded');
 
     const promptCard = page.getByText('Enjoying ThumPiks?');
@@ -314,7 +314,7 @@ test.describe('Review Edge Cases', () => {
 
   test('submit button is disabled when review body is empty', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const submitBtn = page.getByRole('button', { name: /Submit Review/i });
     await expect(submitBtn).toBeDisabled();
@@ -329,7 +329,7 @@ test.describe('Review Edge Cases', () => {
 
   test('duplicate review submission returns 400 or 409', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Create first review
     await page.getByPlaceholder('Share your honest experience with ThumPiks...').fill(
@@ -354,7 +354,7 @@ test.describe('Review Edge Cases', () => {
 
   test('XSS payload in review body does not render as HTML', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const xssPayload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
     await page.getByPlaceholder('Share your honest experience with ThumPiks...').fill(xssPayload);
@@ -367,7 +367,7 @@ test.describe('Review Edge Cases', () => {
 
   test('1999-character review body submits and shows character count', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const longBody = 'A'.repeat(1999);
     await page.getByPlaceholder('Share your honest experience with ThumPiks...').fill(longBody);
@@ -379,7 +379,7 @@ test.describe('Review Edge Cases', () => {
 
   test('star rating buttons toggle filled stars correctly', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const formStars = page.locator('#review-form svg[class*="fill-yellow"]');
 
@@ -395,7 +395,7 @@ test.describe('Review Edge Cases', () => {
 
   test('cancelling delete confirmation keeps review intact', async ({ page }) => {
     await page.goto('/reviews');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Create a review first
     await page.getByPlaceholder('Share your honest experience with ThumPiks...').fill(
@@ -414,7 +414,7 @@ test.describe('Review Edge Cases', () => {
 
   test('landing page reviews section renders without errors', async ({ page }) => {
     await page.goto('/');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     const reviewsSection = page.locator('#reviews');
     if (await reviewsSection.isVisible()) {

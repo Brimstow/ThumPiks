@@ -1,4 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
+import { logoutViaUi, seedOnboardingDismissed } from './helpers/e2e-utils';
 
 /**
  * E2E Test Suite: Authentication Flow
@@ -176,9 +177,9 @@ test.describe('Authentication — Protected Routes', () => {
 
 test.describe('Authentication — Logout', () => {
   test('user can log out from dashboard', async ({ page }) => {
+    await seedOnboardingDismissed(page);
     // Login first
-    await page.goto(`${BASE_URL}/login`);
-    await page.waitForLoadState('domcontentloaded');
+    await page.goto(`${BASE_URL}/login`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('h2:has-text("Sign in to your account")', { timeout: 10000 });
 
     await page.getByRole('textbox', { name: 'Username or Email *' }).fill(TEST_USER.email);
@@ -186,33 +187,11 @@ test.describe('Authentication — Logout', () => {
     await page.locator('form').getByRole('button', { name: 'Sign In', exact: true }).click();
     await page.waitForURL(/\/(dashboard|home)/, { timeout: 10000 });
 
-    // Find and click logout button/link
-    const logoutSelectors = [
-      'button[aria-label="Logout"]',
-      'button:has-text("Logout")',
-      'button:has-text("Log out")',
-      'button:has-text("Sign out")',
-      'a:has-text("Logout")',
-    ];
+    // Deterministic 2-step AccountDropdown logout (fails if control missing)
+    await logoutViaUi(page);
 
-    let logoutFound = false;
-    for (const selector of logoutSelectors) {
-      try {
-        const el = page.locator(selector).first();
-        if (await el.isVisible({ timeout: 2000 })) {
-          await el.click();
-          logoutFound = true;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (logoutFound) {
-      // Should redirect to login or landing page
-      await page.waitForURL(/\/(login|\/?)$/, { timeout: 10000 });
-    }
-    // Test passes regardless - logout button location varies by implementation
+    // Confirm protected route redirects after logout
+    await page.goto(`${BASE_URL}/dashboard/create`, { waitUntil: 'domcontentloaded' });
+    await expect(page).toHaveURL(/\/login(?:\?.*)?$/, { timeout: 10000 });
   });
 });

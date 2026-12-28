@@ -65,10 +65,12 @@ export default defineConfig({
           slowMo: 500,
         },
       },
+      grepInvert: /@staging-smoke|@ci-mocked/,
     },
     
     {
       name: 'firefox',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Firefox'],
         headless: false,
@@ -80,6 +82,7 @@ export default defineConfig({
     
     {
       name: 'webkit',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Safari'],
         headless: false,
@@ -92,9 +95,40 @@ export default defineConfig({
     // Headless mode for CI
     {
       name: 'chromium-headless',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Chrome'],
         headless: true,
+      },
+    },
+
+    // Track A: Deterministic route-mocked CI-safe suite (0 AI credits)
+    {
+      name: 'ci-mocked',
+      grep: /@ci-mocked/,
+      grepInvert: /@staging-smoke/,
+      retries: process.env.CI ? 1 : 0,
+      use: {
+        ...devices['Desktop Chrome'],
+        headless: true,
+        baseURL: process.env.BASE_URL || 'http://localhost:8556',
+        trace: 'on-first-retry',
+      },
+    },
+
+    // Track B: Live Staging E2E smoke suite (Netlify + Railway Staging)
+    {
+      name: 'staging-smoke',
+      grep: /@staging-smoke/,
+      retries: 0,
+      timeout: 90 * 1000,
+      use: {
+        ...devices['Desktop Chrome'],
+        headless: true,
+        baseURL:
+          process.env.STAGING_BASE_URL ||
+          'https://staging--thumbnail-maker-studio.netlify.app',
+        trace: 'retain-on-failure',
       },
     },
   ],

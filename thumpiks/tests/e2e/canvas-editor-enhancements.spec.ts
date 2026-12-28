@@ -73,6 +73,8 @@ async function setupStudioPage(page: Page) {
       try {
         sessionStorage.removeItem('thumpiks-editor-state');
         localStorage.setItem(args.key, args.value);
+        localStorage.setItem('thumpiks_editor_rail_mode', 'classic');
+        localStorage.setItem('thumpiks_editor_chat_mode', 'docked');
         localStorage.setItem('editor-chat-collapsed', 'true');
       } catch {
         // Ignore storage restrictions
