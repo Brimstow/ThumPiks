@@ -11,7 +11,12 @@ import {
 import { deductCreditsWithReceipt } from '../credit/credit.service';
 import { safeRefundCredits } from '../credit/credit-refund.util';
 import { systemMonitoringService } from '../admin/system-monitoring.service';
-import { getWatermarkFreeStatus } from './watermark.service';
+import {
+  getWatermarkFreeStatus,
+  watermarkImageUrls,
+} from './watermark.service';
+import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
+import { getStorageService } from '../storage';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import { getService } from '../../utils/service-factory';
@@ -199,20 +204,7 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Original prompt-based generation
-    // Validate required fields
-    if (!prompt) {
-      return res.status(400).json({
-        error: 'Prompt is required',
-      });
-    }
-
-    // Validate style if provided
-    if (style && !VALID_STYLES.includes(style.toLowerCase())) {
-      return res.status(400).json({
-        error: `Invalid style. Must be one of: ${VALID_STYLES.join(', ')}`,
-      });
-    }
+    // Original prompt-based generation (prompt, style, and tier validated pre-charge above)
 
     // Get or create a valid project ID
     let validProjectId = projectId;
@@ -303,22 +295,85 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           ...(resolvedModel ? { model: resolvedModel } : {}),
         });
 
-        // Generate 3 variations
-        const thumbnails = [];
-        for (let i = 0; i < Math.min(imageUrls.length, 3); i++) {
-          const thumbnail = await getThumbnailService().createThumbnail({
-            title: `${prompt.substring(0, 30)} ${i + 1}`,
-            imageUrl: imageUrls[i] || '',
-            prompt,
-            parameters: {
-              style: style || 'bold',
-              variation: i + 1,
-              aiGenerated: true,
-            },
-            projectId: validProjectId,
-            userId: user.id,
+        if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
+          const refundOutcome = await safeRefundCredits(
+            user.id,
+            creditCost,
+            'AI generation returned no images',
+            receipt,
+            { route: 'generateThumbnail', tier: validatedPromptTier }
+          );
+          logger.error(
+            'AI thumbnail generation returned zero images',
+            new Error('AI generation returned no images'),
+            { userId: user.id, tier: validatedPromptTier }
+          );
+          return res.status(502).json({
+            error: 'AI generation returned no images',
+            aiErrorCode: 'AI_GENERATION_EMPTY',
+            creditRefunded: refundOutcome.refunded,
+            ...(refundOutcome.refundPending ? { refundPending: true } : {}),
           });
-          thumbnails.push(thumbnail);
+        }
+
+        const limitedUrls = imageUrls.slice(0, 3);
+        const wmResult = await watermarkImageUrls(user.id, limitedUrls);
+        const persistedAssetIds = new Set<string>();
+        const uploadedAssetIds = wmResult.displayPublicIds ?? [];
+        const originalAssetIds = wmResult.watermarked
+          ? (wmResult.originalPublicIds ?? [])
+          : [];
+
+        // Generate up to 3 watermark-safe variations, cleaning up unpersisted assets on failure
+        const thumbnails = [];
+        try {
+          for (let i = 0; i < limitedUrls.length; i++) {
+            const displayUrl = wmResult.displayUrls[i] || '';
+            const originalUrl = wmResult.originalUrls[i];
+            const displayPublicId = wmResult.displayPublicIds?.[i] || undefined;
+            const originalPublicId = wmResult.watermarked
+              ? wmResult.originalPublicIds?.[i] || undefined
+              : undefined;
+
+            const thumbnail = await getThumbnailService().createThumbnail({
+              title: `${prompt.substring(0, 30)} ${i + 1}`,
+              imageUrl: displayUrl,
+              prompt,
+              parameters: {
+                style: style || 'bold',
+                variation: i + 1,
+                aiGenerated: true,
+              },
+              projectId: validProjectId,
+              userId: user.id,
+              ...(displayPublicId ? { storagePublicId: displayPublicId } : {}),
+              ...(wmResult.watermarked && originalUrl
+                ? { originalImageUrl: originalUrl }
+                : {}),
+              ...(originalPublicId ? { originalPublicId } : {}),
+            });
+            if (displayPublicId) persistedAssetIds.add(displayPublicId);
+            if (originalPublicId) persistedAssetIds.add(originalPublicId);
+            thumbnails.push(
+              sanitizeThumbnailForPlan(thumbnail, wmResult.watermarked)
+            );
+          }
+        } catch (persistErr) {
+          const orphanIds = Array.from(
+            new Set(
+              [...uploadedAssetIds, ...originalAssetIds].filter(
+                (assetId): assetId is string =>
+                  Boolean(assetId) && !persistedAssetIds.has(assetId)
+              )
+            )
+          );
+          if (orphanIds.length > 0) {
+            const storage = getStorageService();
+            await Promise.allSettled(
+              orphanIds.map(assetId => storage.delete(assetId).catch(() => {}))
+            );
+          }
+          throw persistErr;
         }
 
         // Notify user of successful generation (fire-and-forget)

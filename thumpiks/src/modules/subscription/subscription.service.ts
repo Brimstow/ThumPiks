@@ -717,6 +717,20 @@ export async function handlePolarSubscriptionCancelled(
 }
 
 /**
+ * Handle immediate Polar subscription revocation (e.g. refund/chargeback/admin revoke).
+ * Sets `status: 'revoked'` immediately so paid entitlements terminate before `periodEnd`.
+ */
+export async function handlePolarSubscriptionRevoked(
+  polarSubscriptionId: string
+): Promise<void> {
+  await handlePolarSubscriptionUpdated({
+    subscriptionId: polarSubscriptionId,
+    status: 'revoked',
+    cancelAtPeriodEnd: true,
+  });
+}
+
+/**
  * Handle Polar subscription renewal from `order.paid` with
  * `billing_reason === 'subscription_cycle'`.
  * Strictly idempotent via unique `CreditTransaction.polarOrderId` (never gated

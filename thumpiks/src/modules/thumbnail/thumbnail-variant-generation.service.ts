@@ -917,6 +917,7 @@ async function persistSingleVariant(params: {
 
   const cleanupIds: Array<string | undefined> = [];
   let basePlateUrl: string | undefined;
+  let plateWatermarked = false;
   let canvasDocument: ReturnType<typeof buildLayeredCanvasDocument> | undefined;
   let previewSourceUrl = params.rawImageUrl;
 
@@ -954,6 +955,7 @@ async function persistSingleVariant(params: {
       const plateWm = await watermarkImageUrls(params.userId, [plateWmInput], {
         skipCleanOriginalUpload: true,
       });
+      plateWatermarked = Boolean(plateWm.watermarked);
       const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
       cleanupIds.push(plateWm.displayPublicIds?.[0]);
 
@@ -1058,6 +1060,7 @@ async function persistSingleVariant(params: {
       ...(params.layered && params.bet && canvasDocument
         ? {
             layered: true,
+            ...(plateWatermarked ? { plateWatermarked: true } : {}),
             canvasDocument,
             generationManifest: {
               archetype: params.bet.archetype,

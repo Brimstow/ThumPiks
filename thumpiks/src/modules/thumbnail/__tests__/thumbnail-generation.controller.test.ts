@@ -8,9 +8,19 @@ jest.mock('../../subscription/subscription.service', () => ({
   getCurrentSubscription: jest.fn(),
 }));
 
+const mockWatermarkImageUrls = jest.fn();
+const mockStorageDelete = jest.fn().mockResolvedValue({ success: true });
+
 jest.mock('../watermark.service', () => ({
   shouldApplyWatermark: jest.fn((p: string) => p === 'free'),
   getWatermarkFreeStatus: jest.fn(),
+  watermarkImageUrls: (...args: unknown[]) => mockWatermarkImageUrls(...args),
+}));
+
+jest.mock('../../storage', () => ({
+  getStorageService: jest.fn(() => ({
+    delete: (...args: unknown[]) => mockStorageDelete(...args),
+  })),
 }));
 
 jest.mock('../../admin/system-monitoring.service', () => ({
@@ -129,6 +139,15 @@ describe('thumbnail-generation.controller', () => {
     mockAiGenerateThumbnails.mockResolvedValue([
       'https://res.cloudinary.com/demo/1.png',
     ]);
+    mockWatermarkImageUrls.mockImplementation(
+      async (_uid: string, urls: string[]) => ({
+        displayUrls: urls,
+        displayPublicIds: [],
+        originalUrls: urls,
+        originalPublicIds: [],
+        watermarked: false,
+      })
+    );
     mockDeduct.mockImplementation(async (_uid, amount) => ({
       transactionId: 'tx-1',
       subscriptionId: 'sub-1',
@@ -155,6 +174,31 @@ describe('thumbnail-generation.controller', () => {
     );
     expect(mockDeduct).toHaveBeenCalledWith('user-1', 1, expect.any(String));
     expect(res.status).toHaveBeenCalledWith(201);
+  });
+
+  it('rejects missing prompt and invalid style with 400 before deducting credits', async () => {
+    const resPrompt = makeRes();
+    await generateThumbnail(
+      makeReq({ tier: 'pro' }),
+      resPrompt as unknown as Response
+    );
+    expect(resPrompt.status).toHaveBeenCalledWith(400);
+    expect(resPrompt.json).toHaveBeenCalledWith({
+      error: 'Prompt is required',
+    });
+
+    const resStyle = makeRes();
+    await generateThumbnail(
+      makeReq({ prompt: 'Epic', style: 'invalid-style', tier: 'pro' }),
+      resStyle as unknown as Response
+    );
+    expect(resStyle.status).toHaveBeenCalledWith(400);
+    expect(resStyle.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        error: expect.stringContaining('Invalid style'),
+      })
+    );
+    expect(mockDeduct).not.toHaveBeenCalled();
   });
 
   it('rejects invalid tier on prompt generation with 400 INVALID_TIER before deducting credits', async () => {
@@ -285,5 +329,120 @@ describe('thumbnail-generation.controller', () => {
         watermarked: false,
       })
     );
+  });
+
+  it('refunds credits and returns 502 when aiService.generateThumbnails returns an empty array', async () => {
+    mockAiGenerateThumbnails.mockResolvedValueOnce([]);
+    const res = makeRes();
+
+    await generateThumbnail(
+      makeReq({ prompt: 'Empty upstream', tier: 'standard' }),
+      res as unknown as Response
+    );
+
+    expect(mockRefund).toHaveBeenCalledWith(
+      'user-1',
+      10,
+      'AI generation returned no images',
+      expect.objectContaining({ transactionId: 'tx-1' })
+    );
+    expect(mockWatermarkImageUrls).not.toHaveBeenCalled();
+    expect(mockCreateThumbnail).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(502);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        creditRefunded: true,
+        aiErrorCode: 'AI_GENERATION_EMPTY',
+      })
+    );
+  });
+
+  it('watermarks free-tier outputs before createThumbnail, strips originals from response, and cleans up orphaned assets on DB error', async () => {
+    mockAiGenerateThumbnails.mockResolvedValueOnce([
+      'https://provider.example.com/raw-1.png',
+    ]);
+    mockWatermarkImageUrls.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-1.png'],
+      displayPublicIds: ['wm-pub-1'],
+      originalUrls: ['https://res.cloudinary.com/demo/orig-1.png'],
+      originalPublicIds: ['orig-pub-1'],
+      watermarked: true,
+    });
+
+    const resFree = makeRes();
+    await generateThumbnail(
+      makeReq({ prompt: 'Free AI thumb', tier: 'flash' }),
+      resFree as unknown as Response
+    );
+
+    expect(mockWatermarkImageUrls).toHaveBeenCalledWith('user-1', [
+      'https://provider.example.com/raw-1.png',
+    ]);
+    expect(mockCreateThumbnail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        imageUrl: 'https://res.cloudinary.com/demo/wm-1.png',
+        storagePublicId: 'wm-pub-1',
+        originalImageUrl: 'https://res.cloudinary.com/demo/orig-1.png',
+        originalPublicId: 'orig-pub-1',
+      })
+    );
+    expect(resFree.status).toHaveBeenCalledWith(201);
+    const savedThumb = resFree.json?.mock.calls[0]?.[0]?.thumbnails?.[0];
+    expect(savedThumb).not.toHaveProperty('originalImageUrl');
+    expect(savedThumb).not.toHaveProperty('originalPublicId');
+
+    // DB failure cleans up uploaded watermarked + clean original assets and refunds credits
+    mockStorageDelete.mockClear();
+    mockAiGenerateThumbnails.mockResolvedValueOnce([
+      'https://provider.example.com/raw-2.png',
+    ]);
+    mockWatermarkImageUrls.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-2.png'],
+      displayPublicIds: ['wm-pub-2'],
+      originalUrls: ['https://res.cloudinary.com/demo/orig-2.png'],
+      originalPublicIds: ['orig-pub-2'],
+      watermarked: true,
+    });
+    mockCreateThumbnail.mockRejectedValueOnce(new Error('DB write failed'));
+
+    const resErr = makeRes();
+    await generateThumbnail(
+      makeReq({ prompt: 'Orphan cleanup', tier: 'flash' }),
+      resErr as unknown as Response
+    );
+    expect(mockStorageDelete).toHaveBeenCalledWith('wm-pub-2');
+    expect(mockStorageDelete).toHaveBeenCalledWith('orig-pub-2');
+    expect(mockRefund).toHaveBeenCalled();
+  });
+
+  it('keeps paid-tier outputs unwatermarked without clean original public IDs', async () => {
+    mockAiGenerateThumbnails.mockResolvedValueOnce([
+      'https://res.cloudinary.com/demo/clean-paid.png',
+    ]);
+    mockWatermarkImageUrls.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/clean-paid.png'],
+      originalUrls: ['https://res.cloudinary.com/demo/clean-paid.png'],
+      originalPublicIds: [],
+      watermarked: false,
+    });
+
+    const resPaid = makeRes();
+    await generateThumbnail(
+      makeReq({ prompt: 'Paid AI thumb', tier: 'pro' }),
+      resPaid as unknown as Response
+    );
+
+    expect(mockCreateThumbnail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        imageUrl: 'https://res.cloudinary.com/demo/clean-paid.png',
+      })
+    );
+    const createArg = mockCreateThumbnail.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(createArg.originalImageUrl).toBeUndefined();
+    expect(createArg.originalPublicId).toBeUndefined();
+    expect(resPaid.status).toHaveBeenCalledWith(201);
   });
 });

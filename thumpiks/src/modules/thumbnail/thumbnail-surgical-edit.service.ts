@@ -810,6 +810,7 @@ export async function performSurgicalEdit(
   let creditCost = 0;
   let usedModel: string | undefined;
   let inMemoryPlateBuffer: Buffer | null = null;
+  let nextPlateWatermarked: boolean | undefined;
   const cleanupIds: Array<string | undefined> = [];
 
   try {
@@ -981,12 +982,12 @@ export async function performSurgicalEdit(
       // Keep the CLEAN edited buffer in memory so the composited preview is watermarked at most ONCE
       inMemoryPlateBuffer = cleanEditedBuffer;
 
-      const plateWm = await watermarkImageUrls(userId, [editedRaw]);
+      const plateWm = await watermarkImageUrls(userId, [editedRaw], {
+        skipCleanOriginalUpload: true,
+      });
+      nextPlateWatermarked = Boolean(plateWm.watermarked);
       const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
-      cleanupIds.push(
-        plateWm.displayPublicIds?.[0],
-        plateWm.watermarked ? plateWm.originalPublicIds?.[0] : undefined
-      );
+      cleanupIds.push(plateWm.displayPublicIds?.[0]);
       const plateBufNew = await resolveBuffer(plateCandidate);
       if (!plateBufNew) {
         throw new Error('Could not load watermarked base plate image');
@@ -1258,14 +1259,20 @@ export async function performSurgicalEdit(
     // Single-watermark invariant:
     // - On pixel scopes, `basePlateBuffer` is clean in-memory, so watermark preview ONCE here
     //   and save clean preview strictly in server-side `originalImageUrl`.
-    // - On deterministic scopes, if the saved layered plate is already watermarked for a
-    //   free user, do NOT watermark again; flag `surgicalEditWatermarked` and clear any stale
-    //   pre-edit `originalImageUrl`.
+    // - On deterministic scopes, only skip watermarking when the saved layered
+    //   base plate itself is explicitly marked `plateWatermarked: true` (never
+    //   rely on `layered: true`, which is also true for clean paid-tier plates),
+    //   or when `surgicalEditWatermarked` / separated unedited original proves it.
+    const hasCurrentSurgicalWatermark =
+      existingParams.surgicalEditWatermarked === true &&
+      typeof existingParams.surgicalEditWatermarkedEditCount === 'number' &&
+      existingParams.surgicalEditWatermarkedEditCount ===
+        (thumbnail.editCount ?? 0);
     const plateAlreadyWatermarked =
       !isPixelScope(validated.scope) &&
       needsWatermark &&
-      (existingParams.layered === true ||
-        existingParams.surgicalEditWatermarked === true ||
+      (existingParams.plateWatermarked === true ||
+        hasCurrentSurgicalWatermark ||
         (Boolean(thumbnail.originalImageUrl) &&
           thumbnail.originalImageUrl !== sourceImageUrl &&
           (thumbnail.editCount ?? 0) === 0));
@@ -1342,6 +1349,11 @@ export async function performSurgicalEdit(
         ? { generationManifest: manifest }
         : {}),
     };
+    if (nextPlateWatermarked === true) {
+      nextParamsRaw.plateWatermarked = true;
+    } else if (nextPlateWatermarked === false) {
+      delete nextParamsRaw.plateWatermarked;
+    }
     if (previewMarkedWatermarked) {
       nextParamsRaw.surgicalEditWatermarked = true;
       nextParamsRaw.surgicalEditWatermarkedEditCount = nextEditCount;

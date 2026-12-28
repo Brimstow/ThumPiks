@@ -76,6 +76,7 @@ import {
   handlePolarSubscriptionActive,
   handlePolarSubscriptionRenewed,
   handlePolarSubscriptionUpdated,
+  isPaidSubscriptionActive,
 } from '../../subscription/subscription.service';
 
 function createApp() {
@@ -888,5 +889,61 @@ describe('Polar Webhook Idempotency & Subscription Lifecycle', () => {
     });
     expect(updateArgs.data).not.toHaveProperty('polarSubscriptionId');
     expect(updateArgs.data).not.toHaveProperty('addonCreditsBalance');
+  });
+
+  it('immediately revokes subscription on subscription.revoked so paid/unwatermarked access is denied before periodEnd', async () => {
+    const futurePeriodEnd = new Date(Date.now() + 30 * 86_400_000);
+    mockVerifyPolarWebhookEvent.mockReturnValueOnce({
+      event: {
+        type: 'subscription.revoked',
+        data: { id: 'polar_sub_revoked_1' },
+      },
+      scheme: 'standard',
+    });
+    mockPrisma.processedWebhookEvent.createMany.mockResolvedValueOnce({
+      count: 1,
+    });
+    mockPrisma.processedWebhookEvent.updateMany.mockResolvedValueOnce({
+      count: 1,
+    });
+    mockPrisma.subscription.findFirst.mockResolvedValueOnce({
+      id: 'sub-revoked-1',
+      userId: 'user-revoked',
+      planType: 'pro',
+      status: 'active',
+      cancelAtPeriodEnd: false,
+      periodEnd: futurePeriodEnd,
+    });
+    mockPrisma.subscription.update.mockResolvedValueOnce({
+      id: 'sub-revoked-1',
+      status: 'revoked',
+    });
+
+    const app = createApp();
+    const res = await request(app)
+      .post('/api/polar/webhook')
+      .set('webhook-id', 'wh_revoked_1')
+      .set('webhook-timestamp', '123')
+      .set('webhook-signature', 'sig')
+      .send({
+        type: 'subscription.revoked',
+        data: { id: 'polar_sub_revoked_1' },
+      });
+
+    expect(res.status).toBe(200);
+    expect(mockPrisma.subscription.update).toHaveBeenCalledWith({
+      where: { id: 'sub-revoked-1' },
+      data: expect.objectContaining({
+        status: 'revoked',
+        cancelAtPeriodEnd: true,
+      }),
+    });
+    expect(
+      isPaidSubscriptionActive({
+        planType: 'pro',
+        status: 'revoked',
+        periodEnd: futurePeriodEnd,
+      })
+    ).toBe(false);
   });
 });

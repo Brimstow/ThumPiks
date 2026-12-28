@@ -77,9 +77,12 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
     let consumedWatermarkFree = false;
     const subscription = await getCurrentSubscription(user.id);
     const isFreeTier = !isPaidSubscriptionActive(subscription);
+    let renderedCleanImage = false;
+    let didApplyEdits = false;
     try {
       // Only process if there are actual edits
       if (edits && Object.keys(edits).length > 0) {
+        didApplyEdits = true;
         // Check if free-tier watermark should be baked into the processed image
         let needsWatermark = isFreeTier;
 
@@ -114,6 +117,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
           );
         processedImageUrl =
           getImageProcessingService().getProcessedImageUrl(processedImagePath);
+        renderedCleanImage = !needsWatermark;
       }
     } catch (processingError) {
       logger.error(
@@ -151,6 +155,13 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
       edits: edits !== undefined ? edits : (existingParams.edits ?? {}),
       processedImageUrl, // Store the processed image URL
     };
+    if (didApplyEdits) {
+      delete updatedParameters.surgicalEditWatermarked;
+      delete updatedParameters.surgicalEditWatermarkedEditCount;
+      if (renderedCleanImage) {
+        delete updatedParameters.plateWatermarked;
+      }
+    }
     if (validatedCanvasDoc !== undefined) {
       updatedParameters.canvasDocument = validatedCanvasDoc;
     }
