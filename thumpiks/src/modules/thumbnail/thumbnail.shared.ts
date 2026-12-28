@@ -221,7 +221,7 @@ export const aiService = {
         '[AI Service] Thumbnail generation error',
         error instanceof Error ? error : new Error(String(error))
       );
-      return [];
+      throw error;
     }
   },
 };

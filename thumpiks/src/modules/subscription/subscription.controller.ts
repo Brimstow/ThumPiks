@@ -17,7 +17,11 @@ import {
   PRICING_FAQS,
 } from './subscription.config';
 import { getCurrentPricing } from './pricing.service';
-import { addPurchasedCredits, CREDIT_PACKS } from '../credit/credit.service';
+import {
+  addPurchasedCredits,
+  CREDIT_PACKS,
+  isValidPositiveInt4,
+} from '../credit/credit.service';
 import { executeIdempotentWebhook } from '../billing';
 import { logger } from '../../utils/logger';
 import {
@@ -425,9 +429,9 @@ export const deduct = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    if (!amount || amount <= 0) {
+    if (!isValidPositiveInt4(amount)) {
       return res.status(400).json({
-        error: 'Valid credit amount is required',
+        error: 'Valid positive integer credit amount is required',
       });
     }
 

@@ -62,10 +62,15 @@ jest.mock('../modules/billing', () => ({
 }));
 
 const mockDeductCredits = jest.fn();
-jest.mock('../modules/credit/credit.service', () => ({
-  CREDIT_PACKS: [{ name: 'Starter Pack', price: 9 }],
-  deductCredits: (...args: unknown[]) => mockDeductCredits(...args),
-}));
+jest.mock('../modules/credit/credit.service', () => {
+  const actual = jest.requireActual('../modules/credit/credit.service');
+  return {
+    CREDIT_PACKS: [{ name: 'Starter Pack', price: 9 }],
+    MAX_INT4: actual.MAX_INT4,
+    isValidPositiveInt4: actual.isValidPositiveInt4,
+    deductCredits: (...args: unknown[]) => mockDeductCredits(...args),
+  };
+});
 
 const mockCache = {
   isEnabled: jest.fn(() => true),

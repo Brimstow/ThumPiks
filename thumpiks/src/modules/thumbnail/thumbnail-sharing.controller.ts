@@ -5,12 +5,12 @@ import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import * as crypto from 'crypto';
 import {
-  shouldApplyWatermark,
   consumeWatermarkFreeExport,
   refundWatermarkFreeExport,
   isCleanOriginalExpired,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import {
   getThumbnailService,
   getPrisma,
@@ -76,11 +76,13 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
     let processedImageUrl = thumbnail.imageUrl;
     let consumedWatermarkFree = false;
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
-    const isFreeTier = shouldApplyWatermark(planType);
+    const isFreeTier = !isPaidSubscriptionActive(subscription);
+    let renderedCleanImage = false;
+    let didApplyEdits = false;
     try {
       // Only process if there are actual edits
       if (edits && Object.keys(edits).length > 0) {
+        didApplyEdits = true;
         // Check if free-tier watermark should be baked into the processed image
         let needsWatermark = isFreeTier;
 
@@ -115,6 +117,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
           );
         processedImageUrl =
           getImageProcessingService().getProcessedImageUrl(processedImagePath);
+        renderedCleanImage = !needsWatermark;
       }
     } catch (processingError) {
       logger.error(
@@ -152,6 +155,13 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
       edits: edits !== undefined ? edits : (existingParams.edits ?? {}),
       processedImageUrl, // Store the processed image URL
     };
+    if (didApplyEdits) {
+      delete updatedParameters.surgicalEditWatermarked;
+      delete updatedParameters.surgicalEditWatermarkedEditCount;
+      if (renderedCleanImage) {
+        delete updatedParameters.plateWatermarked;
+      }
+    }
     if (validatedCanvasDoc !== undefined) {
       updatedParameters.canvasDocument = validatedCanvasDoc;
     }
@@ -217,11 +227,10 @@ export const applyStyleTransfer = async (req: AuthRequest, res: Response) => {
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -269,11 +278,10 @@ export const applyImageEnhancement = async (
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -549,12 +557,11 @@ export const revokeShareLink = async (req: AuthRequest, res: Response) => {
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       message: 'Share link revoked successfully',
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -641,11 +648,10 @@ export const recategorizeThumbnail = async (
     );
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         thumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error: unknown) {

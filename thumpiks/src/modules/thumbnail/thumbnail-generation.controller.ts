@@ -3,17 +3,22 @@ import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { logger } from '../../utils/logger';
 import { emitAnalyticsEvent } from '../../events/event-emitter';
-import { resolveModelFromTier } from './model-tiers.config';
 import {
-  deductCreditsWithReceipt,
-  refundCredits,
-} from '../credit/credit.service';
+  getCreditCostForTier,
+  resolveModelFromTier,
+  validateModelTier,
+} from './model-tiers.config';
+import { deductCreditsWithReceipt } from '../credit/credit.service';
+import { safeRefundCredits } from '../credit/credit-refund.util';
 import { systemMonitoringService } from '../admin/system-monitoring.service';
 import {
-  shouldApplyWatermark,
   getWatermarkFreeStatus,
+  watermarkImageUrls,
 } from './watermark.service';
+import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
+import { getStorageService } from '../storage';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import { getService } from '../../utils/service-factory';
 import {
   getThumbnailService,
@@ -64,12 +69,30 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Credit check & atomic deduction - 1 credit for video URL / generation
-    const creditCost = 1;
+    // Validate tier strictly for prompt-based AI generation BEFORE deducting credits
+    let validatedPromptTier: 'flash' | 'standard' | 'pro' | undefined;
+    if (!videoUrl) {
+      const tierCheck = validateModelTier(tier, 'generate');
+      if (!tierCheck.ok) {
+        return res.status(400).json({
+          error: tierCheck.error,
+          code: tierCheck.code,
+        });
+      }
+      validatedPromptTier = tierCheck.tier;
+    }
+
+    // Credit check & atomic deduction: 1 credit for video URL, tier cost for AI generation
+    const creditCost = videoUrl
+      ? 1
+      : getCreditCostForTier(validatedPromptTier, 'generate');
+    const deductionDescription = videoUrl
+      ? 'Thumbnail generation from video URL'
+      : `Thumbnail generation (${validatedPromptTier} tier)`;
     const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
-      'Thumbnail generation from video URL'
+      deductionDescription
     );
     if (!receipt) {
       return res.status(402).json({
@@ -155,11 +178,12 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
         });
       } catch (videoError) {
         // Refund credits on failure
-        await refundCredits(
+        const refundOutcome = await safeRefundCredits(
           user.id,
           creditCost,
           'Video URL generation failed',
-          receipt
+          receipt,
+          { route: 'generateThumbnail', source: 'video-url' }
         );
         logger.error(
           'Error processing video URL',
@@ -170,7 +194,8 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({
           success: false,
           error: 'Failed to process video URL',
-          creditRefunded: true,
+          creditRefunded: refundOutcome.refunded,
+          ...(refundOutcome.refundPending ? { refundPending: true } : {}),
           message:
             videoError instanceof Error
               ? videoError.message
@@ -179,20 +204,7 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Original prompt-based generation
-    // Validate required fields
-    if (!prompt) {
-      return res.status(400).json({
-        error: 'Prompt is required',
-      });
-    }
-
-    // Validate style if provided
-    if (style && !VALID_STYLES.includes(style.toLowerCase())) {
-      return res.status(400).json({
-        error: `Invalid style. Must be one of: ${VALID_STYLES.join(', ')}`,
-      });
-    }
+    // Original prompt-based generation (prompt, style, and tier validated pre-charge above)
 
     // Get or create a valid project ID
     let validProjectId = projectId;
@@ -269,8 +281,11 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
     if (aiService.isConfigured()) {
       // Use AI service to generate thumbnails
       try {
-        // Resolve the model strictly from tier (ignore client modelOverride)
-        const resolvedModel = resolveModelFromTier(tier, 'generate');
+        // Resolve the model strictly from validated tier (ignore client modelOverride)
+        const resolvedModel = resolveModelFromTier(
+          validatedPromptTier,
+          'generate'
+        );
 
         const imageUrls = await aiService.generateThumbnails({
           userId: user.id,
@@ -280,22 +295,85 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           ...(resolvedModel ? { model: resolvedModel } : {}),
         });
 
-        // Generate 3 variations
-        const thumbnails = [];
-        for (let i = 0; i < Math.min(imageUrls.length, 3); i++) {
-          const thumbnail = await getThumbnailService().createThumbnail({
-            title: `${prompt.substring(0, 30)} ${i + 1}`,
-            imageUrl: imageUrls[i] || '',
-            prompt,
-            parameters: {
-              style: style || 'bold',
-              variation: i + 1,
-              aiGenerated: true,
-            },
-            projectId: validProjectId,
-            userId: user.id,
+        if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
+          const refundOutcome = await safeRefundCredits(
+            user.id,
+            creditCost,
+            'AI generation returned no images',
+            receipt,
+            { route: 'generateThumbnail', tier: validatedPromptTier }
+          );
+          logger.error(
+            'AI thumbnail generation returned zero images',
+            new Error('AI generation returned no images'),
+            { userId: user.id, tier: validatedPromptTier }
+          );
+          return res.status(502).json({
+            error: 'AI generation returned no images',
+            aiErrorCode: 'AI_GENERATION_EMPTY',
+            creditRefunded: refundOutcome.refunded,
+            ...(refundOutcome.refundPending ? { refundPending: true } : {}),
           });
-          thumbnails.push(thumbnail);
+        }
+
+        const limitedUrls = imageUrls.slice(0, 3);
+        const wmResult = await watermarkImageUrls(user.id, limitedUrls);
+        const persistedAssetIds = new Set<string>();
+        const uploadedAssetIds = wmResult.displayPublicIds ?? [];
+        const originalAssetIds = wmResult.watermarked
+          ? (wmResult.originalPublicIds ?? [])
+          : [];
+
+        // Generate up to 3 watermark-safe variations, cleaning up unpersisted assets on failure
+        const thumbnails = [];
+        try {
+          for (let i = 0; i < limitedUrls.length; i++) {
+            const displayUrl = wmResult.displayUrls[i] || '';
+            const originalUrl = wmResult.originalUrls[i];
+            const displayPublicId = wmResult.displayPublicIds?.[i] || undefined;
+            const originalPublicId = wmResult.watermarked
+              ? wmResult.originalPublicIds?.[i] || undefined
+              : undefined;
+
+            const thumbnail = await getThumbnailService().createThumbnail({
+              title: `${prompt.substring(0, 30)} ${i + 1}`,
+              imageUrl: displayUrl,
+              prompt,
+              parameters: {
+                style: style || 'bold',
+                variation: i + 1,
+                aiGenerated: true,
+              },
+              projectId: validProjectId,
+              userId: user.id,
+              ...(displayPublicId ? { storagePublicId: displayPublicId } : {}),
+              ...(wmResult.watermarked && originalUrl
+                ? { originalImageUrl: originalUrl }
+                : {}),
+              ...(originalPublicId ? { originalPublicId } : {}),
+            });
+            if (displayPublicId) persistedAssetIds.add(displayPublicId);
+            if (originalPublicId) persistedAssetIds.add(originalPublicId);
+            thumbnails.push(
+              sanitizeThumbnailForPlan(thumbnail, wmResult.watermarked)
+            );
+          }
+        } catch (persistErr) {
+          const orphanIds = Array.from(
+            new Set(
+              [...uploadedAssetIds, ...originalAssetIds].filter(
+                (assetId): assetId is string =>
+                  Boolean(assetId) && !persistedAssetIds.has(assetId)
+              )
+            )
+          );
+          if (orphanIds.length > 0) {
+            const storage = getStorageService();
+            await Promise.allSettled(
+              orphanIds.map(assetId => storage.delete(assetId).catch(() => {}))
+            );
+          }
+          throw persistErr;
         }
 
         // Notify user of successful generation (fire-and-forget)
@@ -326,11 +404,12 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
         );
 
         // Refund credits since AI generation failed
-        await refundCredits(
+        const refundOutcome = await safeRefundCredits(
           user.id,
           creditCost,
           'AI generation failed - placeholder fallback',
-          receipt
+          receipt,
+          { route: 'generateThumbnail', tier: validatedPromptTier }
         );
 
         // Log to admin monitoring system for tracking
@@ -344,7 +423,8 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
             style: style || 'bold',
             endpoint: 'generateThumbnails',
             fallbackUsed: 'placeholder',
-            creditsRefunded: creditCost,
+            creditsRefunded: refundOutcome.creditsRefunded,
+            refundPending: refundOutcome.refundPending,
           }
         );
 
@@ -376,8 +456,9 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           .routeToUser(user.id, {
             type: 'thumbnail_failed',
             title: 'Thumbnail Generation Failed',
-            message:
-              'AI generation failed. Your credits have been refunded. Please try again.',
+            message: refundOutcome.refunded
+              ? 'AI generation failed. Your credits have been refunded. Please try again.'
+              : 'AI generation failed. Your credit refund is pending review. Please try again.',
             priority: 'high',
             actionUrl: `/dashboard/projects/${validProjectId}`,
           })
@@ -389,18 +470,20 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           thumbnails,
           aiError: errorMessage,
           aiErrorCode: 'AI_GENERATION_FAILED',
-          creditRefunded: true,
+          creditRefunded: refundOutcome.refunded,
+          ...(refundOutcome.refundPending ? { refundPending: true } : {}),
           userAction:
             'Please try again later or contact support if the issue persists.',
         });
       }
     } else {
       // Refund credits since AI service is not configured
-      await refundCredits(
+      const refundOutcome = await safeRefundCredits(
         user.id,
         creditCost,
         'AI service not configured',
-        receipt
+        receipt,
+        { route: 'generateThumbnail', tier: validatedPromptTier }
       );
 
       // Log to admin monitoring - AI service not configured is a critical setup issue
@@ -414,7 +497,8 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
           endpoint: 'generateThumbnails',
           fallbackUsed: 'placeholder',
           configIssue: 'OPENROUTER_API_KEY not set',
-          creditsRefunded: creditCost,
+          creditsRefunded: refundOutcome.creditsRefunded,
+          refundPending: refundOutcome.refundPending,
         }
       );
 
@@ -446,7 +530,8 @@ export const generateThumbnail = async (req: AuthRequest, res: Response) => {
         thumbnails,
         aiNotConfigured: true,
         aiErrorCode: 'AI_SERVICE_UNAVAILABLE',
-        creditRefunded: true,
+        creditRefunded: refundOutcome.refunded,
+        ...(refundOutcome.refundPending ? { refundPending: true } : {}),
         userAction: 'Please try again later. Our team has been notified.',
       });
     }
@@ -486,10 +571,9 @@ export const downloadThumbnail = async (req: AuthRequest, res: Response) => {
       downloadType: 'direct',
     });
 
-    // Determine if free-tier watermark should be applied
+    // Determine if free-tier watermark should be applied (fail-closed)
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
-    const needsWatermark = shouldApplyWatermark(planType);
+    const needsWatermark = !isPaidSubscriptionActive(subscription);
 
     // Check watermark-free export availability for free users (never expose raw cleanOriginalUrl)
     let watermarkFreeRemaining = 0;

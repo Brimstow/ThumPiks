@@ -19,6 +19,21 @@ import { getService } from '../../utils/service-factory';
 
 const prisma = getPrisma();
 
+export const MAX_INT4 = 2_147_483_647;
+
+export function isValidPositiveInt4(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_INT4
+  );
+}
+
+function isValidNonNegativeInt4(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= MAX_INT4;
+}
+
 // Re-export for backward compatibility
 export { CREDIT_PACKS, type CreditPack };
 
@@ -310,7 +325,7 @@ export async function deductCreditsWithReceipt(
     ) => Promise<void>;
   }
 ): Promise<CreditDeductionReceipt | null> {
-  if (!Number.isFinite(amount) || amount <= 0) {
+  if (!isValidPositiveInt4(amount)) {
     return null;
   }
 
@@ -490,11 +505,23 @@ export async function refundCredits(
     onBeforeCommit?: (tx: Prisma.TransactionClient) => Promise<void>;
   }
 ): Promise<boolean> {
-  const planToRestore = receipt ? Math.max(0, receipt.planDeducted) : amount;
-  const addonToRestore = receipt ? Math.max(0, receipt.addonDeducted) : 0;
+  if (receipt) {
+    if (
+      !isValidNonNegativeInt4(receipt.planDeducted) ||
+      !isValidNonNegativeInt4(receipt.addonDeducted)
+    ) {
+      return false;
+    }
+  }
+  const planToRestore = receipt ? receipt.planDeducted : amount;
+  const addonToRestore = receipt ? receipt.addonDeducted : 0;
   const totalRestored = planToRestore + addonToRestore;
 
-  if (!Number.isFinite(totalRestored) || totalRestored <= 0) {
+  if (
+    !isValidNonNegativeInt4(planToRestore) ||
+    !isValidNonNegativeInt4(addonToRestore) ||
+    !isValidPositiveInt4(totalRestored)
+  ) {
     return false;
   }
 
@@ -619,21 +646,22 @@ export async function refundPartialCredits(
   }
 ): Promise<boolean> {
   if (
-    !Number.isInteger(refundAmount) ||
-    refundAmount <= 0 ||
-    !Number.isFinite(receipt.amount) ||
-    refundAmount > receipt.amount
+    !isValidPositiveInt4(refundAmount) ||
+    !isValidPositiveInt4(receipt.amount) ||
+    refundAmount > receipt.amount ||
+    !isValidNonNegativeInt4(receipt.addonDeducted) ||
+    !isValidNonNegativeInt4(receipt.planDeducted)
   ) {
     return false;
   }
 
-  const maxAddon = Math.max(0, receipt.addonDeducted);
-  const maxPlan = Math.max(0, receipt.planDeducted);
+  const maxAddon = receipt.addonDeducted;
+  const maxPlan = receipt.planDeducted;
   const addonToRestore = Math.min(maxAddon, refundAmount);
   const planToRestore = Math.min(maxPlan, refundAmount - addonToRestore);
   const totalRestored = planToRestore + addonToRestore;
 
-  if (totalRestored !== refundAmount || totalRestored <= 0) {
+  if (totalRestored !== refundAmount || !isValidPositiveInt4(totalRestored)) {
     return false;
   }
 

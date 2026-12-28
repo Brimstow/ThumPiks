@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import sharp from 'sharp';
 import axios from 'axios';
 import { WATERMARK_CONFIG } from '../../config/watermark.config';
-import { getPlanById } from '../subscription/subscription.config';
+import {
+  getPlanById,
+  isPaidSubscriptionActive,
+  type SubscriptionEntitlementLike,
+} from '../subscription/subscription.config';
 import { logger } from '../../utils/logger';
 import { isDataUri, parseAndValidateInlineImage } from './thumbnail-image.util';
 
@@ -134,10 +138,22 @@ export interface ConsumeResult {
 /**
  * Checks whether a given plan type requires freemium watermarking.
  * Derives the answer from subscription.config.ts (single source of truth).
+ * Fails closed: unknown/missing plans require watermarking.
  */
 export function shouldApplyWatermark(planType: string): boolean {
   const plan = getPlanById(planType);
-  return plan?.features.watermark === true;
+  return !plan || plan.features.watermark === true;
+}
+
+/**
+ * Checks whether a subscription requires freemium watermarking.
+ * Fails closed on null, free, unknown plans, inactive statuses, or expired periods.
+ */
+export function shouldApplyWatermarkForSubscription(
+  subscription: SubscriptionEntitlementLike | null | undefined,
+  now: Date = new Date()
+): boolean {
+  return !isPaidSubscriptionActive(subscription, now);
 }
 
 /**
@@ -218,14 +234,14 @@ export async function applyFreemiumWatermark(
  */
 export async function watermarkImageUrls(
   userId: string,
-  imageUrls: string[]
+  imageUrls: string[],
+  options?: { skipCleanOriginalUpload?: boolean }
 ): Promise<WatermarkResult> {
-  // Determine the user's plan
+  // Determine the user's active paid entitlement (fails closed)
   const subscription = await (await lazyGetCurrentSubscription())(userId);
-  const planType = subscription?.planType || 'free';
 
-  if (!shouldApplyWatermark(planType)) {
-    // Paid users — pass through unchanged
+  if (isPaidSubscriptionActive(subscription)) {
+    // Active paid users — pass through unchanged
     return {
       displayUrls: imageUrls,
       originalUrls: imageUrls,
@@ -234,6 +250,7 @@ export async function watermarkImageUrls(
     };
   }
 
+  const skipCleanOriginalUpload = options?.skipCleanOriginalUpload === true;
   const displayUrls: string[] = [];
   const displayPublicIds: string[] = [];
   const originalUrls: string[] = [];
@@ -272,10 +289,16 @@ export async function watermarkImageUrls(
         const isAvailable = await storage.isAvailable();
 
         if (isAvailable) {
-          // Upload clean original to permanent storage
-          const cleanResult = await storage.uploadCleanOriginal(cleanBuffer);
-          originalUrls[index] = cleanResult.secureUrl;
-          originalPublicIds[index] = cleanResult.publicId;
+          let cleanSecureUrl = '';
+          let cleanPublicId = '';
+          if (!skipCleanOriginalUpload) {
+            // Upload clean original to permanent storage
+            const cleanResult = await storage.uploadCleanOriginal(cleanBuffer);
+            cleanSecureUrl = cleanResult.secureUrl;
+            cleanPublicId = cleanResult.publicId;
+          }
+          originalUrls[index] = cleanSecureUrl;
+          originalPublicIds[index] = cleanPublicId;
 
           // Apply watermark and upload to permanent storage
           const wmBuffer = await applyFreemiumWatermark(cleanBuffer);
@@ -284,20 +307,23 @@ export async function watermarkImageUrls(
           });
           displayUrls[index] = wmResult.secureUrl;
           displayPublicIds[index] = wmResult.publicId;
-          await recordServerCleanOriginal(
-            userId,
-            wmResult.secureUrl,
-            cleanResult.secureUrl,
-            cleanResult.publicId
-          );
+          if (!skipCleanOriginalUpload) {
+            await recordServerCleanOriginal(
+              userId,
+              wmResult.secureUrl,
+              cleanSecureUrl,
+              cleanPublicId
+            );
+          }
         } else {
           // Fallback: base64 data URLs (no clean original storage)
           const wmBuffer = await applyFreemiumWatermark(cleanBuffer);
           displayUrls[index] =
             `data:image/png;base64,${wmBuffer.toString('base64')}`;
           displayPublicIds[index] = '';
-          originalUrls[index] =
-            `data:image/png;base64,${cleanBuffer.toString('base64')}`;
+          originalUrls[index] = skipCleanOriginalUpload
+            ? ''
+            : `data:image/png;base64,${cleanBuffer.toString('base64')}`;
           originalPublicIds[index] = '';
         }
       } catch (error) {
@@ -348,28 +374,48 @@ export async function getWatermarkFreeStatus(
     return { remaining: 0, total: 0 };
   }
 
-  const allowance = plan.features.watermarkFreeExports;
+  const now = new Date();
+  let allowance = plan.features.watermarkFreeExports;
 
-  // Paid users: unlimited (no watermark at all)
+  // Paid users: unlimited ONLY when subscription is actively paid
   if (allowance === -1) {
-    return { remaining: -1, total: -1 };
+    if (isPaidSubscriptionActive(subscription, now)) {
+      return { remaining: -1, total: -1 };
+    }
+    const freePlan = getPlanById('free');
+    allowance = freePlan?.features.watermarkFreeExports ?? 0;
   }
 
-  // Lazy reset: if the reset date has passed, reset the counter
-  const now = new Date();
+  // Lazy reset using atomic CAS so concurrent callers don't clobber post-reset usage
   if (now >= subscription.watermarkFreeResetDate) {
     const nextReset = new Date(now);
     nextReset.setDate(nextReset.getDate() + 30);
 
-    await prisma.subscription.update({
-      where: { id: subscription.id },
+    const resetResult = await prisma.subscription.updateMany({
+      where: {
+        id: subscription.id,
+        watermarkFreeResetDate: { lte: now },
+      },
       data: {
         watermarkFreeUsed: 0,
         watermarkFreeResetDate: nextReset,
       },
     });
 
-    return { remaining: allowance, total: allowance };
+    if (resetResult.count === 1) {
+      return { remaining: allowance, total: allowance };
+    }
+
+    const refreshed = await prisma.subscription.findUnique({
+      where: { id: subscription.id },
+      select: { watermarkFreeUsed: true },
+    });
+    const currentUsed =
+      refreshed?.watermarkFreeUsed ?? subscription.watermarkFreeUsed;
+    return {
+      remaining: Math.max(0, allowance - currentUsed),
+      total: allowance,
+    };
   }
 
   const remaining = Math.max(0, allowance - subscription.watermarkFreeUsed);

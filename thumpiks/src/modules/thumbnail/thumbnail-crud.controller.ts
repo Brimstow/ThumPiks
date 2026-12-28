@@ -6,9 +6,9 @@ import { logger } from '../../utils/logger';
 import {
   cleanupExpiredOriginals,
   resolveServerCleanOriginal,
-  shouldApplyWatermark,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import { getThumbnailService } from './thumbnail.shared';
 import { sanitizeThumbnailForPlan } from './thumbnail-sanitizer.util';
 import {
@@ -24,7 +24,7 @@ import type { Request } from 'express';
 
 async function shouldStripOriginalsForUser(userId: string): Promise<boolean> {
   const subscription = await getCurrentSubscription(userId);
-  return shouldApplyWatermark(subscription?.planType || 'free');
+  return !isPaidSubscriptionActive(subscription);
 }
 
 export const createThumbnail = async (req: AuthRequest, res: Response) => {

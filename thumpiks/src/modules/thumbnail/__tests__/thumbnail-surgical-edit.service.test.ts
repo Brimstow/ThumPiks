@@ -71,7 +71,7 @@ jest.mock('../../../utils/logger', () => ({
 
 import sharp from 'sharp';
 import { performSurgicalEdit } from '../thumbnail-surgical-edit.service';
-import { InMemoryVariantIdempotencyStore } from '../thumbnail-variant-generation.service';
+import { InMemoryApiIdempotencyStore } from '../thumbnail-idempotency.service';
 
 async function makePngDataUri(r = 30, g = 60, b = 120): Promise<string> {
   const buf = await sharp({
@@ -86,6 +86,9 @@ async function makePngDataUri(r = 30, g = 60, b = 120): Promise<string> {
     .toBuffer();
   return `data:image/png;base64,${buf.toString('base64')}`;
 }
+
+const FUTURE_PERIOD_END = new Date(Date.now() + 86_400_000);
+const PAST_PERIOD_END = new Date(Date.now() - 86_400_000);
 
 describe('thumbnail-surgical-edit.service', () => {
   let sampleUri: string;
@@ -115,7 +118,11 @@ describe('thumbnail-surgical-edit.service', () => {
       originalPublicIds: [],
       watermarked: false,
     }));
-    mockGetCurrentSubscription.mockResolvedValue({ planType: 'pro' });
+    mockGetCurrentSubscription.mockResolvedValue({
+      planType: 'pro',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
     mockShouldApplyWatermark.mockReturnValue(false);
     mockUpdateMany.mockResolvedValue({ count: 1 });
   });
@@ -182,7 +189,11 @@ describe('thumbnail-surgical-edit.service', () => {
 
   it('watermarks base plate for free users on pixel relight edit, renders preview from clean plate, and sets surgicalEditWatermarked flag', async () => {
     const wmPlateUrl = 'https://res.cloudinary.com/demo/wm-relight-plate.png';
-    mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
     mockShouldApplyWatermark.mockReturnValueOnce(true);
     mockFindFirst.mockResolvedValue({
       id: 't1',
@@ -525,7 +536,7 @@ describe('thumbnail-surgical-edit.service', () => {
   });
 
   it('replays identical Idempotency-Key without double-executing', async () => {
-    const store = new InMemoryVariantIdempotencyStore();
+    const store = new InMemoryApiIdempotencyStore();
     mockFindFirst.mockResolvedValue({
       id: 't-idem',
       title: 'Idem',
@@ -550,5 +561,545 @@ describe('thumbnail-surgical-edit.service', () => {
     expect(second.statusCode).toBe(200);
     expect(second.headers?.['Idempotent-Replayed']).toBe('true');
     expect(mockUpdateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('watermarks expired paid subscription surgical edits even when planType is pro', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'pro',
+      status: 'expired',
+      periodEnd: PAST_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValue({
+      id: 't-exp',
+      title: 'Expired',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {},
+    });
+    mockWatermark.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-exp.png'],
+      displayPublicIds: ['wm-exp-1'],
+      originalUrls: [sampleUri],
+      originalPublicIds: ['orig-exp-1'],
+      watermarked: true,
+    });
+
+    const res = await performSurgicalEdit('u1', 't-exp', {
+      scope: 'text',
+      text: 'EXPIRED',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).toHaveBeenCalledTimes(1);
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+  });
+
+  it('settles refund_pending on retry for pixel surgical edits without re-charging', async () => {
+    const store = new InMemoryApiIdempotencyStore();
+    mockFindFirst.mockResolvedValue({
+      id: 't-rp',
+      title: 'Pending Refund',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-rp-1',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+    mockRefund.mockResolvedValueOnce(false);
+
+    const first = await performSurgicalEdit(
+      'u1',
+      't-rp',
+      { scope: 'bg', prompt: 'neon room' },
+      {
+        idempotencyKey: 'surg-rp-1',
+        idempotencyStore: store,
+        editBasePlate: async () => {
+          throw new Error('provider down');
+        },
+      }
+    );
+    expect(first.statusCode).toBe(502);
+    expect(first.body.refundPending).toBe(true);
+
+    mockRefund.mockResolvedValueOnce(true);
+    const second = await performSurgicalEdit(
+      'u1',
+      't-rp',
+      { scope: 'bg', prompt: 'neon room' },
+      {
+        idempotencyKey: 'surg-rp-1',
+        idempotencyStore: store,
+        editBasePlate: async () => {
+          throw new Error('should not be called');
+        },
+      }
+    );
+    expect(second.statusCode).toBe(502);
+    expect(second.body).toEqual(
+      expect.objectContaining({
+        refundPending: false,
+        creditsCharged: 0,
+        creditsRefunded: 10,
+        idempotencyStatus: 'saved',
+      })
+    );
+    expect(mockDeduct).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes markChargedInTx inside deductCreditsWithReceipt onBeforeCommit for transactional stores', async () => {
+    const markChargedInTx = jest.fn().mockResolvedValue(undefined);
+    const fakeTx = { txMarker: true };
+    const txStore = {
+      claim: jest
+        .fn()
+        .mockResolvedValue({ status: 'claimed', lockToken: 'tok-1' }),
+      markChargedInTx,
+      markRefundedInTx: jest.fn().mockResolvedValue(undefined),
+      complete: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn().mockResolvedValue(undefined),
+    };
+    mockFindFirst.mockResolvedValue({
+      id: 't-tx',
+      title: 'TX',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    mockDeduct.mockImplementationOnce(
+      async (
+        _uid: string,
+        amount: number,
+        _desc: string,
+        _tid: unknown,
+        opts?: {
+          onBeforeCommit?: (tx: unknown, receipt: unknown) => Promise<void>;
+        }
+      ) => {
+        const receipt = {
+          transactionId: 'tx-c1',
+          subscriptionId: 'sub-1',
+          amount,
+          planDeducted: amount,
+          addonDeducted: 0,
+          balanceBefore: 50,
+          balanceAfter: 50 - amount,
+        };
+        if (opts?.onBeforeCommit) {
+          await opts.onBeforeCommit(fakeTx, receipt);
+        }
+        return receipt;
+      }
+    );
+
+    const res = await performSurgicalEdit(
+      'u1',
+      't-tx',
+      { scope: 'relight', prompt: 'golden hour' },
+      {
+        idempotencyKey: 'surg-tx-1',
+        idempotencyStore: txStore,
+        editBasePlate: async () => sampleUri,
+      }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(markChargedInTx).toHaveBeenCalledWith(
+      fakeTx,
+      expect.objectContaining({ idempotencyKey: 'surg-tx-1' }),
+      'tok-1'
+    );
+  });
+
+  it('watermarks deterministic text edit once and saves clean originalImageUrl when paid user with clean layered thumbnail lapses', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'pro',
+      status: 'cancelled',
+      periodEnd: PAST_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValue({
+      id: 't-lapsed-layered',
+      title: 'Clean Paid Layered',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      originalImageUrl: null,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        // plateWatermarked intentionally absent — created while paid
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              type: 'image',
+              opacity: 100,
+              src: sampleUri,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              visible: true,
+              locked: false,
+              blendMode: 'normal',
+              effects: [],
+              name: 'BG',
+              originalWidth: 1280,
+              originalHeight: 720,
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+      },
+    });
+    mockWatermark.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-lapsed.png'],
+      displayPublicIds: ['wm-lapsed-1'],
+      originalUrls: ['https://res.cloudinary.com/demo/clean-lapsed.png'],
+      originalPublicIds: ['clean-lapsed-1'],
+      watermarked: true,
+    });
+
+    const res = await performSurgicalEdit('u-lapsed', 't-lapsed-layered', {
+      scope: 'text',
+      text: 'NOW WATERMARKED',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).toHaveBeenCalledTimes(1);
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.imageUrl).toBe(
+      'https://res.cloudinary.com/demo/wm-lapsed.png'
+    );
+    expect(updateArg.data.originalImageUrl).toBe(
+      'https://res.cloudinary.com/demo/clean-lapsed.png'
+    );
+    expect(updateArg.data.originalPublicId).toBe('clean-lapsed-1');
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+    expect(updateArg.data.parameters.plateWatermarked).toBeUndefined();
+  });
+
+  it('does NOT double-watermark deterministic text edit when free layered thumbnail has plateWatermarked=true', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValue({
+      id: 't-free-layered',
+      title: 'Already Watermarked Plate',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      originalImageUrl: null,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        plateWatermarked: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              type: 'image',
+              opacity: 100,
+              src: sampleUri,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              visible: true,
+              locked: false,
+              blendMode: 'normal',
+              effects: [],
+              name: 'BG',
+              originalWidth: 1280,
+              originalHeight: 720,
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+      },
+    });
+
+    const res = await performSurgicalEdit('u-free', 't-free-layered', {
+      scope: 'text',
+      text: 'NO DOUBLE WM',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).not.toHaveBeenCalled();
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+    expect(updateArg.data.parameters.plateWatermarked).toBe(true);
+  });
+
+  it('tracks plateWatermarked accurately on pixel-scope edits (sets true for free, clears for active paid)', async () => {
+    // Free pixel edit sets plateWatermarked=true
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-px-free',
+      title: 'Free Pixel',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: { layered: true },
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-px-f',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+    mockWatermark
+      .mockResolvedValueOnce({
+        displayUrls: ['https://res.cloudinary.com/demo/wm-px-plate.png'],
+        displayPublicIds: ['wm-px-plate'],
+        originalUrls: [sampleUri],
+        originalPublicIds: ['clean-px-plate'],
+        watermarked: true,
+      })
+      .mockResolvedValueOnce({
+        displayUrls: ['https://res.cloudinary.com/demo/wm-px-prev.png'],
+        displayPublicIds: ['wm-px-prev'],
+        originalUrls: ['https://res.cloudinary.com/demo/clean-px-prev.png'],
+        originalPublicIds: ['clean-px-prev'],
+        watermarked: true,
+      });
+
+    const freePx = await performSurgicalEdit(
+      'u-free',
+      't-px-free',
+      { scope: 'bg', prompt: 'dark studio' },
+      { editBasePlate: async () => sampleUri }
+    );
+    expect(freePx.statusCode).toBe(200);
+    expect(
+      mockUpdateMany.mock.calls[0]?.[0].data.parameters.plateWatermarked
+    ).toBe(true);
+
+    // Active paid pixel edit replaces previously watermarked plate and deletes plateWatermarked
+    mockUpdateMany.mockClear();
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'pro',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-px-paid',
+      title: 'Paid Pixel',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: { layered: true, plateWatermarked: true },
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-px-p',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+
+    const paidPx = await performSurgicalEdit(
+      'u-pro',
+      't-px-paid',
+      { scope: 'bg', prompt: 'clean bright studio' },
+      { editBasePlate: async () => sampleUri }
+    );
+    expect(paidPx.statusCode).toBe(200);
+    expect(
+      mockUpdateMany.mock.calls[0]?.[0].data.parameters.plateWatermarked
+    ).toBeUndefined();
+  });
+
+  it('watermarks deterministic edit when surgicalEditWatermarkedEditCount is stale or missing', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-stale-flag',
+      title: 'Stale Surgical Flag',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      originalImageUrl: null,
+      editCount: 2,
+      parameters: {
+        layered: true,
+        surgicalEditWatermarked: true,
+        surgicalEditWatermarkedEditCount: 1, // stale vs editCount=2
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              type: 'image',
+              opacity: 100,
+              src: sampleUri,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              visible: true,
+              locked: false,
+              blendMode: 'normal',
+              effects: [],
+              name: 'BG',
+              originalWidth: 1280,
+              originalHeight: 720,
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+      },
+    });
+    mockWatermark.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-stale-fixed.png'],
+      displayPublicIds: ['wm-stale-1'],
+      originalUrls: ['https://res.cloudinary.com/demo/clean-stale.png'],
+      originalPublicIds: ['clean-stale-1'],
+      watermarked: true,
+    });
+
+    const res = await performSurgicalEdit('u-free', 't-stale-flag', {
+      scope: 'text',
+      text: 'REWATERMARK',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).toHaveBeenCalledTimes(1);
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+    expect(updateArg.data.parameters.surgicalEditWatermarkedEditCount).toBe(3);
+  });
+
+  it('passes skipCleanOriginalUpload: true when watermarking the replacement base plate on pixel surgical edits', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-px-skip',
+      title: 'Skip Clean Plate Upload',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: { layered: true },
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-px-skip',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+    mockWatermark
+      .mockResolvedValueOnce({
+        displayUrls: ['https://res.cloudinary.com/demo/wm-plate-only.png'],
+        displayPublicIds: ['wm-plate-only'],
+        originalUrls: [''],
+        originalPublicIds: [''],
+        watermarked: true,
+      })
+      .mockResolvedValueOnce({
+        displayUrls: ['https://res.cloudinary.com/demo/wm-prev-only.png'],
+        displayPublicIds: ['wm-prev-only'],
+        originalUrls: ['https://res.cloudinary.com/demo/clean-prev-only.png'],
+        originalPublicIds: ['clean-prev-only'],
+        watermarked: true,
+      });
+
+    const res = await performSurgicalEdit(
+      'u-free',
+      't-px-skip',
+      { scope: 'bg', prompt: 'clean studio' },
+      { editBasePlate: async () => sampleUri }
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).toHaveBeenNthCalledWith(1, 'u-free', [sampleUri], {
+      skipCleanOriginalUpload: true,
+    });
+    expect(mockWatermark).toHaveBeenNthCalledWith(2, 'u-free', [
+      expect.stringMatching(/^data:image\/png;base64,/),
+    ]);
   });
 });

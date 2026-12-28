@@ -512,6 +512,60 @@ export function getPublicPlans(): PublicSubscriptionPlan[] {
 }
 
 /**
+ * Statuses that retain active paid entitlements until `periodEnd`.
+ */
+export const ACTIVE_SUBSCRIPTION_STATUSES: ReadonlySet<string> = new Set([
+  'active',
+  'cancelling',
+]);
+
+export interface SubscriptionEntitlementLike {
+  planType?: string | null;
+  status?: string | null;
+  periodEnd?: Date | string | null;
+}
+
+/**
+ * Fail-closed check for whether a subscription grants active paid entitlements
+ * (e.g. unwatermarked generation/exports).
+ */
+export function isPaidSubscriptionActive(
+  subscription: SubscriptionEntitlementLike | null | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!subscription?.planType) {
+    return false;
+  }
+
+  const plan = getPlanById(subscription.planType);
+  if (!plan || plan.id === 'free' || plan.features.watermark === true) {
+    return false;
+  }
+
+  if (
+    typeof subscription.status !== 'string' ||
+    !ACTIVE_SUBSCRIPTION_STATUSES.has(subscription.status)
+  ) {
+    return false;
+  }
+
+  if (!subscription.periodEnd) {
+    return false;
+  }
+
+  const periodEndMs =
+    subscription.periodEnd instanceof Date
+      ? subscription.periodEnd.getTime()
+      : new Date(subscription.periodEnd).getTime();
+
+  if (!Number.isFinite(periodEndMs) || periodEndMs <= now.getTime()) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Validate if user can perform action based on subscription
  */
 export function canPerformAction(

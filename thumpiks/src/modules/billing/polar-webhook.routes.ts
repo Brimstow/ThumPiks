@@ -21,6 +21,7 @@ import {
   handlePolarSubscriptionActive,
   handlePolarSubscriptionCancelled,
   handlePolarSubscriptionRenewed,
+  handlePolarSubscriptionRevoked,
   handlePolarSubscriptionUpdated,
 } from '../subscription/subscription.service';
 import { addPurchasedCredits } from '../credit/credit.service';
@@ -266,7 +267,7 @@ router.post('/webhook', async (req: RawBodyRequest, res: Response) => {
 
           case 'subscription.revoked': {
             const sub = event.data;
-            await handlePolarSubscriptionCancelled(sub.id);
+            await handlePolarSubscriptionRevoked(sub.id);
 
             logger.info('Polar subscription.revoked handled', {
               subscriptionId: sub.id,
