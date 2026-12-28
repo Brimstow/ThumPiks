@@ -11,6 +11,7 @@
  *   and preserve all overlay layers intact.
  */
 
+import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
@@ -22,7 +23,9 @@ import {
   deductCreditsWithReceipt,
   getBalance,
   refundCredits,
+  type CreditDeductionReceipt,
 } from '../credit/credit.service';
+import { getCurrentSubscription } from '../subscription/subscription.service';
 import { getStorageService } from '../storage';
 import {
   getCreditCostForTier,
@@ -37,7 +40,13 @@ import {
   parseAndValidateInlineImage,
 } from './thumbnail-image.util';
 import { buildStudioPath, buildStudioUrl } from '../../utils/studio-url.util';
-import { watermarkImageUrls } from './watermark.service';
+import { shouldApplyWatermark, watermarkImageUrls } from './watermark.service';
+import {
+  normalizeIdempotencyKey,
+  PostgresVariantIdempotencyStore,
+  type IdempotencyScope,
+  type VariantIdempotencyStore,
+} from './thumbnail-variant-generation.service';
 import {
   AssetValidationError,
   sanitizeAndRasterizeUploadedAsset,
@@ -119,6 +128,7 @@ export interface ValidatedSurgicalEdit {
 export interface SurgicalEditResult {
   statusCode: number;
   body: Record<string, unknown>;
+  headers?: Record<string, string>;
 }
 
 export interface SurgicalEditDeps {
@@ -129,6 +139,183 @@ export interface SurgicalEditDeps {
     tier: ModelTierId;
   }) => Promise<string>;
   renderPreview?: typeof renderLayeredPreviewPng;
+  idempotencyKey?: string;
+  idempotencyKeyPresent?: boolean;
+  idempotencyStore?: VariantIdempotencyStore;
+}
+
+const SURGICAL_EDIT_ROUTE = 'POST:/api/thumbnails/:id/surgical-edit';
+const SUPPORTED_LAYER_IDS = new Set<string>([
+  'bg-plate',
+  'adaptive-scrim',
+  'screenshot-card',
+  'brand-logo',
+  'callout-shape',
+  'headline-text',
+]);
+const IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS = 3;
+const IDEMPOTENCY_COMPLETE_RETRY_DELAY_MS = 50;
+
+let sharedSurgicalIdempotencyStore: PostgresVariantIdempotencyStore | null =
+  null;
+function getDefaultSurgicalIdempotencyStore(): VariantIdempotencyStore {
+  if (!sharedSurgicalIdempotencyStore) {
+    sharedSurgicalIdempotencyStore = new PostgresVariantIdempotencyStore();
+  }
+  return sharedSurgicalIdempotencyStore;
+}
+
+function buildSurgicalRequestHash(
+  thumbnailId: string,
+  validated: ValidatedSurgicalEdit
+): string {
+  const canonical = JSON.stringify({
+    thumbnailId,
+    scope: validated.scope,
+    tier: validated.tier,
+    ...(validated.remove ? { remove: true } : {}),
+    ...(validated.text !== undefined ? { text: validated.text } : {}),
+    ...(validated.preset !== undefined ? { preset: validated.preset } : {}),
+    ...(validated.lane !== undefined ? { lane: validated.lane } : {}),
+    ...(validated.scrimOpacity !== undefined
+      ? { scrimOpacity: validated.scrimOpacity }
+      : {}),
+    ...(validated.scrimDirection !== undefined
+      ? { scrimDirection: validated.scrimDirection }
+      : {}),
+    ...(validated.scrimColor !== undefined
+      ? { scrimColor: validated.scrimColor }
+      : {}),
+    ...(validated.asset !== undefined
+      ? {
+          assetHash: crypto
+            .createHash('sha256')
+            .update(validated.asset)
+            .digest('hex'),
+        }
+      : {}),
+    ...(validated.calloutStyle !== undefined
+      ? { calloutStyle: validated.calloutStyle }
+      : {}),
+    ...(validated.color !== undefined ? { color: validated.color } : {}),
+    ...(validated.x !== undefined ? { x: validated.x } : {}),
+    ...(validated.y !== undefined ? { y: validated.y } : {}),
+    ...(validated.width !== undefined ? { width: validated.width } : {}),
+    ...(validated.height !== undefined ? { height: validated.height } : {}),
+    ...(validated.prompt !== undefined ? { prompt: validated.prompt } : {}),
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function resolveSourceUrl(
+  displayImageUrl: string | null | undefined,
+  imageUrl: string
+): string {
+  return displayImageUrl && !displayImageUrl.startsWith('/api/thumbnails/')
+    ? displayImageUrl
+    : imageUrl;
+}
+
+function hasNonDefaultStudioEdits(edits: unknown): boolean {
+  if (!edits || typeof edits !== 'object' || Array.isArray(edits)) {
+    return false;
+  }
+  for (const val of Object.values(edits as Record<string, unknown>)) {
+    if (val === undefined || val === null || val === false || val === '') {
+      continue;
+    }
+    if (typeof val === 'number' && val === 0) continue;
+    if (typeof val === 'string' && val.toLowerCase() === 'none') continue;
+    if (typeof val === 'object' && !Array.isArray(val)) {
+      if (hasNonDefaultStudioEdits(val)) return true;
+      continue;
+    }
+    if (Array.isArray(val) && val.length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+function findUnsupportedLayers(
+  existingParams: Record<string, unknown>
+): string[] {
+  const unsupported: string[] = [];
+  const rawDoc = existingParams.canvasDocument;
+  if (
+    rawDoc &&
+    typeof rawDoc === 'object' &&
+    Array.isArray((rawDoc as { layers?: unknown }).layers)
+  ) {
+    for (const layer of (rawDoc as { layers: unknown[] }).layers) {
+      if (!layer || typeof layer !== 'object') continue;
+      const rec = layer as { id?: unknown; visible?: unknown };
+      if (rec.visible === false) continue;
+      const id = typeof rec.id === 'string' ? rec.id : '(unnamed)';
+      if (!SUPPORTED_LAYER_IDS.has(id)) {
+        unsupported.push(id);
+      }
+    }
+  }
+  if (hasNonDefaultStudioEdits(existingParams.edits)) {
+    unsupported.push('parameters.edits');
+  }
+  return unsupported;
+}
+
+async function refundWithAudit(
+  userId: string,
+  amount: number,
+  reason: string,
+  receipt: CreditDeductionReceipt,
+  context: Record<string, unknown>
+): Promise<{
+  creditsCharged: number;
+  creditsRefunded: number;
+  refundPending: boolean;
+}> {
+  try {
+    const ok = await refundCredits(userId, amount, reason, receipt);
+    if (ok === true) {
+      return {
+        creditsCharged: amount,
+        creditsRefunded: amount,
+        refundPending: false,
+      };
+    }
+    logger.error(
+      'CRITICAL: Surgical edit refund returned false; manual reconciliation required',
+      new Error('refundCredits returned false'),
+      {
+        userId,
+        amount,
+        reason,
+        transactionId: receipt.transactionId,
+        ...context,
+      }
+    );
+    return {
+      creditsCharged: amount,
+      creditsRefunded: 0,
+      refundPending: true,
+    };
+  } catch (refundErr) {
+    logger.error(
+      'CRITICAL: Surgical edit refund threw; manual reconciliation required',
+      refundErr instanceof Error ? refundErr : new Error(String(refundErr)),
+      {
+        userId,
+        amount,
+        reason,
+        transactionId: receipt.transactionId,
+        ...context,
+      }
+    );
+    return {
+      creditsCharged: amount,
+      creditsRefunded: 0,
+      refundPending: true,
+    };
+  }
 }
 
 const DETERMINISTIC_SCOPES = new Set<string>([
@@ -589,54 +776,86 @@ export async function performSurgicalEdit(
     }
   }
 
-  const prisma = getPrisma();
-  const thumbnail = await prisma.thumbnail.findFirst({
-    where: { id: thumbnailId, userId, deletedAt: null },
-    select: {
-      id: true,
-      title: true,
-      projectId: true,
-      imageUrl: true,
-      displayImageUrl: true,
-      parameters: true,
-    },
-  });
-  if (!thumbnail) {
-    return errRes(404, 'THUMBNAIL_NOT_FOUND', 'Thumbnail not found');
+  // Durable claim-first idempotency check
+  const hasIdempotencyHeader =
+    deps.idempotencyKeyPresent === true || deps.idempotencyKey !== undefined;
+  const normalizedKey = hasIdempotencyHeader
+    ? normalizeIdempotencyKey(deps.idempotencyKey)
+    : null;
+  if (hasIdempotencyHeader && !normalizedKey) {
+    return errRes(
+      400,
+      'INVALID_IDEMPOTENCY_KEY',
+      'Idempotency-Key must be a non-empty printable ASCII string up to 255 characters'
+    );
+  }
+  const idemStore =
+    deps.idempotencyStore ?? getDefaultSurgicalIdempotencyStore();
+  const idemScope: IdempotencyScope | null = normalizedKey
+    ? {
+        userId,
+        route: SURGICAL_EDIT_ROUTE,
+        idempotencyKey: normalizedKey,
+      }
+    : null;
+  let lockToken: string | null = null;
+
+  if (idemScope) {
+    const requestHash = buildSurgicalRequestHash(thumbnailId, validated);
+    const claim = await idemStore.claim(idemScope, requestHash);
+    if (claim.status === 'mismatch') {
+      return errRes(
+        422,
+        'IDEMPOTENCY_PAYLOAD_MISMATCH',
+        'Idempotency-Key was already used with a different request payload'
+      );
+    }
+    if (claim.status === 'in_flight') {
+      return errRes(
+        409,
+        'IDEMPOTENCY_IN_PROGRESS',
+        'A request with this Idempotency-Key is currently in progress'
+      );
+    }
+    if (claim.status === 'completed') {
+      return {
+        statusCode: claim.result.statusCode,
+        body: claim.result.body as unknown as Record<string, unknown>,
+        headers: {
+          ...(claim.result.headers ?? {}),
+          'Idempotent-Replayed': 'true',
+        },
+      };
+    }
+    if (claim.status === 'refund_pending') {
+      return errRes(
+        409,
+        'IDEMPOTENCY_IN_PROGRESS',
+        'A previous request with this Idempotency-Key is pending refund settlement'
+      );
+    }
+    lockToken = claim.lockToken;
   }
 
-  const existingParams = (
-    thumbnail.parameters && typeof thumbnail.parameters === 'object'
-      ? (thumbnail.parameters as Record<string, unknown>)
-      : {}
-  ) as Record<string, unknown>;
-  const doc = ensureCanvasDocument(
-    existingParams.canvasDocument,
-    thumbnail.displayImageUrl || thumbnail.imageUrl
-  );
-  const manifest = (
-    existingParams.generationManifest &&
-    typeof existingParams.generationManifest === 'object'
-      ? (existingParams.generationManifest as Record<string, unknown>)
-      : {}
-  ) as Record<string, unknown>;
-  const activeLane: TextLane = VALID_LANES.has(String(manifest.textLane ?? ''))
-    ? (manifest.textLane as TextLane)
-    : 'left-third';
-  const activePreset: TextPresetId = VALID_PRESETS.has(
-    String(manifest.textPreset ?? '')
-  )
-    ? (manifest.textPreset as TextPresetId)
-    : 'beast';
-  const pseudoBet: PlannedBet = {
-    textLane: validated.lane ?? activeLane,
-    archetype: 'emotion-reaction',
-    headline:
-      validated.text ??
-      String(manifest.headline ?? thumbnail.title ?? 'WATCH THIS'),
-    textPreset: validated.preset ?? activePreset,
-    palette: { primary: '#FACC15', accent: '#EF4444', scrimColor: '#090B10' },
-    scenePrompt: '',
+  const releaseClaim = async (
+    allowChargedAfterFullRefund = false
+  ): Promise<void> => {
+    if (!idemScope || !lockToken) return;
+    try {
+      await idemStore.release(
+        idemScope,
+        lockToken,
+        allowChargedAfterFullRefund
+          ? { allowChargedAfterFullRefund: true }
+          : undefined
+      );
+    } catch (relErr) {
+      logger.warn('Failed to release surgical edit idempotency claim', {
+        userId,
+        thumbnailId,
+        error: relErr instanceof Error ? relErr.message : String(relErr),
+      });
+    }
   };
 
   let receipt: Awaited<ReturnType<typeof deductCreditsWithReceipt>> = null;
@@ -646,6 +865,106 @@ export async function performSurgicalEdit(
   const cleanupIds: Array<string | undefined> = [];
 
   try {
+    const prisma = getPrisma();
+    const thumbnail = await prisma.thumbnail.findFirst({
+      where: { id: thumbnailId, userId, deletedAt: null },
+      select: {
+        id: true,
+        title: true,
+        projectId: true,
+        imageUrl: true,
+        displayImageUrl: true,
+        originalImageUrl: true,
+        storagePublicId: true,
+        originalPublicId: true,
+        editCount: true,
+        parameters: true,
+      },
+    });
+    if (!thumbnail) {
+      await releaseClaim();
+      return errRes(404, 'THUMBNAIL_NOT_FOUND', 'Thumbnail not found');
+    }
+
+    const existingParams = (
+      thumbnail.parameters && typeof thumbnail.parameters === 'object'
+        ? (thumbnail.parameters as Record<string, unknown>)
+        : {}
+    ) as Record<string, unknown>;
+
+    // Fail closed if Studio-only layers or adjustments would be silently dropped
+    const unsupportedLayers = findUnsupportedLayers(existingParams);
+    if (unsupportedLayers.length > 0) {
+      await releaseClaim();
+      return {
+        statusCode: 409,
+        body: {
+          code: 'UNSUPPORTED_LAYERS',
+          error:
+            'This thumbnail contains Studio layers or adjustments that cannot be safely re-composited via surgical edit. Open it in Studio to preserve all layers.',
+          unsupportedLayers,
+          studioPath: buildStudioPath(thumbnail.id),
+          studioUrl: buildStudioUrl(thumbnail.id),
+        },
+      };
+    }
+
+    const sourceImageUrl = resolveSourceUrl(
+      thumbnail.displayImageUrl,
+      thumbnail.imageUrl
+    );
+    const doc = ensureCanvasDocument(
+      existingParams.canvasDocument,
+      sourceImageUrl
+    );
+    const existingBgLayer = doc.layers.find(
+      l => (l as { id?: string }).id === 'bg-plate'
+    ) as { src?: string } | undefined;
+    const initialPlateSrc = existingBgLayer?.src || sourceImageUrl;
+    const initialPlateBuffer = await resolveBuffer(initialPlateSrc);
+    if (!initialPlateBuffer) {
+      await releaseClaim();
+      return errRes(
+        400,
+        'DISALLOWED_IMAGE_URL',
+        'Could not load allowed background plate image for surgical edit'
+      );
+    }
+
+    const subscription = (await getCurrentSubscription(userId)) as {
+      planType?: string;
+      planId?: string;
+    } | null;
+    const planKey = subscription?.planType ?? subscription?.planId ?? 'free';
+    const needsWatermark = shouldApplyWatermark(planKey);
+
+    const manifest = (
+      existingParams.generationManifest &&
+      typeof existingParams.generationManifest === 'object'
+        ? (existingParams.generationManifest as Record<string, unknown>)
+        : {}
+    ) as Record<string, unknown>;
+    const activeLane: TextLane = VALID_LANES.has(
+      String(manifest.textLane ?? '')
+    )
+      ? (manifest.textLane as TextLane)
+      : 'left-third';
+    const activePreset: TextPresetId = VALID_PRESETS.has(
+      String(manifest.textPreset ?? '')
+    )
+      ? (manifest.textPreset as TextPresetId)
+      : 'beast';
+    const pseudoBet: PlannedBet = {
+      textLane: validated.lane ?? activeLane,
+      archetype: 'emotion-reaction',
+      headline:
+        validated.text ??
+        String(manifest.headline ?? thumbnail.title ?? 'WATCH THIS'),
+      textPreset: validated.preset ?? activePreset,
+      palette: { primary: '#FACC15', accent: '#EF4444', scrimColor: '#090B10' },
+      scenePrompt: '',
+    };
+
     // Pixel scope: atomic upfront credit deduction -> edit-clean inpaint -> watermark plate
     if (isPixelScope(validated.scope)) {
       usedModel =
@@ -658,6 +977,7 @@ export async function performSurgicalEdit(
         `Surgical edit (${validated.scope}, ${validated.tier})`
       );
       if (!receipt) {
+        await releaseClaim();
         const available = await getBalance(userId);
         return {
           statusCode: 402,
@@ -669,17 +989,11 @@ export async function performSurgicalEdit(
           },
         };
       }
-
-      const bgLayer = doc.layers.find(
-        l => (l as { id?: string }).id === 'bg-plate'
-      ) as { src?: string } | undefined;
-      const plateSrc =
-        bgLayer?.src || thumbnail.displayImageUrl || thumbnail.imageUrl;
-      const plateBuf = await resolveBuffer(plateSrc);
-      if (!plateBuf) {
-        throw new Error('Could not load source base plate for pixel edit');
+      if (idemScope && lockToken) {
+        await idemStore.markCharged?.(idemScope, lockToken);
       }
-      const plateDataUri = `data:image/png;base64,${plateBuf.toString('base64')}`;
+
+      const plateDataUri = `data:image/png;base64,${initialPlateBuffer.toString('base64')}`;
       const surgicalPrompt = buildSurgicalPixelPrompt(
         validated.scope,
         validated.prompt!
@@ -705,6 +1019,13 @@ export async function performSurgicalEdit(
         tier: validated.tier,
       });
 
+      const cleanEditedBuffer = await resolveBuffer(editedRaw);
+      if (!cleanEditedBuffer) {
+        throw new Error('Could not load edited image from AI provider');
+      }
+      // Keep the CLEAN edited buffer in memory so the composited preview is watermarked at most ONCE
+      inMemoryPlateBuffer = cleanEditedBuffer;
+
       const plateWm = await watermarkImageUrls(userId, [editedRaw]);
       const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
       cleanupIds.push(
@@ -712,15 +1033,16 @@ export async function performSurgicalEdit(
         plateWm.watermarked ? plateWm.originalPublicIds?.[0] : undefined
       );
       const plateBufNew = await resolveBuffer(plateCandidate);
-      inMemoryPlateBuffer = plateBufNew;
-      const plateUpload =
-        isAllowedRedirectImageUrl(plateCandidate) || !plateBufNew
-          ? { imageUrl: plateCandidate }
-          : await uploadImageBuffer(
-              plateBufNew,
-              `plate-${uuidv4()}`,
-              plateCandidate
-            );
+      if (!plateBufNew) {
+        throw new Error('Could not load watermarked base plate image');
+      }
+      const plateUpload = isAllowedRedirectImageUrl(plateCandidate)
+        ? { imageUrl: plateCandidate }
+        : await uploadImageBuffer(
+            plateBufNew,
+            `plate-${uuidv4()}`,
+            plateCandidate
+          );
       cleanupIds.push(plateUpload.publicId);
 
       upsertLayer(
@@ -925,15 +1247,17 @@ export async function performSurgicalEdit(
       if (validated.remove) {
         removeLayer(doc, 'callout-shape');
       } else if (validated.calloutStyle) {
-        const w = Math.round((validated.width ?? 0.18) * CANVAS_WIDTH);
-        const h = Math.round((validated.height ?? 0.18) * CANVAS_HEIGHT);
-        const x = Math.round((validated.x ?? 0.42) * CANVAS_WIDTH);
-        const y = Math.round((validated.y ?? 0.32) * CANVAS_HEIGHT);
+        const rawW = Math.round((validated.width ?? 0.18) * CANVAS_WIDTH);
+        const rawH = Math.round((validated.height ?? 0.18) * CANVAS_HEIGHT);
+        const w = Math.max(60, Math.min(CANVAS_WIDTH - 32, rawW));
+        const h = Math.max(40, Math.min(CANVAS_HEIGHT - 32, rawH));
+        const rawX = Math.round((validated.x ?? 0.42) * CANVAS_WIDTH);
+        const rawY = Math.round((validated.y ?? 0.32) * CANVAS_HEIGHT);
         const rect = clampRectOutOfDurationCorner({
-          x: Math.max(16, Math.min(CANVAS_WIDTH - w - 16, x)),
-          y: Math.max(16, Math.min(CANVAS_HEIGHT - h - 16, y)),
-          width: Math.max(60, w),
-          height: Math.max(40, h),
+          x: Math.max(16, Math.min(CANVAS_WIDTH - w - 16, rawX)),
+          y: Math.max(16, Math.min(CANVAS_HEIGHT - h - 16, rawY)),
+          width: w,
+          height: h,
         });
         const col = validated.color ?? '#EF4444';
         upsertLayer(doc, 'callout-shape', {
@@ -951,9 +1275,6 @@ export async function performSurgicalEdit(
     }
 
     // Re-composite deterministic preview PNG from updated canvasDocument
-    const bgLayer = doc.layers.find(
-      l => (l as { id?: string }).id === 'bg-plate'
-    ) as { src?: string } | undefined;
     const shotLayer = doc.layers.find(
       l => (l as { id?: string }).id === 'screenshot-card'
     ) as { src?: string } | undefined;
@@ -961,81 +1282,191 @@ export async function performSurgicalEdit(
       l => (l as { id?: string }).id === 'brand-logo'
     ) as { src?: string } | undefined;
 
-    const basePlateBuffer =
-      inMemoryPlateBuffer ??
-      (await resolveBuffer(
-        bgLayer?.src || thumbnail.displayImageUrl || thumbnail.imageUrl
-      ));
-    let previewDataUri =
-      bgLayer?.src || thumbnail.displayImageUrl || thumbnail.imageUrl;
-    if (basePlateBuffer) {
-      const screenshotBuffer =
-        validated.scope === 'screenshot' && normalizedAsset
-          ? normalizedAsset.buffer
-          : ((await resolveBuffer(shotLayer?.src)) ?? undefined);
-      const logoBuffer =
-        validated.scope === 'logo' && normalizedAsset
-          ? normalizedAsset.buffer
-          : ((await resolveBuffer(logoLayer?.src)) ?? undefined);
-      const renderer = deps.renderPreview ?? renderLayeredPreviewPng;
-      const composited = await renderer({
-        basePlateBuffer,
-        doc,
-        ...(screenshotBuffer ? { screenshotBuffer } : {}),
-        ...(logoBuffer ? { logoBuffer } : {}),
-      });
-      previewDataUri = `data:image/png;base64,${composited.toString('base64')}`;
+    const basePlateBuffer = inMemoryPlateBuffer ?? initialPlateBuffer;
+    const screenshotBuffer =
+      validated.scope === 'screenshot' && normalizedAsset
+        ? normalizedAsset.buffer
+        : ((await resolveBuffer(shotLayer?.src)) ?? undefined);
+    const logoBuffer =
+      validated.scope === 'logo' && normalizedAsset
+        ? normalizedAsset.buffer
+        : ((await resolveBuffer(logoLayer?.src)) ?? undefined);
+    const renderer = deps.renderPreview ?? renderLayeredPreviewPng;
+    const composited = await renderer({
+      basePlateBuffer,
+      doc,
+      ...(screenshotBuffer ? { screenshotBuffer } : {}),
+      ...(logoBuffer ? { logoBuffer } : {}),
+    });
+    const previewDataUri = `data:image/png;base64,${composited.toString('base64')}`;
+
+    // Single-watermark invariant:
+    // - On pixel scopes, `basePlateBuffer` is clean in-memory, so watermark preview ONCE here
+    //   and save clean preview strictly in server-side `originalImageUrl`.
+    // - On deterministic scopes, if the saved layered plate is already watermarked for a
+    //   free user, do NOT watermark again; flag `surgicalEditWatermarked` and clear any stale
+    //   pre-edit `originalImageUrl`.
+    const plateAlreadyWatermarked =
+      !isPixelScope(validated.scope) &&
+      needsWatermark &&
+      (existingParams.layered === true ||
+        existingParams.surgicalEditWatermarked === true ||
+        (Boolean(thumbnail.originalImageUrl) &&
+          thumbnail.originalImageUrl !== sourceImageUrl &&
+          (thumbnail.editCount ?? 0) === 0));
+
+    let previewUpload: { imageUrl: string; publicId?: string };
+    let displayPublicId: string | undefined;
+    let nextOriginalImageUrl: string | null | undefined;
+    let nextOriginalPublicId: string | null | undefined;
+    let previewMarkedWatermarked = false;
+
+    if (plateAlreadyWatermarked) {
+      previewUpload = await uploadImageBuffer(
+        composited,
+        `edit-${uuidv4()}`,
+        previewDataUri
+      );
+      displayPublicId = previewUpload.publicId;
+      cleanupIds.push(previewUpload.publicId);
+      nextOriginalImageUrl = null;
+      nextOriginalPublicId = null;
+      previewMarkedWatermarked = true;
+    } else {
+      const previewWm = await watermarkImageUrls(userId, [previewDataUri]);
+      const displayCandidate = previewWm.displayUrls[0] ?? previewDataUri;
+      const originalCandidate = previewWm.originalUrls[0];
+      const wmDisplayPublicId = previewWm.displayPublicIds?.[0] || undefined;
+      const cleanOriginalPublicId = previewWm.watermarked
+        ? previewWm.originalPublicIds?.[0] || undefined
+        : undefined;
+      cleanupIds.push(wmDisplayPublicId, cleanOriginalPublicId);
+
+      const previewBuf = await resolveBuffer(displayCandidate);
+      if (!previewBuf) {
+        throw new Error('Could not load composited preview image');
+      }
+      previewUpload = isAllowedRedirectImageUrl(displayCandidate)
+        ? { imageUrl: displayCandidate }
+        : await uploadImageBuffer(
+            previewBuf,
+            `edit-${uuidv4()}`,
+            displayCandidate
+          );
+      displayPublicId = previewUpload.publicId ?? wmDisplayPublicId;
+      cleanupIds.push(previewUpload.publicId, displayPublicId);
+
+      if (previewWm.watermarked) {
+        previewMarkedWatermarked = true;
+        if (originalCandidate) {
+          nextOriginalImageUrl = originalCandidate;
+          nextOriginalPublicId = cleanOriginalPublicId ?? null;
+        }
+      } else if (
+        existingParams.surgicalEditWatermarked === true ||
+        thumbnail.originalImageUrl ||
+        thumbnail.originalPublicId
+      ) {
+        nextOriginalImageUrl = null;
+        nextOriginalPublicId = null;
+      }
     }
-
-    const previewWm = await watermarkImageUrls(userId, [previewDataUri]);
-    const displayCandidate = previewWm.displayUrls[0] ?? previewDataUri;
-    const originalCandidate = previewWm.originalUrls[0];
-    const wmDisplayPublicId = previewWm.displayPublicIds?.[0] || undefined;
-    const cleanOriginalPublicId = previewWm.watermarked
-      ? previewWm.originalPublicIds?.[0] || undefined
-      : undefined;
-    cleanupIds.push(wmDisplayPublicId, cleanOriginalPublicId);
-
-    const previewBuf = await resolveBuffer(displayCandidate);
-    const previewUpload = previewBuf
-      ? await uploadImageBuffer(
-          previewBuf,
-          `edit-${uuidv4()}`,
-          displayCandidate
-        )
-      : { imageUrl: displayCandidate };
-    const displayPublicId = previewUpload.publicId ?? wmDisplayPublicId;
-    cleanupIds.push(previewUpload.publicId, displayPublicId);
 
     const displayImageUrl = isDataUri(previewUpload.imageUrl)
       ? `/api/thumbnails/${thumbnail.id}/image`
       : previewUpload.imageUrl;
 
-    const nextParams = stripNulBytes({
+    const prevEditCount = thumbnail.editCount ?? 0;
+    const nextEditCount = prevEditCount + 1;
+
+    const nextParamsRaw: Record<string, unknown> = {
       ...existingParams,
       layered: true,
       canvasDocument: doc,
       ...(Object.keys(manifest).length > 0
         ? { generationManifest: manifest }
         : {}),
-    });
+    };
+    if (previewMarkedWatermarked) {
+      nextParamsRaw.surgicalEditWatermarked = true;
+      nextParamsRaw.surgicalEditWatermarkedEditCount = nextEditCount;
+    } else {
+      delete nextParamsRaw.surgicalEditWatermarked;
+      delete nextParamsRaw.surgicalEditWatermarkedEditCount;
+    }
+    const nextParams = stripNulBytes(nextParamsRaw);
 
-    await prisma.thumbnail.update({
-      where: { id: thumbnail.id },
-      data: {
-        imageUrl: previewUpload.imageUrl,
-        displayImageUrl,
-        parameters: nextParams as unknown as Prisma.InputJsonValue,
-        editCount: { increment: 1 },
-        ...(displayPublicId ? { storagePublicId: displayPublicId } : {}),
-        ...(previewWm.watermarked && originalCandidate
-          ? { originalImageUrl: originalCandidate }
-          : {}),
-        ...(cleanOriginalPublicId
-          ? { originalPublicId: cleanOriginalPublicId }
+    const updateData: Prisma.ThumbnailUpdateManyMutationInput = {
+      imageUrl: previewUpload.imageUrl,
+      displayImageUrl,
+      parameters: nextParams as unknown as Prisma.InputJsonValue,
+      editCount: nextEditCount,
+      ...(displayPublicId ? { storagePublicId: displayPublicId } : {}),
+      ...(nextOriginalImageUrl !== undefined
+        ? { originalImageUrl: nextOriginalImageUrl }
+        : {}),
+      ...(nextOriginalPublicId !== undefined
+        ? { originalPublicId: nextOriginalPublicId }
+        : {}),
+    };
+
+    const updated = await prisma.thumbnail.updateMany({
+      where: {
+        id: thumbnail.id,
+        userId,
+        deletedAt: null,
+        editCount: prevEditCount,
+        storagePublicId: thumbnail.storagePublicId ?? null,
+        displayImageUrl: thumbnail.displayImageUrl ?? null,
+        ...(!isDataUri(thumbnail.imageUrl)
+          ? { imageUrl: thumbnail.imageUrl }
           : {}),
       },
+      data: updateData,
     });
+
+    if (updated.count === 0) {
+      await deleteStorageAssetsBestEffort(cleanupIds);
+      let refundMeta: {
+        creditsCharged?: number;
+        creditsRefunded?: number;
+        refundPending?: boolean;
+      } = {};
+      if (receipt && creditCost > 0) {
+        refundMeta = await refundWithAudit(
+          userId,
+          creditCost,
+          `Surgical edit conflict (${validated.scope})`,
+          receipt,
+          { thumbnailId, scope: validated.scope }
+        );
+      }
+      if (!receipt || refundMeta.refundPending === false) {
+        await releaseClaim(Boolean(receipt));
+      }
+      return {
+        statusCode: 409,
+        body: {
+          code: 'CONFLICT',
+          error: 'Thumbnail was modified concurrently; please retry.',
+          ...refundMeta,
+        },
+      };
+    }
+
+    // Best-effort cleanup of replaced storage assets after OCC commit succeeds
+    const keepIds = new Set<string>(
+      [displayPublicId, nextOriginalPublicId ?? undefined].filter(
+        (v): v is string => Boolean(v && v.length > 0)
+      )
+    );
+    const staleIds = [
+      thumbnail.storagePublicId ?? undefined,
+      thumbnail.originalPublicId ?? undefined,
+    ].filter((id): id is string => Boolean(id && !keepIds.has(id)));
+    if (staleIds.length > 0) {
+      void deleteStorageAssetsBestEffort(staleIds);
+    }
 
     await bumpUserProjectCacheVersion(CacheService.getInstance(), userId).catch(
       () => {}
@@ -1048,39 +1479,86 @@ export async function performSurgicalEdit(
       0
     );
 
+    const responseBody: Record<string, unknown> = {
+      id: thumbnail.id,
+      scope: validated.scope,
+      creditsCharged: creditCost,
+      ...(usedModel ? { model: usedModel } : {}),
+      imageUrl: safeImageUrl,
+      exportUrl: `/api/thumbnails/${encodeURIComponent(thumbnail.id)}/export`,
+      studioPath: buildStudioPath(thumbnail.id),
+      studioUrl: buildStudioUrl(thumbnail.id),
+      canvasDocument: doc,
+    };
+
+    if (idemScope && lockToken) {
+      let persisted = false;
+      for (
+        let attempt = 1;
+        attempt <= IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS;
+        attempt += 1
+      ) {
+        try {
+          await idemStore.complete(idemScope, lockToken, {
+            statusCode: 200,
+            body: responseBody,
+          } as unknown as Parameters<VariantIdempotencyStore['complete']>[2]);
+          persisted = true;
+          break;
+        } catch (idemErr) {
+          logger.warn('Failed to persist surgical edit idempotency record', {
+            userId,
+            thumbnailId,
+            attempt,
+            error: idemErr instanceof Error ? idemErr.message : String(idemErr),
+          });
+          if (attempt < IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS) {
+            await new Promise(resolve =>
+              setTimeout(resolve, IDEMPOTENCY_COMPLETE_RETRY_DELAY_MS)
+            );
+          }
+        }
+      }
+      if (!persisted) {
+        responseBody.idempotencyStatus = 'unknown';
+      }
+    }
+
     return {
       statusCode: 200,
-      body: {
-        id: thumbnail.id,
-        scope: validated.scope,
-        creditsCharged: creditCost,
-        ...(usedModel ? { model: usedModel } : {}),
-        imageUrl: safeImageUrl,
-        exportUrl: `/api/thumbnails/${encodeURIComponent(thumbnail.id)}/export`,
-        studioPath: buildStudioPath(thumbnail.id),
-        studioUrl: buildStudioUrl(thumbnail.id),
-        canvasDocument: doc,
-      },
+      body: responseBody,
     };
   } catch (err) {
     await deleteStorageAssetsBestEffort(cleanupIds);
+    let refundMeta: {
+      creditsCharged?: number;
+      creditsRefunded?: number;
+      refundPending?: boolean;
+    } = {};
     if (receipt && creditCost > 0) {
-      await refundCredits(
+      refundMeta = await refundWithAudit(
         userId,
         creditCost,
         `Surgical edit failed (${validated.scope})`,
-        receipt
-      ).catch(() => {});
+        receipt,
+        { thumbnailId, scope: validated.scope }
+      );
+    }
+    if (!receipt || refundMeta.refundPending === false) {
+      await releaseClaim(Boolean(receipt));
     }
     logger.error(
       'Surgical edit failed',
       err instanceof Error ? err : new Error(String(err)),
       { userId, thumbnailId, scope: validated.scope }
     );
-    return errRes(
-      502,
-      'SURGICAL_EDIT_FAILED',
-      err instanceof Error ? err.message : 'Surgical edit failed'
-    );
+    return {
+      statusCode: 502,
+      body: {
+        code: 'SURGICAL_EDIT_FAILED',
+        error: err instanceof Error ? err.message : 'Surgical edit failed',
+        ...refundMeta,
+      },
+    };
   }
 }

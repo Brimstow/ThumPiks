@@ -295,6 +295,111 @@ describe('thumbnail-export', () => {
       expect(exported.buffer.equals(cleanResized)).toBe(false);
     });
 
+    it('avoids double-watermarking free-tier surgical edits and allows upgraded paid users to export clean original when editCount matches', async () => {
+      const sourceBuffer = await createSourceJpegWithExif();
+      const wmUrl =
+        'https://res.cloudinary.com/demo/image/upload/v2/wm-edit.png';
+      const cleanUrl =
+        'https://res.cloudinary.com/demo/image/upload/v2/clean-edit.png';
+
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planType: 'free',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-surg-free',
+        userId: 'user-free',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 1,
+        displayImageUrl: wmUrl,
+        imageUrl: wmUrl,
+        originalImageUrl: cleanUrl,
+        parameters: {
+          surgicalEditWatermarked: true,
+          surgicalEditWatermarkedEditCount: 1,
+        },
+      });
+      mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+      const freeExport = await exportThumbnailForUser(
+        'user-free',
+        'thumb-surg-free',
+        { width: 1280, height: 720, format: 'png' }
+      );
+      const unwatermarkedExport = await renderThumbnailExportPng(sourceBuffer, {
+        width: 1280,
+        height: 720,
+        format: 'png',
+        applyWatermark: false,
+      });
+      expect(freeExport.buffer.equals(unwatermarkedExport)).toBe(true);
+      expect(mockSafeFetchBuffer).toHaveBeenCalledWith(
+        wmUrl,
+        expect.anything()
+      );
+
+      // Upgraded paid user with matching editCount gets clean original
+      mockSafeFetchBuffer.mockClear();
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planId: 'pro',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-surg-pro',
+        userId: 'user-pro',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 1,
+        displayImageUrl: wmUrl,
+        imageUrl: wmUrl,
+        originalImageUrl: cleanUrl,
+        parameters: {
+          surgicalEditWatermarked: true,
+          surgicalEditWatermarkedEditCount: 1,
+        },
+      });
+      mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+      await exportThumbnailForUser('user-pro', 'thumb-surg-pro', {
+        width: 1280,
+        height: 720,
+        format: 'png',
+      });
+      expect(mockSafeFetchBuffer).toHaveBeenCalledWith(
+        cleanUrl,
+        expect.anything()
+      );
+
+      // Drifted editCount (later Studio edit) re-applies watermark for free user
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planType: 'free',
+        status: 'active',
+      });
+      mockThumbnailFindUnique.mockResolvedValueOnce({
+        id: 'thumb-surg-drifted',
+        userId: 'user-free',
+        deletedAt: null,
+        createdAt: new Date(),
+        editCount: 2,
+        displayImageUrl: wmUrl,
+        imageUrl: wmUrl,
+        originalImageUrl: cleanUrl,
+        parameters: {
+          surgicalEditWatermarked: true,
+          surgicalEditWatermarkedEditCount: 1,
+        },
+      });
+      mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+      const driftedExport = await exportThumbnailForUser(
+        'user-free',
+        'thumb-surg-drifted',
+        { width: 1280, height: 720, format: 'png' }
+      );
+      expect(driftedExport.buffer.equals(unwatermarkedExport)).toBe(false);
+    });
+
     it('does NOT double-watermark inline already-watermarked free-tier fallback thumbnails', async () => {
       const sourceBuffer = await createSourceJpegWithExif();
       const watermarkedInline = `data:image/jpeg;base64,${sourceBuffer.toString('base64')}`;

@@ -124,6 +124,7 @@ export type ParsedCommand =
         prompt?: string;
         tier?: GenerationTier;
         outPath?: string;
+        idempotencyKey?: string;
       };
     }
   | {
@@ -180,7 +181,7 @@ Commands:
     --text <text> | --preset <beast|fire|neon|clean|marker> | --lane <left-third|right-third|top-band|bottom-band>
     --scrim-opacity <0-1> | --scrim-direction <left|right|top|bottom> | --scrim-color <#RRGGBB>
     --asset <path> | --remove | --callout-style <arrow-bold|circle-highlight|strikethrough|marker-box>
-    --prompt <text> | --tier <flash|standard|pro> | --out <file.png>
+    --prompt <text> | --tier <flash|standard|pro> | --out <file.png> [--idempotency-key <key>]
   preview <thumbnailId> --feed-mock --out <file.png> [--title <text>] [--duration <12:34>]
   editor-command --prompt <text> --context <json>
 
@@ -931,6 +932,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       prompt: { type: 'string' },
       tier: { type: 'string' },
       out: { type: 'string' },
+      'idempotency-key': { type: 'string' },
     } as const);
 
     const id = sub.positionals[0]?.trim();
@@ -1013,6 +1015,9 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(getStringFlag(sub.values, 'prompt') ? { prompt: getStringFlag(sub.values, 'prompt') } : {}),
         ...(rawTier ? { tier: rawTier as GenerationTier } : {}),
         ...(getStringFlag(sub.values, 'out') ? { outPath: getStringFlag(sub.values, 'out') } : {}),
+        ...(getStringFlag(sub.values, 'idempotency-key')
+          ? { idempotencyKey: getStringFlag(sub.values, 'idempotency-key') }
+          : {}),
       },
     };
   }

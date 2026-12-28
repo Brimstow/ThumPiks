@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { EXIT_CODES, GENERATE_TIMEOUT_MS, type GenerationTier } from '../constants.js';
 import { CliError, redactSecrets } from '../errors.js';
 import { preflightOutputPath, writeFileAtomic } from '../fs-atomic.js';
@@ -36,6 +37,7 @@ export interface EditOptions {
   prompt?: string;
   tier?: GenerationTier;
   outPath?: string;
+  idempotencyKey?: string;
 }
 
 interface SurgicalEditResponse {
@@ -138,6 +140,8 @@ export async function runEdit(
     );
   }
 
+  const idempotencyKey = options.idempotencyKey?.trim() || randomUUID();
+
   if (!output.jsonMode) {
     output.info(`Applying surgical ${options.scope} edit to ${options.id}...`);
   }
@@ -147,12 +151,18 @@ export async function runEdit(
     {
       method: 'POST',
       body: payload,
+      idempotencyKey,
       timeoutMs: GENERATE_TIMEOUT_MS,
     }
   );
 
-  const data: SurgicalEditResponse & { localPath?: string; downloadError?: string } = {
+  const data: SurgicalEditResponse & {
+    idempotencyKey: string;
+    localPath?: string;
+    downloadError?: string;
+  } = {
     ...res.data,
+    idempotencyKey,
   };
   const warnings: string[] = [];
 

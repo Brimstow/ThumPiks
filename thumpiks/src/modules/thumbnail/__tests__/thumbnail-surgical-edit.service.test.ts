@@ -1,7 +1,7 @@
 jest.mock('sharp', () => jest.requireActual('sharp'));
 
 const mockFindFirst = jest.fn();
-const mockUpdate = jest.fn();
+const mockUpdateMany = jest.fn();
 const mockDeduct = jest.fn();
 const mockRefund = jest.fn();
 const mockGetBalance = jest.fn();
@@ -9,6 +9,8 @@ const mockStorageUpload = jest.fn();
 const mockStorageDelete = jest.fn();
 const mockStorageIsAvailable = jest.fn();
 const mockWatermark = jest.fn();
+const mockShouldApplyWatermark = jest.fn();
+const mockGetCurrentSubscription = jest.fn();
 const mockBumpCache = jest.fn().mockResolvedValue(2);
 const mockSafeFetchBuffer = jest.fn();
 
@@ -20,7 +22,7 @@ jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: jest.fn(() => ({
     thumbnail: {
       findFirst: (...args: unknown[]) => mockFindFirst(...args),
-      update: (...args: unknown[]) => mockUpdate(...args),
+      updateMany: (...args: unknown[]) => mockUpdateMany(...args),
     },
   })),
 }));
@@ -39,6 +41,11 @@ jest.mock('../../credit/credit.service', () => ({
   getBalance: (...args: unknown[]) => mockGetBalance(...args),
 }));
 
+jest.mock('../../subscription/subscription.service', () => ({
+  getCurrentSubscription: (...args: unknown[]) =>
+    mockGetCurrentSubscription(...args),
+}));
+
 jest.mock('../../storage', () => ({
   getStorageService: jest.fn(() => ({
     isAvailable: (...args: unknown[]) => mockStorageIsAvailable(...args),
@@ -49,6 +56,8 @@ jest.mock('../../storage', () => ({
 
 jest.mock('../watermark.service', () => ({
   watermarkImageUrls: (...args: unknown[]) => mockWatermark(...args),
+  shouldApplyWatermark: (...args: unknown[]) =>
+    mockShouldApplyWatermark(...args),
 }));
 
 jest.mock('../../../utils/logger', () => ({
@@ -62,6 +71,7 @@ jest.mock('../../../utils/logger', () => ({
 
 import sharp from 'sharp';
 import { performSurgicalEdit } from '../thumbnail-surgical-edit.service';
+import { InMemoryVariantIdempotencyStore } from '../thumbnail-variant-generation.service';
 
 async function makePngDataUri(r = 30, g = 60, b = 120): Promise<string> {
   const buf = await sharp({
@@ -105,7 +115,9 @@ describe('thumbnail-surgical-edit.service', () => {
       originalPublicIds: [],
       watermarked: false,
     }));
-    mockUpdate.mockResolvedValue({});
+    mockGetCurrentSubscription.mockResolvedValue({ planType: 'pro' });
+    mockShouldApplyWatermark.mockReturnValue(false);
+    mockUpdateMany.mockResolvedValue({ count: 1 });
   });
 
   it('rejects invalid scopes or missing required fields with 400 at 0 credits', async () => {
@@ -165,17 +177,22 @@ describe('thumbnail-surgical-edit.service', () => {
       asset: badSvg,
     });
     expect(res.statusCode).toBe(400);
-    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockUpdateMany).not.toHaveBeenCalled();
   });
 
-  it('watermarks base plate for free users on pixel relight edit and preserves overlay layers', async () => {
+  it('watermarks base plate for free users on pixel relight edit, renders preview from clean plate, and sets surgicalEditWatermarked flag', async () => {
     const wmPlateUrl = 'https://res.cloudinary.com/demo/wm-relight-plate.png';
+    mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+    mockShouldApplyWatermark.mockReturnValueOnce(true);
     mockFindFirst.mockResolvedValue({
       id: 't1',
       title: 'Relight Me',
       projectId: 'p1',
       imageUrl: sampleUri,
       displayImageUrl: sampleUri,
+      storagePublicId: 'old-display-id',
+      originalPublicId: 'old-orig-id',
+      editCount: 0,
       parameters: {
         layered: true,
         canvasDocument: {
@@ -272,20 +289,30 @@ describe('thumbnail-surgical-edit.service', () => {
       .mockResolvedValueOnce({
         displayUrls: ['https://res.cloudinary.com/demo/wm-prev.png'],
         displayPublicIds: ['wm-prev'],
-        originalUrls: [sampleUri],
+        originalUrls: ['https://res.cloudinary.com/demo/clean-prev.png'],
         originalPublicIds: ['clean-prev'],
         watermarked: true,
       });
 
     const editBasePlate = jest.fn(async () => sampleUri);
+    const renderPreview = jest.fn(async (p: { basePlateBuffer: Buffer }) => {
+      // Ensure preview compositor receives the clean in-memory plate, NOT a remote watermarked fetch
+      expect(
+        p.basePlateBuffer.equals(
+          Buffer.from(sampleUri.split(',')[1]!, 'base64')
+        )
+      ).toBe(true);
+      return Buffer.from(sampleUri.split(',')[1]!, 'base64');
+    });
     const res = await performSurgicalEdit(
       'u-free',
       't1',
       { scope: 'relight', prompt: 'warm amber rim light', tier: 'standard' },
-      { editBasePlate }
+      { editBasePlate, renderPreview }
     );
     expect(res.statusCode).toBe(200);
     expect(editBasePlate).toHaveBeenCalledTimes(1);
+    expect(renderPreview).toHaveBeenCalledTimes(1);
     const doc = res.body.canvasDocument as {
       layers: Array<{ id: string; src?: string; content?: string }>;
     };
@@ -293,6 +320,14 @@ describe('thumbnail-surgical-edit.service', () => {
     expect(doc.layers.find(l => l.id === 'headline-text')?.content).toBe(
       'KEEP ME'
     );
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+    expect(updateArg.data.parameters.surgicalEditWatermarkedEditCount).toBe(1);
+    expect(updateArg.data.originalImageUrl).toBe(
+      'https://res.cloudinary.com/demo/clean-prev.png'
+    );
+    expect(mockStorageDelete).toHaveBeenCalledWith('old-display-id');
+    expect(mockStorageDelete).toHaveBeenCalledWith('old-orig-id');
   });
 
   it('refunds credits and cleans up storage when pixel edit fails post-charge', async () => {
@@ -325,5 +360,195 @@ describe('thumbnail-surgical-edit.service', () => {
     );
     expect(res.statusCode).toBe(502);
     expect(mockRefund).toHaveBeenCalledTimes(1);
+    expect(res.body.refundPending).toBe(false);
+  });
+
+  it('fails closed 400 DISALLOWED_IMAGE_URL on unallowlisted bg-plate.src', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't1',
+      title: 'SSRF',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          layers: [
+            {
+              id: 'bg-plate',
+              type: 'image',
+              opacity: 100,
+              src: 'http://169.254.169.254/latest/meta-data/',
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+      },
+    });
+    const res = await performSurgicalEdit('u1', 't1', {
+      scope: 'bg',
+      prompt: 'studio wall',
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.body.code).toBe('DISALLOWED_IMAGE_URL');
+    expect(mockDeduct).not.toHaveBeenCalled();
+    expect(mockWatermark).not.toHaveBeenCalled();
+  });
+
+  it('fails closed 409 UNSUPPORTED_LAYERS on extra Studio layers or edits at 0 credits', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't1',
+      title: 'Studio Edit',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {
+        canvasDocument: {
+          schemaVersion: 1,
+          layers: [
+            { id: 'bg-plate', type: 'image', opacity: 100, src: sampleUri },
+            { id: 'drawing-1', type: 'drawing', opacity: 100, visible: true },
+          ],
+          layerOrder: ['bg-plate', 'drawing-1'],
+        },
+      },
+    });
+    const res = await performSurgicalEdit('u1', 't1', {
+      scope: 'text',
+      text: 'NOPE',
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('UNSUPPORTED_LAYERS');
+    expect(res.body.unsupportedLayers).toEqual(['drawing-1']);
+    expect(res.body.studioUrl).toBeTruthy();
+    expect(mockDeduct).not.toHaveBeenCalled();
+  });
+
+  it('returns 409 CONFLICT, refunds pixel credits, and cleans up on OCC miss', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't1',
+      title: 'Race',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 3,
+      parameters: {},
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-race',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      topUpDeducted: 0,
+    });
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 });
+    mockRefund.mockResolvedValueOnce(true);
+
+    const res = await performSurgicalEdit(
+      'u1',
+      't1',
+      { scope: 'relight', prompt: 'cool blue rim' },
+      { editBasePlate: async () => sampleUri }
+    );
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('CONFLICT');
+    expect(mockRefund).toHaveBeenCalledTimes(1);
+    expect(res.body.creditsRefunded).toBe(10);
+  });
+
+  it('flags refundPending: true loudly when refundCredits returns false', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't1',
+      title: 'Refund Fail',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-rf',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      topUpDeducted: 0,
+    });
+    mockRefund.mockResolvedValueOnce(false);
+
+    const res = await performSurgicalEdit(
+      'u1',
+      't1',
+      { scope: 'bg', prompt: 'clean wall' },
+      {
+        editBasePlate: async () => {
+          throw new Error('provider down');
+        },
+      }
+    );
+    expect(res.statusCode).toBe(502);
+    expect(res.body.refundPending).toBe(true);
+    expect(res.body.creditsCharged).toBe(10);
+    expect(res.body.creditsRefunded).toBe(0);
+  });
+
+  it('clamps oversized callouts within 1280x720 bounds and resolves legacy /api/thumbnails/id/image URLs', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't-legacy',
+      title: 'Legacy',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: '/api/thumbnails/t-legacy/image',
+      parameters: {},
+    });
+    const res = await performSurgicalEdit('u1', 't-legacy', {
+      scope: 'callout',
+      calloutStyle: 'marker-box',
+      x: 0.99,
+      y: 0.99,
+      width: 1,
+      height: 1,
+    });
+    expect(res.statusCode).toBe(200);
+    const doc = res.body.canvasDocument as {
+      layers: Array<{
+        id: string;
+        transform: { x: number; y: number; width: number; height: number };
+      }>;
+    };
+    const callout = doc.layers.find(l => l.id === 'callout-shape')!;
+    expect(callout.transform.x + callout.transform.width).toBeLessThanOrEqual(
+      1280
+    );
+    expect(callout.transform.y + callout.transform.height).toBeLessThanOrEqual(
+      720
+    );
+  });
+
+  it('replays identical Idempotency-Key without double-executing', async () => {
+    const store = new InMemoryVariantIdempotencyStore();
+    mockFindFirst.mockResolvedValue({
+      id: 't-idem',
+      title: 'Idem',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    const first = await performSurgicalEdit(
+      'u1',
+      't-idem',
+      { scope: 'text', text: 'ONCE' },
+      { idempotencyKey: 'edit-key-1', idempotencyStore: store }
+    );
+    expect(first.statusCode).toBe(200);
+    const second = await performSurgicalEdit(
+      'u1',
+      't-idem',
+      { scope: 'text', text: 'ONCE' },
+      { idempotencyKey: 'edit-key-1', idempotencyStore: store }
+    );
+    expect(second.statusCode).toBe(200);
+    expect(second.headers?.['Idempotent-Replayed']).toBe('true');
+    expect(mockUpdateMany).toHaveBeenCalledTimes(1);
   });
 });

@@ -243,6 +243,7 @@ export async function exportThumbnailForUser(
       title: true,
       displayImageUrl: true,
       imageUrl: true,
+      parameters: true,
       // Read ONLY server-side for upgraded paid-user clean exports or to verify
       // displayImageUrl is separated from a clean original — never returned.
       originalImageUrl: true,
@@ -263,14 +264,24 @@ export async function exportThumbnailForUser(
   } | null;
   const planKey = subscription?.planType ?? subscription?.planId ?? 'free';
   const needsWatermark = shouldApplyWatermark(planKey);
+  const paramsObj =
+    thumbnail.parameters && typeof thumbnail.parameters === 'object'
+      ? (thumbnail.parameters as Record<string, unknown>)
+      : null;
+  const isSurgicalWatermarked =
+    paramsObj?.surgicalEditWatermarked === true &&
+    (typeof paramsObj.surgicalEditWatermarkedEditCount !== 'number' ||
+      paramsObj.surgicalEditWatermarkedEditCount ===
+        (thumbnail.editCount ?? 0));
   const isUnedited = (thumbnail.editCount ?? 0) === 0;
+  const isOriginalTrusted = isUnedited || isSurgicalWatermarked;
   const isOriginalFresh =
     !(thumbnail.createdAt instanceof Date) ||
     !isCleanOriginalExpired(thumbnail.createdAt);
   const canUseCleanOriginal =
     !needsWatermark &&
     Boolean(thumbnail.originalImageUrl) &&
-    isUnedited &&
+    isOriginalTrusted &&
     isOriginalFresh;
 
   const usedApiRelativeDisplay = Boolean(
@@ -292,12 +303,14 @@ export async function exportThumbnailForUser(
   }
 
   // Only treat display/imageUrl as already watermarked when a distinct clean
-  // original exists and the thumbnail has never been edited after generation.
+  // original exists and the thumbnail is unedited or carries a matching
+  // server-side surgicalEditWatermarked flag (preventing stacked watermarks).
   const hasValidSeparateOriginal =
     Boolean(thumbnail.originalImageUrl) &&
     thumbnail.originalImageUrl !== candidateUrl &&
-    isUnedited;
-  const mustApplyWatermark = needsWatermark && !hasValidSeparateOriginal;
+    isOriginalTrusted;
+  const mustApplyWatermark =
+    needsWatermark && !hasValidSeparateOriginal && !isSurgicalWatermarked;
 
   return withExportSemaphore(async () => {
     let sourceBuffer: Buffer;

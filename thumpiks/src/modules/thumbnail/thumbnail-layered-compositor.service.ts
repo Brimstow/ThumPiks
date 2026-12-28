@@ -469,6 +469,29 @@ export function buildLayeredCanvasDocument(
   };
 }
 
+function finiteNum(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function finiteNumOr(
+  val: unknown,
+  fallback: number,
+  min?: number,
+  max?: number
+): number {
+  let n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  if (min !== undefined) n = Math.max(min, n);
+  if (max !== undefined) n = Math.min(max, n);
+  return n;
+}
+
+const VALID_CALLOUT_STYLES = new Set([
+  'arrow-bold',
+  'circle-highlight',
+  'strikethrough',
+  'marker-box',
+]);
+
 /**
  * Pure helper generating the deterministic 1280×720 SVG overlay containing
  * directional contrast scrim + optional marker box + XML-escaped stacked
@@ -504,7 +527,8 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
   if (scrimLayer?.scrimConfig) {
     const sc = scrimLayer.scrimConfig;
     const safeColor = /^#[0-9a-fA-F]{6}$/.test(sc.color) ? sc.color : '#090B10';
-    const covPct = Math.round(Math.max(0.2, Math.min(1, sc.coverage)) * 100);
+    const covPct = Math.round(finiteNumOr(sc.coverage, 0.5, 0.2, 1) * 100);
+    const safeOpacity = finiteNumOr(sc.opacity, 0.72, 0, 1);
     const coords =
       sc.direction === 'left'
         ? 'x1="0%" y1="0%" x2="100%" y2="0%"'
@@ -515,7 +539,7 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
             : 'x1="0%" y1="100%" x2="0%" y2="0%"';
     parts.push(
       `<defs><linearGradient id="scrim" ${coords}>` +
-        `<stop offset="0%" stop-color="${safeColor}" stop-opacity="${sc.opacity.toFixed(2)}" />` +
+        `<stop offset="0%" stop-color="${safeColor}" stop-opacity="${safeOpacity.toFixed(2)}" />` +
         `<stop offset="${covPct}%" stop-color="${safeColor}" stop-opacity="0" />` +
         `</linearGradient></defs>` +
         `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="url(#scrim)" />`
@@ -525,75 +549,90 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
   // Headline text (stacked double-<text> outer stroke — deterministic without paint-order)
   if (textLayer?.content && textLayer.transform) {
     const t = textLayer.transform;
-    const fontFamily = textLayer.fontFamily || 'Anton';
-    const fontSize = Math.max(40, Math.min(130, textLayer.fontSize ?? 92));
-    const fill = /^#[0-9a-fA-F]{6}$/.test(textLayer.fill ?? '')
-      ? textLayer.fill!
-      : '#FACC15';
-    const stroke = /^#[0-9a-fA-F]{6}$/.test(textLayer.stroke ?? '')
-      ? textLayer.stroke!
-      : '#0A0A0A';
-    const strokeWidth = Math.max(2, Math.min(16, textLayer.strokeWidth ?? 10));
-    const align = textLayer.textAlign ?? 'left';
-    const anchor =
-      align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start';
-    const anchorX =
-      align === 'center'
-        ? t.x + t.width / 2
-        : align === 'right'
-          ? t.x + t.width
-          : t.x;
-
-    const maxChars = t.width >= 800 ? 18 : 11;
-    const lines = wrapHeadlineLines(textLayer.content, maxChars);
-    const lineStep = Math.round(fontSize * 0.96);
-    const blockHeight = lines.length * lineStep;
-    const firstBaselineY = Math.round(
-      t.y + (t.height - blockHeight) / 2 + fontSize * 0.84
-    );
-
+    const tx = finiteNum(t.x);
+    const ty = finiteNum(t.y);
+    const tw = finiteNum(t.width);
+    const th = finiteNum(t.height);
     if (
-      textLayer.backgroundColor &&
-      /^#[0-9a-fA-F]{6}$/.test(textLayer.backgroundColor)
+      tx !== null &&
+      ty !== null &&
+      tw !== null &&
+      th !== null &&
+      tw > 0 &&
+      th > 0
     ) {
-      const pad = textLayer.backgroundPadding ?? 14;
-      const boxH = blockHeight + pad * 2;
-      const boxY = Math.max(12, firstBaselineY - fontSize * 0.88 - pad);
-      parts.push(
-        `<rect x="${Math.max(12, t.x - pad)}" y="${boxY}" width="${Math.min(CANVAS_WIDTH - 24, t.width + pad * 2)}" height="${boxH}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="0.92" />`
+      const fontFamily = textLayer.fontFamily || 'Anton';
+      const fontSize = finiteNumOr(textLayer.fontSize, 92, 40, 130);
+      const fill = /^#[0-9a-fA-F]{6}$/.test(textLayer.fill ?? '')
+        ? textLayer.fill!
+        : '#FACC15';
+      const stroke = /^#[0-9a-fA-F]{6}$/.test(textLayer.stroke ?? '')
+        ? textLayer.stroke!
+        : '#0A0A0A';
+      const strokeWidth = finiteNumOr(textLayer.strokeWidth, 10, 2, 16);
+      const align = textLayer.textAlign ?? 'left';
+      const anchor =
+        align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start';
+      const anchorX =
+        align === 'center' ? tx + tw / 2 : align === 'right' ? tx + tw : tx;
+
+      const maxChars = tw >= 800 ? 18 : 11;
+      const lines = wrapHeadlineLines(textLayer.content, maxChars);
+      const lineStep = Math.round(fontSize * 0.96);
+      const blockHeight = lines.length * lineStep;
+      const firstBaselineY = Math.round(
+        ty + (th - blockHeight) / 2 + fontSize * 0.84
       );
-    }
 
-    const shadow = textLayer.hardShadow;
-    lines.forEach((line, idx) => {
-      const escaped = escapeXml(line);
-      const y = firstBaselineY + idx * lineStep;
-
-      // Optional hard sticker drop shadow behind stroke
-      if (shadow && /^#[0-9a-fA-F]{6}$/.test(shadow.color)) {
+      if (
+        textLayer.backgroundColor &&
+        /^#[0-9a-fA-F]{6}$/.test(textLayer.backgroundColor)
+      ) {
+        const pad = finiteNumOr(textLayer.backgroundPadding, 14, 0, 64);
+        const boxH = blockHeight + pad * 2;
+        const boxY = Math.max(12, firstBaselineY - fontSize * 0.88 - pad);
         parts.push(
-          `<text x="${anchorX + shadow.offsetX}" y="${y + shadow.offsetY}" text-anchor="${anchor}" ` +
-            `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-            `fill="${shadow.color}" stroke="${shadow.color}" stroke-width="${strokeWidth * 2}" ` +
-            `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
+          `<rect x="${Math.max(12, tx - pad)}" y="${boxY}" width="${Math.min(CANVAS_WIDTH - 24, tw + pad * 2)}" height="${boxH}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="0.92" />`
         );
       }
 
-      // Layer 1: Outer stroke (2x width because half sits behind fill)
-      parts.push(
-        `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
-          `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-          `fill="none" stroke="${stroke}" stroke-width="${strokeWidth * 2}" ` +
-          `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
-      );
+      const shadow = textLayer.hardShadow;
+      const shadowOffsetX = shadow
+        ? finiteNumOr(shadow.offsetX, 0, -64, 64)
+        : 0;
+      const shadowOffsetY = shadow
+        ? finiteNumOr(shadow.offsetY, 0, -64, 64)
+        : 0;
+      lines.forEach((line, idx) => {
+        const escaped = escapeXml(line);
+        const y = firstBaselineY + idx * lineStep;
 
-      // Layer 2: Crisp foreground fill
-      parts.push(
-        `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
-          `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-          `fill="${fill}" stroke="none">${escaped}</text>`
-      );
-    });
+        // Optional hard sticker drop shadow behind stroke
+        if (shadow && /^#[0-9a-fA-F]{6}$/.test(shadow.color)) {
+          parts.push(
+            `<text x="${anchorX + shadowOffsetX}" y="${y + shadowOffsetY}" text-anchor="${anchor}" ` +
+              `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
+              `fill="${shadow.color}" stroke="${shadow.color}" stroke-width="${strokeWidth * 2}" ` +
+              `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
+          );
+        }
+
+        // Layer 1: Outer stroke (2x width because half sits behind fill)
+        parts.push(
+          `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
+            `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
+            `fill="none" stroke="${stroke}" stroke-width="${strokeWidth * 2}" ` +
+            `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
+        );
+
+        // Layer 2: Crisp foreground fill
+        parts.push(
+          `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
+            `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
+            `fill="${fill}" stroke="none">${escaped}</text>`
+        );
+      });
+    }
   }
 
   // Optional bold YouTube callout layer (arrow / circle / strikethrough / marker-box)
@@ -611,44 +650,61 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
         transform?: BoxRect;
       }
     | undefined;
-  if (calloutLayer?.calloutStyle && calloutLayer.transform) {
+  if (
+    calloutLayer?.calloutStyle &&
+    VALID_CALLOUT_STYLES.has(calloutLayer.calloutStyle) &&
+    calloutLayer.transform
+  ) {
     const t = calloutLayer.transform;
-    const strokeCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
-      ? calloutLayer.stroke!
-      : '#EF4444';
-    const fillCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
-      ? calloutLayer.fill!
-      : strokeCol;
-    if (calloutLayer.calloutStyle === 'circle-highlight') {
-      const cx = t.x + t.width / 2;
-      const cy = t.y + t.height / 2;
-      parts.push(
-        `<ellipse cx="${cx}" cy="${cy}" rx="${t.width / 2}" ry="${t.height / 2}" fill="none" stroke="#000000" stroke-width="18" />` +
-          `<ellipse cx="${cx}" cy="${cy}" rx="${t.width / 2}" ry="${t.height / 2}" fill="none" stroke="${strokeCol}" stroke-width="10" />`
-      );
-    } else if (calloutLayer.calloutStyle === 'strikethrough') {
-      const y1 = t.y + t.height * 0.25;
-      const y2 = t.y + t.height * 0.75;
-      parts.push(
-        `<line x1="${t.x}" y1="${y2}" x2="${t.x + t.width}" y2="${y1}" stroke="#000000" stroke-width="22" stroke-linecap="round" />` +
-          `<line x1="${t.x}" y1="${y2}" x2="${t.x + t.width}" y2="${y1}" stroke="${strokeCol}" stroke-width="12" stroke-linecap="round" />`
-      );
-    } else if (calloutLayer.calloutStyle === 'marker-box') {
-      parts.push(
-        `<rect x="${t.x}" y="${t.y}" width="${t.width}" height="${t.height}" rx="12" fill="${fillCol}" fill-opacity="0.22" stroke="${strokeCol}" stroke-width="8" />`
-      );
-    } else {
-      // arrow-bold pointing toward bottom-right target inside layer bbox
-      const x1 = t.x + 12;
-      const y1 = t.y + t.height * 0.5;
-      const x2 = t.x + t.width - 28;
-      const y2 = t.y + t.height * 0.5;
-      parts.push(
-        `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#000000" stroke-width="24" stroke-linecap="round" />` +
-          `<polygon points="${x2 - 22},${y2 - 34} ${t.x + t.width},${y2} ${x2 - 22},${y2 + 34}" fill="#000000" />` +
-          `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${strokeCol}" stroke-width="14" stroke-linecap="round" />` +
-          `<polygon points="${x2 - 18},${y2 - 26} ${t.x + t.width - 6},${y2} ${x2 - 18},${y2 + 26}" fill="${strokeCol}" />`
-      );
+    const tx = finiteNum(t.x);
+    const ty = finiteNum(t.y);
+    const tw = finiteNum(t.width);
+    const th = finiteNum(t.height);
+    if (
+      tx !== null &&
+      ty !== null &&
+      tw !== null &&
+      th !== null &&
+      tw > 0 &&
+      th > 0
+    ) {
+      const strokeCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
+        ? calloutLayer.stroke!
+        : '#EF4444';
+      const fillCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
+        ? calloutLayer.fill!
+        : strokeCol;
+      if (calloutLayer.calloutStyle === 'circle-highlight') {
+        const cx = tx + tw / 2;
+        const cy = ty + th / 2;
+        parts.push(
+          `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="#000000" stroke-width="18" />` +
+            `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="${strokeCol}" stroke-width="10" />`
+        );
+      } else if (calloutLayer.calloutStyle === 'strikethrough') {
+        const y1 = ty + th * 0.25;
+        const y2 = ty + th * 0.75;
+        parts.push(
+          `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="22" stroke-linecap="round" />` +
+            `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="${strokeCol}" stroke-width="12" stroke-linecap="round" />`
+        );
+      } else if (calloutLayer.calloutStyle === 'marker-box') {
+        parts.push(
+          `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" rx="12" fill="${fillCol}" fill-opacity="0.22" stroke="${strokeCol}" stroke-width="8" />`
+        );
+      } else {
+        // arrow-bold pointing toward bottom-right target inside layer bbox
+        const x1 = tx + 12;
+        const y1 = ty + th * 0.5;
+        const x2 = tx + tw - 28;
+        const y2 = ty + th * 0.5;
+        parts.push(
+          `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#000000" stroke-width="24" stroke-linecap="round" />` +
+            `<polygon points="${x2 - 22},${y2 - 34} ${tx + tw},${y2} ${x2 - 22},${y2 + 34}" fill="#000000" />` +
+            `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${strokeCol}" stroke-width="14" stroke-linecap="round" />` +
+            `<polygon points="${x2 - 18},${y2 - 26} ${tx + tw - 6},${y2} ${x2 - 18},${y2 + 26}" fill="${strokeCol}" />`
+        );
+      }
     }
   }
 
@@ -714,17 +770,30 @@ export async function renderLayeredPreviewPng(
   ) as { transform?: BoxRect } | undefined;
   if (params.screenshotBuffer && shotLayer?.transform) {
     const t = shotLayer.transform;
-    const roundedShot = await buildRoundedCardBuffer(
-      params.screenshotBuffer,
-      Math.max(16, Math.round(t.width)),
-      Math.max(16, Math.round(t.height)),
-      16
-    );
-    composites.push({
-      input: roundedShot,
-      left: Math.max(0, Math.round(t.x)),
-      top: Math.max(0, Math.round(t.y)),
-    });
+    const tx = finiteNum(t.x);
+    const ty = finiteNum(t.y);
+    const tw = finiteNum(t.width);
+    const th = finiteNum(t.height);
+    if (
+      tx !== null &&
+      ty !== null &&
+      tw !== null &&
+      th !== null &&
+      tw > 0 &&
+      th > 0
+    ) {
+      const roundedShot = await buildRoundedCardBuffer(
+        params.screenshotBuffer,
+        Math.max(16, Math.round(tw)),
+        Math.max(16, Math.round(th)),
+        16
+      );
+      composites.push({
+        input: roundedShot,
+        left: Math.max(0, Math.round(tx)),
+        top: Math.max(0, Math.round(ty)),
+      });
+    }
   }
 
   const logoLayer = params.doc.layers.find(
@@ -732,25 +801,34 @@ export async function renderLayeredPreviewPng(
   ) as { transform?: BoxRect } | undefined;
   if (params.logoBuffer && logoLayer?.transform) {
     const t = logoLayer.transform;
-    const fittedLogo = await sharp(params.logoBuffer, {
-      failOn: 'error',
-      limitInputPixels: 25_000_000,
-    })
-      .resize(
-        Math.max(16, Math.round(t.width)),
-        Math.max(16, Math.round(t.height)),
-        {
+    const tx = finiteNum(t.x);
+    const ty = finiteNum(t.y);
+    const tw = finiteNum(t.width);
+    const th = finiteNum(t.height);
+    if (
+      tx !== null &&
+      ty !== null &&
+      tw !== null &&
+      th !== null &&
+      tw > 0 &&
+      th > 0
+    ) {
+      const fittedLogo = await sharp(params.logoBuffer, {
+        failOn: 'error',
+        limitInputPixels: 25_000_000,
+      })
+        .resize(Math.max(16, Math.round(tw)), Math.max(16, Math.round(th)), {
           fit: 'inside',
           withoutEnlargement: false,
-        }
-      )
-      .png()
-      .toBuffer();
-    composites.push({
-      input: fittedLogo,
-      left: Math.max(0, Math.round(t.x)),
-      top: Math.max(0, Math.round(t.y)),
-    });
+        })
+        .png()
+        .toBuffer();
+      composites.push({
+        input: fittedLogo,
+        left: Math.max(0, Math.round(tx)),
+        top: Math.max(0, Math.round(ty)),
+      });
+    }
   }
 
   // Place scrim + text overlay above cards so text remains legible

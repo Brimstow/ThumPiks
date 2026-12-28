@@ -1023,13 +1023,51 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
     assert.equal(gen.exitCode, EXIT_CODES.OK);
     assert.equal(gen.stderr, '');
 
+    captured.idemKey = undefined;
     const ed = await execCli(
-      ['edit', 'v1', '--scope', 'text', '--text', 'NEW HEAD', '--out', editOut, '--json'],
+      [
+        'edit',
+        'v1',
+        '--scope',
+        'text',
+        '--text',
+        'NEW HEAD',
+        '--idempotency-key',
+        'edit-key-cli-1',
+        '--out',
+        editOut,
+        '--json',
+      ],
       { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
     );
     assert.equal(ed.exitCode, EXIT_CODES.OK);
+    assert.equal(captured.idemKey, 'edit-key-cli-1');
     assert.equal(JSON.parse(ed.stdout).data.creditsCharged, 0);
+    assert.equal(JSON.parse(ed.stdout).data.idempotencyKey, 'edit-key-cli-1');
     assert.equal(ed.stderr, '');
+
+    // HTTP 504 HTML on edit returns INDETERMINATE(6) with the idempotencyKey
+    handler = (_req, res) => {
+      res.writeHead(504, { 'Content-Type': 'text/html' });
+      res.end('<html>Gateway Timeout</html>');
+    };
+    const ed504 = await execCli(
+      ['edit', 'v1', '--scope', 'bg', '--prompt', 'wall', '--idempotency-key', 'edit-504', '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(ed504.exitCode, EXIT_CODES.INDETERMINATE);
+    assert.equal(JSON.parse(ed504.stdout).error.details.idempotencyKey, 'edit-504');
+
+    // Restore mock handler for preview check
+    handler = (req, res) => {
+      if (req.url?.startsWith('/api/thumbnails/v1/feed-mock')) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(pngBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
 
     const pv = await execCli(
       ['preview', 'v1', '--feed-mock', '--title', 'Demo', '--duration', '12:34', '--out', mockOut, '--json'],
