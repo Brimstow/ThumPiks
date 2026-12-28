@@ -49,6 +49,7 @@ import {
   AUTH_DEDICATED_LIMITER_EXEMPT_PREFIXES,
   DEFAULT_LAYERED_API_RATE_LIMITS,
   GENERAL_RATE_LIMIT_EXEMPT_PREFIXES,
+  GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS,
   LayeredApiRateLimitConfig,
   createLayeredApiRateLimit,
   resolveLayeredApiRateLimitConfig,
@@ -191,6 +192,13 @@ describe('Layered API Rate Limiting', () => {
           '/api/health',
         ])
       );
+      expect(GENERAL_RATE_LIMIT_EXEMPT_PREFIXES).not.toContain(
+        '/api/telemetry'
+      );
+      expect(GENERAL_RATE_LIMIT_EXEMPT_EXACT_PATHS).toEqual([
+        '/api/telemetry/client-events',
+        '/api/telemetry/summary',
+      ]);
       expect(GENERAL_RATE_LIMIT_EXEMPT_PREFIXES).not.toContain('/api/auth');
       expect(GENERAL_RATE_LIMIT_EXEMPT_PREFIXES).not.toContain(
         '/api/auth/display-preference'

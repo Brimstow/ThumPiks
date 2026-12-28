@@ -138,4 +138,28 @@ describe('telemetry-redactor.util', () => {
       ok: true,
     });
   });
+
+  it('delegates to secret-redactor.util: scrubs tpk_ keys, SVG data URIs, blob URLs, query params while preserving prose', () => {
+    const input = [
+      'tpk_live_SecretKey12345',
+      'data:image/svg+xml;utf8,%3Csvg%3Esecret%3C%2Fsvg%3E',
+      'blob:https://app.thumpiks.com/abc-123-def',
+      'https://app.thumpiks.com/oauth?code=secretOauth&state=secretState',
+      'error code=INVALID_TIER',
+      'contact user@example.com',
+    ].join(' | ');
+
+    const out = redactTelemetryString(input, 2000);
+    expect(out).not.toContain('SecretKey12345');
+    expect(out).not.toContain('%3Csvg%3Esecret');
+    expect(out).not.toContain('abc-123-def');
+    expect(out).not.toContain('secretOauth');
+    expect(out).not.toContain('secretState');
+    expect(out).not.toContain('user@example.com');
+    expect(out).toContain('[REDACTED_API_KEY]');
+    expect(out).toContain('[REDACTED_DATA_URI]');
+    expect(out).toContain('[REDACTED_BLOB_URL]');
+    expect(out).toContain('[REDACTED_EMAIL]');
+    expect(out).toContain('code=INVALID_TIER');
+  });
 });

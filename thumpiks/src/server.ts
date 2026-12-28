@@ -473,9 +473,10 @@ app.use(passport.initialize());
 OAuthService.initializePassport();
 logger.info('Passport OAuth initialized');
 
-// Enforce strict 32 KiB limit & rate limit on public telemetry BEFORE global 10 MB parser.
-// Express 5 body-parser@2.2.2 skips already-finished bodies via onFinished.isFinished(req),
-// while downstream securityLogger + sanitizeInput still execute normally.
+// /api/telemetry owns dedicated ingest & summary limiters (exempt from general layered API rate limiter).
+// Enforce strict application/json Content-Type (415), 32 KiB limit (413), & rate limit on public telemetry
+// BEFORE global 10 MB json/urlencoded parsers. Express 5 body-parser@2.2.2 skips already-finished bodies
+// via onFinished.isFinished(req), while downstream securityLogger + sanitizeInput still execute normally.
 app.post('/api/telemetry/client-events', ...defaultTelemetryIngestGuards);
 
 // Enhanced JSON parsing with security limits
