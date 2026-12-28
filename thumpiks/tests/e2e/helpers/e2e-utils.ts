@@ -166,7 +166,6 @@ export interface MockBaseApiOptions {
   authenticated?: boolean;
   user?: MockUser;
   subscription?: MockSubscription;
-  shouldWatermark?: boolean;
   customHandler?: (
     url: string,
     method: string,
@@ -195,7 +194,6 @@ export async function mockBaseApiRoutes(
     periodStart: now.toISOString(),
     periodEnd: nextMonth.toISOString(),
   };
-  const shouldWatermark = options.shouldWatermark ?? subscription.planType === 'free';
 
   await page.route('**/api/**', async (route) => {
     const req = route.request();
@@ -261,87 +259,113 @@ export async function mockBaseApiRoutes(
             {
               id: 'free',
               name: 'Free',
-              description: 'Starter plan',
+              description: 'Try before you subscribe',
               monthlyPrice: 0,
               annualPrice: 0,
               originalMonthlyPrice: 0,
               originalAnnualPrice: 0,
               hasDiscount: false,
-              credits: 10,
-              displayThumbnails: 10,
+              credits: 150,
+              displayThumbnails: 5,
               popular: false,
               annualSavings: 0,
               features: {
-                aiThumbnails: 10,
+                aiThumbnails: 150,
                 resolution: '720p',
                 watermark: true,
-                watermarkFreeExports: 0,
-                faceSwap: false,
+                watermarkFreeExports: 1,
+                faceSwap: 3,
                 abTesting: false,
                 analytics: false,
                 support: 'Community',
                 frameExtractionsPerDay: 5,
-                frameRegeneratesPerUrl: 2,
+                frameRegeneratesPerUrl: 1,
+              },
+            },
+            {
+              id: 'starter',
+              name: 'Starter',
+              description: 'Perfect for new creators',
+              monthlyPrice: 19,
+              annualPrice: 182,
+              originalMonthlyPrice: 19,
+              originalAnnualPrice: 182,
+              hasDiscount: false,
+              credits: 750,
+              displayThumbnails: 50,
+              popular: false,
+              annualSavings: 46,
+              features: {
+                aiThumbnails: 750,
+                resolution: '1080p HD',
+                watermark: false,
+                watermarkFreeExports: -1,
+                faceSwap: 20,
+                abTesting: 2,
+                analytics: true,
+                support: 'Email',
+                frameExtractionsPerDay: 20,
+                frameRegeneratesPerUrl: 3,
               },
             },
             {
               id: 'pro',
-              name: 'Pro',
-              description: 'Creator plan',
-              monthlyPrice: 19,
-              annualPrice: 15,
-              originalMonthlyPrice: 19,
-              originalAnnualPrice: 15,
+              name: 'Creator Pro',
+              description: 'For serious YouTubers',
+              monthlyPrice: 39,
+              annualPrice: 374,
+              originalMonthlyPrice: 39,
+              originalAnnualPrice: 374,
               hasDiscount: false,
-              credits: 250,
-              displayThumbnails: 250,
+              credits: 3000,
+              displayThumbnails: 200,
               popular: true,
-              annualSavings: 48,
+              annualSavings: 94,
               features: {
-                aiThumbnails: 250,
-                resolution: '1080p',
+                aiThumbnails: 3000,
+                resolution: '4K Ultra HD',
                 watermark: false,
-                watermarkFreeExports: 999,
-                faceSwap: true,
+                watermarkFreeExports: -1,
+                faceSwap: 100,
                 abTesting: true,
                 analytics: true,
                 support: 'Priority',
-                frameExtractionsPerDay: 50,
-                frameRegeneratesPerUrl: 10,
+                frameExtractionsPerDay: -1,
+                frameRegeneratesPerUrl: -1,
               },
             },
             {
               id: 'ultra_pro',
               name: 'Ultra Pro',
-              description: 'Studio plan',
-              monthlyPrice: 49,
-              annualPrice: 39,
-              originalMonthlyPrice: 49,
-              originalAnnualPrice: 39,
+              description: 'For power creators',
+              monthlyPrice: 79,
+              annualPrice: 758,
+              originalMonthlyPrice: 79,
+              originalAnnualPrice: 758,
               hasDiscount: false,
-              credits: 1000,
-              displayThumbnails: 1000,
+              credits: 9000,
+              displayThumbnails: 600,
               popular: false,
-              annualSavings: 120,
+              annualSavings: 190,
               features: {
-                aiThumbnails: 1000,
-                resolution: '4K',
+                aiThumbnails: 9000,
+                resolution: '4K Ultra HD',
                 watermark: false,
-                watermarkFreeExports: 999,
-                faceSwap: true,
+                watermarkFreeExports: -1,
+                faceSwap: -1,
                 abTesting: true,
                 analytics: true,
                 support: 'Dedicated',
-                frameExtractionsPerDay: 200,
-                frameRegeneratesPerUrl: 50,
+                frameExtractionsPerDay: -1,
+                frameRegeneratesPerUrl: -1,
               },
             },
           ],
           creditPacks: [
-            { id: 'starter', name: 'Starter Pack', credits: 50, price: 9 },
-            { id: 'value', name: 'Value Pack', credits: 100, price: 15, popular: true },
-            { id: 'pro', name: 'Pro Pack', credits: 250, price: 35 },
-            { id: 'ultra', name: 'Ultra Pack', credits: 500, price: 60 },
+            { id: 'starter_pack', name: 'Starter Pack', credits: 300, price: 9 },
+            { id: 'value_pack', name: 'Value Pack', credits: 600, price: 15, savings: 'Save $3', popular: true },
+            { id: 'pro_pack', name: 'Pro Pack', credits: 1500, price: 35, savings: 'Save $10' },
+            { id: 'ultra_pack', name: 'Ultra Pack', credits: 3000, price: 60, savings: 'Save $30' },
           ],
           faqs: [],
         }),
@@ -358,15 +382,9 @@ export async function mockBaseApiRoutes(
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          subscription,
-          shouldWatermark,
-          creditsRemaining:
-            subscription.creditsBalance + (subscription.addonCreditsBalance ?? 0),
-          creditsTotal:
-            subscription.creditsBalance +
-            (subscription.creditsUsed ?? 0) +
-            (subscription.addonCreditsBalance ?? 0) +
-            (subscription.addonCreditsUsed ?? 0),
+          ...subscription,
+          watermarkFreeRemaining: subscription.watermarkFreeExportsRemaining,
+          watermarkFreeTotal: subscription.planType === 'free' ? 1 : -1,
         }),
       });
       return;
@@ -383,33 +401,6 @@ export async function mockBaseApiRoutes(
           totalBalance:
             subscription.creditsBalance + (subscription.addonCreditsBalance ?? 0),
           transactions: [],
-        }),
-      });
-      return;
-    }
-
-    if (url.includes('/api/pricing')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          plans: [
-            { id: 'free', name: 'Free', monthlyPrice: 0, annualPrice: 0, credits: 10 },
-            { id: 'pro', name: 'Pro', monthlyPrice: 19, annualPrice: 15, credits: 250 },
-            {
-              id: 'ultra_pro',
-              name: 'Ultra Pro',
-              monthlyPrice: 49,
-              annualPrice: 39,
-              credits: 1000,
-            },
-          ],
-          creditPacks: [
-            { id: 'starter', name: 'Starter Pack', credits: 50, price: 9 },
-            { id: 'value', name: 'Value Pack', credits: 100, price: 15 },
-            { id: 'pro', name: 'Pro Pack', credits: 250, price: 35 },
-            { id: 'ultra', name: 'Ultra Pack', credits: 500, price: 60 },
-          ],
         }),
       });
       return;

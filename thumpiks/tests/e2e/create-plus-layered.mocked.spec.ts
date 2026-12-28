@@ -112,12 +112,15 @@ test.describe('Track A — Create+ Layered Asset Pills & 3-Bet Picker (PR #43)',
     const inspireBtn = page.locator('form button', { hasText: /inspire/i }).first();
     await inspireBtn.click();
     const urlInput = page.locator('form input[type="url"], form input[placeholder*="youtube" i]').first();
-    if (await urlInput.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await urlInput.fill('https://not-youtube.example.com/foo');
-      const applyBtn = page.locator('form button', { hasText: /apply|attach|add|save/i }).first();
-      await applyBtn.click();
-      await expect(page.getByText(/enter a valid youtube url/i)).toBeVisible({ timeout: 5_000 });
-    }
+    await expect(urlInput).toBeVisible({ timeout: 5_000 });
+    await urlInput.fill('https://not-youtube.example.com/foo');
+    const applyBtn = page.locator('form button', { hasText: /apply|attach|add|save/i }).first();
+    await applyBtn.click();
+    await expect(page.getByText(/enter a valid youtube url/i)).toBeVisible({ timeout: 5_000 });
+
+    // Rejected URL must NOT leave a bogus Inspire YT chip behind
+    await page.keyboard.press('Escape');
+    await expect(page.getByLabel('Attached assets')).toBeHidden();
 
     // Paste valid YouTube URL into prompt -> auto-extracts Inspire YT chip
     await page.locator('#prompt').fill('Epic dev setup inspired by https://www.youtube.com/watch?v=dQw4w9WgXcQ');
@@ -244,10 +247,13 @@ test.describe('Track A — Create+ Layered Asset Pills & 3-Bet Picker (PR #43)',
   test('TC-A17: single-variant generation skips 3-bet picker and opens Studio directly', async ({
     page,
   }) => {
+    let submittedVariants: unknown;
     await mockBaseApiRoutes(page, {
       authenticated: true,
       customHandler: async (url, method, route) => {
         if (url.includes('/api/thumbnails/generate-variants') && method === 'POST') {
+          const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+          submittedVariants = body.variants;
           await route.fulfill({
             status: 200,
             json: {
@@ -271,14 +277,14 @@ test.describe('Track A — Create+ Layered Asset Pills & 3-Bet Picker (PR #43)',
     await openCreatePlusModal(page);
     await page.locator('#prompt').fill('Clean minimal single variant');
 
-    // Switch variants to 1 if toggle button exists
-    const singleOpt = page.locator('form button', { hasText: /^1(\s|$|x|\s+var|\s+bet)/i }).first();
-    if (await singleOpt.isVisible().catch(() => false)) {
-      await singleOpt.click();
-    }
+    // Explicitly select 1 variant via the real #variants-count select control
+    const variantsSelect = page.locator('#variants-count');
+    await expect(variantsSelect).toBeVisible();
+    await variantsSelect.selectOption('1');
 
     await page.locator('form').filter({ has: page.locator('#prompt') }).locator('button[type="submit"]').click();
     await expect(page).toHaveURL(/\/dashboard\/editor\/single-1/, { timeout: 10_000 });
+    expect(submittedVariants).toBe(1);
   });
 
   test('TC-A18: 402 Insufficient Credits redirects user to /dashboard/credits', async ({ page }) => {

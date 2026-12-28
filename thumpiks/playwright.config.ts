@@ -65,10 +65,12 @@ export default defineConfig({
           slowMo: 500,
         },
       },
+      grepInvert: /@staging-smoke|@ci-mocked/,
     },
     
     {
       name: 'firefox',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Firefox'],
         headless: false,
@@ -80,6 +82,7 @@ export default defineConfig({
     
     {
       name: 'webkit',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Safari'],
         headless: false,
@@ -92,6 +95,7 @@ export default defineConfig({
     // Headless mode for CI
     {
       name: 'chromium-headless',
+      grepInvert: /@staging-smoke|@ci-mocked/,
       use: { 
         ...devices['Desktop Chrome'],
         headless: true,
@@ -101,6 +105,7 @@ export default defineConfig({
     // Track A: Deterministic route-mocked CI-safe suite (0 AI credits)
     {
       name: 'ci-mocked',
+      grep: /@ci-mocked/,
       grepInvert: /@staging-smoke/,
       retries: process.env.CI ? 1 : 0,
       use: {

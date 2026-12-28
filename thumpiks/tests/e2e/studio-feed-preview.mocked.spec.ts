@@ -107,14 +107,15 @@ test.describe('Track A — Live YouTube Feed Preview Modal', { tag: '@ci-mocked'
     expect(hasSquintFilter).toBe(true);
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, '02-feed-preview-dark-squint.png') });
 
-    // Title truncation check (>60 chars)
-    const titleInput = modal.locator('input[type="text"]').first();
-    if (await titleInput.isVisible().catch(() => false)) {
-      await titleInput.fill(
-        'This Is An Intentionally Very Long YouTube Video Title That Exceeds Sixty Characters Easily'
-      );
-      await expect(modal.getByText(/truncat|char/i).first()).toBeVisible();
-    }
+    // Title truncation check (>70 chars -> dynamic desktop+mobile warning, not static label)
+    const longTitle =
+      'This Is An Intentionally Very Long YouTube Video Title That Exceeds Sixty Characters Easily';
+    const titleInput = modal.locator('#yt-feed-title-input');
+    await expect(titleInput).toBeVisible();
+    await titleInput.fill(longTitle);
+    await expect(
+      modal.getByText(`${longTitle.length}/70 chars — likely truncated on both desktop and mobile`)
+    ).toBeVisible();
 
     // Focus trap stays inside dialog
     for (let i = 0; i < 12; i++) {
