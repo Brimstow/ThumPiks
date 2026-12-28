@@ -14,11 +14,10 @@ import {
   buildTierAPIResponse,
   getCreditCostForTier,
   getProviderForTier,
+  validateModelTier,
 } from './model-tiers.config';
-import {
-  deductCreditsWithReceipt,
-  refundCredits,
-} from '../credit/credit.service';
+import { deductCreditsWithReceipt } from '../credit/credit.service';
+import { safeRefundCredits } from '../credit/credit-refund.util';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -53,8 +52,15 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Determine which provider and model to use strictly from tier (prevents credit arbitrage)
-    const effectiveTier = tier || 'standard';
+    // Validate and resolve tier strictly (prevents credit arbitrage and silent fallback)
+    const tierCheck = validateModelTier(tier, 'generate');
+    if (!tierCheck.ok) {
+      return res.status(400).json({
+        error: tierCheck.error,
+        code: tierCheck.code,
+      });
+    }
+    const effectiveTier = tierCheck.tier;
     const provider = getProviderForTier(effectiveTier);
     logger.info('AI Generate resolved provider', {
       provider,
@@ -174,8 +180,22 @@ export const aiGenerate = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI generate failed`, receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        `AI generate failed`,
+        receipt,
+        { route: 'aiGenerate', tier: effectiveTier }
+      );
+      logger.error(
+        'Error in AI generate',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return res.status(500).json({
+        error:
+          apiError instanceof Error ? apiError.message : 'AI generate failed',
+        ...(refundOutcome.refundPending ? { refundPending: true } : {}),
+      });
     }
   } catch (error) {
     logger.error(
@@ -227,14 +247,25 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    // Validate tier strictly before deduction
+    const tierCheck = validateModelTier(tier, 'generate-text');
+    if (!tierCheck.ok) {
+      return res.status(400).json({
+        error: tierCheck.error,
+        code: tierCheck.code,
+      });
+    }
+    const effectiveTier = tierCheck.tier;
+
     // Resolve model and credit cost from tier config
     const textModel =
-      resolveModelFromTier(tier, 'generate-text') || 'openai/gpt-5-nano';
-    const creditCost = getCreditCostForTier(tier, 'generate-text');
+      resolveModelFromTier(effectiveTier, 'generate-text') ||
+      'openai/gpt-5-nano';
+    const creditCost = getCreditCostForTier(effectiveTier, 'generate-text');
     const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
-      `AI text generation - ${tier || 'flash'} tier${isVisionMode ? ' (vision)' : ''}`
+      `AI text generation - ${effectiveTier} tier${isVisionMode ? ' (vision)' : ''}`
     );
     if (!receipt) {
       return res.status(402).json({
@@ -251,7 +282,10 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
 
       if (isVisionMode) {
         // Select vision-capable model for this tier
-        const visionModel = resolveVisionModelFromTier(tier, 'generate-text');
+        const visionModel = resolveVisionModelFromTier(
+          effectiveTier,
+          'generate-text'
+        );
         if (visionModel) {
           actualModel = visionModel;
         }
@@ -264,15 +298,17 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
             imageInput.startsWith('data:') &&
             imageInput.length > 10 * 1024 * 1024 * 1.37
           ) {
-            await refundCredits(
+            const refundOutcome = await safeRefundCredits(
               user.id,
               creditCost,
               'Image too large',
-              receipt
+              receipt,
+              { route: 'aiGenerateText' }
             );
             return res.status(413).json({
               error:
                 'Image too large for vision analysis. Please use an image under 10MB.',
+              ...(refundOutcome.refundPending ? { refundPending: true } : {}),
             });
           }
 
@@ -286,13 +322,17 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
             try {
               parsedUrl = new URL(imageInput);
             } catch {
-              await refundCredits(
+              const refundOutcome = await safeRefundCredits(
                 user.id,
                 creditCost,
                 'Invalid image URL',
-                receipt
+                receipt,
+                { route: 'aiGenerateText' }
               );
-              return res.status(400).json({ error: 'Invalid image URL' });
+              return res.status(400).json({
+                error: 'Invalid image URL',
+                ...(refundOutcome.refundPending ? { refundPending: true } : {}),
+              });
             }
 
             const host = parsedUrl.hostname.toLowerCase();
@@ -331,8 +371,19 @@ export const aiGenerateText = async (req: AuthRequest, res: Response) => {
                   urlErr instanceof SafeUrlError
                     ? urlErr.message
                     : 'Invalid image URL';
-                await refundCredits(user.id, creditCost, msg, receipt);
-                return res.status(400).json({ error: msg });
+                const refundOutcome = await safeRefundCredits(
+                  user.id,
+                  creditCost,
+                  msg,
+                  receipt,
+                  { route: 'aiGenerateText' }
+                );
+                return res.status(400).json({
+                  error: msg,
+                  ...(refundOutcome.refundPending
+                    ? { refundPending: true }
+                    : {}),
+                });
               }
             }
           } else {
@@ -639,22 +690,24 @@ Do not include any text outside the JSON object.`;
       }
 
       if (suggestions.length === 0) {
-        await refundCredits(
+        const refundOutcome = await safeRefundCredits(
           user.id,
           creditCost,
           'AI text generation returned no results',
-          receipt
+          receipt,
+          { route: 'aiGenerateText' }
         );
-        return res
-          .status(500)
-          .json({ error: 'No valid suggestions generated. Please try again.' });
+        return res.status(500).json({
+          error: 'No valid suggestions generated. Please try again.',
+          ...(refundOutcome.refundPending ? { refundPending: true } : {}),
+        });
       }
 
       // Emit analytics
       emitAnalyticsEvent(user.id, 'ai-tool', 'generate-text', 'ai-text', {
         promptLength: prompt.length,
         tone,
-        tier: tier || 'flash',
+        tier: effectiveTier,
         suggestionsCount: suggestions.length,
         visionMode: isVisionMode,
         visionModel: isVisionMode ? actualModel : undefined,
@@ -666,19 +719,36 @@ Do not include any text outside the JSON object.`;
         success: true,
         suggestions,
         model: actualModel,
-        tier: tier || 'flash',
+        tier: effectiveTier,
         creditCost,
         visionMode: isVisionMode,
         ...(fallbackUsed && { fallbackUsed: true }),
       });
     } catch (apiError) {
-      await refundCredits(
+      const refundOutcome = await safeRefundCredits(
         user.id,
         creditCost,
         'AI text generation failed',
-        receipt
+        receipt,
+        { route: 'aiGenerateText', tier: effectiveTier }
       );
-      throw apiError;
+      if (apiError instanceof SafeUrlError) {
+        return res.status(apiError.statusCode).json({
+          error: apiError.message,
+          ...(refundOutcome.refundPending ? { refundPending: true } : {}),
+        });
+      }
+      logger.error(
+        'Error in AI text generation',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return res.status(500).json({
+        error:
+          apiError instanceof Error
+            ? apiError.message
+            : 'AI text generation failed',
+        ...(refundOutcome.refundPending ? { refundPending: true } : {}),
+      });
     }
   } catch (error) {
     if (error instanceof SafeUrlError) {

@@ -49,6 +49,9 @@ import {
   deductCredits,
   deductCreditsWithReceipt,
   refundCredits,
+  refundPartialCredits,
+  MAX_INT4,
+  isValidPositiveInt4,
 } from '../credit.service';
 import { logger } from '../../../utils/logger';
 import { getService } from '../../../utils/service-factory';
@@ -650,6 +653,19 @@ describe('CreditService', () => {
       expect(mp().subscription.update).not.toHaveBeenCalled();
     });
 
+    it('exports MAX_INT4 and isValidPositiveInt4 as single source of truth', () => {
+      expect(MAX_INT4).toBe(2_147_483_647);
+      expect(isValidPositiveInt4(1)).toBe(true);
+      expect(isValidPositiveInt4(MAX_INT4)).toBe(true);
+      expect(isValidPositiveInt4(0)).toBe(false);
+      expect(isValidPositiveInt4(-1)).toBe(false);
+      expect(isValidPositiveInt4(1.5)).toBe(false);
+      expect(isValidPositiveInt4('5')).toBe(false);
+      expect(isValidPositiveInt4(Number.NaN)).toBe(false);
+      expect(isValidPositiveInt4(Number.POSITIVE_INFINITY)).toBe(false);
+      expect(isValidPositiveInt4(MAX_INT4 + 1)).toBe(false);
+    });
+
     it('returns false on database error (catches, does not throw)', async () => {
       mp().$queryRaw.mockResolvedValue([mockSubscription]);
       mp().subscription.update.mockRejectedValue(new Error('DB error'));
@@ -662,6 +678,80 @@ describe('CreditService', () => {
         expect.any(Error),
         expect.objectContaining({ userId: 'user-123', amount: 10 })
       );
+    });
+
+    it.each([1.5, NaN, Infinity, -5, 0, 2_147_483_648])(
+      'rejects invalid non-integer or out-of-INT4-range deductCreditsWithReceipt amount %p without opening transaction',
+      async badAmount => {
+        const result = await deductCreditsWithReceipt(
+          'user-123',
+          badAmount,
+          'bad'
+        );
+        expect(result).toBeNull();
+        expect(mp().$transaction).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([1.5, NaN, Infinity, -5, 0, 2_147_483_648])(
+      'rejects invalid legacy refundCredits amount %p without opening transaction',
+      async badAmount => {
+        const result = await refundCredits('user-123', badAmount, 'bad');
+        expect(result).toBe(false);
+        expect(mp().$transaction).not.toHaveBeenCalled();
+      }
+    );
+
+    it('rejects refundCredits with invalid or overflow receipt pool amounts', async () => {
+      expect(
+        await refundCredits('user-123', 10, 'bad receipt', {
+          transactionId: 'tx-1',
+          subscriptionId: 'sub-1',
+          amount: 10,
+          planDeducted: 1.5,
+          addonDeducted: 0,
+          balanceBefore: 100,
+          balanceAfter: 90,
+        })
+      ).toBe(false);
+      expect(
+        await refundCredits('user-123', 10, 'overflow receipt', {
+          transactionId: 'tx-2',
+          subscriptionId: 'sub-1',
+          amount: 2_147_483_647,
+          planDeducted: 2_147_483_647,
+          addonDeducted: 1,
+          balanceBefore: 100,
+          balanceAfter: 0,
+        })
+      ).toBe(false);
+      expect(mp().$transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects refundPartialCredits with invalid or overflow amounts', async () => {
+      expect(
+        await refundPartialCredits('user-123', 2_147_483_648, 'overflow', {
+          transactionId: 'tx-p1',
+          subscriptionId: 'sub-1',
+          amount: 2_147_483_648,
+          planDeducted: 2_147_483_648,
+          addonDeducted: 0,
+          balanceBefore: 100,
+          balanceAfter: 0,
+        })
+      ).toBe(false);
+      expect(
+        await refundPartialCredits('user-123', 5, 'bad pool', {
+          transactionId: 'tx-p2',
+          subscriptionId: 'sub-1',
+          amount: 10,
+          planDeducted: 5.5,
+          addonDeducted: 4.5,
+          balanceBefore: 100,
+          balanceAfter: 90,
+        })
+      ).toBe(false);
+      expect(mp().$transaction).not.toHaveBeenCalled();
     });
   });
 });

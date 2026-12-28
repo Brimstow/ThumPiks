@@ -7,7 +7,14 @@
 
 import crypto from 'crypto';
 import Stripe from 'stripe';
-import { getProviderProductId, getPlanById } from './subscription.config';
+import {
+  ACTIVE_SUBSCRIPTION_STATUSES,
+  getProviderProductId,
+  getPlanById,
+  isPaidSubscriptionActive,
+} from './subscription.config';
+
+export { ACTIVE_SUBSCRIPTION_STATUSES, isPaidSubscriptionActive };
 import { getActiveDiscountId } from './pricing.service';
 import { getBillingProvider, getBillingProviderByName } from '../billing';
 import type { BillingProviderName } from '../billing';
@@ -134,8 +141,9 @@ export async function getCurrentSubscription(
     ) {
       status = 'cancelled';
     } else if (
-      subscription.periodEnd <= now ||
-      subscription.status === 'expired'
+      !ACTIVE_SUBSCRIPTION_STATUSES.has(subscription.status) ||
+      !(subscription.periodEnd instanceof Date) ||
+      subscription.periodEnd <= now
     ) {
       status = 'expired';
     } else {

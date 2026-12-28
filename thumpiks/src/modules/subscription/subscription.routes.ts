@@ -14,6 +14,7 @@ import { validateRequest } from '../../middleware/validation.middleware';
 import { authenticate } from '../../middleware/auth.middleware';
 import { isStrictProduction } from '../../utils/env';
 import { CREDIT_PACKS } from './subscription.config';
+import { isValidPositiveInt4, MAX_INT4 } from '../credit/credit.service';
 
 const router = Router();
 
@@ -87,6 +88,10 @@ router.post(
         required: true,
         type: 'number',
         min: 1,
+        max: MAX_INT4,
+        custom: (value: unknown) =>
+          isValidPositiveInt4(value) ||
+          'amount must be a positive 32-bit integer',
       },
       {
         field: 'thumbnailId',

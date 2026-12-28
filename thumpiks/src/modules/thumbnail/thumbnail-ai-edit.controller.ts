@@ -18,14 +18,14 @@ import {
   resolveModelFromTier,
   getCreditCostForTier,
   getFlatToolCreditCost,
-  getDefaultTier,
   getTierCapability,
+  validateModelTier,
 } from './model-tiers.config';
+import { deductCreditsWithReceipt } from '../credit/credit.service';
 import {
-  deductCreditsWithReceipt,
-  refundCredits,
-  refundPartialCredits,
-} from '../credit/credit.service';
+  safeRefundCredits,
+  safeRefundPartialCredits,
+} from '../credit/credit-refund.util';
 import { getAIPriorityQueue } from './ai-priority-queue.service';
 import type { AIJobParams } from './ai-priority-queue.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
@@ -36,13 +36,18 @@ import { SafeUrlError } from '../../utils/safe-fetch.util';
 function respondAiError(
   res: Response,
   error: unknown,
-  fallbackMessage: string
+  fallbackMessage: string,
+  refundPending = false
 ): Response {
+  const extra = refundPending ? { refundPending: true } : {};
   if (error instanceof SafeUrlError || error instanceof ImageInputError) {
-    return res.status(error.statusCode).json({ error: error.message });
+    return res
+      .status(error.statusCode)
+      .json({ error: error.message, ...extra });
   }
   return res.status(500).json({
     error: error instanceof Error ? error.message : fallbackMessage,
+    ...extra,
   });
 }
 
@@ -69,8 +74,15 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Resolve model strictly from tier (never trust client modelOverride to prevent credit arbitrage)
-    const effectiveTier = tier || getDefaultTier('inpaint')?.id || 'standard';
+    // Resolve model strictly from validated tier (never trust client modelOverride)
+    const tierCheck = validateModelTier(tier, 'inpaint');
+    if (!tierCheck.ok) {
+      return res.status(400).json({
+        error: tierCheck.error,
+        code: tierCheck.code,
+      });
+    }
+    const effectiveTier = tierCheck.tier;
     const resolvedModel = resolveModelFromTier(effectiveTier, 'inpaint');
     const model = resolvedModel || openRouterService.getModelForTool('inpaint');
     logger.info('AI Inpaint using model', {
@@ -153,8 +165,23 @@ export const aiInpaint = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI inpaint failed`, receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        `AI inpaint failed`,
+        receipt,
+        { route: 'aiInpaint', tier: effectiveTier }
+      );
+      logger.error(
+        'Error in AI inpaint',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI inpaint failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -203,7 +230,14 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const effectiveTier = tier || getDefaultTier('face-swap')?.id || 'standard';
+    const tierCheck = validateModelTier(tier, 'face-swap');
+    if (!tierCheck.ok) {
+      return res.status(400).json({
+        error: tierCheck.error,
+        code: tierCheck.code,
+      });
+    }
+    const effectiveTier = tierCheck.tier;
     const faceSwapService = getFaceSwapService();
     const useReplicateInsightFace =
       effectiveTier === 'flash' && faceSwapService.isConfigured();
@@ -223,7 +257,7 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
     }
 
     // Credit check & atomic deduction (before API call)
-    const creditCost = getCreditCostForTier(tier, 'face-swap');
+    const creditCost = getCreditCostForTier(effectiveTier, 'face-swap');
     const receipt = await deductCreditsWithReceipt(
       user.id,
       creditCost,
@@ -294,8 +328,23 @@ export const aiFaceSwap = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI face-swap failed`, receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        `AI face-swap failed`,
+        receipt,
+        { route: 'aiFaceSwap', tier: effectiveTier }
+      );
+      logger.error(
+        'Error in AI face swap',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI face swap failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -330,10 +379,19 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Validate scale-tier compatibility (4K requires Pro tier)
-    const effectiveTier = tier || 'standard';
+    // Validate tier strictly (rejects unknown tiers and 'flash' on upscale)
+    const tierCheck = validateModelTier(tier, 'upscale');
+    if (!tierCheck.ok) {
+      return res.status(400).json({
+        error: tierCheck.error,
+        code: tierCheck.code,
+      });
+    }
+    const effectiveTier = tierCheck.tier;
+
+    // Validate scale-tier compatibility (fail-closed: 4K requires Pro tier)
     const maxScale = getTierCapability(effectiveTier, 'upscale', 'maxScale');
-    if (maxScale && scale === '4x' && maxScale !== '4x') {
+    if (scale === '4x' && maxScale !== '4x') {
       return res.status(400).json({
         error:
           '4x upscale requires the Pro tier. Please select ThumPiks Pro for 4K output.',
@@ -343,7 +401,8 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
 
     // Prefer Replicate for upscale (purpose-built Real-ESRGAN model)
     // Never accept client modelOverride to prevent credit arbitrage.
-    const useReplicate = replicateService.isConfigured() && !tier;
+    const useReplicate =
+      replicateService.isConfigured() && !tierCheck.wasExplicit;
     const useOpenRouter = openRouterService.isConfigured();
 
     if (!useReplicate && !useOpenRouter) {
@@ -420,8 +479,23 @@ export const aiUpscale = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, `AI upscale failed`, receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        `AI upscale failed`,
+        receipt,
+        { route: 'aiUpscale', tier: effectiveTier, scale }
+      );
+      logger.error(
+        'Error in AI upscale',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI upscale failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -518,13 +592,23 @@ export const aiRemoveBackground = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(
+      const refundOutcome = await safeRefundCredits(
         user.id,
         creditCost,
         'AI remove-background failed',
-        receipt
+        receipt,
+        { route: 'aiRemoveBackground' }
       );
-      throw apiError;
+      logger.error(
+        'Error in AI remove background',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI remove background failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -610,8 +694,23 @@ export const aiEnhance = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI enhance failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI enhance failed',
+        receipt,
+        { route: 'aiEnhance' }
+      );
+      logger.error(
+        'Error in AI enhance',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI enhance failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -734,8 +833,23 @@ export const aiSegment = async (req: AuthRequest, res: Response) => {
       }
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI segment failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI segment failed',
+        receipt,
+        { route: 'aiSegment' }
+      );
+      logger.error(
+        'Error in AI segment',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI segment failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -870,14 +984,19 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
       if (multiSucceeded) actualCost += 2;
       if (textSucceeded) actualCost += 2;
       actualCost = Math.min(creditCost, actualCost);
-      const creditsRefunded = creditCost - actualCost;
-      if (creditsRefunded > 0) {
-        await refundPartialCredits(
+      const pendingRefund = creditCost - actualCost;
+      let creditsRefunded = 0;
+      let refundPending = false;
+      if (pendingRefund > 0) {
+        const outcome = await safeRefundPartialCredits(
           user.id,
-          creditsRefunded,
+          pendingRefund,
           'AI decompose partial degradation refund',
-          receipt
+          receipt,
+          { route: 'aiDecompose' }
         );
+        creditsRefunded = outcome.creditsRefunded;
+        refundPending = outcome.refundPending;
       }
 
       emitAnalyticsEvent(user.id, 'ai-tool', 'decompose', 'ai-decompose', {
@@ -895,11 +1014,27 @@ export const aiDecompose = async (req: AuthRequest, res: Response) => {
         ...result,
         creditsCharged: creditCost - creditsRefunded,
         creditsRefunded,
+        ...(refundPending ? { refundPending: true } : {}),
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI decompose failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI decompose failed',
+        receipt,
+        { route: 'aiDecompose' }
+      );
+      logger.error(
+        'Error in AI decompose',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI decompose failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -992,16 +1127,20 @@ export const aiMagicGrab = async (req: AuthRequest, res: Response) => {
       });
 
       let creditsRefunded = 0;
+      let refundPending = false;
       if (shouldErase && result.cleanPlateStatus !== 'clean') {
         const cutoutCost = getFlatToolCreditCost('magic-grab-cutout');
-        creditsRefunded = Math.max(0, creditCost - cutoutCost);
-        if (creditsRefunded > 0) {
-          await refundPartialCredits(
+        const pendingRefund = Math.max(0, creditCost - cutoutCost);
+        if (pendingRefund > 0) {
+          const outcome = await safeRefundPartialCredits(
             user.id,
-            creditsRefunded,
+            pendingRefund,
             'AI magic-grab erase fallback refund',
-            receipt
+            receipt,
+            { route: 'aiMagicGrab' }
           );
+          creditsRefunded = outcome.creditsRefunded;
+          refundPending = outcome.refundPending;
         }
       }
 
@@ -1018,10 +1157,26 @@ export const aiMagicGrab = async (req: AuthRequest, res: Response) => {
         ...result,
         creditsCharged: creditCost - creditsRefunded,
         creditsRefunded,
+        ...(refundPending ? { refundPending: true } : {}),
       });
     } catch (apiError) {
-      await refundCredits(user.id, creditCost, 'AI magic-grab failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI magic-grab failed',
+        receipt,
+        { route: 'aiMagicGrab' }
+      );
+      logger.error(
+        'Error in AI magic-grab',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI magic-grab failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -1091,16 +1246,20 @@ export const aiGrabText = async (req: AuthRequest, res: Response) => {
       });
 
       let creditsRefunded = 0;
+      let refundPending = false;
       if (shouldErase && result.cleanPlateStatus !== 'clean') {
         const ocrCost = getFlatToolCreditCost('grab-text-ocr');
-        creditsRefunded = Math.max(0, creditCost - ocrCost);
-        if (creditsRefunded > 0) {
-          await refundPartialCredits(
+        const pendingRefund = Math.max(0, creditCost - ocrCost);
+        if (pendingRefund > 0) {
+          const outcome = await safeRefundPartialCredits(
             user.id,
-            creditsRefunded,
+            pendingRefund,
             'AI grab-text erase skipped/fallback refund',
-            receipt
+            receipt,
+            { route: 'aiGrabText' }
           );
+          creditsRefunded = outcome.creditsRefunded;
+          refundPending = outcome.refundPending;
         }
       }
 
@@ -1117,10 +1276,26 @@ export const aiGrabText = async (req: AuthRequest, res: Response) => {
         ...result,
         creditsCharged: creditCost - creditsRefunded,
         creditsRefunded,
+        ...(refundPending ? { refundPending: true } : {}),
       });
     } catch (apiError) {
-      await refundCredits(user.id, creditCost, 'AI grab-text failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI grab-text failed',
+        receipt,
+        { route: 'aiGrabText' }
+      );
+      logger.error(
+        'Error in AI grab-text',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI grab-text failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(
@@ -1222,8 +1397,23 @@ export const aiExpand = async (req: AuthRequest, res: Response) => {
       });
     } catch (apiError) {
       // Refund credits on API failure
-      await refundCredits(user.id, creditCost, 'AI expand failed', receipt);
-      throw apiError;
+      const refundOutcome = await safeRefundCredits(
+        user.id,
+        creditCost,
+        'AI expand failed',
+        receipt,
+        { route: 'aiExpand' }
+      );
+      logger.error(
+        'Error in AI expand',
+        apiError instanceof Error ? apiError : new Error(String(apiError))
+      );
+      return respondAiError(
+        res,
+        apiError,
+        'AI expand failed',
+        refundOutcome.refundPending
+      );
     }
   } catch (error) {
     logger.error(

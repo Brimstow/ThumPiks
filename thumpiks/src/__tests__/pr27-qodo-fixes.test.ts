@@ -521,7 +521,11 @@ describe('Qodo #3 (a713011e): GET /api/thumbnails/:id not route-cached', () => {
     );
 
     // Free -> Paid upgrade
-    mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'pro' });
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'pro',
+      status: 'active',
+      periodEnd: new Date(Date.now() + 86_400_000),
+    });
     const resPaid = makeRes();
     await getThumbnailById(
       { user: { id: 'u-plan' }, params: { id: 't-plan' } } as any,

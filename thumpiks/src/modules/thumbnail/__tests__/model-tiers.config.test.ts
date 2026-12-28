@@ -8,6 +8,8 @@ import {
   FLAT_TOOL_CONFIG,
   getFlatToolCreditCost,
   buildTierAPIResponse,
+  VALID_TIERS,
+  validateModelTier,
 } from '../model-tiers.config';
 
 describe('model-tiers.config', () => {
@@ -249,6 +251,91 @@ describe('model-tiers.config', () => {
       const response = buildTierAPIResponse(true);
       expect(response.configured).toBe(true);
       expect(response.flatTools).toEqual(FLAT_TOOL_CONFIG);
+    });
+  });
+
+  // =========================================================================
+  // VALID_TIERS, validateModelTier & fail-closed getCreditCostForTier
+  // =========================================================================
+  describe('VALID_TIERS & validateModelTier', () => {
+    it('exports VALID_TIERS as flash, standard, pro', () => {
+      expect(VALID_TIERS).toEqual(['flash', 'standard', 'pro']);
+    });
+
+    it.each([undefined, null, ''])(
+      'defaults to tool default tier when rawTier is %j',
+      rawTier => {
+        expect(validateModelTier(rawTier, 'generate')).toEqual({
+          ok: true,
+          tier: 'standard',
+          wasExplicit: false,
+          allowedTiers: ['flash', 'standard', 'pro'],
+        });
+        expect(validateModelTier(rawTier, 'generate-text')).toEqual({
+          ok: true,
+          tier: 'flash',
+          wasExplicit: false,
+          allowedTiers: ['flash', 'standard', 'pro'],
+        });
+        expect(validateModelTier(rawTier)).toEqual({
+          ok: true,
+          tier: 'standard',
+          wasExplicit: false,
+          allowedTiers: ['flash', 'standard', 'pro'],
+        });
+      }
+    );
+
+    it('accepts explicit valid tiers case-insensitively and marks wasExplicit: true', () => {
+      expect(validateModelTier('  PRO  ', 'generate')).toEqual({
+        ok: true,
+        tier: 'pro',
+        wasExplicit: true,
+        allowedTiers: ['flash', 'standard', 'pro'],
+      });
+    });
+
+    it.each([123, true, {}, [], ['pro']])(
+      'rejects non-string rawTier %j with INVALID_TIER',
+      rawTier => {
+        const result = validateModelTier(rawTier, 'generate');
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.code).toBe('INVALID_TIER');
+          expect(result.allowedTiers).toEqual(['flash', 'standard', 'pro']);
+        }
+      }
+    );
+
+    it('rejects unknown tier strings with INVALID_TIER', () => {
+      const result = validateModelTier('ultra-mega', 'generate');
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('INVALID_TIER');
+        expect(result.error).toContain('flash, standard, pro');
+      }
+    });
+
+    it('rejects flash tier on upscale (unsupported for tool)', () => {
+      const result = validateModelTier('flash', 'upscale');
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('INVALID_TIER');
+        expect(result.allowedTiers).toEqual(['standard', 'pro']);
+        expect(result.error).toContain('standard, pro');
+      }
+    });
+
+    it('throws RangeError from getCreditCostForTier on unknown or unsupported tier', () => {
+      expect(() => getCreditCostForTier('ultra-mega', 'generate')).toThrow(
+        RangeError
+      );
+      expect(() => getCreditCostForTier('flash', 'upscale')).toThrow(
+        RangeError
+      );
+      expect(() => getCreditCostForTier('__proto__', 'generate')).toThrow(
+        RangeError
+      );
     });
   });
 });

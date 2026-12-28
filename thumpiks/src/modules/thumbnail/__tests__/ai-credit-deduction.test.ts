@@ -1654,4 +1654,101 @@ describe('AI Thumbnail Credit Deduction, 402 Guard & Refund', () => {
       expect(res.status).toHaveBeenCalledWith(500);
     });
   });
+
+  // ── 10. Tier validation & refundPending surfacing ───────────────
+
+  describe('tier validation & refundPending surfacing', () => {
+    it('rejects invalid tiers with 400 INVALID_TIER before deducting credits', async () => {
+      const r1 = makeRes();
+      await aiGenerate(makeReq({ prompt: 'Hi', tier: 'ultra' }), r1);
+      expect(r1.status).toHaveBeenCalledWith(400);
+      expect(r1.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'INVALID_TIER' })
+      );
+
+      const r2 = makeRes();
+      await aiInpaint(
+        makeReq({ image: SAMPLE_IMAGE, prompt: 'Fix', tier: 123 }),
+        r2
+      );
+      expect(r2.status).toHaveBeenCalledWith(400);
+      expect(r2.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'INVALID_TIER' })
+      );
+
+      const r3 = makeRes();
+      await aiFaceSwap(
+        makeReq({
+          sourceImage: SAMPLE_IMAGE,
+          targetImage: SAMPLE_IMAGE,
+          tier: 'godmode',
+        }),
+        r3
+      );
+      expect(r3.status).toHaveBeenCalledWith(400);
+      expect(r3.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'INVALID_TIER' })
+      );
+
+      const r4 = makeRes();
+      await aiUpscale(
+        makeReq({ image: SAMPLE_IMAGE, scale: '2x', tier: 'flash' }),
+        r4
+      );
+      expect(r4.status).toHaveBeenCalledWith(400);
+      expect(r4.json).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'INVALID_TIER' })
+      );
+
+      expect(mockDeductCredits).not.toHaveBeenCalled();
+    });
+
+    it('surfaces refundPending: true when refundCredits returns false on aiGenerate failure', async () => {
+      mockOpenRouter.generateImages.mockRejectedValueOnce(
+        new Error('provider down')
+      );
+      mockRefundCredits.mockResolvedValueOnce(false);
+
+      const res = makeRes();
+      await aiGenerate(makeReq({ prompt: 'Epic', tier: 'pro' }), res);
+
+      expect(res.status).toHaveBeenCalledWith(500);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ refundPending: true })
+      );
+    });
+
+    it('surfaces refundPending: true and preserves creditsCharged when partial refund fails on aiDecompose', async () => {
+      const mockSmart = smartDecomposeService as jest.Mocked<
+        typeof smartDecomposeService
+      >;
+      const mockPartial = refundPartialCredits as jest.Mock;
+      mockPartial.mockResolvedValueOnce(false);
+      mockSmart.quickDecompose.mockResolvedValueOnce({
+        mode: 'quick',
+        provider: 'replicate',
+        sourceSize: { width: 100, height: 100 },
+        background: {
+          name: 'Orig',
+          imageUrl: SAMPLE_OUT_URL,
+          bounds: { x: 0, y: 0, width: 100, height: 100 },
+          cleanPlateStatus: 'fallback',
+        },
+        layers: [],
+        pipeline: 'replicate:fallback',
+      });
+
+      const res = makeRes();
+      await aiDecompose(makeReq({ image: SAMPLE_IMAGE }), res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          creditsCharged: 14,
+          creditsRefunded: 0,
+          refundPending: true,
+        })
+      );
+    });
+  });
 });

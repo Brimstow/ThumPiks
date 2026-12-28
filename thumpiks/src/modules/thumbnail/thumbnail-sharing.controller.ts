@@ -5,12 +5,12 @@ import { isZodError } from '../../utils/json-validation';
 import { logger } from '../../utils/logger';
 import * as crypto from 'crypto';
 import {
-  shouldApplyWatermark,
   consumeWatermarkFreeExport,
   refundWatermarkFreeExport,
   isCleanOriginalExpired,
 } from './watermark.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import {
   getThumbnailService,
   getPrisma,
@@ -76,8 +76,7 @@ export const applyEdits = async (req: AuthRequest, res: Response) => {
     let processedImageUrl = thumbnail.imageUrl;
     let consumedWatermarkFree = false;
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
-    const isFreeTier = shouldApplyWatermark(planType);
+    const isFreeTier = !isPaidSubscriptionActive(subscription);
     try {
       // Only process if there are actual edits
       if (edits && Object.keys(edits).length > 0) {
@@ -217,11 +216,10 @@ export const applyStyleTransfer = async (req: AuthRequest, res: Response) => {
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -269,11 +267,10 @@ export const applyImageEnhancement = async (
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -549,12 +546,11 @@ export const revokeShareLink = async (req: AuthRequest, res: Response) => {
     });
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       message: 'Share link revoked successfully',
       thumbnail: sanitizeThumbnailForPlan(
         updatedThumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error) {
@@ -641,11 +637,10 @@ export const recategorizeThumbnail = async (
     );
 
     const subscription = await getCurrentSubscription(user.id);
-    const planType = subscription?.planType || 'free';
     return res.status(200).json({
       thumbnail: sanitizeThumbnailForPlan(
         thumbnail,
-        shouldApplyWatermark(planType)
+        !isPaidSubscriptionActive(subscription)
       ),
     });
   } catch (error: unknown) {

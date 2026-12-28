@@ -20,16 +20,16 @@ import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { CacheService } from '../../services/cache.service';
 import { bumpUserProjectCacheVersion } from '../project/project-cache.util';
 import {
-  deductCreditsWithReceipt,
   getBalance,
-  refundCredits,
   type CreditDeductionReceipt,
 } from '../credit/credit.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import { getStorageService } from '../storage';
 import {
   getCreditCostForTier,
   resolveModelFromTier,
+  validateModelTier,
   type ModelTierId,
 } from './model-tiers.config';
 import { openRouterService } from './thumbnail.shared';
@@ -40,13 +40,19 @@ import {
   parseAndValidateInlineImage,
 } from './thumbnail-image.util';
 import { buildStudioPath, buildStudioUrl } from '../../utils/studio-url.util';
-import { shouldApplyWatermark, watermarkImageUrls } from './watermark.service';
+import { watermarkImageUrls } from './watermark.service';
 import {
+  chargeCreditsWithIdempotency,
+  completeIdempotencyWithRetry,
+  getSharedApiIdempotencyStore,
   normalizeIdempotencyKey,
-  PostgresVariantIdempotencyStore,
+  refundFullWithIdempotency,
+  releaseIdempotencyClaimWithRetry,
+  settlePendingRefund,
+  startIdempotencyHeartbeat,
+  type ApiIdempotencyStore,
   type IdempotencyScope,
-  type VariantIdempotencyStore,
-} from './thumbnail-variant-generation.service';
+} from './thumbnail-idempotency.service';
 import {
   AssetValidationError,
   sanitizeAndRasterizeUploadedAsset,
@@ -141,7 +147,7 @@ export interface SurgicalEditDeps {
   renderPreview?: typeof renderLayeredPreviewPng;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
-  idempotencyStore?: VariantIdempotencyStore;
+  idempotencyStore?: ApiIdempotencyStore<SurgicalEditResult>;
 }
 
 const SURGICAL_EDIT_ROUTE = 'POST:/api/thumbnails/:id/surgical-edit';
@@ -153,17 +159,6 @@ const SUPPORTED_LAYER_IDS = new Set<string>([
   'callout-shape',
   'headline-text',
 ]);
-const IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS = 3;
-const IDEMPOTENCY_COMPLETE_RETRY_DELAY_MS = 50;
-
-let sharedSurgicalIdempotencyStore: PostgresVariantIdempotencyStore | null =
-  null;
-function getDefaultSurgicalIdempotencyStore(): VariantIdempotencyStore {
-  if (!sharedSurgicalIdempotencyStore) {
-    sharedSurgicalIdempotencyStore = new PostgresVariantIdempotencyStore();
-  }
-  return sharedSurgicalIdempotencyStore;
-}
 
 function buildSurgicalRequestHash(
   thumbnailId: string,
@@ -262,62 +257,6 @@ function findUnsupportedLayers(
   return unsupported;
 }
 
-async function refundWithAudit(
-  userId: string,
-  amount: number,
-  reason: string,
-  receipt: CreditDeductionReceipt,
-  context: Record<string, unknown>
-): Promise<{
-  creditsCharged: number;
-  creditsRefunded: number;
-  refundPending: boolean;
-}> {
-  try {
-    const ok = await refundCredits(userId, amount, reason, receipt);
-    if (ok === true) {
-      return {
-        creditsCharged: amount,
-        creditsRefunded: amount,
-        refundPending: false,
-      };
-    }
-    logger.error(
-      'CRITICAL: Surgical edit refund returned false; manual reconciliation required',
-      new Error('refundCredits returned false'),
-      {
-        userId,
-        amount,
-        reason,
-        transactionId: receipt.transactionId,
-        ...context,
-      }
-    );
-    return {
-      creditsCharged: amount,
-      creditsRefunded: 0,
-      refundPending: true,
-    };
-  } catch (refundErr) {
-    logger.error(
-      'CRITICAL: Surgical edit refund threw; manual reconciliation required',
-      refundErr instanceof Error ? refundErr : new Error(String(refundErr)),
-      {
-        userId,
-        amount,
-        reason,
-        transactionId: receipt.transactionId,
-        ...context,
-      }
-    );
-    return {
-      creditsCharged: amount,
-      creditsRefunded: 0,
-      refundPending: true,
-    };
-  }
-}
-
 const DETERMINISTIC_SCOPES = new Set<string>([
   'text',
   'scrim',
@@ -346,7 +285,6 @@ const VALID_CALLOUTS = new Set<string>([
   'strikethrough',
   'marker-box',
 ]);
-const VALID_TIERS = new Set<string>(['flash', 'standard', 'pro']);
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const MAX_FETCH_BYTES = 25 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 20_000;
@@ -389,16 +327,11 @@ export function validateSurgicalEditInput(
   }
   const scope = scopeRaw as SurgicalEditScope;
 
-  const tierRaw =
-    raw.tier === undefined ? 'standard' : String(raw.tier).toLowerCase();
-  if (!VALID_TIERS.has(tierRaw)) {
-    return errRes(
-      400,
-      'INVALID_TIER',
-      'tier must be one of: flash, standard, pro'
-    );
+  const tierCheck = validateModelTier(raw.tier, 'inpaint');
+  if (!tierCheck.ok) {
+    return errRes(400, tierCheck.code, tierCheck.error);
   }
-  const tier = tierRaw as ModelTierId;
+  const tier = tierCheck.tier;
 
   const remove = raw.remove === true;
 
@@ -789,8 +722,8 @@ export async function performSurgicalEdit(
       'Idempotency-Key must be a non-empty printable ASCII string up to 255 characters'
     );
   }
-  const idemStore =
-    deps.idempotencyStore ?? getDefaultSurgicalIdempotencyStore();
+  const idemStore: ApiIdempotencyStore<SurgicalEditResult> =
+    deps.idempotencyStore ?? getSharedApiIdempotencyStore<SurgicalEditResult>();
   const idemScope: IdempotencyScope | null = normalizedKey
     ? {
         userId,
@@ -820,7 +753,7 @@ export async function performSurgicalEdit(
     if (claim.status === 'completed') {
       return {
         statusCode: claim.result.statusCode,
-        body: claim.result.body as unknown as Record<string, unknown>,
+        body: claim.result.body,
         headers: {
           ...(claim.result.headers ?? {}),
           'Idempotent-Replayed': 'true',
@@ -828,11 +761,31 @@ export async function performSurgicalEdit(
       };
     }
     if (claim.status === 'refund_pending') {
-      return errRes(
-        409,
-        'IDEMPOTENCY_IN_PROGRESS',
-        'A previous request with this Idempotency-Key is pending refund settlement'
+      const settled = await settlePendingRefund(
+        userId,
+        idemScope,
+        claim.lockToken,
+        claim.settlement,
+        idemStore
       );
+      if (settled.body.refundPending !== true) {
+        return {
+          statusCode: settled.statusCode,
+          body: {
+            ...settled.body,
+            refundPending: false,
+            creditsCharged: 0,
+            creditsRefunded: claim.settlement.amount,
+            idempotencyStatus: 'saved',
+          },
+          ...(settled.headers ? { headers: settled.headers } : {}),
+        };
+      }
+      return {
+        statusCode: settled.statusCode,
+        body: settled.body,
+        ...(settled.headers ? { headers: settled.headers } : {}),
+      };
     }
     lockToken = claim.lockToken;
   }
@@ -841,24 +794,19 @@ export async function performSurgicalEdit(
     allowChargedAfterFullRefund = false
   ): Promise<void> => {
     if (!idemScope || !lockToken) return;
-    try {
-      await idemStore.release(
-        idemScope,
-        lockToken,
-        allowChargedAfterFullRefund
-          ? { allowChargedAfterFullRefund: true }
-          : undefined
-      );
-    } catch (relErr) {
-      logger.warn('Failed to release surgical edit idempotency claim', {
-        userId,
-        thumbnailId,
-        error: relErr instanceof Error ? relErr.message : String(relErr),
-      });
+    const released = await releaseIdempotencyClaimWithRetry(
+      idemStore,
+      idemScope,
+      lockToken,
+      allowChargedAfterFullRefund,
+      userId
+    );
+    if (released) {
+      lockToken = null;
     }
   };
 
-  let receipt: Awaited<ReturnType<typeof deductCreditsWithReceipt>> = null;
+  let receipt: CreditDeductionReceipt | null = null;
   let creditCost = 0;
   let usedModel: string | undefined;
   let inMemoryPlateBuffer: Buffer | null = null;
@@ -931,12 +879,8 @@ export async function performSurgicalEdit(
       );
     }
 
-    const subscription = (await getCurrentSubscription(userId)) as {
-      planType?: string;
-      planId?: string;
-    } | null;
-    const planKey = subscription?.planType ?? subscription?.planId ?? 'free';
-    const needsWatermark = shouldApplyWatermark(planKey);
+    const subscription = await getCurrentSubscription(userId);
+    const needsWatermark = !isPaidSubscriptionActive(subscription);
 
     const manifest = (
       existingParams.generationManifest &&
@@ -971,11 +915,14 @@ export async function performSurgicalEdit(
         resolveModelFromTier(validated.tier, 'inpaint') ||
         openRouterService.getModelForTool('inpaint');
       creditCost = getCreditCostForTier(validated.tier, 'inpaint');
-      receipt = await deductCreditsWithReceipt(
+      receipt = await chargeCreditsWithIdempotency({
         userId,
-        creditCost,
-        `Surgical edit (${validated.scope}, ${validated.tier})`
-      );
+        amount: creditCost,
+        description: `Surgical edit (${validated.scope}, ${validated.tier})`,
+        idemScope,
+        lockToken,
+        idemStore,
+      });
       if (!receipt) {
         await releaseClaim();
         const available = await getBalance(userId);
@@ -988,9 +935,6 @@ export async function performSurgicalEdit(
             available,
           },
         };
-      }
-      if (idemScope && lockToken) {
-        await idemStore.markCharged?.(idemScope, lockToken);
       }
 
       const plateDataUri = `data:image/png;base64,${initialPlateBuffer.toString('base64')}`;
@@ -1012,12 +956,23 @@ export async function performSurgicalEdit(
           return urls[0];
         });
 
-      const editedRaw = await editFn({
-        basePlateDataUri: plateDataUri,
-        prompt: surgicalPrompt,
-        model: usedModel,
-        tier: validated.tier,
-      });
+      const stopHeartbeat = startIdempotencyHeartbeat(
+        userId,
+        idemScope,
+        lockToken,
+        idemStore
+      );
+      let editedRaw: string;
+      try {
+        editedRaw = await editFn({
+          basePlateDataUri: plateDataUri,
+          prompt: surgicalPrompt,
+          model: usedModel,
+          tier: validated.tier,
+        });
+      } finally {
+        stopHeartbeat();
+      }
 
       const cleanEditedBuffer = await resolveBuffer(editedRaw);
       if (!cleanEditedBuffer) {
@@ -1431,18 +1386,44 @@ export async function performSurgicalEdit(
         creditsCharged?: number;
         creditsRefunded?: number;
         refundPending?: boolean;
+        idempotencyStatus?: 'saved' | 'unknown';
       } = {};
       if (receipt && creditCost > 0) {
-        refundMeta = await refundWithAudit(
+        const activeReceipt = receipt;
+        const buildConflictPending = (): SurgicalEditResult => ({
+          statusCode: 409,
+          body: {
+            code: 'CONFLICT',
+            error: 'Thumbnail was modified concurrently; please retry.',
+            creditsCharged: creditCost,
+            creditsRefunded: 0,
+            refundPending: true,
+          },
+        });
+        const outcome = await refundFullWithIdempotency({
           userId,
-          creditCost,
-          `Surgical edit conflict (${validated.scope})`,
-          receipt,
-          { thumbnailId, scope: validated.scope }
-        );
-      }
-      if (!receipt || refundMeta.refundPending === false) {
-        await releaseClaim(Boolean(receipt));
+          amount: creditCost,
+          reason: `Surgical edit conflict (${validated.scope})`,
+          receipt: activeReceipt,
+          idemScope,
+          lockToken,
+          idemStore,
+          buildPendingResult: buildConflictPending,
+          context: { thumbnailId, scope: validated.scope, phase: 'occ-miss' },
+        });
+        if (outcome.consumedLockToken) {
+          lockToken = null;
+        }
+        refundMeta = {
+          creditsCharged: outcome.refunded ? 0 : creditCost,
+          creditsRefunded: outcome.creditsRefunded,
+          refundPending: outcome.refundPending,
+          ...(outcome.idempotencyStatus
+            ? { idempotencyStatus: outcome.idempotencyStatus }
+            : {}),
+        };
+      } else {
+        await releaseClaim();
       }
       return {
         statusCode: 409,
@@ -1492,34 +1473,19 @@ export async function performSurgicalEdit(
     };
 
     if (idemScope && lockToken) {
-      let persisted = false;
-      for (
-        let attempt = 1;
-        attempt <= IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS;
-        attempt += 1
-      ) {
-        try {
-          await idemStore.complete(idemScope, lockToken, {
-            statusCode: 200,
-            body: responseBody,
-          } as unknown as Parameters<VariantIdempotencyStore['complete']>[2]);
-          persisted = true;
-          break;
-        } catch (idemErr) {
-          logger.warn('Failed to persist surgical edit idempotency record', {
-            userId,
-            thumbnailId,
-            attempt,
-            error: idemErr instanceof Error ? idemErr.message : String(idemErr),
-          });
-          if (attempt < IDEMPOTENCY_COMPLETE_MAX_ATTEMPTS) {
-            await new Promise(resolve =>
-              setTimeout(resolve, IDEMPOTENCY_COMPLETE_RETRY_DELAY_MS)
-            );
-          }
-        }
-      }
-      if (!persisted) {
+      const persisted = await completeIdempotencyWithRetry(
+        idemStore,
+        idemScope,
+        lockToken,
+        {
+          statusCode: 200,
+          body: responseBody,
+        },
+        userId
+      );
+      if (persisted) {
+        lockToken = null;
+      } else {
         responseBody.idempotencyStatus = 'unknown';
       }
     }
@@ -1530,22 +1496,50 @@ export async function performSurgicalEdit(
     };
   } catch (err) {
     await deleteStorageAssetsBestEffort(cleanupIds);
+    const errMessage =
+      err instanceof Error ? err.message : 'Surgical edit failed';
     let refundMeta: {
       creditsCharged?: number;
       creditsRefunded?: number;
       refundPending?: boolean;
+      idempotencyStatus?: 'saved' | 'unknown';
     } = {};
     if (receipt && creditCost > 0) {
-      refundMeta = await refundWithAudit(
+      const activeReceipt = receipt;
+      const buildFailPending = (): SurgicalEditResult => ({
+        statusCode: 502,
+        body: {
+          code: 'SURGICAL_EDIT_FAILED',
+          error: errMessage,
+          creditsCharged: creditCost,
+          creditsRefunded: 0,
+          refundPending: true,
+        },
+      });
+      const outcome = await refundFullWithIdempotency({
         userId,
-        creditCost,
-        `Surgical edit failed (${validated.scope})`,
-        receipt,
-        { thumbnailId, scope: validated.scope }
-      );
-    }
-    if (!receipt || refundMeta.refundPending === false) {
-      await releaseClaim(Boolean(receipt));
+        amount: creditCost,
+        reason: `Surgical edit failed (${validated.scope})`,
+        receipt: activeReceipt,
+        idemScope,
+        lockToken,
+        idemStore,
+        buildPendingResult: buildFailPending,
+        context: { thumbnailId, scope: validated.scope, phase: 'catch-502' },
+      });
+      if (outcome.consumedLockToken) {
+        lockToken = null;
+      }
+      refundMeta = {
+        creditsCharged: outcome.refunded ? 0 : creditCost,
+        creditsRefunded: outcome.creditsRefunded,
+        refundPending: outcome.refundPending,
+        ...(outcome.idempotencyStatus
+          ? { idempotencyStatus: outcome.idempotencyStatus }
+          : {}),
+      };
+    } else {
+      await releaseClaim();
     }
     logger.error(
       'Surgical edit failed',
@@ -1556,7 +1550,7 @@ export async function performSurgicalEdit(
       statusCode: 502,
       body: {
         code: 'SURGICAL_EDIT_FAILED',
-        error: err instanceof Error ? err.message : 'Surgical edit failed',
+        error: errMessage,
         ...refundMeta,
       },
     };

@@ -395,7 +395,11 @@ describe('PR #28 Item #1: Clean-original leaks, Prisma global omit & Loop 1 inva
     ).toEqual([]);
 
     // Paid user retains originalImageUrl and never sees originalPublicId
-    mockGetCurrentSubscription.mockResolvedValue({ planType: 'pro' });
+    mockGetCurrentSubscription.mockResolvedValue({
+      planType: 'pro',
+      status: 'active',
+      periodEnd: new Date(Date.now() + 86_400_000),
+    });
     mockThumbnailService.createThumbnail.mockResolvedValue({
       ...paidRow,
       originalPublicId: 'originals/should-omit',

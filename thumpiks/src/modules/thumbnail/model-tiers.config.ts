@@ -22,6 +22,26 @@
 
 export type ModelTierId = 'flash' | 'standard' | 'pro';
 
+export const VALID_TIERS: readonly ModelTierId[] = [
+  'flash',
+  'standard',
+  'pro',
+] as const;
+
+export type TierValidationResult =
+  | {
+      ok: true;
+      tier: ModelTierId;
+      wasExplicit: boolean;
+      allowedTiers: readonly ModelTierId[];
+    }
+  | {
+      ok: false;
+      code: 'INVALID_TIER';
+      error: string;
+      allowedTiers: readonly ModelTierId[];
+    };
+
 export type TieredToolId =
   | 'generate'
   | 'generate-text'
@@ -644,21 +664,80 @@ export function getDefaultTier(tool: TieredToolId): TierDefinition | undefined {
 }
 
 /**
+ * Validate a client-supplied model tier against the allowed tiers globally or
+ * for a specific tool. Defaults when `rawTier` is `undefined`, `null`, or `''`.
+ * Fails closed on non-strings, unknown tiers, and tool-unsupported tiers.
+ */
+export function validateModelTier(
+  rawTier: unknown,
+  toolId?: TieredToolId
+): TierValidationResult {
+  const config = toolId ? TOOL_TIER_CONFIG[toolId] : undefined;
+  const allowedTiers: readonly ModelTierId[] = config
+    ? config.tiers.map(t => t.id)
+    : VALID_TIERS;
+  const defaultTier: ModelTierId = config?.defaultTierId ?? 'standard';
+
+  if (rawTier === undefined || rawTier === null || rawTier === '') {
+    return {
+      ok: true,
+      tier: defaultTier,
+      wasExplicit: false,
+      allowedTiers,
+    };
+  }
+
+  if (typeof rawTier !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_TIER',
+      error: `Invalid tier. Must be one of: ${allowedTiers.join(', ')}`,
+      allowedTiers,
+    };
+  }
+
+  const normalized = rawTier.trim().toLowerCase();
+  if (!allowedTiers.includes(normalized as ModelTierId)) {
+    return {
+      ok: false,
+      code: 'INVALID_TIER',
+      error: `Invalid tier "${rawTier}". Must be one of: ${allowedTiers.join(', ')}`,
+      allowedTiers,
+    };
+  }
+
+  return {
+    ok: true,
+    tier: normalized as ModelTierId,
+    wasExplicit: true,
+    allowedTiers,
+  };
+}
+
+/**
  * Get credit cost for a tier/tool combination.
- * Returns the credit value from the tier definition, or 1 as fallback.
+ * Fails closed by throwing RangeError when the tool or tier is invalid.
  */
 export function getCreditCostForTier(
   tier: string | undefined,
   tool: TieredToolId
 ): number {
+  const config = TOOL_TIER_CONFIG[tool];
+  if (!config) {
+    throw new RangeError(`Unknown tiered tool: "${String(tool)}"`);
+  }
   if (!tier) {
     const defaultTier = getDefaultTier(tool);
-    return defaultTier?.credits ?? 1;
+    if (!defaultTier) {
+      throw new RangeError(`No default tier configured for tool: "${tool}"`);
+    }
+    return defaultTier.credits;
   }
-  const config = TOOL_TIER_CONFIG[tool];
-  if (!config) return 1;
   const tierDef = config.tiers.find(t => t.id === tier);
-  return tierDef?.credits ?? 1;
+  if (!tierDef) {
+    throw new RangeError(`Invalid tier "${tier}" for tool "${tool}"`);
+  }
+  return tierDef.credits;
 }
 
 /**

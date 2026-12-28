@@ -71,7 +71,7 @@ jest.mock('../../../utils/logger', () => ({
 
 import sharp from 'sharp';
 import { performSurgicalEdit } from '../thumbnail-surgical-edit.service';
-import { InMemoryVariantIdempotencyStore } from '../thumbnail-variant-generation.service';
+import { InMemoryApiIdempotencyStore } from '../thumbnail-idempotency.service';
 
 async function makePngDataUri(r = 30, g = 60, b = 120): Promise<string> {
   const buf = await sharp({
@@ -86,6 +86,9 @@ async function makePngDataUri(r = 30, g = 60, b = 120): Promise<string> {
     .toBuffer();
   return `data:image/png;base64,${buf.toString('base64')}`;
 }
+
+const FUTURE_PERIOD_END = new Date(Date.now() + 86_400_000);
+const PAST_PERIOD_END = new Date(Date.now() - 86_400_000);
 
 describe('thumbnail-surgical-edit.service', () => {
   let sampleUri: string;
@@ -115,7 +118,11 @@ describe('thumbnail-surgical-edit.service', () => {
       originalPublicIds: [],
       watermarked: false,
     }));
-    mockGetCurrentSubscription.mockResolvedValue({ planType: 'pro' });
+    mockGetCurrentSubscription.mockResolvedValue({
+      planType: 'pro',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
     mockShouldApplyWatermark.mockReturnValue(false);
     mockUpdateMany.mockResolvedValue({ count: 1 });
   });
@@ -182,7 +189,11 @@ describe('thumbnail-surgical-edit.service', () => {
 
   it('watermarks base plate for free users on pixel relight edit, renders preview from clean plate, and sets surgicalEditWatermarked flag', async () => {
     const wmPlateUrl = 'https://res.cloudinary.com/demo/wm-relight-plate.png';
-    mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'free' });
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'free',
+      status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
+    });
     mockShouldApplyWatermark.mockReturnValueOnce(true);
     mockFindFirst.mockResolvedValue({
       id: 't1',
@@ -525,7 +536,7 @@ describe('thumbnail-surgical-edit.service', () => {
   });
 
   it('replays identical Idempotency-Key without double-executing', async () => {
-    const store = new InMemoryVariantIdempotencyStore();
+    const store = new InMemoryApiIdempotencyStore();
     mockFindFirst.mockResolvedValue({
       id: 't-idem',
       title: 'Idem',
@@ -550,5 +561,164 @@ describe('thumbnail-surgical-edit.service', () => {
     expect(second.statusCode).toBe(200);
     expect(second.headers?.['Idempotent-Replayed']).toBe('true');
     expect(mockUpdateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('watermarks expired paid subscription surgical edits even when planType is pro', async () => {
+    mockGetCurrentSubscription.mockResolvedValueOnce({
+      planType: 'pro',
+      status: 'expired',
+      periodEnd: PAST_PERIOD_END,
+    });
+    mockFindFirst.mockResolvedValue({
+      id: 't-exp',
+      title: 'Expired',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {},
+    });
+    mockWatermark.mockResolvedValueOnce({
+      displayUrls: ['https://res.cloudinary.com/demo/wm-exp.png'],
+      displayPublicIds: ['wm-exp-1'],
+      originalUrls: [sampleUri],
+      originalPublicIds: ['orig-exp-1'],
+      watermarked: true,
+    });
+
+    const res = await performSurgicalEdit('u1', 't-exp', {
+      scope: 'text',
+      text: 'EXPIRED',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockWatermark).toHaveBeenCalledTimes(1);
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.surgicalEditWatermarked).toBe(true);
+  });
+
+  it('settles refund_pending on retry for pixel surgical edits without re-charging', async () => {
+    const store = new InMemoryApiIdempotencyStore();
+    mockFindFirst.mockResolvedValue({
+      id: 't-rp',
+      title: 'Pending Refund',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-rp-1',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+    mockRefund.mockResolvedValueOnce(false);
+
+    const first = await performSurgicalEdit(
+      'u1',
+      't-rp',
+      { scope: 'bg', prompt: 'neon room' },
+      {
+        idempotencyKey: 'surg-rp-1',
+        idempotencyStore: store,
+        editBasePlate: async () => {
+          throw new Error('provider down');
+        },
+      }
+    );
+    expect(first.statusCode).toBe(502);
+    expect(first.body.refundPending).toBe(true);
+
+    mockRefund.mockResolvedValueOnce(true);
+    const second = await performSurgicalEdit(
+      'u1',
+      't-rp',
+      { scope: 'bg', prompt: 'neon room' },
+      {
+        idempotencyKey: 'surg-rp-1',
+        idempotencyStore: store,
+        editBasePlate: async () => {
+          throw new Error('should not be called');
+        },
+      }
+    );
+    expect(second.statusCode).toBe(502);
+    expect(second.body).toEqual(
+      expect.objectContaining({
+        refundPending: false,
+        creditsCharged: 0,
+        creditsRefunded: 10,
+        idempotencyStatus: 'saved',
+      })
+    );
+    expect(mockDeduct).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes markChargedInTx inside deductCreditsWithReceipt onBeforeCommit for transactional stores', async () => {
+    const markChargedInTx = jest.fn().mockResolvedValue(undefined);
+    const fakeTx = { txMarker: true };
+    const txStore = {
+      claim: jest
+        .fn()
+        .mockResolvedValue({ status: 'claimed', lockToken: 'tok-1' }),
+      markChargedInTx,
+      markRefundedInTx: jest.fn().mockResolvedValue(undefined),
+      complete: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn().mockResolvedValue(undefined),
+    };
+    mockFindFirst.mockResolvedValue({
+      id: 't-tx',
+      title: 'TX',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {},
+    });
+    mockDeduct.mockImplementationOnce(
+      async (
+        _uid: string,
+        amount: number,
+        _desc: string,
+        _tid: unknown,
+        opts?: {
+          onBeforeCommit?: (tx: unknown, receipt: unknown) => Promise<void>;
+        }
+      ) => {
+        const receipt = {
+          transactionId: 'tx-c1',
+          subscriptionId: 'sub-1',
+          amount,
+          planDeducted: amount,
+          addonDeducted: 0,
+          balanceBefore: 50,
+          balanceAfter: 50 - amount,
+        };
+        if (opts?.onBeforeCommit) {
+          await opts.onBeforeCommit(fakeTx, receipt);
+        }
+        return receipt;
+      }
+    );
+
+    const res = await performSurgicalEdit(
+      'u1',
+      't-tx',
+      { scope: 'relight', prompt: 'golden hour' },
+      {
+        idempotencyKey: 'surg-tx-1',
+        idempotencyStore: txStore,
+        editBasePlate: async () => sampleUri,
+      }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(markChargedInTx).toHaveBeenCalledWith(
+      fakeTx,
+      expect.objectContaining({ idempotencyKey: 'surg-tx-1' }),
+      'tok-1'
+    );
   });
 });

@@ -62,12 +62,16 @@ async function createSourceJpegWithExif(): Promise<Buffer> {
     .toBuffer();
 }
 
+const FUTURE_PERIOD_END = new Date(Date.now() + 86_400_000);
+const PAST_PERIOD_END = new Date(Date.now() - 86_400_000);
+
 describe('thumbnail-export', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockGetCurrentSubscription.mockResolvedValue({
-      planId: 'pro',
+      planType: 'pro',
       status: 'active',
+      periodEnd: FUTURE_PERIOD_END,
     });
   });
 
@@ -162,8 +166,9 @@ describe('thumbnail-export', () => {
         'https://res.cloudinary.com/demo/image/upload/v1/clean-original.png';
 
       mockGetCurrentSubscription.mockResolvedValueOnce({
-        planId: 'free',
+        planType: 'free',
         status: 'active',
+        periodEnd: FUTURE_PERIOD_END,
       });
       mockThumbnailFindUnique.mockResolvedValueOnce({
         id: 'thumb-free',
@@ -233,8 +238,9 @@ describe('thumbnail-export', () => {
         'https://res.cloudinary.com/demo/image/upload/v1/clean-original.png';
 
       mockGetCurrentSubscription.mockResolvedValueOnce({
-        planId: 'pro',
+        planType: 'pro',
         status: 'active',
+        periodEnd: FUTURE_PERIOD_END,
       });
       mockThumbnailFindUnique.mockResolvedValueOnce({
         id: 'thumb-upgraded',
@@ -342,8 +348,9 @@ describe('thumbnail-export', () => {
       // Upgraded paid user with matching editCount gets clean original
       mockSafeFetchBuffer.mockClear();
       mockGetCurrentSubscription.mockResolvedValueOnce({
-        planId: 'pro',
+        planType: 'pro',
         status: 'active',
+        periodEnd: FUTURE_PERIOD_END,
       });
       mockThumbnailFindUnique.mockResolvedValueOnce({
         id: 'thumb-surg-pro',
@@ -488,6 +495,73 @@ describe('thumbnail-export', () => {
 
       expect(mockSafeFetchBuffer).not.toHaveBeenCalled();
     });
+
+    it.each([
+      {
+        label: 'expired periodEnd',
+        sub: {
+          planType: 'pro',
+          status: 'active',
+          periodEnd: PAST_PERIOD_END,
+        },
+      },
+      {
+        label: 'cancelled status',
+        sub: {
+          planType: 'pro',
+          status: 'cancelled',
+          periodEnd: FUTURE_PERIOD_END,
+        },
+      },
+      {
+        label: 'past_due status',
+        sub: {
+          planType: 'pro',
+          status: 'past_due',
+          periodEnd: FUTURE_PERIOD_END,
+        },
+      },
+      {
+        label: 'null subscription',
+        sub: null,
+      },
+    ])(
+      'watermarks export and never serves clean originalImageUrl for inactive paid subscription ($label)',
+      async ({ sub }) => {
+        const sourceBuffer = await createSourceJpegWithExif();
+        const wmUrl =
+          'https://res.cloudinary.com/demo/image/upload/v1/wm-fallback.png';
+        const cleanUrl =
+          'https://res.cloudinary.com/demo/image/upload/v1/clean-secret.png';
+        mockGetCurrentSubscription.mockResolvedValueOnce(sub);
+        mockThumbnailFindUnique.mockResolvedValueOnce({
+          id: 'thumb-inactive',
+          userId: 'user-1',
+          deletedAt: null,
+          createdAt: new Date(),
+          editCount: 0,
+          displayImageUrl: wmUrl,
+          imageUrl: wmUrl,
+          originalImageUrl: cleanUrl,
+        });
+        mockSafeFetchBuffer.mockResolvedValueOnce(sourceBuffer);
+
+        await exportThumbnailForUser('user-1', 'thumb-inactive', {
+          width: 1280,
+          height: 720,
+          format: 'png',
+        });
+
+        expect(mockSafeFetchBuffer).toHaveBeenCalledWith(
+          wmUrl,
+          expect.anything()
+        );
+        expect(mockSafeFetchBuffer).not.toHaveBeenCalledWith(
+          cleanUrl,
+          expect.anything()
+        );
+      }
+    );
   });
 
   describe('exportThumbnail controller headers', () => {

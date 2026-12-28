@@ -26,18 +26,41 @@ jest.mock('sharp', () => {
   }));
 });
 
-// Mock subscription config — only needed by shouldApplyWatermark
-jest.mock('../../subscription/subscription.config', () => ({
-  getPlanById: jest.fn((planId: string) => {
-    const plans: Record<string, any> = {
-      free: { features: { watermark: true } },
-      starter: { features: { watermark: false } },
-      pro: { features: { watermark: false } },
-      ultra_pro: { features: { watermark: false } },
-    };
-    return plans[planId] || null;
-  }),
-}));
+// Mock subscription config — used by shouldApplyWatermark and watermarkImageUrls
+jest.mock('../../subscription/subscription.config', () => {
+  const plans: Record<
+    string,
+    { id: string; features: { watermark: boolean } }
+  > = {
+    free: { id: 'free', features: { watermark: true } },
+    starter: { id: 'starter', features: { watermark: false } },
+    pro: { id: 'pro', features: { watermark: false } },
+    ultra_pro: { id: 'ultra_pro', features: { watermark: false } },
+  };
+  return {
+    getPlanById: jest.fn((planId: string) => plans[planId] || null),
+    isPaidSubscriptionActive: jest.fn(
+      (
+        sub: {
+          planType?: string | null;
+          status?: string | null;
+          periodEnd?: Date | string | null;
+        } | null
+      ) => {
+        if (!sub?.planType) return false;
+        const plan = plans[sub.planType];
+        if (!plan || plan.id === 'free' || plan.features.watermark) {
+          return false;
+        }
+        if (sub.status !== 'active' && sub.status !== 'cancelling') {
+          return false;
+        }
+        if (!sub.periodEnd) return false;
+        return new Date(sub.periodEnd).getTime() > Date.now();
+      }
+    ),
+  };
+});
 
 // Mock subscription service
 const mockGetCurrentSubscription = jest.fn();
@@ -96,8 +119,8 @@ describe('Watermark Service', () => {
       expect(shouldApplyWatermark('ultra_pro')).toBe(false);
     });
 
-    it('returns false for an unknown plan (getPlanById returns null)', () => {
-      expect(shouldApplyWatermark('nonexistent_plan')).toBe(false);
+    it('returns true for an unknown plan (fails closed when getPlanById returns null)', () => {
+      expect(shouldApplyWatermark('nonexistent_plan')).toBe(true);
     });
   });
 
@@ -181,7 +204,11 @@ describe('Watermark Service', () => {
     const sampleUrls = ['https://provider.example.com/generated.png'];
 
     it('passes paid user URLs through unchanged without calling axios.get', async () => {
-      mockGetCurrentSubscription.mockResolvedValueOnce({ planType: 'pro' });
+      mockGetCurrentSubscription.mockResolvedValueOnce({
+        planType: 'pro',
+        status: 'active',
+        periodEnd: new Date(Date.now() + 86_400_000),
+      });
 
       const result = await watermarkImageUrls('user-pro', sampleUrls);
 

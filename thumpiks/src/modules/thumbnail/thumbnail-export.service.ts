@@ -16,10 +16,10 @@ import sharp from 'sharp';
 import { getPrisma } from '../../utils/prisma-factory';
 import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { getCurrentSubscription } from '../subscription/subscription.service';
+import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import {
   applyFreemiumWatermark,
   isCleanOriginalExpired,
-  shouldApplyWatermark,
 } from './watermark.service';
 import {
   isAllowedRedirectImageUrl,
@@ -258,12 +258,8 @@ export async function exportThumbnailForUser(
     throw new ExportError(403, 'FORBIDDEN', 'Forbidden');
   }
 
-  const subscription = (await getCurrentSubscription(userId)) as {
-    planType?: string;
-    planId?: string;
-  } | null;
-  const planKey = subscription?.planType ?? subscription?.planId ?? 'free';
-  const needsWatermark = shouldApplyWatermark(planKey);
+  const subscription = await getCurrentSubscription(userId);
+  const needsWatermark = !isPaidSubscriptionActive(subscription);
   const paramsObj =
     thumbnail.parameters && typeof thumbnail.parameters === 'object'
       ? (thumbnail.parameters as Record<string, unknown>)
