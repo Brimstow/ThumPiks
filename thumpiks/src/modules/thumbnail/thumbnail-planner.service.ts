@@ -132,20 +132,73 @@ const PlannerEnvelopeSchema = z.object({
 export const TEXT_FREE_DIRECTIVE =
   'No text, no letters, no numbers, no readable UI labels, no captions, no watermark.';
 
-const DEFAULT_TEXT_MODEL = 'openai/gpt-5-nano';
+const DEFAULT_TEXT_MODEL = 'openai/gpt-4.1-mini';
 const DEFAULT_VISION_MODEL = 'qwen/qwen3.7-flash';
 const DEFAULT_TIMEOUT_MS = 10_000;
 const JACCARD_DEDUP_THRESHOLD = 0.55;
 
+const REASONING_MODEL_RE = /^openai\/(gpt-5|o1|o3|o4)/i;
+
+/**
+ * Reasoning models (GPT-5 / o-series) reject custom `temperature` values on
+ * OpenAI/OpenRouter (especially with `provider.require_parameters: true`).
+ */
+export function supportsCustomTemperature(model: string): boolean {
+  return !REASONING_MODEL_RE.test(model.trim());
+}
+
+const SAFE_FALLBACK_REASONS = new Set([
+  'http_400',
+  'http_401',
+  'http_402',
+  'http_404',
+  'http_429',
+  'http_5xx',
+  'timeout',
+  'invalid_json',
+  'schema_validation_failed',
+  'empty_content',
+  'short_planner_response',
+  'missing_api_key',
+  'fetch_unavailable',
+  'provider_error',
+  'network_error',
+  'planner_error',
+]);
+
+/**
+ * Sanitize planner fallback reason to a bounded safe token before surfacing
+ * in API responses, manifests, or CLI warnings.
+ */
+export function sanitizePlannerFallbackReason(
+  reason: string | undefined
+): string | undefined {
+  if (!reason) return undefined;
+  const normalized = reason.trim().toLowerCase();
+  if (SAFE_FALLBACK_REASONS.has(normalized)) return normalized;
+  const httpMatch = /^http_(\d{3})$/.exec(normalized);
+  if (httpMatch) {
+    const code = Number(httpMatch[1]);
+    if (code >= 400 && code < 500) return normalized;
+    if (code >= 500 && code < 600) return 'http_5xx';
+    return 'planner_error';
+  }
+  if (/abort|timeout|timed out/.test(normalized)) return 'timeout';
+  if (/fetch|network|econn|enotfound|socket/.test(normalized)) {
+    return 'network_error';
+  }
+  return 'planner_error';
+}
+
 const LANE_SPACE_INSTRUCTIONS: Record<TextLane, string> = {
   'left-third':
-    'Keep the left third uncluttered with clean, moody negative space for headline placement; place the main focal subject strictly in the right two-thirds.',
+    'Reserve the entire left 42% of the frame as clean, uncluttered dark negative space for graphic and headline overlays (no objects, no screens, no shelves, no boxes in this zone); place the main focal subject strictly in the right 58%.',
   'right-third':
-    'Keep the right third uncluttered with clean, moody negative space for headline placement (keeping bottom-right corner clear); place the main focal subject in the left two-thirds.',
+    'Reserve the entire right 42% of the frame as clean, uncluttered dark negative space for graphic and headline overlays (keeping the bottom-right corner clear, no objects, no screens, no shelves, no boxes in this zone); place the main focal subject strictly in the left 58%.',
   'top-band':
-    'Keep the upper 30% band uncluttered with clean atmospheric negative space for a wide headline; anchor the main visual action in the lower two-thirds.',
+    'Keep the upper 32% band completely clean and uncluttered with moody atmospheric negative space reserved for a wide headline (no head, no hair, no screens, no objects entering the top band); anchor the main visual action in the lower two-thirds.',
   'bottom-band':
-    'Keep the lower-left and bottom-center band clean and dark for a bold headline (avoiding the bottom-right corner); anchor the focal subject in the upper two-thirds.',
+    'Keep the lower-left and bottom-center band clean and dark for a bold headline (avoiding the bottom-right corner, no objects entering this band); anchor the focal subject in the upper two-thirds.',
 };
 
 const ARCHETYPE_FRAMING: Record<BetArchetype, string> = {
@@ -246,35 +299,304 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+const TECH_ACRONYMS = new Set([
+  'AI',
+  'UI',
+  'UX',
+  'API',
+  'URL',
+  'CLI',
+  'IDE',
+  'SDK',
+  'CSS',
+  'HTML',
+  'JSON',
+  'PNG',
+  'SVG',
+  'SAAS',
+  'PDF',
+  'CPU',
+  'GPU',
+  'RAM',
+  'FPS',
+  'HDR',
+  '4K',
+  'HD',
+  'VS',
+  'PR',
+  'QA',
+  'DB',
+  'SQL',
+  'LLM',
+  'VLM',
+]);
+
+const HEADLINE_META_STOPWORDS = new Set([
+  ...STOPWORDS,
+  'youtube',
+  'thumbnail',
+  'thumbnails',
+  'video',
+  'creator',
+  'dev',
+  'developer',
+  'developers',
+  'channel',
+  'show',
+  'showing',
+  'make',
+  'create',
+  'generate',
+  'design',
+  'image',
+  'photo',
+  'picture',
+  'bold',
+  'high',
+  'contrast',
+  'high-contrast',
+  'punchy',
+  'authentic',
+  'raw',
+  'real',
+  'grounded',
+  'palette',
+  'background',
+  'foreground',
+  'corner',
+  'bottom-right',
+  'bottom',
+  'right',
+  'left',
+  'top',
+  'zero',
+  'style',
+  'mood',
+  'energy',
+  'tension',
+  'hook',
+  'like',
+  'word',
+  'words',
+  'committed',
+  'bright',
+  'deep',
+  'dark',
+  'accent',
+  'accents',
+  'sci-fi',
+  'sci',
+  'fi',
+  'floating',
+  'hologram',
+  'holograms',
+  'saas',
+  'icon',
+  'box',
+  'boxes',
+  'side',
+  'alongside',
+  'where',
+  'whether',
+  'actually',
+  'will',
+  'test',
+  'testing',
+  'reacting',
+  'yellow',
+  'red',
+  'white',
+  'blue',
+  'green',
+  'orange',
+  'purple',
+  'black',
+  'gray',
+  'grey',
+  'punch',
+  'tech-creator',
+  'tech',
+  'person',
+  'man',
+  'woman',
+  'guy',
+  'using',
+  'featuring',
+  'about',
+  'into',
+  'over',
+  'just',
+  'very',
+  'only',
+  'also',
+  'such',
+  'when',
+  'what',
+  'your',
+  'our',
+  'their',
+  'they',
+  'them',
+  'have',
+  'been',
+  'were',
+  'was',
+  'would',
+  'could',
+  'should',
+  'does',
+  'than',
+  'then',
+  'more',
+  'most',
+  'logo',
+  'screenshot',
+  'captions',
+  'watermark',
+  'text',
+  'some',
+  'many',
+]);
+
+const DEFAULT_FALLBACK_HOOKS = [
+  'WAIT WHAT?',
+  'THE TRUTH',
+  'PROVEN?',
+  'NO WAY',
+] as const;
+
+function pushUniqueHook(list: string[], candidate: string): void {
+  const normalized = candidate
+    .replace(/\s+/g, ' ')
+    .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9!?%$]+$/g, '')
+    .trim()
+    .toUpperCase()
+    .slice(0, 36);
+  if (!normalized) return;
+  const wordCount = normalized.split(' ').filter(Boolean).length;
+  if (wordCount === 0 || wordCount > 4) return;
+  if (!list.includes(normalized)) {
+    list.push(normalized);
+  }
+}
+
 /**
- * Derive a punchy 2-4 word fallback headline when the planner is unavailable.
+ * Derive a punchy 1-4 word fallback headline when the planner is unavailable.
+ * Prefers quoted phrases or explicit ALL-CAPS tension hooks inside the prompt,
+ * strips descriptive meta-prompt framing words, and varies across variantIndex.
  */
-export function extractFallbackHeadline(prompt: string): string {
-  const cleaned = prompt
-    .replace(/https?:\/\/\S+/g, '')
+export function extractFallbackHeadline(
+  prompt: string,
+  variantIndex = 0
+): string {
+  const noUrls = prompt.replace(/https?:\/\/\S+/g, ' ');
+  const hooks: string[] = [];
+
+  // 1. Quoted 1-4 word phrases (boundary-guarded so English contractions/possessives never match)
+  const quoteRe =
+    /(?:^|[\s([,;:])["“]([^"”]{2,40})["”](?=$|[\s.,;:!?)])|(?:^|[\s([,;:])'([^']{2,40})'(?=$|[\s.,;:!?)])/g;
+  let qm: RegExpExecArray | null = quoteRe.exec(noUrls);
+  while (qm !== null) {
+    const phrase = (qm[1] ?? qm[2] ?? '').trim();
+    const words = phrase.split(/\s+/).filter(Boolean);
+    if (
+      words.length >= 1 &&
+      words.length <= 4 &&
+      !/^(no|zero)\s+/i.test(phrase)
+    ) {
+      pushUniqueHook(hooks, phrase);
+    }
+    qm = quoteRe.exec(noUrls);
+  }
+
+  // 2. Explicit ALL-CAPS 1-4 word hooks (e.g. "REPLACED?", "NOT SO FAST", "10X FASTER!")
+  const capsRe =
+    /\b([A-Z0-9$%]{2,}(?:[!?]+)?(?:\s+[A-Z0-9$%]{2,}(?:[!?]+)?){0,3})(?=$|[\s,.;:)\]])/g;
+  let cm: RegExpExecArray | null = capsRe.exec(noUrls);
+  while (cm !== null) {
+    const raw = (cm[1] ?? '').trim();
+    const words = raw.split(/\s+/).filter(Boolean);
+    const hasPunct = /[!?]/.test(raw);
+    const bareWords = words.map(w => w.replace(/[^A-Z0-9]/g, ''));
+    const allAcronymsOrDigits = bareWords.every(
+      w => TECH_ACRONYMS.has(w) || /^\d+$/.test(w)
+    );
+    const containsLetter = /[A-Z]/.test(raw);
+    const isMeta =
+      /^(?:no|zero)\s+/i.test(raw) ||
+      bareWords.every(w => HEADLINE_META_STOPWORDS.has(w.toLowerCase()));
+    if (containsLetter && !isMeta && (hasPunct || !allAcronymsOrDigits)) {
+      pushUniqueHook(hooks, raw);
+    }
+    cm = capsRe.exec(noUrls);
+  }
+
+  const idx = Math.abs(Math.floor(variantIndex));
+  if (hooks.length >= 2) {
+    return hooks[idx % hooks.length]!;
+  }
+  if (hooks.length === 1 && idx % 4 === 0) {
+    return hooks[0]!;
+  }
+
+  // 3. Fallback: strip framing/meta-prompt stopwords and take 2-3 content words
+  const cleaned = noUrls
     .replace(/[^a-zA-Z0-9$%!?'\s-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const words = cleaned.split(' ').filter(Boolean).slice(0, 4);
-  if (words.length === 0) return 'WAIT WHAT?';
-  return words.join(' ').toUpperCase().slice(0, 36);
+  const contentWords = cleaned
+    .split(' ')
+    .map(w => w.replace(/^[-']+|[-']+$/g, ''))
+    .filter(w => {
+      if (!w || w.length < 2) return false;
+      const lower = w.toLowerCase().replace(/[!?]+$/, '');
+      if (lower.length < 2) return false;
+      return !HEADLINE_META_STOPWORDS.has(lower);
+    });
+
+  if (contentWords.length === 0) {
+    return DEFAULT_FALLBACK_HOOKS[idx % DEFAULT_FALLBACK_HOOKS.length]!;
+  }
+
+  const onlyHook = hooks.length === 1 ? hooks[0] : undefined;
+  const pickDistinct = (candidate: string, fallback: string): string =>
+    onlyHook && candidate === onlyHook ? fallback : candidate;
+
+  const core = contentWords.slice(0, 2).join(' ').toUpperCase().slice(0, 34);
+  if (idx % 4 === 0) return core;
+  if (idx % 4 === 1) {
+    const alt = contentWords.slice(2, 4).join(' ').toUpperCase().slice(0, 34);
+    if (alt) return pickDistinct(alt, 'THE TRUTH');
+    return pickDistinct(core.endsWith('?') ? core : `${core}?`, 'THE TRUTH');
+  }
+  if (idx % 4 === 2) {
+    const alt = contentWords.slice(4, 6).join(' ').toUpperCase().slice(0, 34);
+    return pickDistinct(alt || 'THE TRUTH', 'PROVEN?');
+  }
+  return pickDistinct('WAIT WHAT?', 'NO WAY');
 }
 
 function defaultAssetSlotForLane(lane: TextLane): AssetSlot {
+  // Stack screenshot-card inside the reserved non-subject lane (clear of subject two-thirds & bottom-right duration pill)
   if (lane === 'left-third') {
-    return { x: 0.56, y: 0.14, width: 0.36, height: 0.48 };
+    return { x: 0.044, y: 0.48, width: 0.37, height: 0.42 };
   }
   if (lane === 'right-third') {
-    return { x: 0.08, y: 0.14, width: 0.36, height: 0.48 };
+    return { x: 0.585, y: 0.46, width: 0.37, height: 0.36 };
   }
-  return { x: 0.54, y: 0.34, width: 0.38, height: 0.44 };
+  if (lane === 'top-band') {
+    return { x: 0.04, y: 0.56, width: 0.34, height: 0.36 };
+  }
+  // bottom-band: top-right corner clear of bottom headline and duration pill
+  return { x: 0.62, y: 0.05, width: 0.33, height: 0.36 };
 }
 
 function applyIdentityAndTextFreeContract(
   scenePrompt: string,
   lane: TextLane,
   hasFaceRefs: boolean,
-  faceRefCount: number
+  faceRefCount: number,
+  hasScreenshot = false
 ): string {
   const trimmed = scenePrompt.trim();
   const parts: string[] = [];
@@ -285,7 +607,7 @@ function applyIdentityAndTextFreeContract(
       ', '
     );
     parts.push(
-      `IMAGE REFERENCES: ${refs} = hero subject face reference. IDENTITY LOCK: reproduce this exact person's facial structure, hair, and likeness faithfully.`
+      `IMAGE REFERENCES: ${refs} = hero subject face reference ONLY. IDENTITY LOCK: reproduce this exact person's facial structure, hair, and likeness faithfully. Use ONLY the person's face, hair, and likeness from the reference photo(s); completely ignore and discard the original background room, cardboard boxes, clutter, signs, and wall text, and relight the person naturally to match the new scene.`
     );
   }
 
@@ -298,9 +620,15 @@ function applyIdentityAndTextFreeContract(
     parts.push(LANE_SPACE_INSTRUCTIONS[lane]);
   }
 
+  if (hasScreenshot) {
+    parts.push(
+      'Do NOT draw any computer monitor, laptop screen, code window, fake dashboard, or UI panel in the background behind the composited card.'
+    );
+  }
+
   if (hasFaceRefs) {
     parts.push(
-      'IDENTITY LOCK REMINDER: keep the exact same face, age, and likeness from the provided reference photo(s); natural skin texture, never plastic or AI-smoothed.'
+      'IDENTITY LOCK REMINDER: keep the exact same face, age, and likeness from the provided reference photo(s); natural skin texture, never plastic or AI-smoothed; discard reference background clutter and text.'
     );
   }
 
@@ -352,13 +680,14 @@ function enforceOrthogonality(
       scenePrompt,
       lane,
       hasFaceRefs,
-      faceRefCount
+      faceRefCount,
+      Boolean(params.hasScreenshot)
     );
 
     const headline = (
       headlineOverride ||
       bet.headline ||
-      extractFallbackHeadline(params.prompt)
+      extractFallbackHeadline(params.prompt, idx)
     )
       .trim()
       .slice(0, 80);
@@ -383,8 +712,7 @@ function enforceOrthogonality(
 }
 
 function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
-  const headlineBase =
-    params.headlineOverride?.trim() || extractFallbackHeadline(params.prompt);
+  const headlineOverride = params.headlineOverride?.trim();
   const count = Math.max(1, Math.min(4, params.variants));
   const bets: PlannedBet[] = [];
 
@@ -392,6 +720,8 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
     const lane = TEXT_LANES[i % TEXT_LANES.length]!;
     const archetype = BET_ARCHETYPES[i % BET_ARCHETYPES.length]!;
     const pal = DEFAULT_PALETTES[i % DEFAULT_PALETTES.length]!;
+    const headlineBase =
+      headlineOverride || extractFallbackHeadline(params.prompt, i);
     const rawScene = [
       `High-impact 16:9 YouTube thumbnail background (${params.style} mood): ${params.prompt}.`,
       ARCHETYPE_FRAMING[archetype],
@@ -425,7 +755,8 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
         rawScene,
         lane,
         Boolean(params.hasFaceRefs),
-        params.faceRefCount ?? (params.hasFaceRefs ? 1 : 0)
+        params.faceRefCount ?? (params.hasFaceRefs ? 1 : 0),
+        Boolean(params.hasScreenshot)
       ),
     });
   }
@@ -632,6 +963,25 @@ export async function planThumbnailBets(
         });
       }
 
+      const requestBody: Record<string, unknown> = {
+        model: plannerModel,
+        ...(supportsCustomTemperature(plannerModel)
+          ? { temperature: attempt === 0 ? 0.8 : 0.2 }
+          : {}),
+        messages,
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'thumbnail_bets',
+            strict: true,
+            schema: jsonSchema,
+          },
+        },
+        provider: {
+          require_parameters: true,
+        },
+      };
+
       const res = await fetchImpl(`${apiUrl}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -639,34 +989,44 @@ export async function planThumbnailBets(
           Authorization: `Bearer ${apiKey}`,
           'X-Title': 'ThumPiks Thumbnail Planner',
         },
-        body: JSON.stringify({
-          model: plannerModel,
-          temperature: attempt === 0 ? 0.8 : 0.2,
-          messages,
-          response_format: {
-            type: 'json_schema',
-            json_schema: {
-              name: 'thumbnail_bets',
-              strict: true,
-              schema: jsonSchema,
-            },
-          },
-          provider: {
-            require_parameters: true,
-          },
-        }),
+        body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
 
       if (!res.ok) {
+        const errorPreview = (await res.text().catch(() => '')).slice(0, 300);
         lastReason = `http_${res.status}`;
-        if (res.status === 401 || res.status === 402 || res.status === 400) {
+        logger.warn('Thumbnail planner HTTP error', {
+          status: res.status,
+          plannerModel,
+          attempt,
+          errorPreview,
+        });
+        if (
+          res.status === 400 ||
+          res.status === 401 ||
+          res.status === 402 ||
+          res.status === 403 ||
+          res.status === 404
+        ) {
           break;
         }
         continue;
       }
 
       const payload = await res.json();
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        (payload as { error?: unknown }).error
+      ) {
+        lastReason = 'provider_error';
+        logger.warn('Thumbnail planner received HTTP 200 provider error', {
+          plannerModel,
+          attempt,
+        });
+        continue;
+      }
       const jsonText = extractJsonContent(payload);
       if (!jsonText) {
         lastReason = 'empty_content';
@@ -717,8 +1077,9 @@ export async function planThumbnailBets(
     }
   }
 
+  const sanitizedReason = sanitizePlannerFallbackReason(lastReason);
   logger.warn('Thumbnail planner falling back after failure', {
-    reason: lastReason,
+    reason: sanitizedReason,
     plannerModel,
     variants: params.variants,
   });
@@ -727,6 +1088,6 @@ export async function planThumbnailBets(
     bets: buildFallbackBets(params),
     plannerFallback: true,
     plannerModel,
-    fallbackReason: lastReason,
+    ...(sanitizedReason ? { fallbackReason: sanitizedReason } : {}),
   };
 }

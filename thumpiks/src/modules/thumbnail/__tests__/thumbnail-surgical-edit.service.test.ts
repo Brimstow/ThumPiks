@@ -1102,4 +1102,307 @@ describe('thumbnail-surgical-edit.service', () => {
       expect.stringMatching(/^data:image\/png;base64,/),
     ]);
   });
+
+  it('reflows screenshot-card when edit --scope text moves headline into right-third', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-reflow',
+      title: 'Reflow Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'top-band',
+          textPreset: 'beast',
+          headline: 'OLD',
+          faceBoxes: [{ x: 180, y: 120, width: 320, height: 380 }],
+        },
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              src: sampleUri,
+              originalWidth: 1280,
+              originalHeight: 720,
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+            {
+              id: 'screenshot-card',
+              name: 'UI Screenshot',
+              type: 'image',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              src: sampleUri,
+              originalWidth: 486,
+              originalHeight: 162,
+              transform: {
+                x: 691,
+                y: 245,
+                width: 486,
+                height: 162,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              effects: [],
+              filters: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hue: 0,
+                blur: 0,
+                sharpen: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'screenshot-card'],
+        },
+      },
+    });
+
+    const res = await performSurgicalEdit('u1', 't-reflow', {
+      scope: 'text',
+      text: 'REPLACED?',
+      preset: 'beast',
+      lane: 'right-third',
+    });
+
+    expect(res.statusCode).toBe(200);
+    const doc = res.body.canvasDocument as {
+      layers: Array<{
+        id: string;
+        transform: { x: number; y: number; width: number; height: number };
+      }>;
+    };
+    const headline = doc.layers.find(l => l.id === 'headline-text')!.transform;
+    const shotLayer = doc.layers.find(l => l.id === 'screenshot-card') as {
+      originalWidth?: number;
+      originalHeight?: number;
+      transform: { x: number; y: number; width: number; height: number };
+    };
+    const shot = shotLayer.transform;
+    expect(shotLayer.originalWidth).toBe(486);
+    expect(shotLayer.originalHeight).toBe(162);
+    const overlap =
+      headline.x - 16 < shot.x + shot.width &&
+      headline.x + headline.width + 16 > shot.x &&
+      headline.y - 16 < shot.y + shot.height &&
+      headline.y + headline.height + 16 > shot.y;
+    expect(overlap).toBe(false);
+    // Neither layer intrudes into YouTube bottom-right duration safe zone
+    expect(
+      headline.x + headline.width > 1060 && headline.y + headline.height > 620
+    ).toBe(false);
+    expect(shot.x + shot.width > 1060 && shot.y + shot.height > 620).toBe(
+      false
+    );
+  });
+
+  it('emits non-blocking warning when editing screenshot with ultra-wide (> 2.5:1) image', async () => {
+    const wideBuf = await sharp({
+      create: {
+        width: 600,
+        height: 150,
+        channels: 4,
+        background: { r: 20, g: 20, b: 30, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const wideUri = `data:image/png;base64,${wideBuf.toString('base64')}`;
+
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wide-shot',
+      title: 'Wide Shot',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: { layered: true },
+    });
+
+    const res = await performSurgicalEdit('u1', 't-wide-shot', {
+      scope: 'screenshot',
+      asset: wideUri,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(Array.isArray(res.body.warnings)).toBe(true);
+    expect((res.body.warnings as string[])[0]).toMatch(/2\.5:1/);
+  });
+
+  it('preserves existing manifest.faceBoxes when pixel-edit detectFaces returns []', async () => {
+    const existingFaces = [{ x: 300, y: 110, width: 280, height: 320 }];
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-keep-faces',
+      title: 'Keep Faces',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'HI',
+          faceBoxes: existingFaces,
+        },
+      },
+    });
+    mockDeduct.mockResolvedValueOnce({
+      transactionId: 'tx-keep-faces',
+      subscriptionId: 'sub-1',
+      amount: 10,
+      planDeducted: 10,
+      addonDeducted: 0,
+      balanceBefore: 50,
+      balanceAfter: 40,
+    });
+
+    const res = await performSurgicalEdit(
+      'u1',
+      't-keep-faces',
+      { scope: 'relight', prompt: 'warm rim light' },
+      {
+        editBasePlate: async () => sampleUri,
+        detectFaces: async () => [],
+      }
+    );
+
+    expect(res.statusCode).toBe(200);
+    const updateArg = mockUpdateMany.mock.calls[0]?.[0];
+    expect(updateArg.data.parameters.generationManifest.faceBoxes).toEqual(
+      existingFaces
+    );
+  });
+
+  it('preserves face avoidance on text-only edit without --lane and clears stale manifest flags on remove', async () => {
+    const face = { x: 420, y: 190, width: 320, height: 320 };
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-tight-top',
+      title: 'Tight Top',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'top-band',
+          textPreset: 'beast',
+          headline: 'OLD',
+          faceBoxes: [face],
+          hasLogo: true,
+          hasScreenshot: true,
+        },
+      },
+    });
+
+    const textOnly = await performSurgicalEdit('u1', 't-tight-top', {
+      scope: 'text',
+      text: 'UPDATED',
+    });
+    expect(textOnly.statusCode).toBe(200);
+    const doc = textOnly.body.canvasDocument as {
+      layers: Array<{
+        id: string;
+        transform: { x: number; y: number; width: number; height: number };
+      }>;
+    };
+    const hl = doc.layers.find(l => l.id === 'headline-text')!.transform;
+    const hitsFace =
+      hl.x < face.x + face.width &&
+      hl.x + hl.width > face.x &&
+      hl.y < face.y + face.height &&
+      hl.y + hl.height > face.y;
+    expect(hitsFace).toBe(false);
+
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-rm-flags',
+      title: 'Remove Flags',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          headline: 'BYE',
+          hasLogo: true,
+          hasScreenshot: true,
+        },
+      },
+    });
+    const rmShot = await performSurgicalEdit('u1', 't-rm-flags', {
+      scope: 'screenshot',
+      remove: true,
+    });
+    expect(rmShot.statusCode).toBe(200);
+    const shotUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(shotUpdate.data.parameters.generationManifest.hasScreenshot).toBe(
+      false
+    );
+
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-rm-text',
+      title: 'Remove Text',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          headline: 'BYE',
+          hasLogo: true,
+        },
+      },
+    });
+    const rmText = await performSurgicalEdit('u1', 't-rm-text', {
+      scope: 'text',
+      remove: true,
+    });
+    expect(rmText.statusCode).toBe(200);
+    const textUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(
+      textUpdate.data.parameters.generationManifest.headline
+    ).toBeUndefined();
+  });
 });

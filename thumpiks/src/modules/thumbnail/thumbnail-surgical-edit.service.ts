@@ -65,10 +65,14 @@ import {
   computeLogoBox,
   computeScreenshotBox,
   makeBaseLayerFields,
+  reflowOverlaySiblings,
   renderLayeredPreviewPng,
+  sanitizeFaceBoxList,
   scrimSpecForLane,
   textBoxForLane,
+  type BoxRect,
 } from './thumbnail-layered-compositor.service';
+import { checkScreenshotLegibilityWarning } from './thumbnail-variant-generation.service';
 import type {
   PlannedBet,
   TextLane,
@@ -145,6 +149,7 @@ export interface SurgicalEditDeps {
     tier: ModelTierId;
   }) => Promise<string>;
   renderPreview?: typeof renderLayeredPreviewPng;
+  detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
   idempotencyStore?: ApiIdempotencyStore<SurgicalEditResult>;
@@ -811,6 +816,7 @@ export async function performSurgicalEdit(
   let usedModel: string | undefined;
   let inMemoryPlateBuffer: Buffer | null = null;
   let nextPlateWatermarked: boolean | undefined;
+  const warnings: string[] = [];
   const cleanupIds: Array<string | undefined> = [];
 
   try {
@@ -899,6 +905,7 @@ export async function performSurgicalEdit(
     )
       ? (manifest.textPreset as TextPresetId)
       : 'beast';
+    let storedFaceBoxes: BoxRect[] = sanitizeFaceBoxList(manifest.faceBoxes);
     const pseudoBet: PlannedBet = {
       textLane: validated.lane ?? activeLane,
       archetype: 'emotion-reaction',
@@ -982,6 +989,36 @@ export async function performSurgicalEdit(
       // Keep the CLEAN edited buffer in memory so the composited preview is watermarked at most ONCE
       inMemoryPlateBuffer = cleanEditedBuffer;
 
+      // Refresh best-effort face bounding boxes for the newly edited plate.
+      // Preserve prior faceBoxes when detector returns [] (timeout / HTTP error).
+      try {
+        const detector =
+          deps.detectFaces ?? (b64 => openRouterService.detectFaceRegions(b64));
+        const faces = await detector(
+          `data:image/png;base64,${cleanEditedBuffer.toString('base64')}`
+        );
+        const sanitized = sanitizeFaceBoxList(faces);
+        if (sanitized.length > 0) {
+          storedFaceBoxes = sanitized;
+          manifest.faceBoxes = storedFaceBoxes;
+        }
+      } catch (faceErr) {
+        logger.warn('Surgical edit face refresh failed; keeping prior boxes', {
+          userId,
+          thumbnailId,
+          error: faceErr instanceof Error ? faceErr.message : String(faceErr),
+        });
+      }
+
+      if (storedFaceBoxes.length > 0) {
+        const { effectiveLane } = reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'bg-plate',
+          lane: activeLane,
+          faceBoxes: storedFaceBoxes,
+        });
+        manifest.textLane = effectiveLane;
+      }
+
       const plateWm = await watermarkImageUrls(userId, [editedRaw], {
         skipCleanOriginalUpload: true,
       });
@@ -1028,6 +1065,7 @@ export async function performSurgicalEdit(
     } else if (validated.scope === 'text') {
       if (validated.remove) {
         removeLayer(doc, 'headline-text');
+        delete manifest.headline;
       } else {
         const existingText = doc.layers.find(
           l => (l as { id?: string }).id === 'headline-text'
@@ -1071,7 +1109,13 @@ export async function performSurgicalEdit(
           hardShadow: preset.hardShadow,
           liftShadow: false,
         } as unknown as Prisma.InputJsonObject);
-        manifest.textLane = pseudoBet.textLane;
+        const { effectiveLane } = reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'headline-text',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          allowFaceReflow: validated.lane === undefined,
+        });
+        manifest.textLane = effectiveLane;
         manifest.textPreset = pseudoBet.textPreset;
         manifest.headline = content;
       }
@@ -1126,6 +1170,7 @@ export async function performSurgicalEdit(
     } else if (validated.scope === 'logo') {
       if (validated.remove) {
         removeLayer(doc, 'brand-logo');
+        manifest.hasLogo = false;
       } else if (normalizedAsset) {
         const uploaded = await uploadImageBuffer(
           normalizedAsset.buffer,
@@ -1153,11 +1198,21 @@ export async function performSurgicalEdit(
             sharpen: 0,
           },
         } as unknown as Prisma.InputJsonObject);
+        reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'brand-logo',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          logoAspectRatio:
+            normalizedAsset.height > 0
+              ? normalizedAsset.width / normalizedAsset.height
+              : 1,
+        });
         manifest.hasLogo = true;
       }
     } else if (validated.scope === 'screenshot') {
       if (validated.remove) {
         removeLayer(doc, 'screenshot-card');
+        manifest.hasScreenshot = false;
       } else if (normalizedAsset) {
         const uploaded = await uploadImageBuffer(
           normalizedAsset.buffer,
@@ -1197,6 +1252,21 @@ export async function performSurgicalEdit(
             shadow: true,
           },
         } as unknown as Prisma.InputJsonObject);
+        const shotAspect =
+          normalizedAsset.height > 0
+            ? normalizedAsset.width / normalizedAsset.height
+            : 16 / 10;
+        const shotWarn = checkScreenshotLegibilityWarning(
+          normalizedAsset.width,
+          normalizedAsset.height
+        );
+        if (shotWarn) warnings.push(shotWarn);
+        reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'screenshot-card',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          screenshotAspectRatio: shotAspect,
+        });
         manifest.hasScreenshot = true;
       }
     } else if (validated.scope === 'callout') {
@@ -1481,6 +1551,7 @@ export async function performSurgicalEdit(
       exportUrl: `/api/thumbnails/${encodeURIComponent(thumbnail.id)}/export`,
       studioPath: buildStudioPath(thumbnail.id),
       studioUrl: buildStudioUrl(thumbnail.id),
+      ...(warnings.length > 0 ? { warnings } : {}),
       canvasDocument: doc,
     };
 

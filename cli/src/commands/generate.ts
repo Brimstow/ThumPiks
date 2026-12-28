@@ -51,7 +51,9 @@ interface GenerateVariantsResponse {
   projectUrl?: string;
   brandKitApplied?: boolean;
   plannerFallback?: boolean;
+  plannerFallbackReason?: string;
   plannerModel?: string;
+  warnings?: string[];
   requested?: number;
   succeeded?: number;
   failed?: number;
@@ -213,7 +215,29 @@ export async function runGenerate(
     warnings.push('A partial credit refund is pending settlement.');
   }
   if (data.plannerFallback) {
-    warnings.push('Planner fell back to deterministic bet layout for this batch.');
+    const safeModel = data.plannerModel ? redactSecrets(data.plannerModel) : '';
+    const safeReason = data.plannerFallbackReason
+      ? redactSecrets(data.plannerFallbackReason)
+      : '';
+    const modelNote = safeModel ? ` (model=${safeModel}` : '';
+    const reasonNote = safeReason
+      ? `${modelNote ? ', ' : ' ('}reason=${safeReason})`
+      : modelNote
+        ? ')'
+        : '';
+    warnings.push(
+      `Planner fell back to deterministic bet layout for this batch${modelNote}${reasonNote}.`
+    );
+  }
+  const serverWarnings: string[] = [];
+  if (Array.isArray(data.warnings)) {
+    for (const w of data.warnings) {
+      if (typeof w === 'string' && w.trim()) {
+        const clean = redactSecrets(w.trim());
+        serverWarnings.push(clean);
+        warnings.push(clean);
+      }
+    }
   }
 
   const variants: GeneratedVariant[] = Array.isArray(data.variants)
@@ -245,8 +269,10 @@ export async function runGenerate(
     }
   }
 
+  const { warnings: _rawServerWarnings, ...dataRest } = data;
   const outData = {
-    ...data,
+    ...dataRest,
+    ...(serverWarnings.length > 0 ? { warnings: serverWarnings } : {}),
     idempotencyKey,
     variants,
   };

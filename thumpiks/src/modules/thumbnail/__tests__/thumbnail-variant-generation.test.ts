@@ -1641,5 +1641,217 @@ describe('thumbnail-variant-generation.service', () => {
         mockCreateThumbnail.mock.calls[0][0].data.parameters.plateWatermarked
       ).toBe(true);
     });
+
+    it('uses clean headline (archetype) titles, surfaces sanitized plannerFallbackReason, persists faceBoxes, and warns on ultra-wide screenshot', async () => {
+      const squareBuf = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 4,
+          background: { r: 20, g: 50, b: 90, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const wideBuf = await sharp({
+        create: {
+          width: 600,
+          height: 150,
+          channels: 4,
+          background: { r: 10, g: 10, b: 20, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const squareUri = `data:image/png;base64,${squareBuf.toString('base64')}`;
+      const wideUri = `data:image/png;base64,${wideBuf.toString('base64')}`;
+
+      mockCreateThumbnail.mockClear();
+      mockGenerateSingle.mockResolvedValueOnce(squareUri);
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt:
+            'Very long descriptive YouTube creator prompt that should not echo into title',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          assets: { screenshot: wideUri },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: true,
+            fallbackReason: 'http_400',
+            plannerModel: 'openai/gpt-4.1-mini',
+            bets: [
+              {
+                textLane: 'top-band' as const,
+                archetype: 'versus-contrast' as const,
+                headline: 'REPLACED?',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                scenePrompt: 'Split studio portrait. No text, no watermark.',
+              },
+            ],
+          })),
+          detectFaces: jest.fn(async () => [
+            { x: 420, y: 70, width: 320, height: 340 },
+          ]),
+          renderPreview: jest.fn(async () => squareBuf),
+          unitCost: 2,
+        }
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.plannerFallback).toBe(true);
+      expect(res.body.plannerFallbackReason).toBe('http_400');
+      expect(res.body.warnings?.[0]).toMatch(/2\.5:1/);
+      expect(res.body.variants[0]?.title).toBe('REPLACED? (versus-contrast)');
+      // Close-up face in top-band forces downgrade to a non-overlapping lane persisted in manifest & summary
+      expect(['left-third', 'right-third', 'bottom-band']).toContain(
+        res.body.variants[0]?.textLane
+      );
+      const savedDoc =
+        mockCreateThumbnail.mock.calls[0][0].data.parameters.canvasDocument;
+      const headRect = savedDoc.layers.find(
+        (l: { id: string }) => l.id === 'headline-text'
+      ).transform;
+      const shotRect = savedDoc.layers.find(
+        (l: { id: string }) => l.id === 'screenshot-card'
+      ).transform;
+      const faceBox = { x: 420, y: 70, width: 320, height: 340 };
+      const overlaps = (
+        a: { x: number; y: number; width: number; height: number },
+        b: { x: number; y: number; width: number; height: number },
+        gap = 0
+      ) =>
+        a.x - gap < b.x + b.width &&
+        a.x + a.width + gap > b.x &&
+        a.y - gap < b.y + b.height &&
+        a.y + a.height + gap > b.y;
+      expect(overlaps(headRect, faceBox)).toBe(false);
+      expect(overlaps(shotRect, faceBox)).toBe(false);
+      expect(overlaps(headRect, shotRect, 16)).toBe(false);
+      const savedManifest =
+        mockCreateThumbnail.mock.calls[0][0].data.parameters.generationManifest;
+      expect(savedManifest.plannerFallbackReason).toBe('http_400');
+      expect(savedManifest.faceBoxes).toEqual([
+        { x: 420, y: 70, width: 320, height: 340 },
+      ]);
+      expect(savedManifest.textLane).toBe(res.body.variants[0]?.textLane);
+    });
+
+    it('preserves (archetype) suffix on long layered headlines and isolates detectFaces errors/bad boxes', async () => {
+      const squareBuf = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 4,
+          background: { r: 20, g: 50, b: 90, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+      const squareUri = `data:image/png;base64,${squareBuf.toString('base64')}`;
+
+      mockCreateThumbnail.mockClear();
+      mockGenerateSingle.mockResolvedValueOnce(squareUri);
+      const res = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Long layered headline test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: false,
+            plannerModel: 'openai/gpt-4.1-mini',
+            bets: [
+              {
+                textLane: 'left-third' as const,
+                archetype: 'emotion-reaction' as const,
+                headline:
+                  'THIS IS A VERY LONG HEADLINE THAT SHOULD KEEP SUFFIX',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                scenePrompt: 'Portrait right side. No text, no watermark.',
+              },
+            ],
+          })),
+          detectFaces: jest.fn(async () => {
+            throw new Error('detectFaces boom');
+          }),
+          renderPreview: jest.fn(async () => squareBuf),
+          unitCost: 2,
+        }
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.variants[0]?.title.endsWith(' (emotion-reaction)')).toBe(
+        true
+      );
+      expect(res.body.variants[0]?.title.length).toBeLessThanOrEqual(64);
+      const savedManifest =
+        mockCreateThumbnail.mock.calls[0][0].data.parameters.generationManifest;
+      expect(savedManifest.faceBoxes).toBeUndefined();
+
+      // Verify malformed/negative/zero/NaN face boxes are dropped before persistence
+      mockCreateThumbnail.mockClear();
+      mockGenerateSingle.mockResolvedValueOnce(squareUri);
+      const resBad = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Bad face boxes test',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets: jest.fn(async () => ({
+            plannerFallback: false,
+            plannerModel: 'openai/gpt-4.1-mini',
+            bets: [
+              {
+                textLane: 'left-third' as const,
+                archetype: 'proof-closeup' as const,
+                headline: 'CLEAN',
+                textPreset: 'beast' as const,
+                palette: {
+                  primary: '#FACC15',
+                  accent: '#EF4444',
+                  scrimColor: '#090B10',
+                },
+                scenePrompt: 'Portrait right side. No text, no watermark.',
+              },
+            ],
+          })),
+          detectFaces: jest.fn(async () => [
+            { x: Number.NaN, y: 10, width: 100, height: 100 },
+            { x: 10, y: 10, width: -50, height: 100 },
+            { x: 10, y: 10, width: 0, height: 0 },
+          ]),
+          renderPreview: jest.fn(async () => squareBuf),
+          unitCost: 2,
+        }
+      );
+      expect(resBad.statusCode).toBe(200);
+      expect(
+        mockCreateThumbnail.mock.calls[0][0].data.parameters.generationManifest
+          .faceBoxes
+      ).toBeUndefined();
+    });
   });
 });

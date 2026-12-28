@@ -3,11 +3,23 @@ import { EXIT_CODES, type ExitCode } from './constants.js';
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 // Preserve non-secret 16-char display keyPrefix (`tpk_live_XXXXXXX`) while redacting full or long tokens
 const TPK_PATTERN = /\btpk_[A-Za-z0-9_-]{20,}/g;
+const SK_PATTERN = /\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}/g;
+const SK_PREFIX_PATTERN = /\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}/g;
+const GOOGLE_KEY_PATTERN = /\bAIza[A-Za-z0-9_-]{20,}/g;
+const GH_TOKEN_PATTERN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
+const AWS_KEY_PATTERN = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 
 export function redactSecrets(input: string): string {
   return input
     .replace(BEARER_PATTERN, 'Bearer [REDACTED]')
-    .replace(TPK_PATTERN, '[REDACTED]');
+    .replace(TPK_PATTERN, '[REDACTED]')
+    .replace(SK_PATTERN, '[REDACTED]')
+    .replace(SK_PREFIX_PATTERN, '[REDACTED]')
+    .replace(GOOGLE_KEY_PATTERN, '[REDACTED]')
+    .replace(GH_TOKEN_PATTERN, '[REDACTED]')
+    .replace(AWS_KEY_PATTERN, '[REDACTED]')
+    .replace(JWT_PATTERN, '[REDACTED]');
 }
 
 export interface CliErrorOptions {

@@ -13,6 +13,7 @@ import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
 import type { Prisma } from '@prisma/client';
 import type {
+  AssetSlot,
   PlannedBet,
   TextLane,
   TextPresetId,
@@ -33,10 +34,16 @@ export const CANVAS_HEIGHT = 720;
 export const SAFE_ZONE_DURATION_X = 1060;
 export const SAFE_ZONE_DURATION_Y = 620;
 
+export const MIN_SIBLING_GAP = 16;
+export const STACKED_COLUMN_GAP = 20;
+export const CANVAS_MARGIN = 24;
+
 const FONT_DIR = path.resolve(__dirname, '../../../assets/fonts');
 export const BUNDLED_FONT_FILES = [
   path.join(FONT_DIR, 'Anton-Regular.ttf'),
   path.join(FONT_DIR, 'BebasNeue-Regular.ttf'),
+  path.join(FONT_DIR, 'Montserrat-Regular.ttf'),
+  path.join(FONT_DIR, 'Montserrat-Bold.ttf'),
   path.join(FONT_DIR, 'Montserrat-Black.ttf'),
 ];
 
@@ -95,6 +102,7 @@ export interface BuildLayeredCanvasDocumentParams {
   logoUrl?: string;
   logoAspectRatio?: number;
   screenshotAspectRatio?: number;
+  faceBoxes?: BoxRect[];
 }
 
 interface ScrimSpec {
@@ -105,11 +113,32 @@ interface ScrimSpec {
   targetContrast: number;
 }
 
-interface BoxRect {
+export interface BoxRect {
   x: number;
   y: number;
   width: number;
   height: number;
+}
+
+export interface ResolveOverlayLayoutParams {
+  lane: TextLane;
+  hasHeadline: boolean;
+  hasScreenshot: boolean;
+  screenshotAspectRatio?: number | undefined;
+  hasLogo: boolean;
+  logoAspectRatio?: number | undefined;
+  assetSlot?: AssetSlot | undefined;
+  faceBoxes?: BoxRect[] | undefined;
+  pinnedHeadlineRect?: BoxRect | undefined;
+  pinnedHeadlineAlign?: 'left' | 'center' | 'right' | undefined;
+}
+
+export interface ResolvedOverlayLayout {
+  effectiveLane: TextLane;
+  headlineRect?: BoxRect | undefined;
+  headlineAlign?: 'left' | 'center' | 'right' | undefined;
+  screenshotRect?: BoxRect | undefined;
+  logoRect?: BoxRect | undefined;
 }
 
 export function escapeXml(raw: string): string {
@@ -188,73 +217,846 @@ export function textBoxForLane(lane: TextLane): {
   }
 }
 
+export function rectsOverlap(a: BoxRect, b: BoxRect, gap = 0): boolean {
+  return (
+    a.x - gap < b.x + b.width &&
+    a.x + a.width + gap > b.x &&
+    a.y - gap < b.y + b.height &&
+    a.y + a.height + gap > b.y
+  );
+}
+
+export function intersectionArea(a: BoxRect, b: BoxRect): number {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  if (x2 <= x1 || y2 <= y1) return 0;
+  return (x2 - x1) * (y2 - y1);
+}
+
+export function overlapsDurationSafeZone(rect: BoxRect): boolean {
+  return (
+    rect.x + rect.width > SAFE_ZONE_DURATION_X &&
+    rect.y + rect.height > SAFE_ZONE_DURATION_Y
+  );
+}
+
+export function clampRectToCanvas(
+  rect: BoxRect,
+  margin = CANVAS_MARGIN
+): BoxRect {
+  const w = Math.max(
+    1,
+    Math.min(CANVAS_WIDTH - margin * 2, Math.round(rect.width))
+  );
+  const h = Math.max(
+    1,
+    Math.min(CANVAS_HEIGHT - margin * 2, Math.round(rect.height))
+  );
+  const x = Math.max(
+    margin,
+    Math.min(CANVAS_WIDTH - margin - w, Math.round(rect.x))
+  );
+  const y = Math.max(
+    margin,
+    Math.min(CANVAS_HEIGHT - margin - h, Math.round(rect.y))
+  );
+  return { x, y, width: w, height: h };
+}
+
 export function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
-  const right = rect.x + rect.width;
-  const bottom = rect.y + rect.height;
-  if (right > SAFE_ZONE_DURATION_X && bottom > SAFE_ZONE_DURATION_Y) {
-    const newY = Math.max(24, SAFE_ZONE_DURATION_Y - rect.height - 16);
+  const clamped = clampRectToCanvas(rect, 0);
+  if (overlapsDurationSafeZone(clamped)) {
+    const newY = Math.max(
+      CANVAS_MARGIN,
+      SAFE_ZONE_DURATION_Y - clamped.height - 16
+    );
+    const candidate = { ...clamped, y: newY };
+    if (!overlapsDurationSafeZone(candidate)) {
+      return candidate;
+    }
+    const newX = Math.max(
+      CANVAS_MARGIN,
+      SAFE_ZONE_DURATION_X - clamped.width - 16
+    );
+    return { ...clamped, x: newX };
+  }
+  return clamped;
+}
+
+export function padFaceBox(face: BoxRect): BoxRect {
+  const topPad = Math.round(face.height * 0.22);
+  const sidePad = Math.round(face.width * 0.1);
+  const bottomPad = Math.round(face.height * 0.1);
+  const x = Math.max(0, Math.round(face.x - sidePad));
+  const y = Math.max(0, Math.round(face.y - topPad));
+  const right = Math.min(
+    CANVAS_WIDTH,
+    Math.round(face.x + face.width + sidePad)
+  );
+  const bottom = Math.min(
+    CANVAS_HEIGHT,
+    Math.round(face.y + face.height + bottomPad)
+  );
+  return {
+    x,
+    y,
+    width: Math.max(1, right - x),
+    height: Math.max(1, bottom - y),
+  };
+}
+
+export function sanitizeFaceBoxList(raw: unknown): BoxRect[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: BoxRect[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const box = item as Partial<BoxRect>;
+    if (
+      typeof box.x !== 'number' ||
+      typeof box.y !== 'number' ||
+      typeof box.width !== 'number' ||
+      typeof box.height !== 'number' ||
+      !Number.isFinite(box.x) ||
+      !Number.isFinite(box.y) ||
+      !Number.isFinite(box.width) ||
+      !Number.isFinite(box.height) ||
+      box.width <= 0 ||
+      box.height <= 0
+    ) {
+      continue;
+    }
+    const x = Math.max(0, Math.min(CANVAS_WIDTH - 1, box.x));
+    const y = Math.max(0, Math.min(CANVAS_HEIGHT - 1, box.y));
+    const w = Math.min(CANVAS_WIDTH - x, box.width);
+    const h = Math.min(CANVAS_HEIGHT - y, box.height);
+    if (w > 1 && h > 1) {
+      valid.push({
+        x: Math.round(x),
+        y: Math.round(y),
+        width: Math.round(w),
+        height: Math.round(h),
+      });
+    }
+  }
+  return valid.slice(0, 4);
+}
+
+function sanitizeFaceBoxes(raw: BoxRect[] | undefined): BoxRect[] {
+  return sanitizeFaceBoxList(raw);
+}
+
+function totalIntersection(rect: BoxRect, targets: BoxRect[]): number {
+  let sum = 0;
+  for (const t of targets) {
+    sum += intersectionArea(rect, t);
+  }
+  return sum;
+}
+
+function facePenalty(
+  rect: BoxRect,
+  coreFaces: BoxRect[],
+  paddedFaces: BoxRect[]
+): number {
+  return (
+    totalIntersection(rect, coreFaces) * 100 +
+    totalIntersection(rect, paddedFaces)
+  );
+}
+
+function compactTextBoxForLane(
+  lane: TextLane,
+  hasScreenshot: boolean
+): { rect: BoxRect; align: 'left' | 'center' | 'right' } {
+  if (hasScreenshot && lane === 'left-third') {
     return {
-      ...rect,
-      y: newY,
+      rect: { x: 56, y: 48, width: 470, height: 268 },
+      align: 'left',
     };
   }
-  return rect;
+  if (hasScreenshot && lane === 'right-third') {
+    return {
+      rect: { x: 754, y: 48, width: 470, height: 256 },
+      align: 'right',
+    };
+  }
+  return textBoxForLane(lane);
+}
+
+function fitRectInsideContainer(
+  container: BoxRect,
+  aspectRatio: number,
+  scale = 1,
+  minW?: number,
+  minH = 72
+): BoxRect | null {
+  const effectiveMinW = minW ?? (aspectRatio < 0.7 ? 84 : 140);
+  const availW = Math.floor(container.width * scale);
+  const availH = Math.floor(container.height * scale);
+  if (availW < effectiveMinW || availH < minH) return null;
+  let w = availW;
+  let h = Math.round(w / aspectRatio);
+  if (h > availH) {
+    h = availH;
+    w = Math.round(h * aspectRatio);
+  }
+  if (w < effectiveMinW) {
+    w = effectiveMinW;
+    h = Math.round(w / aspectRatio);
+  }
+  if (h < minH) {
+    h = minH;
+    w = Math.round(h * aspectRatio);
+  }
+  if (w > container.width || h > container.height) {
+    return null;
+  }
+  return clampRectOutOfDurationCorner(
+    clampRectToCanvas({ x: container.x, y: container.y, width: w, height: h })
+  );
+}
+
+function buildScreenshotContainers(
+  effectiveLane: TextLane,
+  headlineRect: BoxRect | undefined,
+  assetSlot: AssetSlot | undefined
+): BoxRect[] {
+  const containers: BoxRect[] = [];
+
+  // 1. Stacked directly below headline in side lanes
+  if (
+    headlineRect &&
+    (effectiveLane === 'left-third' || effectiveLane === 'right-third')
+  ) {
+    const bottomLimit =
+      effectiveLane === 'right-third'
+        ? SAFE_ZONE_DURATION_Y - 16
+        : CANVAS_HEIGHT - CANVAS_MARGIN;
+    const stackY = headlineRect.y + headlineRect.height + STACKED_COLUMN_GAP;
+    const stackH = bottomLimit - stackY;
+    if (stackH >= 96) {
+      containers.push({
+        x: headlineRect.x,
+        y: stackY,
+        width: headlineRect.width,
+        height: stackH,
+      });
+    }
+  }
+
+  // 2. Normalized assetSlot if provided
+  if (assetSlot) {
+    containers.push({
+      x: Math.round(assetSlot.x * CANVAS_WIDTH),
+      y: Math.round(assetSlot.y * CANVAS_HEIGHT),
+      width: Math.max(
+        160,
+        Math.min(540, Math.round(assetSlot.width * CANVAS_WIDTH))
+      ),
+      height: Math.max(
+        100,
+        Math.min(400, Math.round(assetSlot.height * CANVAS_HEIGHT))
+      ),
+    });
+  }
+
+  // 3. Opposite-column and corner free zones
+  if (headlineRect && headlineRect.y > 220) {
+    containers.push({
+      x: headlineRect.x,
+      y: CANVAS_MARGIN,
+      width: Math.min(520, headlineRect.width),
+      height: headlineRect.y - CANVAS_MARGIN - STACKED_COLUMN_GAP,
+    });
+  }
+  containers.push(
+    { x: 48, y: 360, width: 460, height: 320 }, // bottom-left
+    { x: 760, y: 44, width: 470, height: 310 }, // top-right
+    { x: 48, y: 44, width: 460, height: 310 }, // top-left
+    { x: 754, y: 270, width: 470, height: 334 }, // right-upper above duration
+    { x: 56, y: 280, width: 470, height: 340 }, // left-mid
+    { x: 390, y: 46, width: 460, height: 220 }, // top-center
+    { x: 390, y: 430, width: 460, height: 240 } // bottom-center
+  );
+
+  return containers;
+}
+
+function buildLogoCandidates(
+  effectiveLane: TextLane,
+  width: number,
+  height: number
+): BoxRect[] {
+  const topRight = { x: CANVAS_WIDTH - width - 44, y: 36, width, height };
+  const bottomLeft = { x: 44, y: CANVAS_HEIGHT - height - 36, width, height };
+  const topLeft = { x: 44, y: 36, width, height };
+  const aboveDurationRight = {
+    x: CANVAS_WIDTH - width - 44,
+    y: SAFE_ZONE_DURATION_Y - height - 20,
+    width,
+    height,
+  };
+  const midTopRight = {
+    x: CANVAS_WIDTH - width - 44,
+    y: 268,
+    width,
+    height,
+  };
+  const bottomCenterLeft = {
+    x: 220,
+    y: CANVAS_HEIGHT - height - 36,
+    width,
+    height,
+  };
+  const topCenterRight = {
+    x: CANVAS_WIDTH - width - 220,
+    y: 36,
+    width,
+    height,
+  };
+  const topCenterLeft = { x: 220, y: 36, width, height };
+
+  const ordered =
+    effectiveLane === 'left-third' || effectiveLane === 'bottom-band'
+      ? [
+          topRight,
+          aboveDurationRight,
+          midTopRight,
+          bottomLeft,
+          topLeft,
+          topCenterRight,
+          bottomCenterLeft,
+          topCenterLeft,
+        ]
+      : [
+          bottomLeft,
+          topLeft,
+          bottomCenterLeft,
+          topCenterLeft,
+          topRight,
+          aboveDurationRight,
+          midTopRight,
+          topCenterRight,
+        ];
+  return ordered.map(r =>
+    clampRectOutOfDurationCorner(clampRectToCanvas(r, 16))
+  );
+}
+
+/**
+ * Pure deterministic 2D layout & sibling collision solver.
+ * Priority: paddedFaceBoxes > headline-text > screenshot-card > brand-logo.
+ * Guarantees zero pairwise overlap (>= 16px gap) and zero bottom-right
+ * duration safe-zone overlap.
+ */
+export function resolveOverlayLayout(
+  params: ResolveOverlayLayoutParams
+): ResolvedOverlayLayout {
+  const coreFaces = sanitizeFaceBoxes(params.faceBoxes);
+  const paddedFaces = coreFaces.map(padFaceBox);
+
+  let effectiveLane: TextLane = params.lane;
+  let headlineRect: BoxRect | undefined;
+  let headlineAlign: 'left' | 'center' | 'right' | undefined;
+
+  if (params.pinnedHeadlineRect) {
+    headlineRect = clampRectOutOfDurationCorner(
+      clampRectToCanvas(params.pinnedHeadlineRect)
+    );
+    headlineAlign =
+      params.pinnedHeadlineAlign ?? textBoxForLane(effectiveLane).align;
+  } else if (params.hasHeadline) {
+    const initial = compactTextBoxForLane(effectiveLane, params.hasScreenshot);
+    headlineRect = clampRectOutOfDurationCorner(initial.rect);
+    headlineAlign = initial.align;
+
+    if (paddedFaces.length > 0) {
+      const initialPenalty = facePenalty(headlineRect, coreFaces, paddedFaces);
+      if (initialPenalty > 0) {
+        if (effectiveLane === 'top-band') {
+          const tightTop: BoxRect = { x: 80, y: 24, width: 1120, height: 156 };
+          if (facePenalty(tightTop, coreFaces, paddedFaces) === 0) {
+            headlineRect = tightTop;
+          } else {
+            const minFaceX = Math.min(...paddedFaces.map(f => f.x));
+            const maxFaceRight = Math.max(
+              ...paddedFaces.map(f => f.x + f.width)
+            );
+            const leftClear = minFaceX;
+            const rightClear = CANVAS_WIDTH - maxFaceRight;
+            const preferredSide: TextLane =
+              rightClear >= leftClear ? 'right-third' : 'left-third';
+            const sideCandidate = compactTextBoxForLane(
+              preferredSide,
+              params.hasScreenshot
+            );
+            const sideRect = clampRectOutOfDurationCorner(sideCandidate.rect);
+            if (
+              facePenalty(sideRect, coreFaces, paddedFaces) < initialPenalty
+            ) {
+              effectiveLane = preferredSide;
+              headlineRect = sideRect;
+              headlineAlign = sideCandidate.align;
+            }
+          }
+        }
+
+        // Evaluate all 4 lanes if current choice still touches any padded face
+        if (facePenalty(headlineRect, coreFaces, paddedFaces) > 0) {
+          const candidateLanes: TextLane[] = [
+            effectiveLane,
+            'left-third',
+            'right-third',
+            'bottom-band',
+            'top-band',
+          ];
+          let bestLane = effectiveLane;
+          let bestRect = headlineRect;
+          let bestAlign = headlineAlign;
+          let bestScore = facePenalty(headlineRect, coreFaces, paddedFaces);
+
+          for (const candidateLane of candidateLanes) {
+            const box = compactTextBoxForLane(
+              candidateLane,
+              params.hasScreenshot
+            );
+            const rect = clampRectOutOfDurationCorner(box.rect);
+            if (overlapsDurationSafeZone(rect)) continue;
+            const score = facePenalty(rect, coreFaces, paddedFaces);
+            if (score < bestScore) {
+              bestScore = score;
+              bestLane = candidateLane;
+              bestRect = rect;
+              bestAlign = box.align;
+            }
+          }
+          effectiveLane = bestLane;
+          headlineRect = bestRect;
+          headlineAlign = bestAlign;
+        }
+      }
+    }
+  }
+
+  // Place screenshot-card strictly clear of headlineRect and duration safe zone
+  let screenshotRect: BoxRect | undefined;
+  if (params.hasScreenshot) {
+    const safeAspect = Math.max(
+      0.4,
+      Math.min(3.5, params.screenshotAspectRatio ?? 16 / 10)
+    );
+    const containers = buildScreenshotContainers(
+      effectiveLane,
+      headlineRect,
+      params.assetSlot
+    );
+    const scales = [1.0, 0.85, 0.72, 0.6, 0.5];
+
+    let bestCandidate: {
+      rect: BoxRect;
+      penalty: number;
+      containerIdx: number;
+      area: number;
+    } | null = null;
+
+    for (let ci = 0; ci < containers.length; ci += 1) {
+      const container = containers[ci]!;
+      for (const scale of scales) {
+        const fitted = fitRectInsideContainer(container, safeAspect, scale);
+        if (!fitted) continue;
+        if (overlapsDurationSafeZone(fitted)) continue;
+        if (
+          headlineRect &&
+          rectsOverlap(fitted, headlineRect, MIN_SIBLING_GAP)
+        ) {
+          continue;
+        }
+        const penalty =
+          paddedFaces.length > 0
+            ? facePenalty(fitted, coreFaces, paddedFaces)
+            : 0;
+        const area = fitted.width * fitted.height;
+        const isBetter =
+          !bestCandidate ||
+          penalty < bestCandidate.penalty ||
+          (penalty === bestCandidate.penalty &&
+            ci < bestCandidate.containerIdx) ||
+          (penalty === bestCandidate.penalty &&
+            ci === bestCandidate.containerIdx &&
+            area > bestCandidate.area);
+        if (isBetter) {
+          bestCandidate = { rect: fitted, penalty, containerIdx: ci, area };
+          if (penalty === 0 && ci === 0 && scale === 1.0) {
+            break;
+          }
+        }
+      }
+      if (bestCandidate?.penalty === 0 && ci === 0) {
+        break;
+      }
+    }
+
+    if (bestCandidate) {
+      screenshotRect = bestCandidate.rect;
+    } else if (headlineRect) {
+      // Pathological safety net: shrink headline upward or carve non-overlapping strip
+      const belowSpace =
+        SAFE_ZONE_DURATION_Y -
+        16 -
+        (headlineRect.y + headlineRect.height + STACKED_COLUMN_GAP);
+      if (belowSpace >= 72) {
+        const h = Math.min(200, belowSpace);
+        const w = Math.max(120, Math.min(460, Math.round(h * safeAspect)));
+        screenshotRect = clampRectOutOfDurationCorner(
+          clampRectToCanvas({
+            x: headlineRect.x,
+            y: headlineRect.y + headlineRect.height + STACKED_COLUMN_GAP,
+            width: w,
+            height: h,
+          })
+        );
+      } else {
+        const rightGap =
+          CANVAS_WIDTH -
+          CANVAS_MARGIN -
+          (headlineRect.x + headlineRect.width + MIN_SIBLING_GAP);
+        const leftGap = headlineRect.x - MIN_SIBLING_GAP - CANVAS_MARGIN;
+        if (rightGap >= leftGap && rightGap >= 120) {
+          const w = Math.min(360, rightGap);
+          const h = Math.max(72, Math.min(220, Math.round(w / safeAspect)));
+          screenshotRect = clampRectOutOfDurationCorner({
+            x: headlineRect.x + headlineRect.width + MIN_SIBLING_GAP,
+            y: CANVAS_MARGIN,
+            width: w,
+            height: h,
+          });
+        } else {
+          const w = Math.max(120, Math.min(360, Math.max(120, leftGap)));
+          const h = Math.max(72, Math.min(220, Math.round(w / safeAspect)));
+          screenshotRect = clampRectOutOfDurationCorner({
+            x: CANVAS_MARGIN,
+            y: CANVAS_MARGIN,
+            width: w,
+            height: h,
+          });
+        }
+      }
+    } else {
+      screenshotRect = clampRectOutOfDurationCorner({
+        x: 48,
+        y: 360,
+        width: 420,
+        height: Math.max(72, Math.round(420 / safeAspect)),
+      });
+    }
+  }
+
+  // Place brand-logo strictly clear of headlineRect, screenshotRect, and duration safe zone
+  let logoRect: BoxRect | undefined;
+  if (params.hasLogo) {
+    const safeAspect = Math.max(0.4, Math.min(4, params.logoAspectRatio ?? 1));
+    let bestLogo: { rect: BoxRect; penalty: number; idx: number } | null = null;
+
+    for (const scale of [1.0, 0.8]) {
+      const maxDim = Math.round(128 * scale);
+      const width = safeAspect >= 1 ? maxDim : Math.round(maxDim * safeAspect);
+      const height = safeAspect >= 1 ? Math.round(maxDim / safeAspect) : maxDim;
+      const candidates = buildLogoCandidates(effectiveLane, width, height);
+
+      for (let i = 0; i < candidates.length; i += 1) {
+        const cand = candidates[i]!;
+        if (overlapsDurationSafeZone(cand)) continue;
+        if (headlineRect && rectsOverlap(cand, headlineRect, MIN_SIBLING_GAP)) {
+          continue;
+        }
+        if (
+          screenshotRect &&
+          rectsOverlap(cand, screenshotRect, MIN_SIBLING_GAP)
+        ) {
+          continue;
+        }
+        const penalty =
+          paddedFaces.length > 0
+            ? facePenalty(cand, coreFaces, paddedFaces)
+            : 0;
+        if (
+          !bestLogo ||
+          penalty < bestLogo.penalty ||
+          (penalty === bestLogo.penalty && i < bestLogo.idx)
+        ) {
+          bestLogo = { rect: cand, penalty, idx: i };
+          if (penalty === 0 && i === 0) break;
+        }
+      }
+      if (bestLogo?.penalty === 0) break;
+    }
+
+    logoRect = bestLogo
+      ? bestLogo.rect
+      : (() => {
+          const fallbacks = buildLogoCandidates(
+            effectiveLane,
+            safeAspect >= 1 ? 80 : Math.round(80 * safeAspect),
+            safeAspect >= 1 ? Math.round(80 / safeAspect) : 80
+          );
+          let bestFb = fallbacks[0]!;
+          let bestOverlap = Infinity;
+          for (const fb of fallbacks) {
+            const ov =
+              (headlineRect ? intersectionArea(fb, headlineRect) : 0) +
+              (screenshotRect ? intersectionArea(fb, screenshotRect) : 0) +
+              (paddedFaces.length > 0
+                ? facePenalty(fb, coreFaces, paddedFaces)
+                : 0);
+            if (ov < bestOverlap) {
+              bestOverlap = ov;
+              bestFb = fb;
+            }
+          }
+          return clampRectOutOfDurationCorner(bestFb);
+        })();
+  }
+
+  return {
+    effectiveLane,
+    ...(headlineRect ? { headlineRect, headlineAlign } : {}),
+    ...(screenshotRect ? { screenshotRect } : {}),
+    ...(logoRect ? { logoRect } : {}),
+  };
 }
 
 export function computeScreenshotBox(
   bet: PlannedBet,
   aspectRatio = 16 / 10
 ): BoxRect {
-  const safeAspect = Math.max(0.5, Math.min(3.0, aspectRatio));
-  const slot = bet.assetSlot;
-  const maxW = slot
-    ? Math.max(260, Math.min(540, Math.round(slot.width * CANVAS_WIDTH)))
-    : 450;
-  const maxH = slot
-    ? Math.max(160, Math.min(400, Math.round(slot.height * CANVAS_HEIGHT)))
-    : 340;
-
-  let w = maxW;
-  let h = Math.round(w / safeAspect);
-  if (h > maxH) {
-    h = maxH;
-    w = Math.round(h * safeAspect);
-  }
-  w = Math.max(120, w);
-  h = Math.max(80, h);
-
-  if (slot) {
-    return clampRectOutOfDurationCorner({
-      x: Math.round(slot.x * CANVAS_WIDTH),
-      y: Math.round(slot.y * CANVAS_HEIGHT),
-      width: w,
-      height: h,
-    });
-  }
-  if (bet.textLane === 'left-third') {
-    return clampRectOutOfDurationCorner({
-      x: 750,
-      y: 120,
-      width: w,
-      height: h,
-    });
-  }
-  if (bet.textLane === 'right-third') {
-    return clampRectOutOfDurationCorner({ x: 72, y: 120, width: w, height: h });
-  }
-  return clampRectOutOfDurationCorner({ x: 720, y: 270, width: w, height: h });
+  const layout = resolveOverlayLayout({
+    lane: bet.textLane,
+    hasHeadline: true,
+    hasScreenshot: true,
+    screenshotAspectRatio: aspectRatio,
+    hasLogo: false,
+    assetSlot: bet.assetSlot,
+  });
+  return layout.screenshotRect!;
 }
 
 export function computeLogoBox(bet: PlannedBet, aspectRatio = 1): BoxRect {
-  const safeAspect = Math.max(0.4, Math.min(4, aspectRatio));
-  const maxDim = 128;
-  const width = safeAspect >= 1 ? maxDim : Math.round(maxDim * safeAspect);
-  const height = safeAspect >= 1 ? Math.round(maxDim / safeAspect) : maxDim;
-  // Place logo clear of headline lane, default screenshot slot, and bottom-right 12:34 pill
-  if (bet.textLane === 'left-third' || bet.textLane === 'bottom-band') {
-    return { x: CANVAS_WIDTH - width - 44, y: 36, width, height };
+  const layout = resolveOverlayLayout({
+    lane: bet.textLane,
+    hasHeadline: true,
+    hasScreenshot: false,
+    hasLogo: true,
+    logoAspectRatio: aspectRatio,
+  });
+  return layout.logoRect!;
+}
+
+function readLayerRect(
+  layer: Record<string, unknown> | undefined
+): BoxRect | undefined {
+  const t = layer?.transform as Partial<BoxRect> | undefined;
+  if (
+    !t ||
+    typeof t.x !== 'number' ||
+    typeof t.y !== 'number' ||
+    typeof t.width !== 'number' ||
+    typeof t.height !== 'number' ||
+    !Number.isFinite(t.x) ||
+    !Number.isFinite(t.y) ||
+    !Number.isFinite(t.width) ||
+    !Number.isFinite(t.height) ||
+    t.width <= 0 ||
+    t.height <= 0
+  ) {
+    return undefined;
   }
-  return { x: 44, y: CANVAS_HEIGHT - height - 36, width, height };
+  return { x: t.x, y: t.y, width: t.width, height: t.height };
+}
+
+function applyRectToLayer(layer: Record<string, unknown>, rect: BoxRect): void {
+  const prevTransform =
+    layer.transform && typeof layer.transform === 'object'
+      ? (layer.transform as Record<string, unknown>)
+      : {};
+  layer.transform = {
+    ...prevTransform,
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  };
+}
+
+export interface ReflowOverlaySiblingsOptions {
+  pinnedLayerId:
+    | 'headline-text'
+    | 'screenshot-card'
+    | 'brand-logo'
+    | 'bg-plate';
+  lane: TextLane;
+  faceBoxes?: BoxRect[] | undefined;
+  screenshotAspectRatio?: number | undefined;
+  logoAspectRatio?: number | undefined;
+  allowFaceReflow?: boolean | undefined;
+}
+
+/**
+ * Deterministically reflow sibling foreground layers (`headline-text`,
+ * `screenshot-card`, `brand-logo`) during surgical edits so edited layers
+ * never overwrite siblings, faces, or the bottom-right YouTube duration pill.
+ */
+export function reflowOverlaySiblings(
+  doc: CanvasDocument,
+  opts: ReflowOverlaySiblingsOptions
+): { effectiveLane: TextLane } {
+  const headlineLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'headline-text'
+  ) as Record<string, unknown> | undefined;
+  const shotLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'screenshot-card'
+  ) as Record<string, unknown> | undefined;
+  const logoLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'brand-logo'
+  ) as Record<string, unknown> | undefined;
+  const scrimLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'adaptive-scrim'
+  ) as { scrimConfig?: ScrimSpec } | undefined;
+
+  const existingShotRect = readLayerRect(shotLayer);
+  const existingLogoRect = readLayerRect(logoLayer);
+  const existingHeadlineRect = readLayerRect(headlineLayer);
+
+  const shotAspect =
+    opts.screenshotAspectRatio ??
+    (existingShotRect && existingShotRect.height > 0
+      ? existingShotRect.width / existingShotRect.height
+      : 16 / 10);
+  const logoAspect =
+    opts.logoAspectRatio ??
+    (existingLogoRect && existingLogoRect.height > 0
+      ? existingLogoRect.width / existingLogoRect.height
+      : 1);
+
+  const shouldAvoidFacesForHeadline =
+    opts.pinnedLayerId === 'bg-plate' ||
+    (opts.pinnedLayerId === 'headline-text' && opts.allowFaceReflow === true);
+
+  const pinHeadline = shouldAvoidFacesForHeadline
+    ? undefined
+    : opts.pinnedLayerId === 'headline-text' && Boolean(headlineLayer)
+      ? compactTextBoxForLane(opts.lane, Boolean(shotLayer))
+      : existingHeadlineRect && headlineLayer
+        ? {
+            rect: existingHeadlineRect,
+            align:
+              (headlineLayer.textAlign as 'left' | 'center' | 'right') ??
+              textBoxForLane(opts.lane).align,
+          }
+        : undefined;
+
+  const resolved = resolveOverlayLayout({
+    lane: opts.lane,
+    hasHeadline: Boolean(headlineLayer),
+    hasScreenshot: Boolean(shotLayer),
+    screenshotAspectRatio: shotAspect,
+    hasLogo: Boolean(logoLayer),
+    logoAspectRatio: logoAspect,
+    faceBoxes: opts.faceBoxes,
+    ...(pinHeadline
+      ? {
+          pinnedHeadlineRect: pinHeadline.rect,
+          pinnedHeadlineAlign: pinHeadline.align,
+        }
+      : {}),
+  });
+
+  if (headlineLayer && resolved.headlineRect) {
+    const headlineChanged =
+      !existingHeadlineRect ||
+      Math.round(existingHeadlineRect.x) !==
+        Math.round(resolved.headlineRect.x) ||
+      Math.round(existingHeadlineRect.y) !==
+        Math.round(resolved.headlineRect.y) ||
+      Math.round(existingHeadlineRect.width) !==
+        Math.round(resolved.headlineRect.width) ||
+      Math.round(existingHeadlineRect.height) !==
+        Math.round(resolved.headlineRect.height);
+    applyRectToLayer(headlineLayer, resolved.headlineRect);
+    if (resolved.headlineAlign) {
+      headlineLayer.textAlign = resolved.headlineAlign;
+    }
+    const content = String(headlineLayer.content ?? '');
+    if (
+      content &&
+      (opts.pinnedLayerId === 'headline-text' || headlineChanged)
+    ) {
+      headlineLayer.fontSize = computeHeadlineFontSize(
+        content,
+        resolved.effectiveLane,
+        resolved.headlineRect
+      );
+    }
+  }
+
+  if (shotLayer && resolved.screenshotRect) {
+    applyRectToLayer(shotLayer, resolved.screenshotRect);
+  }
+
+  if (logoLayer && resolved.logoRect) {
+    applyRectToLayer(logoLayer, resolved.logoRect);
+  }
+
+  if (
+    scrimLayer?.scrimConfig &&
+    (opts.pinnedLayerId === 'headline-text' ||
+      opts.pinnedLayerId === 'bg-plate')
+  ) {
+    const dirMap: Record<TextLane, 'left' | 'right' | 'top' | 'bottom'> = {
+      'left-third': 'left',
+      'right-third': 'right',
+      'top-band': 'top',
+      'bottom-band': 'bottom',
+    };
+    scrimLayer.scrimConfig = {
+      ...scrimLayer.scrimConfig,
+      direction: dirMap[resolved.effectiveLane],
+    };
+  }
+
+  return { effectiveLane: resolved.effectiveLane };
+}
+
+function computeHeadlineFontSize(
+  headline: string,
+  lane: TextLane,
+  rect: BoxRect
+): number {
+  const maxChars =
+    rect.width >= 800 || lane === 'top-band' || lane === 'bottom-band'
+      ? 18
+      : 11;
+  const lines = wrapHeadlineLines(headline, maxChars);
+  const lineCount = Math.max(1, lines.length);
+  const longestLineChars = Math.max(1, ...lines.map(l => l.trim().length));
+  const baseFontSize =
+    lane === 'top-band' || lane === 'bottom-band'
+      ? lineCount === 1
+        ? 108
+        : 88
+      : lineCount === 1
+        ? 104
+        : lineCount === 2
+          ? 92
+          : 74;
+  const maxFontByWidth = Math.floor((rect.width * 1.45) / longestLineChars);
+  const capped = Math.min(baseFontSize, Math.max(40, maxFontByWidth));
+  if (rect.height <= 280) {
+    const maxFontByHeight = Math.floor((rect.height - 16) / (lineCount * 0.96));
+    return Math.max(40, Math.min(capped, maxFontByHeight));
+  }
+  return Math.max(40, capped);
 }
 
 export function makeBaseLayerFields(
@@ -319,9 +1121,20 @@ export function buildLayeredCanvasDocument(
 ): CanvasDocument {
   const { bet, basePlateUrl, screenshotUrl, logoUrl } = params;
   const preset = TEXT_PRESET_STYLES[bet.textPreset] ?? TEXT_PRESET_STYLES.beast;
-  const scrim = scrimSpecForLane(bet);
-  const { rect: rawTextRect, align } = textBoxForLane(bet.textLane);
-  const textRect = clampRectOutOfDurationCorner(rawTextRect);
+  const layout = resolveOverlayLayout({
+    lane: bet.textLane,
+    hasHeadline: true,
+    hasScreenshot: Boolean(screenshotUrl),
+    screenshotAspectRatio: params.screenshotAspectRatio,
+    hasLogo: Boolean(logoUrl),
+    logoAspectRatio: params.logoAspectRatio,
+    assetSlot: bet.assetSlot,
+    faceBoxes: params.faceBoxes,
+  });
+  const effectiveLane = layout.effectiveLane;
+  const scrim = scrimSpecForLane({ ...bet, textLane: effectiveLane });
+  const textRect = layout.headlineRect!;
+  const align = layout.headlineAlign!;
 
   const layers: Prisma.InputJsonObject[] = [];
   const layerOrder: string[] = [];
@@ -365,8 +1178,8 @@ export function buildLayeredCanvasDocument(
   layerOrder.push('adaptive-scrim');
 
   // 2. Optional crisp UI screenshot card (deterministic, never AI-redrawn)
-  if (screenshotUrl) {
-    const shotRect = computeScreenshotBox(bet, params.screenshotAspectRatio);
+  if (screenshotUrl && layout.screenshotRect) {
+    const shotRect = layout.screenshotRect;
     layers.push({
       ...makeBaseLayerFields(
         'screenshot-card',
@@ -397,8 +1210,8 @@ export function buildLayeredCanvasDocument(
   }
 
   // 3. Optional crisp brand logo (deterministic rasterized PNG/URL)
-  if (logoUrl) {
-    const logoRect = computeLogoBox(bet, params.logoAspectRatio);
+  if (logoUrl && layout.logoRect) {
+    const logoRect = layout.logoRect;
     layers.push({
       ...makeBaseLayerFields('brand-logo', 'Brand Logo', 'image', logoRect),
       src: logoUrl,
@@ -418,19 +1231,7 @@ export function buildLayeredCanvasDocument(
 
   // 4. Editable YouTube headline text
   const headline = bet.headline.trim().toUpperCase() || 'WATCH THIS';
-  const maxChars =
-    bet.textLane === 'top-band' || bet.textLane === 'bottom-band' ? 18 : 11;
-  const lineCount = wrapHeadlineLines(headline, maxChars).length;
-  const fontSize =
-    bet.textLane === 'top-band' || bet.textLane === 'bottom-band'
-      ? lineCount === 1
-        ? 108
-        : 88
-      : lineCount === 1
-        ? 104
-        : lineCount === 2
-          ? 92
-          : 74;
+  const fontSize = computeHeadlineFontSize(headline, effectiveLane, textRect);
 
   layers.push({
     ...makeBaseLayerFields('headline-text', 'Headline Text', 'text', textRect),

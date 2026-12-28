@@ -45,10 +45,25 @@ export interface ExportFeedMockResult {
   height: number;
 }
 
+export function truncateWithEllipsis(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean || !Number.isFinite(maxChars) || maxChars <= 0) return '';
+  const limit = Math.floor(maxChars);
+  const chars = Array.from(clean);
+  if (chars.length <= limit) return clean;
+  if (limit <= 3) return '.'.repeat(limit);
+  const budget = limit - 3;
+  const slice = chars.slice(0, budget).join('');
+  const lastSpace = slice.lastIndexOf(' ');
+  const boundary =
+    lastSpace >= Math.floor(budget * 0.4) ? slice.slice(0, lastSpace) : slice;
+  const trimmed = boundary.replace(/[,.:;\-–—\s]+$/, '').trim();
+  return `${trimmed || slice.trimEnd()}...`;
+}
+
 function safeTitle(raw: string | undefined): string {
   const clean = (raw ?? 'Your Video Title').replace(/\s+/g, ' ').trim();
-  if (clean.length <= 52) return clean || 'Your Video Title';
-  return clean.slice(0, 49).trimEnd() + '...';
+  return clean || 'Your Video Title';
 }
 
 function safeDuration(raw: string | undefined): string {
@@ -81,8 +96,8 @@ function buildFeedMockSectionSvg(
   duration: string
 ): string {
   const bg = isDark ? '#0F0F0F' : '#FFFFFF';
-  const fg = isDark ? '#F1F1F1' : '#0F0F0F';
-  const muted = isDark ? '#AAAAAA' : '#606060';
+  const fg = isDark ? '#F5F5F5' : '#0F0F0F';
+  const muted = isDark ? '#CFCFCF' : '#525252';
   const placeholder = isDark ? '#232323' : '#E5E7EB';
   const border = isDark ? '#303030' : '#D1D5DB';
   const heading = isDark
@@ -100,7 +115,7 @@ function buildFeedMockSectionSvg(
     // Center highlight desktop 320x180 label + caption (thumbnail composited separately)
     `<rect x="392" y="${yOffset + 58}" width="328" height="188" rx="12" fill="none" stroke="#3B82F6" stroke-width="3" />`,
     durationPillSvg(712, yOffset + 238, duration, 12),
-    `<text x="396" y="${yOffset + 270}" font-family="Montserrat" font-size="14" font-weight="700" fill="${fg}">${escapeXml(title.slice(0, 42))}</text>`,
+    `<text x="396" y="${yOffset + 270}" font-family="Montserrat" font-size="14" font-weight="700" fill="${fg}">${escapeXml(truncateWithEllipsis(title, 42))}</text>`,
     `<text x="396" y="${yOffset + 290}" font-family="Montserrat" font-size="12" fill="${muted}">Your Channel • 42K views • 2 hours ago</text>`,
     // Desktop neighbor right placeholder
     `<rect x="744" y="${yOffset + 62}" width="320" height="180" rx="10" fill="${placeholder}" stroke="${border}" stroke-width="1" />`,
@@ -111,7 +126,7 @@ function buildFeedMockSectionSvg(
     `<text x="1088" y="${yOffset + 54}" font-family="Montserrat" font-size="12" font-weight="700" fill="${muted}">MOBILE 168x94</text>`,
     `<rect x="1084" y="${yOffset + 62}" width="176" height="102" rx="8" fill="none" stroke="#3B82F6" stroke-width="2" />`,
     durationPillSvg(1252, yOffset + 156, duration, 10),
-    `<text x="1088" y="${yOffset + 182}" font-family="Montserrat" font-size="12" font-weight="700" fill="${fg}">${escapeXml(title.slice(0, 22))}</text>`,
+    `<text x="1088" y="${yOffset + 182}" font-family="Montserrat" font-size="12" font-weight="700" fill="${fg}">${escapeXml(truncateWithEllipsis(title, 22))}</text>`,
     `<text x="1088" y="${yOffset + 198}" font-family="Montserrat" font-size="11" fill="${muted}">Your Channel</text>`,
     // Footer safe-zone cue
     `<text x="40" y="${yOffset + 398}" font-family="Montserrat" font-size="12" fill="${muted}">Verify: text legible at 168x94 • key subject &amp; headline clear of bottom-right ${escapeXml(duration)} pill</text>`,

@@ -84,7 +84,7 @@ thumpiks generate \
 
 Key JSON output paths:
 
-- `data.projectId`, `data.projectUrl`, `data.plannerFallback`, `data.plannerModel`
+- `data.projectId`, `data.projectUrl`, `data.plannerFallback`, `data.plannerFallbackReason`, `data.plannerModel`, `warnings` (e.g., ultra-wide `--screenshot` > `2.5:1` legibility alerts)
 - `data.creditsCharged`, `data.creditsRefunded`, `data.refundPending`
 - `data.idempotencyStatus` (`"saved"` | `"unknown"`), `data.idempotencyKey`
 - `data.variants[].id`, `data.variants[].localPath`, `data.variants[].studioUrl`, `data.variants[].layered`, `data.variants[].archetype`, `data.variants[].textLane`, `data.variants[].headline`

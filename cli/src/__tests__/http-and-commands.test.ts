@@ -1077,4 +1077,113 @@ describe('HTTP guards, redaction, and CLI commands (local server)', () => {
     assert.equal(JSON.parse(pv.stdout).data.feedMock, true);
     assert.equal(pv.stderr, '');
   });
+
+  it('surfaces plannerFallbackReason and server warnings on generate and edit', async () => {
+    const tok = syntheticToken('test', 'wrn');
+    handler = (req, res) => {
+      if (req.url === '/api/thumbnails/generate-variants' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'completed',
+            plannerFallback: true,
+            plannerModel: 'openai/gpt-4.1-mini',
+            plannerFallbackReason: 'http_400',
+            warnings: ['Screenshot aspect ratio (3.00:1) exceeds 2.5:1'],
+            creditsCharged: 1,
+            variants: [],
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/thumbnails/v1/surgical-edit' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'v1',
+            scope: 'screenshot',
+            creditsCharged: 0,
+            warnings: ['Screenshot aspect ratio (3.20:1) exceeds 2.5:1'],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+
+    const gen = await execCli(['generate', '--prompt', 'Warn test', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok },
+    });
+    assert.equal(gen.exitCode, EXIT_CODES.OK);
+    const genJson = JSON.parse(gen.stdout);
+    assert.match(genJson.warnings[0], /openai\/gpt-4\.1-mini/);
+    assert.match(genJson.warnings[0], /http_400/);
+    assert.match(genJson.warnings[1], /3\.00:1/);
+
+    const ed = await execCli(
+      ['edit', 'v1', '--scope', 'screenshot', '--remove', '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(ed.exitCode, EXIT_CODES.OK);
+    const edJson = JSON.parse(ed.stdout);
+    assert.match(edJson.warnings[0], /3\.20:1/);
+    assert.match(edJson.data.warnings[0], /3\.20:1/);
+
+    // Verify blank/non-string server warnings are filtered out and secrets redacted on generate too
+    const fakeGh = ['ghp', 'abcdefghijklmnopqrstuvwxyz123456'].join('_');
+    handler = (req, res) => {
+      if (req.url === '/api/thumbnails/generate-variants' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'completed',
+            creditsCharged: 1,
+            warnings: ['', null, `Leaked ${fakeGh}`],
+            variants: [],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+    const genRed = await execCli(['generate', '--prompt', 'Redact test', '--json'], {
+      env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok },
+    });
+    assert.equal(genRed.exitCode, EXIT_CODES.OK);
+    const genRedJson = JSON.parse(genRed.stdout);
+    assert.equal(genRedJson.warnings.length, 1);
+    assert.equal(genRedJson.data.warnings.length, 1);
+    assert.doesNotMatch(genRed.stdout, new RegExp(fakeGh));
+
+    // Verify blank/non-string server warnings are filtered out and secrets redacted in both warnings & data.warnings
+    const fakeSk = ['sk', 'proj', 'abcdefghijklmnopqrstuvwxyz1234'].join('-');
+    handler = (req, res) => {
+      if (req.url === '/api/thumbnails/v1/surgical-edit' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'v1',
+            scope: 'screenshot',
+            creditsCharged: 0,
+            warnings: ['   ', 42, `Upstream leaked ${fakeSk}`],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    };
+    const edRed = await execCli(
+      ['edit', 'v1', '--scope', 'screenshot', '--remove', '--json'],
+      { env: { THUMPIKS_API_URL: baseUrl, THUMPIKS_API_KEY: tok } }
+    );
+    assert.equal(edRed.exitCode, EXIT_CODES.OK);
+    const redJson = JSON.parse(edRed.stdout);
+    assert.equal(redJson.warnings.length, 1);
+    assert.equal(redJson.data.warnings.length, 1);
+    assert.doesNotMatch(edRed.stdout, new RegExp(fakeSk));
+    assert.match(redJson.warnings[0], /\[REDACTED\]/);
+  });
 });
