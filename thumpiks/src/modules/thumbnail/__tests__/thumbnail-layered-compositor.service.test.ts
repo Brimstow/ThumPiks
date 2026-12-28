@@ -1,11 +1,18 @@
 jest.mock('sharp', () => jest.requireActual('sharp'));
 
+import fs from 'fs';
 import sharp from 'sharp';
+import { Resvg } from '@resvg/resvg-js';
 import {
   buildLayeredCanvasDocument,
   buildLayeredOverlaySvg,
+  BUNDLED_FONT_FILES,
   escapeXml,
+  MIN_SIBLING_GAP,
+  padFaceBox,
+  rectsOverlap,
   renderLayeredPreviewPng,
+  resolveOverlayLayout,
   SAFE_ZONE_DURATION_X,
   SAFE_ZONE_DURATION_Y,
 } from '../thumbnail-layered-compositor.service';
@@ -201,5 +208,188 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(svg).not.toContain('onload');
     expect(svg).not.toContain('<polygon');
     expect(svg).not.toContain('<line ');
+  });
+
+  it('prevents pairwise overlap between headline, screenshot, and logo across all 4 lanes with >= 16px gap', () => {
+    for (const lane of [
+      'left-third',
+      'right-third',
+      'top-band',
+      'bottom-band',
+    ] as const) {
+      const doc = buildLayeredCanvasDocument({
+        bet: {
+          ...sampleBet,
+          textLane: lane,
+          assetSlot:
+            lane === 'left-third'
+              ? { x: 0.044, y: 0.48, width: 0.37, height: 0.42 }
+              : lane === 'right-third'
+                ? { x: 0.585, y: 0.46, width: 0.37, height: 0.36 }
+                : lane === 'top-band'
+                  ? { x: 0.04, y: 0.56, width: 0.34, height: 0.36 }
+                  : { x: 0.62, y: 0.05, width: 0.33, height: 0.36 },
+        },
+        basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+        screenshotUrl: 'https://res.cloudinary.com/demo/shot.png',
+        screenshotAspectRatio: 3.0,
+        logoUrl: 'https://res.cloudinary.com/demo/logo.png',
+      });
+
+      const headline = doc.layers.find(
+        l => (l as { id?: string }).id === 'headline-text'
+      ) as {
+        transform: { x: number; y: number; width: number; height: number };
+      };
+      const shot = doc.layers.find(
+        l => (l as { id?: string }).id === 'screenshot-card'
+      ) as {
+        transform: { x: number; y: number; width: number; height: number };
+      };
+      const logo = doc.layers.find(
+        l => (l as { id?: string }).id === 'brand-logo'
+      ) as {
+        transform: { x: number; y: number; width: number; height: number };
+      };
+
+      expect(
+        rectsOverlap(headline.transform, shot.transform, MIN_SIBLING_GAP)
+      ).toBe(false);
+      expect(
+        rectsOverlap(headline.transform, logo.transform, MIN_SIBLING_GAP)
+      ).toBe(false);
+      expect(
+        rectsOverlap(shot.transform, logo.transform, MIN_SIBLING_GAP)
+      ).toBe(false);
+
+      for (const box of [headline.transform, shot.transform, logo.transform]) {
+        const hitsDuration =
+          box.x + box.width > SAFE_ZONE_DURATION_X &&
+          box.y + box.height > SAFE_ZONE_DURATION_Y;
+        expect(hitsDuration).toBe(false);
+      }
+    }
+  });
+
+  it('downgrades top-band to a side lane when a close-up face fills the upper band', () => {
+    const face = { x: 420, y: 80, width: 320, height: 360 };
+    const padded = padFaceBox(face);
+    const layout = resolveOverlayLayout({
+      lane: 'top-band',
+      hasHeadline: true,
+      hasScreenshot: true,
+      screenshotAspectRatio: 16 / 10,
+      hasLogo: true,
+      faceBoxes: [face],
+    });
+
+    expect(['left-third', 'right-third']).toContain(layout.effectiveLane);
+    expect(rectsOverlap(layout.headlineRect!, face)).toBe(false);
+    expect(rectsOverlap(layout.screenshotRect!, face)).toBe(false);
+    expect(
+      rectsOverlap(
+        layout.headlineRect!,
+        layout.screenshotRect!,
+        MIN_SIBLING_GAP
+      )
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.headlineRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.screenshotRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+    expect(padded.y).toBeLessThan(face.y);
+  });
+
+  it('fits tall/narrow screenshots (0.4:1) cleanly on right-third without distorting aspect or hitting face', () => {
+    const face = { x: 754, y: 320, width: 300, height: 260 };
+    const layout = resolveOverlayLayout({
+      lane: 'right-third',
+      hasHeadline: true,
+      hasScreenshot: true,
+      screenshotAspectRatio: 0.4,
+      hasLogo: false,
+      faceBoxes: [face],
+    });
+    const shot = layout.screenshotRect!;
+    expect(rectsOverlap(shot, face)).toBe(false);
+    expect(rectsOverlap(shot, layout.headlineRect!, MIN_SIBLING_GAP)).toBe(
+      false
+    );
+    const actualAspect = shot.width / shot.height;
+    expect(actualAspect).toBeGreaterThanOrEqual(0.35);
+    expect(actualAspect).toBeLessThanOrEqual(0.45);
+  });
+
+  it('uses dynamic face-free strips when close-up/multi-face boxes intersect all 4 default lanes', () => {
+    const faces = [
+      { x: 240, y: 170, width: 280, height: 320 },
+      { x: 560, y: 170, width: 280, height: 320 },
+    ];
+    const layout = resolveOverlayLayout({
+      lane: 'top-band',
+      hasHeadline: true,
+      hasScreenshot: true,
+      screenshotAspectRatio: 16 / 10,
+      hasLogo: true,
+      faceBoxes: faces,
+    });
+    for (const face of faces) {
+      expect(rectsOverlap(layout.headlineRect!, face)).toBe(false);
+      expect(rectsOverlap(layout.screenshotRect!, face)).toBe(false);
+      expect(rectsOverlap(layout.logoRect!, face)).toBe(false);
+    }
+    expect(
+      rectsOverlap(
+        layout.headlineRect!,
+        layout.screenshotRect!,
+        MIN_SIBLING_GAP
+      )
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.headlineRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+    expect(
+      rectsOverlap(layout.logoRect!, layout.screenshotRect!, MIN_SIBLING_GAP)
+    ).toBe(false);
+  });
+
+  it('bundles static non-variable TTF fonts with strictly increasing Montserrat weights (400 < 700 < 900)', () => {
+    expect(BUNDLED_FONT_FILES).toHaveLength(5);
+    for (const fontPath of BUNDLED_FONT_FILES) {
+      const buf = fs.readFileSync(fontPath);
+      const numTables = buf.readUInt16BE(4);
+      const tags: string[] = [];
+      for (let i = 0; i < numTables; i += 1) {
+        tags.push(buf.slice(12 + i * 16, 16 + i * 16).toString('ascii'));
+      }
+      expect(tags).not.toContain('fvar');
+      expect(tags).not.toContain('gvar');
+    }
+
+    const measureInk = (weight: number): number => {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="120"><rect width="800" height="120" fill="#000000"/><text x="20" y="85" font-family="Montserrat" font-size="64" font-weight="${weight}" fill="#FFFFFF">YOUTUBE TEST</text></svg>`;
+      const rendered = new Resvg(svg, {
+        fitTo: { mode: 'width', value: 800 },
+        font: {
+          fontFiles: BUNDLED_FONT_FILES,
+          loadSystemFonts: false,
+          defaultFontFamily: 'Montserrat',
+        },
+      }).render();
+      const pixels = rendered.pixels;
+      let ink = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if ((pixels[i] ?? 0) > 128) ink += 1;
+      }
+      return ink;
+    };
+
+    const ink400 = measureInk(400);
+    const ink700 = measureInk(700);
+    const ink900 = measureInk(900);
+    expect(ink700).toBeGreaterThan(ink400 * 1.15);
+    expect(ink900).toBeGreaterThan(ink700 * 1.15);
   });
 });

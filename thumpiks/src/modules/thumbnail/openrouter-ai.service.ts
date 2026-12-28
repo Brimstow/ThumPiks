@@ -2416,6 +2416,210 @@ Rules:
   }
 
   /**
+   * Backwards-compatible wrapper returning only detected face boxes.
+   */
+  async detectFaceRegions(
+    imageBase64: string,
+    timeoutMs = 3_500
+  ): Promise<
+    Array<{
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      confidence: number;
+    }>
+  > {
+    const result = await this.detectFaceRegionsResult(imageBase64, timeoutMs);
+    return result.faces;
+  }
+
+  /**
+   * Fast best-effort human face/head bounding-box detection for deterministic
+   * overlay collision avoidance. Reuses Gemini native box_2d (0..1000) and
+   * flat strict JSON schema without custom temperature. Distinguishes a clean
+   * empty result (`ok: true, faces: []`) from failures (`ok: false, faces: []`).
+   * Never throws.
+   */
+  async detectFaceRegionsResult(
+    imageBase64: string,
+    timeoutMs = 3_500
+  ): Promise<
+    | {
+        ok: true;
+        faces: Array<{
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          confidence: number;
+        }>;
+      }
+    | { ok: false; faces: [] }
+  > {
+    if (!this.apiKey) {
+      logger.warn('[detectFaceRegions] OpenRouter API key not configured');
+      return { ok: false, faces: [] };
+    }
+
+    const model =
+      process.env.OPENROUTER_MODEL_DETECT?.trim() ||
+      'google/gemini-3.1-flash-lite';
+    const imageUrl = imageBase64.startsWith('data:image')
+      ? imageBase64
+      : `data:image/png;base64,${imageBase64}`;
+
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['faces'],
+      properties: {
+        faces: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['ymin', 'xmin', 'ymax', 'xmax', 'confidence'],
+            properties: {
+              ymin: { type: 'integer' },
+              xmin: { type: 'integer' },
+              ymax: { type: 'integer' },
+              xmax: { type: 'integer' },
+              confidence: { type: 'number' },
+            },
+          },
+        },
+      },
+    };
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(`${this.apiUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.apiKey}`,
+          'HTTP-Referer': getFrontendUrl(),
+          'X-Title': 'ThumPiks Face Guard',
+        },
+        body: JSON.stringify({
+          model,
+          provider: { require_parameters: true },
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'face_regions',
+              strict: true,
+              schema,
+            },
+          },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Detect every visible human head/face (including forehead, hair, eyes, nose, mouth, and chin) as tight bounding boxes. Exclude non-human objects, screens, and background clutter. Return integer coordinates ymin, xmin, ymax, xmax normalized 0..1000. Return {"faces": []} if no human face/head is visible.',
+            },
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageUrl } },
+                {
+                  type: 'text',
+                  text: 'Locate up to 4 human heads/faces with ymin, xmin, ymax, xmax (0..1000) and confidence (0..1).',
+                },
+              ],
+            },
+          ],
+          stream: false,
+        }),
+        signal: controller.signal as unknown as NodeFetchAbortSignal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        logger.warn('[detectFaceRegions] API error', {
+          status: res.status,
+          model,
+          errorPreview: errText.slice(0, 300),
+        });
+        return { ok: false, faces: [] };
+      }
+
+      const data = (await res.json()) as OpenRouterChatResponse & {
+        error?: unknown;
+      };
+      if (data.error) {
+        logger.warn('[detectFaceRegions] HTTP 200 provider error', { model });
+        return { ok: false, faces: [] };
+      }
+
+      const rawContent =
+        typeof data.choices?.[0]?.message?.content === 'string'
+          ? data.choices[0].message.content
+          : '';
+      const cleaned = rawContent
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/, '');
+      const parsedJson: unknown = JSON.parse(cleaned);
+
+      const FaceSchema = z.object({
+        faces: z.array(
+          z.object({
+            ymin: z.number().int().min(0).max(1000),
+            xmin: z.number().int().min(0).max(1000),
+            ymax: z.number().int().min(0).max(1000),
+            xmax: z.number().int().min(0).max(1000),
+            confidence: z.number().min(0).max(1),
+          })
+        ),
+      });
+
+      const parsed = FaceSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        logger.warn('[detectFaceRegions] Zod validation failed', {
+          issues: parsed.error.issues.slice(0, 3),
+        });
+        return { ok: false, faces: [] };
+      }
+
+      const faces = parsed.data.faces
+        .filter(f => {
+          if (f.confidence < 0.45) return false;
+          if (f.ymax <= f.ymin || f.xmax <= f.xmin) return false;
+          const areaRatio = ((f.ymax - f.ymin) * (f.xmax - f.xmin)) / 1_000_000;
+          return areaRatio >= 0.002 && areaRatio <= 0.85;
+        })
+        .map(f => {
+          const x = Math.round((f.xmin / 1000) * 1280);
+          const y = Math.round((f.ymin / 1000) * 720);
+          const width = Math.max(
+            1,
+            Math.round(((f.xmax - f.xmin) / 1000) * 1280)
+          );
+          const height = Math.max(
+            1,
+            Math.round(((f.ymax - f.ymin) / 1000) * 720)
+          );
+          return { x, y, width, height, confidence: f.confidence };
+        })
+        .sort((a, b) => b.width * b.height - a.width * a.height)
+        .slice(0, 4);
+      return { ok: true, faces };
+    } catch (err) {
+      logger.warn('[detectFaceRegions] Failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, faces: [] };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  /**
    * Structured multimodal OCR for Tier 3 Grab Text -> native Canvas 2D TextLayer.
    * Uses Gemini native box_2d (0-1000) and restricts font_family to ThumPiks YouTube Google Fonts.
    */

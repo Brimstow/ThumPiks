@@ -34,6 +34,7 @@ import {
 } from './model-tiers.config';
 import { openRouterService } from './thumbnail.shared';
 import {
+  detectImageMimeFromBuffer,
   isAllowedRedirectImageUrl,
   isDataUri,
   normalizeThumbnailImageUrl,
@@ -65,10 +66,14 @@ import {
   computeLogoBox,
   computeScreenshotBox,
   makeBaseLayerFields,
+  reflowOverlaySiblings,
   renderLayeredPreviewPng,
+  sanitizeFaceBoxList,
   scrimSpecForLane,
   textBoxForLane,
+  type BoxRect,
 } from './thumbnail-layered-compositor.service';
+import { checkScreenshotLegibilityWarning } from './thumbnail-variant-generation.service';
 import type {
   PlannedBet,
   TextLane,
@@ -145,6 +150,9 @@ export interface SurgicalEditDeps {
     tier: ModelTierId;
   }) => Promise<string>;
   renderPreview?: typeof renderLayeredPreviewPng;
+  detectFaces?: (
+    imageBase64: string
+  ) => Promise<BoxRect[] | { ok: boolean; faces: BoxRect[] }>;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
   idempotencyStore?: ApiIdempotencyStore<SurgicalEditResult>;
@@ -811,6 +819,7 @@ export async function performSurgicalEdit(
   let usedModel: string | undefined;
   let inMemoryPlateBuffer: Buffer | null = null;
   let nextPlateWatermarked: boolean | undefined;
+  const warnings: string[] = [];
   const cleanupIds: Array<string | undefined> = [];
 
   try {
@@ -899,6 +908,36 @@ export async function performSurgicalEdit(
     )
       ? (manifest.textPreset as TextPresetId)
       : 'beast';
+    let storedFaceBoxes: BoxRect[] = sanitizeFaceBoxList(manifest.faceBoxes);
+    const rawSlot = manifest.assetSlot as
+      | Partial<{ x: number; y: number; width: number; height: number }>
+      | undefined;
+    const storedAssetSlot =
+      rawSlot &&
+      typeof rawSlot === 'object' &&
+      typeof rawSlot.x === 'number' &&
+      typeof rawSlot.y === 'number' &&
+      typeof rawSlot.width === 'number' &&
+      typeof rawSlot.height === 'number' &&
+      Number.isFinite(rawSlot.x) &&
+      Number.isFinite(rawSlot.y) &&
+      Number.isFinite(rawSlot.width) &&
+      Number.isFinite(rawSlot.height) &&
+      rawSlot.x >= 0 &&
+      rawSlot.x <= 1 &&
+      rawSlot.y >= 0 &&
+      rawSlot.y <= 1 &&
+      rawSlot.width > 0 &&
+      rawSlot.width <= 1 &&
+      rawSlot.height > 0 &&
+      rawSlot.height <= 1
+        ? {
+            x: rawSlot.x,
+            y: rawSlot.y,
+            width: rawSlot.width,
+            height: rawSlot.height,
+          }
+        : undefined;
     const pseudoBet: PlannedBet = {
       textLane: validated.lane ?? activeLane,
       archetype: 'emotion-reaction',
@@ -938,7 +977,8 @@ export async function performSurgicalEdit(
         };
       }
 
-      const plateDataUri = `data:image/png;base64,${initialPlateBuffer.toString('base64')}`;
+      const plateMime = detectImageMimeFromBuffer(initialPlateBuffer);
+      const plateDataUri = `data:${plateMime};base64,${initialPlateBuffer.toString('base64')}`;
       const surgicalPrompt = buildSurgicalPixelPrompt(
         validated.scope,
         validated.prompt!
@@ -982,24 +1022,81 @@ export async function performSurgicalEdit(
       // Keep the CLEAN edited buffer in memory so the composited preview is watermarked at most ONCE
       inMemoryPlateBuffer = cleanEditedBuffer;
 
-      const plateWm = await watermarkImageUrls(userId, [editedRaw], {
-        skipCleanOriginalUpload: true,
-      });
-      nextPlateWatermarked = Boolean(plateWm.watermarked);
-      const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
-      cleanupIds.push(plateWm.displayPublicIds?.[0]);
-      const plateBufNew = await resolveBuffer(plateCandidate);
-      if (!plateBufNew) {
-        throw new Error('Could not load watermarked base plate image');
-      }
-      const plateUpload = isAllowedRedirectImageUrl(plateCandidate)
-        ? { imageUrl: plateCandidate }
-        : await uploadImageBuffer(
-            plateBufNew,
-            `plate-${uuidv4()}`,
-            plateCandidate
+      // Run best-effort face detection CONCURRENTLY with plate watermark & upload
+      // so face detection overlaps with storage I/O instead of blocking sequentially.
+      const faceDetectTask = (async () => {
+        try {
+          const detector =
+            deps.detectFaces ??
+            (b64 => openRouterService.detectFaceRegionsResult(b64));
+          const editedMime = detectImageMimeFromBuffer(cleanEditedBuffer);
+          const rawDetection = await detector(
+            `data:${editedMime};base64,${cleanEditedBuffer.toString('base64')}`
           );
-      cleanupIds.push(plateUpload.publicId);
+          return Array.isArray(rawDetection)
+            ? { ok: true, faces: rawDetection }
+            : rawDetection;
+        } catch (faceErr) {
+          logger.warn(
+            'Surgical edit face refresh failed; keeping prior boxes',
+            {
+              userId,
+              thumbnailId,
+              error:
+                faceErr instanceof Error ? faceErr.message : String(faceErr),
+            }
+          );
+          return { ok: false, faces: [] as BoxRect[] };
+        }
+      })();
+
+      const plateUploadTask = (async () => {
+        const plateWm = await watermarkImageUrls(userId, [editedRaw], {
+          skipCleanOriginalUpload: true,
+        });
+        const wmFlag = Boolean(plateWm.watermarked);
+        const plateCandidate = plateWm.displayUrls[0] ?? editedRaw;
+        cleanupIds.push(plateWm.displayPublicIds?.[0]);
+        const plateBufNew = await resolveBuffer(plateCandidate);
+        if (!plateBufNew) {
+          throw new Error('Could not load watermarked base plate image');
+        }
+        const plateUpload = isAllowedRedirectImageUrl(plateCandidate)
+          ? { imageUrl: plateCandidate }
+          : await uploadImageBuffer(
+              plateBufNew,
+              `plate-${uuidv4()}`,
+              plateCandidate
+            );
+        cleanupIds.push(plateUpload.publicId);
+        return { plateUpload, wmFlag };
+      })();
+
+      const [{ plateUpload, wmFlag }, detectionResult] = await Promise.all([
+        plateUploadTask,
+        faceDetectTask,
+      ]);
+      nextPlateWatermarked = wmFlag;
+
+      if (detectionResult?.ok === true) {
+        const sanitized = sanitizeFaceBoxList(detectionResult.faces);
+        storedFaceBoxes = sanitized;
+        if (sanitized.length > 0) {
+          manifest.faceBoxes = storedFaceBoxes;
+        } else {
+          delete manifest.faceBoxes;
+        }
+      }
+
+      if (storedFaceBoxes.length > 0) {
+        const { effectiveLane } = reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'bg-plate',
+          lane: activeLane,
+          faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
+        });
+        manifest.textLane = effectiveLane;
+      }
 
       upsertLayer(
         doc,
@@ -1028,6 +1125,7 @@ export async function performSurgicalEdit(
     } else if (validated.scope === 'text') {
       if (validated.remove) {
         removeLayer(doc, 'headline-text');
+        delete manifest.headline;
       } else {
         const existingText = doc.layers.find(
           l => (l as { id?: string }).id === 'headline-text'
@@ -1071,7 +1169,14 @@ export async function performSurgicalEdit(
           hardShadow: preset.hardShadow,
           liftShadow: false,
         } as unknown as Prisma.InputJsonObject);
-        manifest.textLane = pseudoBet.textLane;
+        const { effectiveLane } = reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'headline-text',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
+          allowFaceReflow: validated.lane === undefined,
+        });
+        manifest.textLane = effectiveLane;
         manifest.textPreset = pseudoBet.textPreset;
         manifest.headline = content;
       }
@@ -1126,6 +1231,7 @@ export async function performSurgicalEdit(
     } else if (validated.scope === 'logo') {
       if (validated.remove) {
         removeLayer(doc, 'brand-logo');
+        manifest.hasLogo = false;
       } else if (normalizedAsset) {
         const uploaded = await uploadImageBuffer(
           normalizedAsset.buffer,
@@ -1153,11 +1259,22 @@ export async function performSurgicalEdit(
             sharpen: 0,
           },
         } as unknown as Prisma.InputJsonObject);
+        reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'brand-logo',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
+          logoAspectRatio:
+            normalizedAsset.height > 0
+              ? normalizedAsset.width / normalizedAsset.height
+              : 1,
+        });
         manifest.hasLogo = true;
       }
     } else if (validated.scope === 'screenshot') {
       if (validated.remove) {
         removeLayer(doc, 'screenshot-card');
+        manifest.hasScreenshot = false;
       } else if (normalizedAsset) {
         const uploaded = await uploadImageBuffer(
           normalizedAsset.buffer,
@@ -1197,6 +1314,22 @@ export async function performSurgicalEdit(
             shadow: true,
           },
         } as unknown as Prisma.InputJsonObject);
+        const shotAspect =
+          normalizedAsset.height > 0
+            ? normalizedAsset.width / normalizedAsset.height
+            : 16 / 10;
+        const shotWarn = checkScreenshotLegibilityWarning(
+          normalizedAsset.width,
+          normalizedAsset.height
+        );
+        if (shotWarn) warnings.push(shotWarn);
+        reflowOverlaySiblings(doc, {
+          pinnedLayerId: 'screenshot-card',
+          lane: pseudoBet.textLane,
+          faceBoxes: storedFaceBoxes,
+          ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
+          screenshotAspectRatio: shotAspect,
+        });
         manifest.hasScreenshot = true;
       }
     } else if (validated.scope === 'callout') {
@@ -1481,6 +1614,7 @@ export async function performSurgicalEdit(
       exportUrl: `/api/thumbnails/${encodeURIComponent(thumbnail.id)}/export`,
       studioPath: buildStudioPath(thumbnail.id),
       studioUrl: buildStudioUrl(thumbnail.id),
+      ...(warnings.length > 0 ? { warnings } : {}),
       canvasDocument: doc,
     };
 

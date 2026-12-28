@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   validateGitRef,
   parseArgs,
+  parseQodoReviewOutput,
   runGate,
 } from '../aiops-pre-pr-gate.mjs';
 
@@ -187,7 +188,128 @@ describe('runGate', () => {
     assert.equal(res.exitCode, 0);
     const qodoCall = invocations.find(i => String(i.cmd).toLowerCase().includes('qodo'));
     assert.ok(qodoCall);
-    assert.deepEqual(qodoCall.args, ['review', '--target', 'origin/staging']);
+    assert.deepEqual(qodoCall.args, ['review', '--target', 'origin/staging', '--json']);
+  });
+
+  it('fails gate on open action_required Qodo finding even when qodo exits 0', async () => {
+    const qodoPayload = JSON.stringify({
+      findings: [
+        {
+          id: 'f-block',
+          title: 'Missing null guard',
+          action_level: 'action_required',
+          attribution_status: 'pending',
+          location: { file_path: 'thumpiks/src/a.ts', start_line: 42 },
+        },
+        {
+          id: 'f-closed',
+          title: 'Already fixed',
+          action_level: 'action_required',
+          attribution_status: 'implemented',
+        },
+      ],
+    });
+    const runCommand = async (cmd, args) => {
+      if (args.includes('audit')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ metadata: { vulnerabilities: { critical: 0, high: 0 } } }),
+          stderr: '',
+        };
+      }
+      if (String(cmd).toLowerCase().includes('qodo')) {
+        return { code: 0, stdout: qodoPayload, stderr: '' };
+      }
+      return { code: 0, stdout: 'ok', stderr: '' };
+    };
+
+    const res = await runGate({
+      argv: ['--target', 'staging'],
+      runCommand,
+      cwd: 'B:\\tmp\\thumpiks-main',
+    });
+    assert.equal(res.exitCode, 1);
+    const step = res.report.steps.find(s => s.name === 'qodo_review');
+    assert.equal(step.status, 'fail');
+    assert.match(step.detail, /action_required=1/);
+    assert.match(step.detail, /Missing null guard/);
+  });
+
+  it('warns on remediation_recommended findings by default, fails under --strict-qodo, and handles finding_state buckets', async () => {
+    const qodoPayload = JSON.stringify({
+      findings: [
+        {
+          id: 'f-rec',
+          title: 'Unchecked fallback',
+          action_level: 'remediation_recommended',
+          attribution_status: 'pending',
+          location: { file_path: 'thumpiks/src/b.ts', start_line: 10 },
+        },
+        {
+          id: 'f-res',
+          title: 'Resolved item',
+          action_level: 'action_required',
+          attribution_status: 'pending',
+        },
+      ],
+      finding_state: {
+        introduced: ['f-rec'],
+        still_open: [],
+        resolved: ['f-res'],
+        dismissed: [],
+      },
+    });
+    const parsed = parseQodoReviewOutput(`log line\n${qodoPayload}\n`);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.blocking, 0);
+    assert.equal(parsed.recommended, 1);
+
+    const runCommand = async (cmd, args) => {
+      if (args.includes('audit')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ metadata: { vulnerabilities: { critical: 0, high: 0 } } }),
+          stderr: '',
+        };
+      }
+      if (String(cmd).toLowerCase().includes('qodo')) {
+        return { code: 0, stdout: qodoPayload, stderr: '' };
+      }
+      return { code: 0, stdout: 'ok', stderr: '' };
+    };
+
+    const adv = await runGate({
+      argv: ['--target', 'staging'],
+      runCommand,
+      cwd: 'B:\\tmp\\thumpiks-main',
+    });
+    assert.equal(adv.exitCode, 0);
+    assert.equal(adv.report.steps.find(s => s.name === 'qodo_review').status, 'warn');
+
+    const strict = await runGate({
+      argv: ['--target', 'staging', '--strict-qodo'],
+      runCommand,
+      cwd: 'B:\\tmp\\thumpiks-main',
+    });
+    assert.equal(strict.exitCode, 1);
+    assert.equal(strict.report.steps.find(s => s.name === 'qodo_review').status, 'fail');
+  });
+
+  it('passes when all Qodo findings are closed/dismissed', async () => {
+    const qodoPayload = JSON.stringify({
+      findings: [
+        { id: 'f-1', title: 'Old', action_level: 'action_required', attribution_status: 'dismissed' },
+        { id: 'f-2', title: 'Info', action_level: 'informational', attribution_status: 'pending' },
+      ],
+    });
+    const parsed = parseQodoReviewOutput(qodoPayload);
+    assert.equal(parsed.blocking, 0);
+    assert.equal(parsed.recommended, 0);
+    assert.equal(parsed.informational, 1);
+
+    const bomParsed = parseQodoReviewOutput(`\uFEFF${qodoPayload}`);
+    assert.equal(bomParsed.ok, true);
+    assert.equal(bomParsed.informational, 1);
   });
 
   it('skips missing qodo binary (ENOENT) by default and fails with --strict-qodo', async () => {

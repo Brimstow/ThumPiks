@@ -81,11 +81,14 @@ import {
 } from './youtube-inspire.util';
 import {
   planThumbnailBets,
+  sanitizePlannerFallbackReason,
   type PlannedBet,
 } from './thumbnail-planner.service';
 import {
   buildLayeredCanvasDocument,
   renderLayeredPreviewPng,
+  sanitizeFaceBoxList,
+  type BoxRect,
 } from './thumbnail-layered-compositor.service';
 import { stripNulBytes } from './types';
 
@@ -158,7 +161,9 @@ export interface GenerateVariantsResponseBody {
   projectUrl?: string;
   brandKitApplied?: boolean;
   plannerFallback?: boolean;
+  plannerFallbackReason?: string;
   plannerModel?: string;
+  warnings?: string[];
   requested?: number;
   succeeded?: number;
   failed?: number;
@@ -208,6 +213,7 @@ export interface GenerateVariantsDeps {
   ) => Promise<BrandPromptContext | null>;
   planBets?: typeof planThumbnailBets;
   renderPreview?: typeof renderLayeredPreviewPng;
+  detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
   fetchYouTubeInspire?: typeof fetchYouTubeInspireImage;
   unitCost?: number;
   idempotencyKey?: string;
@@ -779,6 +785,37 @@ async function runWithConcurrencyLimit<T, R>(
   return results;
 }
 
+export function buildLayeredVariantTitle(
+  headline: string,
+  archetype: string,
+  maxTotalLength = 64
+): string {
+  const cleanHeadline = headline.replace(/\s+/g, ' ').trim();
+  const cleanArchetype = archetype.trim();
+  const suffix = cleanArchetype ? ` (${cleanArchetype})` : '';
+  if (!cleanHeadline) {
+    return cleanArchetype || 'Thumbnail';
+  }
+  const budget = Math.max(0, maxTotalLength - Array.from(suffix).length);
+  if (budget === 0) {
+    return Array.from(cleanArchetype || cleanHeadline)
+      .slice(0, maxTotalLength)
+      .join('');
+  }
+  const headChars = Array.from(cleanHeadline);
+  if (headChars.length <= budget) {
+    return `${cleanHeadline}${suffix}`;
+  }
+  const slice = headChars.slice(0, budget).join('');
+  const lastSpace = slice.lastIndexOf(' ');
+  const head = (
+    lastSpace >= Math.floor(slice.length * 0.4)
+      ? slice.slice(0, lastSpace)
+      : slice
+  ).trim();
+  return `${head}${suffix}`;
+}
+
 export function buildVariantTitle(
   prompt: string,
   index: number,
@@ -893,6 +930,28 @@ async function resolveTypedAssets(
   return out;
 }
 
+export function checkScreenshotLegibilityWarning(
+  width: number,
+  height: number
+): string | null {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    height <= 0 ||
+    width <= 0
+  ) {
+    return null;
+  }
+  const ratio = width / height;
+  if (ratio > 2.5) {
+    return `Screenshot aspect ratio (${ratio.toFixed(2)}:1) exceeds 2.5:1; it may be unreadable at 168x94 mobile scale. Crop to a taller focused widget (<= 2.5:1).`;
+  }
+  if (ratio < 0.4) {
+    return `Screenshot aspect ratio (${ratio.toFixed(2)}:1) is very tall/narrow; it may be unreadable at 168x94 mobile scale. Crop to a wider focused region (>= 0.4:1).`;
+  }
+  return null;
+}
+
 async function persistSingleVariant(params: {
   userId: string;
   projectId: string;
@@ -905,6 +964,7 @@ async function persistSingleVariant(params: {
   layered?: boolean;
   bet?: PlannedBet;
   plannerFallback?: boolean;
+  plannerFallbackReason?: string;
   plannerModel?: string;
   logoAsset?: NormalizedUploadedAsset;
   logoUrl?: string;
@@ -912,6 +972,7 @@ async function persistSingleVariant(params: {
   screenshotUrl?: string;
   inspireVideoId?: string;
   renderPreview?: typeof renderLayeredPreviewPng;
+  detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
 }): Promise<GeneratedVariantSummary> {
   const prisma = getPrisma();
 
@@ -919,6 +980,8 @@ async function persistSingleVariant(params: {
   let basePlateUrl: string | undefined;
   let plateWatermarked = false;
   let canvasDocument: ReturnType<typeof buildLayeredCanvasDocument> | undefined;
+  let detectedFaceBoxes: BoxRect[] = [];
+  let resolvedTextLane: string | undefined;
   let previewSourceUrl = params.rawImageUrl;
 
   try {
@@ -950,25 +1013,62 @@ async function persistSingleVariant(params: {
           ? params.rawImageUrl
           : cleanPlateDataUri;
 
-      // 2. Watermark the base plate for canvasDocument.layers[0].src WITHOUT
-      //    uploading a redundant clean original or binding it to the cache.
-      const plateWm = await watermarkImageUrls(params.userId, [plateWmInput], {
-        skipCleanOriginalUpload: true,
-      });
-      plateWatermarked = Boolean(plateWm.watermarked);
-      const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
-      cleanupIds.push(plateWm.displayPublicIds?.[0]);
+      // 2. Watermark/upload base plate CONCURRENTLY with best-effort post-plate face detection
+      //    so face detection latency overlaps with storage I/O instead of blocking sequentially.
+      const detectFacesTask: Promise<BoxRect[]> = cleanPlateDataUri
+        ? (async () => {
+            try {
+              const detector =
+                params.detectFaces ??
+                (b64 => openRouterService.detectFaceRegions(b64));
+              const faces = await detector(cleanPlateDataUri);
+              return sanitizeFaceBoxList(faces);
+            } catch (faceErr) {
+              logger.warn(
+                'Post-plate face detection failed; using lane defaults',
+                {
+                  userId: params.userId,
+                  error:
+                    faceErr instanceof Error
+                      ? faceErr.message
+                      : String(faceErr),
+                }
+              );
+              return [];
+            }
+          })()
+        : Promise.resolve([]);
 
-      const plateUpload = await uploadVariantIfNeeded(
-        plateCandidate,
-        `plate-${uuidv4()}`,
-        {
-          preserveInlineFallback:
-            plateWm.watermarked && isDataUri(plateCandidate),
-        }
-      );
+      const uploadPlateTask = (async () => {
+        const plateWm = await watermarkImageUrls(
+          params.userId,
+          [plateWmInput],
+          {
+            skipCleanOriginalUpload: true,
+          }
+        );
+        const wmFlag = Boolean(plateWm.watermarked);
+        const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
+        cleanupIds.push(plateWm.displayPublicIds?.[0]);
+
+        const plateUpload = await uploadVariantIfNeeded(
+          plateCandidate,
+          `plate-${uuidv4()}`,
+          {
+            preserveInlineFallback: wmFlag && isDataUri(plateCandidate),
+          }
+        );
+        cleanupIds.push(plateUpload.publicId);
+        return { plateUpload, wmFlag };
+      })();
+
+      const [{ plateUpload, wmFlag }, facesResult] = await Promise.all([
+        uploadPlateTask,
+        detectFacesTask,
+      ]);
+      plateWatermarked = wmFlag;
       basePlateUrl = plateUpload.imageUrl;
-      cleanupIds.push(plateUpload.publicId);
+      detectedFaceBoxes = facesResult;
 
       canvasDocument = buildLayeredCanvasDocument({
         bet: params.bet,
@@ -988,7 +1088,24 @@ async function persistSingleVariant(params: {
                 params.screenshotAsset.width / params.screenshotAsset.height,
             }
           : {}),
+        ...(detectedFaceBoxes.length > 0
+          ? { faceBoxes: detectedFaceBoxes }
+          : {}),
       });
+
+      const scrimLayer = canvasDocument.layers.find(
+        l => (l as { id?: string }).id === 'adaptive-scrim'
+      ) as { scrimConfig?: { direction?: string } } | undefined;
+      const dirToLane: Record<string, string> = {
+        left: 'left-third',
+        right: 'right-third',
+        top: 'top-band',
+        bottom: 'bottom-band',
+      };
+      resolvedTextLane =
+        (scrimLayer?.scrimConfig?.direction &&
+          dirToLane[scrimLayer.scrimConfig.direction]) ||
+        params.bet.textLane;
 
       // 3. Render deterministic preview PNG from the CLEAN base plate buffer
       try {
@@ -1064,15 +1181,24 @@ async function persistSingleVariant(params: {
             canvasDocument,
             generationManifest: {
               archetype: params.bet.archetype,
-              textLane: params.bet.textLane,
+              textLane: resolvedTextLane ?? params.bet.textLane,
               textPreset: params.bet.textPreset,
               headline: params.bet.headline,
               palette: params.bet.palette,
               plannerFallback: Boolean(params.plannerFallback),
+              ...(params.plannerFallbackReason
+                ? { plannerFallbackReason: params.plannerFallbackReason }
+                : {}),
               plannerModel: params.plannerModel ?? null,
               hasLogo: Boolean(params.logoUrl),
               hasScreenshot: Boolean(params.screenshotUrl),
               inspireVideoId: params.inspireVideoId ?? null,
+              ...(params.bet.assetSlot
+                ? { assetSlot: params.bet.assetSlot }
+                : {}),
+              ...(detectedFaceBoxes.length > 0
+                ? { faceBoxes: detectedFaceBoxes }
+                : {}),
             },
           }
         : {}),
@@ -1134,7 +1260,7 @@ async function persistSingleVariant(params: {
         ? {
             layered: true,
             archetype: params.bet.archetype,
-            textLane: params.bet.textLane,
+            textLane: resolvedTextLane ?? params.bet.textLane,
             headline: params.bet.headline,
           }
         : {}),
@@ -1335,9 +1461,19 @@ export async function generateThumbnailVariants(
   // 5b. Two-Stage Planner pass (0 extra credits) + upload shared crisp assets
   let plannedBets: PlannedBet[] | undefined;
   let plannerFallback: boolean | undefined;
+  let plannerFallbackReason: string | undefined;
   let plannerModel: string | undefined;
   let uploadedLogo: { imageUrl: string; publicId?: string } | undefined;
   let uploadedScreenshot: { imageUrl: string; publicId?: string } | undefined;
+  const warnings: string[] = [];
+
+  if (resolvedAssets.screenshot) {
+    const shotWarn = checkScreenshotLegibilityWarning(
+      resolvedAssets.screenshot.width,
+      resolvedAssets.screenshot.height
+    );
+    if (shotWarn) warnings.push(shotWarn);
+  }
 
   if (validated.layered) {
     try {
@@ -1358,6 +1494,9 @@ export async function generateThumbnailVariants(
       });
       plannedBets = planResult.bets;
       plannerFallback = planResult.plannerFallback;
+      plannerFallbackReason = planResult.plannerFallback
+        ? sanitizePlannerFallbackReason(planResult.fallbackReason)
+        : undefined;
       plannerModel = planResult.plannerModel;
 
       if (resolvedAssets.logo) {
@@ -1394,8 +1533,16 @@ export async function generateThumbnailVariants(
             failed: validated.variants,
             creditsCharged: refunded ? 0 : totalCost,
             creditsRefunded: refunded ? totalCost : 0,
-            ...(!refunded ? { refundPending: true } : {}),
+            ...(refunded ? {} : { refundPending: true }),
             ...(idempotencyStatus ? { idempotencyStatus } : {}),
+            ...(validated.layered && plannerFallback !== undefined
+              ? {
+                  plannerFallback,
+                  ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
+                  ...(plannerModel ? { plannerModel } : {}),
+                }
+              : {}),
+            ...(warnings.length > 0 ? { warnings } : {}),
             errors: [{ index: 0, message: prepMessage }],
           }
         );
@@ -1468,13 +1615,10 @@ export async function generateThumbnailVariants(
         return persistSingleVariant({
           userId,
           projectId: targetProjectId,
-          title: buildVariantTitle(
+          title:
             validated.layered && bet?.headline
-              ? `${bet.headline} — ${validated.prompt}`
-              : validated.prompt,
-            index,
-            validated.variants
-          ),
+              ? buildLayeredVariantTitle(bet.headline, bet.archetype)
+              : buildVariantTitle(validated.prompt, index, validated.variants),
           prompt: validated.prompt,
           style: validated.style,
           tier: validated.tier,
@@ -1483,6 +1627,7 @@ export async function generateThumbnailVariants(
           layered: validated.layered,
           ...(bet ? { bet } : {}),
           ...(plannerFallback !== undefined ? { plannerFallback } : {}),
+          ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
           ...(plannerModel !== undefined ? { plannerModel } : {}),
           ...(resolvedAssets.logo ? { logoAsset: resolvedAssets.logo } : {}),
           ...(uploadedLogo ? { logoUrl: uploadedLogo.imageUrl } : {}),
@@ -1496,6 +1641,7 @@ export async function generateThumbnailVariants(
             ? { inspireVideoId: resolvedAssets.inspireVideoId }
             : {}),
           ...(deps.renderPreview ? { renderPreview: deps.renderPreview } : {}),
+          ...(deps.detectFaces ? { detectFaces: deps.detectFaces } : {}),
         });
       }
     );
@@ -1549,6 +1695,14 @@ export async function generateThumbnailVariants(
           creditsRefunded: refunded ? totalCost : 0,
           ...(!refunded ? { refundPending: true } : {}),
           ...(idempotencyStatus ? { idempotencyStatus } : {}),
+          ...(validated.layered && plannerFallback !== undefined
+            ? {
+                plannerFallback,
+                ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
+                ...(plannerModel ? { plannerModel } : {}),
+              }
+            : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
           errors,
         }
       );
@@ -1587,8 +1741,13 @@ export async function generateThumbnailVariants(
         projectUrl: buildProjectUrl(resolvedProjectId),
         brandKitApplied,
         ...(validated.layered && plannerFallback !== undefined
-          ? { plannerFallback, ...(plannerModel ? { plannerModel } : {}) }
+          ? {
+              plannerFallback,
+              ...(plannerFallbackReason ? { plannerFallbackReason } : {}),
+              ...(plannerModel ? { plannerModel } : {}),
+            }
           : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
         requested: validated.variants,
         succeeded,
         failed,

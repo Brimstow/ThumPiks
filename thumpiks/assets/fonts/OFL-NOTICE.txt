@@ -8,7 +8,9 @@ thumbnail typography rasterization via @resvg/resvg-js:
   Source: https://github.com/google/fonts/tree/main/ofl/anton
 - BebasNeue-Regular.ttf (Copyright Ryoichi Tsunekawa / Dharma Type, OFL-1.1)
   Source: https://github.com/google/fonts/tree/main/ofl/bebasneue
+- Montserrat-Regular.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
+- Montserrat-Bold.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
 - Montserrat-Black.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
-  Source: https://github.com/google/fonts/tree/main/ofl/montserrat
+  Source: https://github.com/JulietaUla/Montserrat/tree/master/fonts/ttf
 
 License text: https://openfontlicense.org/open-font-license-official-text/

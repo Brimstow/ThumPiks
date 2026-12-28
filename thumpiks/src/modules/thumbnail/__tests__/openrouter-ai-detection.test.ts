@@ -25,21 +25,30 @@ function makeMockFetchResponse(body: any, status = 200) {
 
 /** Build a tool_calls response for detectObjects (Gemini native path) */
 function makeToolCallsResponse(
-  objects: Array<{ label: string; category: string; confidence: number; box_2d: number[] }>
+  objects: Array<{
+    label: string;
+    category: string;
+    confidence: number;
+    box_2d: number[];
+  }>
 ) {
   return makeMockFetchResponse({
-    choices: [{
-      message: {
-        tool_calls: [{
-          id: 'call_detect_1',
-          type: 'function',
-          function: {
-            name: 'report_detected_objects',
-            arguments: JSON.stringify({ objects }),
-          },
-        }],
+    choices: [
+      {
+        message: {
+          tool_calls: [
+            {
+              id: 'call_detect_1',
+              type: 'function',
+              function: {
+                name: 'report_detected_objects',
+                arguments: JSON.stringify({ objects }),
+              },
+            },
+          ],
+        },
       },
-    }],
+    ],
   });
 }
 
@@ -53,9 +62,11 @@ function makeContentResponse(content: string) {
 /** Mock 5 Reka category calls where only specific indices have content */
 function mockRekaCategories(contentByIndex: Record<number, string> = {}) {
   for (let i = 0; i < 5; i++) {
-    mockFetch.mockResolvedValueOnce(makeMockFetchResponse({
-      choices: [{ message: { content: contentByIndex[i] ?? '' } }],
-    }));
+    mockFetch.mockResolvedValueOnce(
+      makeMockFetchResponse({
+        choices: [{ message: { content: contentByIndex[i] ?? '' } }],
+      })
+    );
   }
 }
 
@@ -83,11 +94,28 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
   // =========================================================================
   describe('detectObjects (tool_calls path)', () => {
     it('should parse valid tool_call response with objects', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'person in suit', category: 'foreground', confidence: 0.95, box_2d: [100, 200, 800, 600] },
-        { label: 'text: TOP 10', category: 'text', confidence: 0.92, box_2d: [20, 100, 120, 900] },
-        { label: 'mountain range', category: 'background', confidence: 0.85, box_2d: [0, 0, 400, 1000] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'person in suit',
+            category: 'foreground',
+            confidence: 0.95,
+            box_2d: [100, 200, 800, 600],
+          },
+          {
+            label: 'text: TOP 10',
+            category: 'text',
+            confidence: 0.92,
+            box_2d: [20, 100, 120, 900],
+          },
+          {
+            label: 'mountain range',
+            category: 'background',
+            confidence: 0.85,
+            box_2d: [0, 0, 400, 1000],
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -136,11 +164,28 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should deduplicate overlapping detections (IoU > 0.7)', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'person', category: 'foreground', confidence: 0.95, box_2d: [100, 200, 800, 600] },
-        { label: 'person duplicate', category: 'foreground', confidence: 0.80, box_2d: [110, 210, 790, 590] },
-        { label: 'text', category: 'text', confidence: 0.9, box_2d: [10, 10, 50, 200] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'person',
+            category: 'foreground',
+            confidence: 0.95,
+            box_2d: [100, 200, 800, 600],
+          },
+          {
+            label: 'person duplicate',
+            category: 'foreground',
+            confidence: 0.8,
+            box_2d: [110, 210, 790, 590],
+          },
+          {
+            label: 'text',
+            category: 'text',
+            confidence: 0.9,
+            box_2d: [10, 10, 50, 200],
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -149,9 +194,16 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should default category to foreground when invalid', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'thing', category: 'invalid_category', confidence: 0.8, box_2d: [10, 20, 50, 80] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'thing',
+            category: 'invalid_category',
+            confidence: 0.8,
+            box_2d: [10, 20, 50, 80],
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -159,10 +211,22 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should default confidence to 0.5 when missing or out of range', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'object', category: 'foreground', confidence: undefined as any, box_2d: [10, 20, 50, 80] },
-        { label: 'object2', category: 'foreground', confidence: 1.5, box_2d: [100, 200, 300, 400] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'object',
+            category: 'foreground',
+            confidence: undefined as any,
+            box_2d: [10, 20, 50, 80],
+          },
+          {
+            label: 'object2',
+            category: 'foreground',
+            confidence: 1.5,
+            box_2d: [100, 200, 300, 400],
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -171,12 +235,34 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should skip items with invalid bounding boxes', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'valid', category: 'foreground', confidence: 0.9, box_2d: [10, 20, 50, 80] },
-        { label: 'missing box', category: 'foreground', confidence: 0.9, box_2d: undefined as any },
-        { label: 'wrong length', category: 'foreground', confidence: 0.9, box_2d: [10, 20, 50] as any },
-        { label: 'non-numeric', category: 'foreground', confidence: 0.9, box_2d: ['a', 'b', 'c', 'd'] as any },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'valid',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [10, 20, 50, 80],
+          },
+          {
+            label: 'missing box',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: undefined as any,
+          },
+          {
+            label: 'wrong length',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [10, 20, 50] as any,
+          },
+          {
+            label: 'non-numeric',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: ['a', 'b', 'c', 'd'] as any,
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -185,10 +271,22 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should skip items with empty labels', async () => {
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: '', category: 'foreground', confidence: 0.9, box_2d: [10, 20, 50, 80] },
-        { label: 'valid', category: 'foreground', confidence: 0.9, box_2d: [100, 200, 300, 400] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: '',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [10, 20, 50, 80],
+          },
+          {
+            label: 'valid',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [100, 200, 300, 400],
+          },
+        ])
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -223,20 +321,26 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should return empty array when tool_call arguments are unparseable', async () => {
-      mockFetch.mockResolvedValueOnce(makeMockFetchResponse({
-        choices: [{
-          message: {
-            tool_calls: [{
-              id: 'call_1',
-              type: 'function',
-              function: {
-                name: 'report_detected_objects',
-                arguments: 'not valid json',
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({
+          choices: [
+            {
+              message: {
+                tool_calls: [
+                  {
+                    id: 'call_1',
+                    type: 'function',
+                    function: {
+                      name: 'report_detected_objects',
+                      arguments: 'not valid json',
+                    },
+                  },
+                ],
               },
-            }],
-          },
-        }],
-      }));
+            },
+          ],
+        })
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -249,11 +353,18 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
   // =========================================================================
   describe('detectObjects (parseDetectionFallback path)', () => {
     const validJsonArray = [
-      { label: 'car', category: 'foreground', confidence: 0.9, box_2d: [50, 100, 300, 400] },
+      {
+        label: 'car',
+        category: 'foreground',
+        confidence: 0.9,
+        box_2d: [50, 100, 300, 400],
+      },
     ];
 
     it('should fall back to text parsing when no tool_calls in response', async () => {
-      mockFetch.mockResolvedValueOnce(makeContentResponse(JSON.stringify(validJsonArray)));
+      mockFetch.mockResolvedValueOnce(
+        makeContentResponse(JSON.stringify(validJsonArray))
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -262,7 +373,8 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should handle markdown-wrapped JSON in fallback', async () => {
-      const markdownWrapped = '```json\n' + JSON.stringify(validJsonArray) + '\n```';
+      const markdownWrapped =
+        '```json\n' + JSON.stringify(validJsonArray) + '\n```';
       mockFetch.mockResolvedValueOnce(makeContentResponse(markdownWrapped));
 
       const result = await service.detectObjects('base64data');
@@ -273,11 +385,23 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
 
     it('should handle JSON object wrapping an array in fallback', async () => {
       const detections = [
-        { label: 'p1', category: 'foreground', confidence: 0.9, box_2d: [10, 20, 50, 80] },
-        { label: 'p2', category: 'text', confidence: 0.8, box_2d: [100, 200, 300, 400] },
+        {
+          label: 'p1',
+          category: 'foreground',
+          confidence: 0.9,
+          box_2d: [10, 20, 50, 80],
+        },
+        {
+          label: 'p2',
+          category: 'text',
+          confidence: 0.8,
+          box_2d: [100, 200, 300, 400],
+        },
       ];
       const wrapped = { detections, count: 2 };
-      mockFetch.mockResolvedValueOnce(makeContentResponse(JSON.stringify(wrapped)));
+      mockFetch.mockResolvedValueOnce(
+        makeContentResponse(JSON.stringify(wrapped))
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -287,9 +411,16 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
 
     it('should accept alternative field names (name, bounding_box) in fallback', async () => {
       const altFields = [
-        { name: 'car', category: 'foreground', confidence: 0.9, bounding_box: [50, 100, 300, 400] },
+        {
+          name: 'car',
+          category: 'foreground',
+          confidence: 0.9,
+          bounding_box: [50, 100, 300, 400],
+        },
       ];
-      mockFetch.mockResolvedValueOnce(makeContentResponse(JSON.stringify(altFields)));
+      mockFetch.mockResolvedValueOnce(
+        makeContentResponse(JSON.stringify(altFields))
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -306,7 +437,9 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should handle non-JSON text response gracefully', async () => {
-      mockFetch.mockResolvedValueOnce(makeContentResponse('This is not JSON at all'));
+      mockFetch.mockResolvedValueOnce(
+        makeContentResponse('This is not JSON at all')
+      );
 
       const result = await service.detectObjects('base64data');
 
@@ -319,7 +452,8 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
   // =========================================================================
   describe('parseRekaDetectResponse (private via detectObjectsReka)', () => {
     it('should parse <obj> tags with coordinates (x1,y1,x2,y2 format)', async () => {
-      const rekaResponse = '<obj>person 100,200,800,600</obj>\n<obj>car 50,100,300,400</obj>';
+      const rekaResponse =
+        '<obj>person 100,200,800,600</obj>\n<obj>car 50,100,300,400</obj>';
       // Reka format: <obj>label x1,y1,x2,y2</obj> → bbox: { xMin: x1, yMin: y1, xMax: x2, yMax: y2 }
       mockRekaCategories({ 0: rekaResponse });
 
@@ -327,12 +461,22 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
 
       const personResult = result.find(r => r.label === 'person');
       expect(personResult).toBeDefined();
-      expect(personResult?.bbox).toEqual({ yMin: 200, xMin: 100, yMax: 600, xMax: 800 });
+      expect(personResult?.bbox).toEqual({
+        yMin: 200,
+        xMin: 100,
+        yMax: 600,
+        xMax: 800,
+      });
       expect(personResult?.category).toBe('foreground');
 
       const carResult = result.find(r => r.label === 'car');
       expect(carResult).toBeDefined();
-      expect(carResult?.bbox).toEqual({ yMin: 100, xMin: 50, yMax: 400, xMax: 300 });
+      expect(carResult?.bbox).toEqual({
+        yMin: 100,
+        xMin: 50,
+        yMax: 400,
+        xMax: 300,
+      });
     });
 
     it('should clamp coordinates to 0-1000 range', async () => {
@@ -420,9 +564,11 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
         text: jest.fn().mockResolvedValue('Server error'),
       } as any);
       for (let i = 0; i < 4; i++) {
-        mockFetch.mockResolvedValueOnce(makeMockFetchResponse({
-          choices: [{ message: { content: '' } }],
-        }));
+        mockFetch.mockResolvedValueOnce(
+          makeMockFetchResponse({
+            choices: [{ message: { content: '' } }],
+          })
+        );
       }
 
       const result = await service.detectObjectsReka('base64data');
@@ -431,8 +577,10 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should cap results at maxObjects', async () => {
-      const manyObjects = Array.from({ length: 20 }, (_, i) =>
-        `<obj>object${i} ${i * 10},${i * 10},${i * 10 + 50},${i * 10 + 50}</obj>`
+      const manyObjects = Array.from(
+        { length: 20 },
+        (_, i) =>
+          `<obj>object${i} ${i * 10},${i * 10},${i * 10 + 50},${i * 10 + 50}</obj>`
       ).join('\n');
       mockRekaCategories({ 0: manyObjects });
 
@@ -448,7 +596,9 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
       const result = await service.detectObjectsReka('base64data');
 
       for (let i = 1; i < result.length; i++) {
-        expect(result[i]?.confidence).toBeLessThanOrEqual(result[i - 1]?.confidence ?? 1);
+        expect(result[i]?.confidence).toBeLessThanOrEqual(
+          result[i - 1]?.confidence ?? 1
+        );
       }
     });
   });
@@ -461,9 +611,16 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
       // Reka calls (5 categories) — foreground has result
       mockRekaCategories({ 0: '<obj>person 100,200,800,600</obj>' });
       // Gemini call — returns via tool_calls
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'car', category: 'foreground', confidence: 0.9, box_2d: [50, 100, 300, 400] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'car',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [50, 100, 300, 400],
+          },
+        ])
+      );
 
       const result = await service.detectObjectsParallel('base64data');
 
@@ -473,14 +630,23 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     it('should prioritize Reka results over Gemini in deduplication', async () => {
       // Both detect same object at similar coordinates
       mockRekaCategories({ 0: '<obj>person 100,200,800,600</obj>' });
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'person', category: 'foreground', confidence: 0.85, box_2d: [200, 100, 600, 800] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'person',
+            category: 'foreground',
+            confidence: 0.85,
+            box_2d: [200, 100, 600, 800],
+          },
+        ])
+      );
 
       const result = await service.detectObjectsParallel('base64data');
 
       // Due to IoU dedup, overlapping should be reduced
-      const personResults = result.filter(r => r.label === 'person' || r.label.includes('person'));
+      const personResults = result.filter(
+        r => r.label === 'person' || r.label.includes('person')
+      );
       expect(personResults.length).toBeLessThanOrEqual(2);
     });
 
@@ -494,9 +660,16 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
         } as any);
       }
       // Gemini succeeds via tool_calls
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'car', category: 'foreground', confidence: 0.9, box_2d: [50, 100, 300, 400] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'car',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [50, 100, 300, 400],
+          },
+        ])
+      );
 
       const result = await service.detectObjectsParallel('base64data');
 
@@ -541,8 +714,10 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     });
 
     it('should cap final results at maxObjects', async () => {
-      const manyReka = Array.from({ length: 10 }, (_, i) =>
-        `<obj>reka${i} ${i * 10},${i * 10},${i * 10 + 50},${i * 10 + 50}</obj>`
+      const manyReka = Array.from(
+        { length: 10 },
+        (_, i) =>
+          `<obj>reka${i} ${i * 10},${i * 10},${i * 10 + 50},${i * 10 + 50}</obj>`
       ).join('\n');
       const manyGemini = Array.from({ length: 10 }, (_, i) => ({
         label: `gemini${i}`,
@@ -562,9 +737,16 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
     it('should not deduplicate non-overlapping detections', async () => {
       // Two well-separated objects
       mockRekaCategories({ 0: '<obj>left_object 0,0,100,100</obj>' });
-      mockFetch.mockResolvedValueOnce(makeToolCallsResponse([
-        { label: 'right_object', category: 'foreground', confidence: 0.9, box_2d: [500, 500, 600, 600] },
-      ]));
+      mockFetch.mockResolvedValueOnce(
+        makeToolCallsResponse([
+          {
+            label: 'right_object',
+            category: 'foreground',
+            confidence: 0.9,
+            box_2d: [500, 500, 600, 600],
+          },
+        ])
+      );
 
       const result = await service.detectObjectsParallel('base64data');
 
@@ -604,6 +786,94 @@ describe('OpenRouterAIService - Hybrid Detection', () => {
       const model = service.getModelForTool('detectReka');
 
       expect(model).toBe('rekaai/reka-flash');
+    });
+  });
+
+  // =========================================================================
+  // detectFaceRegions (Box-2D Face Guard)
+  // =========================================================================
+  describe('detectFaceRegions', () => {
+    it('converts valid 0..1000 box_2d coords to 1280x720 pixels and omits temperature', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  faces: [
+                    {
+                      ymin: 100,
+                      xmin: 250,
+                      ymax: 600,
+                      xmax: 500,
+                      confidence: 0.92,
+                    },
+                    {
+                      ymin: 200,
+                      xmin: 100,
+                      ymax: 300,
+                      xmax: 200,
+                      confidence: 0.2,
+                    }, // filtered
+                  ],
+                }),
+              },
+            },
+          ],
+        })
+      );
+
+      const faces = await service.detectFaceRegions(
+        'data:image/png;base64,AAAA'
+      );
+      expect(faces).toEqual([
+        { x: 320, y: 72, width: 320, height: 360, confidence: 0.92 },
+      ]);
+      const reqBody = JSON.parse(
+        String(mockFetch.mock.calls[0]?.[1]?.body ?? '{}')
+      );
+      expect('temperature' in reqBody).toBe(false);
+      expect(reqBody.provider).toEqual({ require_parameters: true });
+      expect(reqBody.response_format?.type).toBe('json_schema');
+    });
+
+    it('returns [] on HTTP 200 provider error or fetch failure without throwing', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({ error: { message: 'upstream error' } }, 200)
+      );
+      expect(
+        await service.detectFaceRegions('data:image/png;base64,AAAA')
+      ).toEqual([]);
+
+      mockFetch.mockRejectedValueOnce(new Error('network down'));
+      expect(
+        await service.detectFaceRegions('data:image/png;base64,AAAA')
+      ).toEqual([]);
+    });
+
+    it('distinguishes clean empty detection (ok: true) from errors (ok: false) in detectFaceRegionsResult', async () => {
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({
+          choices: [{ message: { content: JSON.stringify({ faces: [] }) } }],
+        })
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: true, faces: [] });
+
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({ error: { message: 'boom' } }, 200)
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: false, faces: [] });
+
+      mockFetch.mockResolvedValueOnce(
+        makeMockFetchResponse({ error: '502' }, 502)
+      );
+      expect(
+        await service.detectFaceRegionsResult('data:image/png;base64,AAAA')
+      ).toEqual({ ok: false, faces: [] });
     });
   });
 });

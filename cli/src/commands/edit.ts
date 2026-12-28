@@ -49,6 +49,7 @@ interface SurgicalEditResponse {
   exportUrl?: string;
   studioPath?: string;
   studioUrl?: string;
+  warnings?: string[];
   canvasDocument?: unknown;
 }
 
@@ -156,15 +157,25 @@ export async function runEdit(
     }
   );
 
+  const { warnings: _rawServerWarnings, ...resRest } = res.data;
+  const serverWarnings: string[] = [];
+  if (Array.isArray(_rawServerWarnings)) {
+    for (const w of _rawServerWarnings) {
+      if (typeof w === 'string' && w.trim()) {
+        serverWarnings.push(redactSecrets(w.trim()));
+      }
+    }
+  }
+  const warnings = [...serverWarnings];
   const data: SurgicalEditResponse & {
     idempotencyKey: string;
     localPath?: string;
     downloadError?: string;
   } = {
-    ...res.data,
+    ...resRest,
+    ...(serverWarnings.length > 0 ? { warnings: serverWarnings } : {}),
     idempotencyKey,
   };
-  const warnings: string[] = [];
 
   if (resolvedOutPath) {
     const exportPath =

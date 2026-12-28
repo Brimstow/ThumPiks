@@ -16,6 +16,7 @@ import {
   FEED_MOCK_HEIGHT,
   FEED_MOCK_WIDTH,
   renderYouTubeFeedMockPng,
+  truncateWithEllipsis,
 } from '../thumbnail-feed-mock.service';
 
 describe('thumbnail-feed-mock.service', () => {
@@ -75,5 +76,38 @@ describe('thumbnail-feed-mock.service', () => {
     expect(result.filename).toBe('feed-mock-t1.png');
     expect(result.width).toBe(1280);
     expect(result.height).toBe(860);
+  });
+
+  it('truncates long desktop and mobile titles on word boundaries with ellipsis', () => {
+    const title = 'People Say AI Will Replace Devs. 3 of Us Tested It.';
+    const desktop = truncateWithEllipsis(title, 42);
+    const mobile = truncateWithEllipsis(title, 22);
+
+    expect(desktop.endsWith('...')).toBe(true);
+    expect(desktop.length).toBeLessThanOrEqual(42);
+    expect(desktop).not.toContain('3 of Us T');
+    expect(desktop).toBe('People Say AI Will Replace Devs. 3 of...');
+
+    expect(mobile.endsWith('...')).toBe(true);
+    expect(mobile.length).toBeLessThanOrEqual(22);
+    expect(mobile).not.toContain('Will Rep');
+    expect(mobile).toBe('People Say AI Will...');
+
+    // Edge cases: >52 chars, empty, short, exact, no-space, trailing en-dash, maxChars <= 3
+    const longOver52 =
+      'How Three Senior Developers Built A Production AI Code Reviewer From Scratch Today';
+    expect(truncateWithEllipsis(longOver52, 42).endsWith('...')).toBe(true);
+    expect(truncateWithEllipsis(longOver52, 42).length).toBeLessThanOrEqual(42);
+    expect(truncateWithEllipsis('   ', 42)).toBe('');
+    expect(truncateWithEllipsis('Short Title', 42)).toBe('Short Title');
+    expect(truncateWithEllipsis('ExactLength!', 12)).toBe('ExactLength!');
+    expect(truncateWithEllipsis('Supercalifragilisticexpialidocious', 15)).toBe(
+      'Supercalifra...'
+    );
+    expect(truncateWithEllipsis('One Two Three – Four Five Six', 18)).toBe(
+      'One Two Three...'
+    );
+    expect(truncateWithEllipsis('Hello World', 3)).toBe('...');
+    expect(truncateWithEllipsis('Hello World', Number.NaN)).toBe('');
   });
 });
