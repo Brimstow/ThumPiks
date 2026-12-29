@@ -16,7 +16,12 @@ import type {
 } from '../types/editor.types';
 import { getSrgbContext, acquireScratchCanvas, releaseScratchCanvas } from './scratchCanvasPool';
 import { ensureFontsLoaded, renderEnhancedTextLayer } from './textRenderEngine';
-import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
+import {
+  renderEnhancedImageLayer,
+  renderCalloutShape,
+  renderFrameBorderLayer,
+  renderHeaderBarLayer,
+} from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
   applyParentTransformChain,
@@ -175,6 +180,8 @@ export async function renderSceneToSrgbCanvas(opts: {
         case 'shape': {
           const sl = layer as ShapeLayer;
           if (sl.scrimConfig) renderScrimLayer(ctx, sl);
+          else if (sl.frameBorderConfig) renderFrameBorderLayer(ctx, sl);
+          else if (sl.headerBarConfig) renderHeaderBarLayer(ctx, sl);
           else if (sl.calloutStyle) renderCalloutShape(ctx, sl);
           else drawShapeFallback(ctx, sl);
           break;

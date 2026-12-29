@@ -480,3 +480,78 @@ export function renderCalloutShape(
 
   ctx.restore();
 }
+
+/**
+ * Full-bleed outer colored frame border with rounded inner cutout (`evenodd`).
+ */
+export function renderFrameBorderLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer
+): void {
+  const cfg = layer.frameBorderConfig;
+  if (!cfg) return;
+  const w = layer.transform.width;
+  const h = layer.transform.height;
+  const t = Math.max(4, Math.min(64, cfg.thickness || 18));
+  const r = Math.max(0, Math.min(64, cfg.radius || 20));
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  ctx.moveTo(t + r, t);
+  ctx.lineTo(w - t - r, t);
+  ctx.quadraticCurveTo(w - t, t, w - t, t + r);
+  ctx.lineTo(w - t, h - t - r);
+  ctx.quadraticCurveTo(w - t, h - t, w - t - r, h - t);
+  ctx.lineTo(t + r, h - t);
+  ctx.quadraticCurveTo(t, h - t, t, h - t - r);
+  ctx.lineTo(t, t + r);
+  ctx.quadraticCurveTo(t, t, t + r, t);
+  ctx.closePath();
+  ctx.fillStyle = cfg.color || '#F97316';
+  ctx.fill('evenodd');
+
+  // Subtle 1.5px inner specular hairline highlight
+  ctx.beginPath();
+  ctx.moveTo(t + r, t);
+  ctx.lineTo(w - t - r, t);
+  ctx.quadraticCurveTo(w - t, t, w - t, t + r);
+  ctx.lineTo(w - t, h - t - r);
+  ctx.quadraticCurveTo(w - t, h - t, w - t - r, h - t);
+  ctx.lineTo(t + r, h - t);
+  ctx.quadraticCurveTo(t, h - t, t, h - t - r);
+  ctx.lineTo(t, t + r);
+  ctx.quadraticCurveTo(t, t, t + r, t);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Solid top header banner with soft bottom shadow and optional 4px accent divider.
+ */
+export function renderHeaderBarLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer
+): void {
+  const cfg = layer.headerBarConfig;
+  if (!cfg) return;
+  const w = layer.transform.width;
+  const h = Math.max(80, Math.min(360, cfg.height || layer.transform.height || 224));
+  ctx.save();
+  ctx.fillStyle = cfg.color || '#090D16';
+  ctx.fillRect(0, 0, w, h);
+
+  const grad = ctx.createLinearGradient(0, h, 0, h + 28);
+  grad.addColorStop(0, 'rgba(0,0,0,0.55)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, h, w, 28);
+
+  if (cfg.accentLineColor) {
+    ctx.fillStyle = cfg.accentLineColor;
+    ctx.fillRect(0, h - 4, w, 4);
+  }
+  ctx.restore();
+}

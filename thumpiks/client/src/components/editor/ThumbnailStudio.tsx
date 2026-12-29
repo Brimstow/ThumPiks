@@ -340,6 +340,24 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       const doc = thumbnailData.parameters?.canvasDocument;
       if (doc && Array.isArray(doc.layers)) {
         hydratedThumbnailIdRef.current = thumbnailData.id;
+        const hydratedBg = (doc.layers.find((l) => l.id === 'bg-plate') ||
+          doc.layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
+        const hydratedBgSig = hydratedBg?.src
+          ? `${hydratedBg.src.length}:${hydratedBg.src.slice(0, 64)}:${hydratedBg.src.slice(-32)}|${Math.round(hydratedBg.transform.x)},${Math.round(hydratedBg.transform.y)},${Math.round(hydratedBg.transform.width)},${Math.round(hydratedBg.transform.height)}`
+          : null;
+        persistedBgPlateRef.current = hydratedBgSig;
+        const hydratedFg = doc.layers.find((l) => l.id === 'foreground-subject') as ImageLayer | undefined;
+        const manifestMatteHash = (
+          thumbnailData.parameters as { generationManifest?: { foregroundMattePlateHash?: string } } | undefined
+        )?.generationManifest?.foregroundMattePlateHash;
+        const hashesMatch =
+          !hydratedFg?.plateHash ||
+          !manifestMatteHash ||
+          hydratedFg.plateHash === manifestMatteHash;
+        lastMattedPlateSigRef.current =
+          hydratedFg?.src && hydratedFg.visible !== false && hashesMatch
+            ? hydratedBgSig
+            : null;
         setIsHydratingImage(false);
         const clamped = doc.canvas
           ? clampCanvasDimensions(doc.canvas.width, doc.canvas.height)
@@ -982,6 +1000,250 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     openPanelTab('properties');
   }, [state.canvas.width, state.canvas.height, state.layerOrder, dispatch, openPanelTab]);
 
+  const handleAddFrameBorder = useCallback(() => {
+    const existing = state.layers.find((l) => l.id === 'frame-border');
+    if (existing) {
+      dispatch({ type: 'UPDATE_LAYER', layerId: existing.id, updates: { visible: !existing.visible } });
+      return;
+    }
+    const borderLayer: ShapeLayer = {
+      id: 'frame-border',
+      name: 'Frame Border',
+      type: 'shape',
+      visible: true,
+      locked: true,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: {
+        x: 0,
+        y: 0,
+        width: state.canvas.width,
+        height: state.canvas.height,
+        rotation: 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      effects: [],
+      shapeType: 'rectangle',
+      fill: '#F97316',
+      stroke: 'transparent',
+      strokeWidth: 0,
+      frameBorderConfig: { color: '#F97316', thickness: 18, radius: 20 },
+    };
+    dispatch({ type: 'ADD_LAYER', layer: borderLayer });
+  }, [state.layers, state.canvas.width, state.canvas.height, dispatch]);
+
+  const handleAddHeaderBar = useCallback(() => {
+    const existing = state.layers.find((l) => l.id === 'header-bar');
+    if (existing) {
+      dispatch({ type: 'UPDATE_LAYER', layerId: existing.id, updates: { visible: !existing.visible } });
+      return;
+    }
+    const barH = 224;
+    const headerLayer: ShapeLayer = {
+      id: 'header-bar',
+      name: 'Header Bar',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: {
+        x: 0,
+        y: 0,
+        width: state.canvas.width,
+        height: barH,
+        rotation: 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      effects: [],
+      shapeType: 'rectangle',
+      fill: '#090D16',
+      stroke: 'transparent',
+      strokeWidth: 0,
+      headerBarConfig: { color: '#090D16', height: barH, accentLineColor: '#F97316' },
+    };
+    dispatch({ type: 'ADD_LAYER', layer: headerLayer });
+    const orderWithout = state.layerOrder.filter((id) => id !== headerLayer.id);
+    orderWithout.splice(Math.min(2, orderWithout.length), 0, headerLayer.id);
+    dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
+  }, [state.layers, state.layerOrder, state.canvas.width, dispatch]);
+
+  const handleToggleTheme = useCallback((textLayer: TextLayer) => {
+    const nextTheme = textLayer.theme === 'light' ? 'dark' : 'light';
+    dispatch({
+      type: 'UPDATE_LAYER',
+      layerId: textLayer.id,
+      updates: {
+        theme: nextTheme,
+        fill: nextTheme === 'light' ? '#0A0A0A' : '#FFFFFF',
+        strokeWidth: nextTheme === 'light' ? 0 : 8,
+        liftShadow: nextTheme !== 'light',
+      },
+    });
+    const scrimLayer = state.layers.find((l) => l.id === 'adaptive-scrim') as ShapeLayer | undefined;
+    if (scrimLayer?.scrimConfig) {
+      const nextScrimCol = nextTheme === 'light' ? '#FFFFFF' : '#05070B';
+      dispatch({
+        type: 'UPDATE_LAYER',
+        layerId: scrimLayer.id,
+        updates: {
+          fill: nextScrimCol,
+          scrimConfig: {
+            ...scrimLayer.scrimConfig,
+            color: nextScrimCol,
+            opacity: nextTheme === 'light' ? 0.92 : 0.85,
+          },
+        },
+      });
+    }
+  }, [state.layers, dispatch]);
+
+  const [isMattingSubject, setIsMattingSubject] = useState(false);
+  const persistedBgPlateRef = useRef<string | null>(null);
+  const lastMattedPlateSigRef = useRef<string | null>(null);
+
+  const handleToggleBehindSubject = useCallback(async (textLayer: TextLayer) => {
+    const turningOn = textLayer.textDepth !== 'behind-subject';
+    const existingFg = state.layers.find((l) => l.id === 'foreground-subject') as ImageLayer | undefined;
+
+    if (!turningOn) {
+      dispatch({ type: 'UPDATE_LAYER', layerId: textLayer.id, updates: { textDepth: 'front' } });
+      const otherBehindActive = state.layers.some(
+        (l) => l.type === 'text' && l.id !== textLayer.id && (l as TextLayer).textDepth === 'behind-subject'
+      );
+      if (existingFg && !otherBehindActive) {
+        dispatch({ type: 'UPDATE_LAYER', layerId: existingFg.id, updates: { visible: false } });
+      }
+      return;
+    }
+
+    const reorderAfterHeadline = (fgId: string) => {
+      const orderWithout = state.layerOrder.filter((id) => id !== fgId);
+      const targetIdx = orderWithout.indexOf(textLayer.id);
+      if (targetIdx >= 0) {
+        orderWithout.splice(targetIdx + 1, 0, fgId);
+      } else {
+        orderWithout.push(fgId);
+      }
+      dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
+    };
+
+    const bgPlate = (state.layers.find((l) => l.id === 'bg-plate') ||
+      state.layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
+    const currentPlateSig = bgPlate?.src
+      ? `${bgPlate.src.length}:${bgPlate.src.slice(0, 64)}:${bgPlate.src.slice(-32)}|${Math.round(bgPlate.transform.x)},${Math.round(bgPlate.transform.y)},${Math.round(bgPlate.transform.width)},${Math.round(bgPlate.transform.height)}`
+      : null;
+
+    if (
+      existingFg?.src &&
+      currentPlateSig !== null &&
+      lastMattedPlateSigRef.current === currentPlateSig
+    ) {
+      dispatch({ type: 'UPDATE_LAYER', layerId: existingFg.id, updates: { visible: true } });
+      dispatch({ type: 'UPDATE_LAYER', layerId: textLayer.id, updates: { textDepth: 'behind-subject' } });
+      reorderAfterHeadline(existingFg.id);
+      return;
+    }
+
+    if (!bgPlate?.src && !thumbnailId) {
+      setExportError('No background image found to isolate a subject.');
+      return;
+    }
+
+    const canUseSavedEndpoint =
+      Boolean(thumbnailId) &&
+      currentPlateSig !== null &&
+      persistedBgPlateRef.current === currentPlateSig;
+
+    setIsMattingSubject(true);
+    try {
+      const res = canUseSavedEndpoint
+        ? await authPost(`/api/thumbnails/${encodeURIComponent(thumbnailId!)}/depth-matte`, {})
+        : await authPost('/api/thumbnails/depth-matte', { imageUrl: bgPlate!.src });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({} as { error?: string }));
+        throw new Error(errBody.error || `Subject matting failed (${res.status})`);
+      }
+      const data = await res.json() as { foregroundSubjectUrl?: string; plateHash?: string };
+      if (!data.foregroundSubjectUrl) {
+        throw new Error('Matting response did not include a cutout image.');
+      }
+      // Drop stale in-flight cutout if user swapped/moved the background plate during matting.
+      const latestBg = (layersRef.current.find((l) => l.id === 'bg-plate') ||
+        layersRef.current.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
+      const latestBgSig = latestBg?.src
+        ? `${latestBg.src.length}:${latestBg.src.slice(0, 64)}:${latestBg.src.slice(-32)}|${Math.round(latestBg.transform.x)},${Math.round(latestBg.transform.y)},${Math.round(latestBg.transform.width)},${Math.round(latestBg.transform.height)}`
+        : null;
+      if (latestBgSig !== currentPlateSig) {
+        return;
+      }
+      if (existingFg) {
+        dispatch({
+          type: 'UPDATE_LAYER',
+          layerId: existingFg.id,
+          updates: {
+            src: data.foregroundSubjectUrl,
+            visible: true,
+            ...(data.plateHash ? { plateHash: data.plateHash } : {}),
+          },
+        });
+      } else {
+        const fgLayer: ImageLayer = {
+          id: 'foreground-subject',
+          name: 'Subject Foreground',
+          type: 'image',
+          visible: true,
+          locked: false,
+          opacity: 100,
+          blendMode: 'normal',
+          transform: {
+            x: 0,
+            y: 0,
+            width: state.canvas.width,
+            height: state.canvas.height,
+            rotation: 0,
+            scaleX: 1,
+            scaleY: 1,
+            skewX: 0,
+            skewY: 0,
+          },
+          effects: [],
+          src: data.foregroundSubjectUrl,
+          ...(data.plateHash ? { plateHash: data.plateHash } : {}),
+          originalWidth: state.canvas.width,
+          originalHeight: state.canvas.height,
+          filters: {
+            brightness: 100,
+            contrast: 100,
+            saturation: 100,
+            hue: 0,
+            blur: 0,
+            sharpen: 0,
+            noise: 0,
+            sepia: 0,
+            grayscale: 0,
+            invert: 0,
+          },
+        };
+        dispatch({ type: 'ADD_LAYER', layer: fgLayer });
+      }
+      lastMattedPlateSigRef.current = currentPlateSig;
+      dispatch({ type: 'UPDATE_LAYER', layerId: textLayer.id, updates: { textDepth: 'behind-subject' } });
+      reorderAfterHeadline('foreground-subject');
+      dispatch({ type: 'SET_SELECTION', selection: { layerIds: [textLayer.id] } });
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to isolate subject');
+    } finally {
+      setIsMattingSubject(false);
+    }
+  }, [state.layers, state.layerOrder, state.canvas.width, state.canvas.height, thumbnailId, dispatch]);
+
   const handleOpenFeedMock = useCallback(() => {
     const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
     if (domCanvas) {
@@ -1043,7 +1305,14 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         backgroundColor: state.canvas.backgroundColor,
       },
       getEditVersion: () => editVersionRef.current,
-      markSaved,
+      markSaved: () => {
+        const savedBg = (layersRef.current.find((l) => l.id === 'bg-plate') ||
+          layersRef.current.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
+        persistedBgPlateRef.current = savedBg?.src
+          ? `${savedBg.src.length}:${savedBg.src.slice(0, 64)}:${savedBg.src.slice(-32)}|${Math.round(savedBg.transform.x)},${Math.round(savedBg.transform.y)},${Math.round(savedBg.transform.width)},${Math.round(savedBg.transform.height)}`
+          : null;
+        markSaved();
+      },
       onSave,
     });
   }, [hookHandleSave, thumbnailId, state.adjustments, state.layers, state.layerOrder, state.canvas, markSaved, onSave]);
@@ -2070,6 +2339,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     onApplyLayoutToEditor={handleApplyLayoutToEditor}
                     onUpdateAdjustments={updateAdjustments}
                     onAddScrim={handleAddScrim}
+                    onAddFrameBorder={handleAddFrameBorder}
+                    onAddHeaderBar={handleAddHeaderBar}
+                    onToggleTheme={handleToggleTheme}
+                    onToggleBehindSubject={(layer) => void handleToggleBehindSubject(layer)}
+                    isMattingSubject={isMattingSubject}
                     onAddCallout={handleAddCallout}
                     onAddBuiltinLogo={handleAddBuiltinLogo}
                     onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}
@@ -2243,6 +2517,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         selectedLayers={selectedLayers}
                         onUpdateLayer={handleUpdateLayer}
                         onAddScrim={handleAddScrim}
+                        onAddFrameBorder={handleAddFrameBorder}
+                        onAddHeaderBar={handleAddHeaderBar}
+                        onToggleTheme={handleToggleTheme}
+                        onToggleBehindSubject={(layer) => void handleToggleBehindSubject(layer)}
+                        isMattingSubject={isMattingSubject}
                         onAddCallout={handleAddCallout}
                         onAddBuiltinLogo={handleAddBuiltinLogo}
                         onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}

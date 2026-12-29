@@ -319,5 +319,92 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
       () => parseCliArgs(['preview', 'thumb-1', '--out', 'mock.png']),
       (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
     );
+
+    const depthEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'text',
+      '--text-depth',
+      'behind-subject',
+    ]);
+    assert.equal(depthEd.kind, 'command');
+    if (depthEd.kind === 'command' && depthEd.command === 'edit') {
+      assert.equal(
+        (depthEd.options as { textDepth?: string }).textDepth,
+        'behind-subject'
+      );
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs([
+          'edit',
+          'thumb-1',
+          '--scope',
+          'text',
+          '--text-depth',
+          'invalid',
+        ]),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+
+    const w2b = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'text',
+      '--font-family',
+      'Playfair Display',
+      '--accent-decoration',
+      'brush-underline',
+      '--sub-badge-style',
+      'jagged-brush',
+      '--frame-style',
+      'outer-border',
+      '--frame-color',
+      '#F97316',
+    ]);
+    assert.equal(w2b.kind, 'command');
+    if (w2b.kind === 'command' && w2b.command === 'edit') {
+      const opts = w2b.options as Record<string, unknown>;
+      assert.equal(opts.fontFamily, 'Playfair Display');
+      assert.equal(opts.accentDecoration, 'brush-underline');
+      assert.equal(opts.subBadgeStyle, 'jagged-brush');
+      assert.equal(opts.frameStyle, 'outer-border');
+      assert.equal(opts.frameColor, '#F97316');
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs([
+          'edit',
+          'thumb-1',
+          '--scope',
+          'text',
+          '--frame-style',
+          'bad-frame',
+        ]),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
+
+    const lightEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'text',
+      '--theme',
+      'light',
+    ]);
+    assert.equal(lightEd.kind, 'command');
+    if (lightEd.kind === 'command' && lightEd.command === 'edit') {
+      assert.equal((lightEd.options as Record<string, unknown>).theme, 'light');
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs(['edit', 'thumb-1', '--scope', 'text', '--theme', 'neon']),
+      (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
+    );
   });
 });

@@ -1,4 +1,4 @@
-﻿Bundled Google Fonts — SIL Open Font License 1.1 (OFL-1.1)
+Bundled Google Fonts — SIL Open Font License 1.1 (OFL-1.1)
 ========================================================
 
 The following font files are bundled strictly for deterministic server-side
@@ -12,5 +12,10 @@ thumbnail typography rasterization via @resvg/resvg-js:
 - Montserrat-Bold.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
 - Montserrat-Black.ttf (Copyright Julieta Ulanovsky, OFL-1.1)
   Source: https://github.com/JulietaUla/Montserrat/tree/master/fonts/ttf
+- Bangers-Regular.ttf (Copyright Vernon Adams, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/bangers
+- PlayfairDisplay-Bold.ttf (Copyright Claus Eggers Sørensen, OFL-1.1)
+- PlayfairDisplay-Black.ttf (Copyright Claus Eggers Sørensen, OFL-1.1)
+  Source: https://github.com/clauseggers/Playfair-Display (via Fontsource latin static TTFs)
 
 License text: https://openfontlicense.org/open-font-license-official-text/

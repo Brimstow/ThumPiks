@@ -141,6 +141,21 @@ export function sampleRegionPercentileRgb(
   }
 }
 
+/** 11-stop eased scrim alpha ramp matching server compositor (eliminates Mach banding). */
+export const SCRIM_EASING_STOPS: ReadonlyArray<readonly [number, number]> = [
+  [0.0, 1.0],
+  [0.25, 0.94],
+  [0.45, 0.86],
+  [0.55, 0.8],
+  [0.65, 0.62],
+  [0.74, 0.42],
+  [0.82, 0.24],
+  [0.89, 0.11],
+  [0.94, 0.04],
+  [0.975, 0.01],
+  [1.0, 0.0],
+];
+
 /** Renders a directional or radial adaptive contrast scrim layer. */
 export function renderScrimLayer(
   ctx: CanvasRenderingContext2D,
@@ -152,18 +167,22 @@ export function renderScrimLayer(
   const rgb = hexToRgb(cfg.color || '#000000');
   const maxAlpha = Math.max(0, Math.min(1, cfg.opacity));
   const cov = Math.max(0.2, Math.min(1, cfg.coverage || 0.55));
-  const solid = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${maxAlpha})`;
-  const mid = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${maxAlpha * 0.78})`;
-  const clear = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`;
+
+  const applyEasedStops = (grad: CanvasGradient): void => {
+    for (const [offset, factor] of SCRIM_EASING_STOPS) {
+      grad.addColorStop(
+        offset,
+        `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${(maxAlpha * factor).toFixed(4)})`
+      );
+    }
+  };
 
   if (cfg.direction === 'radial') {
     const rx = w / 2;
     const ry = h / 2;
     const rad = Math.max(rx, ry) * cov;
     const grad = ctx.createRadialGradient(rx, ry, 0, rx, ry, rad);
-    grad.addColorStop(0, solid);
-    grad.addColorStop(0.6, mid);
-    grad.addColorStop(1, clear);
+    applyEasedStops(grad);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
     return;
@@ -185,9 +204,7 @@ export function renderScrimLayer(
       grad = ctx.createLinearGradient(0, 0, w * cov, 0);
       break;
   }
-  grad.addColorStop(0, solid);
-  grad.addColorStop(0.7, mid);
-  grad.addColorStop(1, clear);
+  applyEasedStops(grad);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 }

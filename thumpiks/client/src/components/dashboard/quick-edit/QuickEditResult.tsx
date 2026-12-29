@@ -79,7 +79,7 @@ function overlayToTextLayer(
       y: (overlay.y / 100) * canvasHeight,
       width: Math.max(120, maxW),
       height: Math.max(scaledFontSize * 1.4, 80),
-      rotation: 0,
+      rotation: overlay.rotation ?? 0,
       scaleX: 1,
       scaleY: 1,
       skewX: 0,
@@ -90,7 +90,7 @@ function overlayToTextLayer(
     fontFamily: overlay.fontFamily || 'Impact, sans-serif',
     fontSize: scaledFontSize,
     fontWeight: parseInt(overlay.fontWeight, 10) || 900,
-    fontStyle: 'normal',
+    fontStyle: overlay.fontStyle ?? 'normal',
     textAlign: 'left',
     verticalAlign: 'top',
     fill: overlay.color || '#FFFFFF',
@@ -99,7 +99,7 @@ function overlayToTextLayer(
     letterSpacing,
     lineHeight: 1.15,
     textDecoration: 'none',
-    textTransform: 'uppercase',
+    textTransform: overlay.textTransform ?? 'uppercase',
     textShadow: overlay.textShadow,
     backgroundColor: overlay.backgroundColor,
     backgroundPadding: Math.round(scaledFontSize * 0.16),
@@ -109,6 +109,15 @@ function overlayToTextLayer(
     liftShadow: overlay.liftShadow ?? false,
     hardShadow: overlay.hardShadow ?? null,
     outerStroke: overlay.outerStroke ?? true,
+    ...(overlay.fillGradient ? { fillGradient: overlay.fillGradient } : {}),
+    ...(overlay.extrude3d ? { extrude3d: overlay.extrude3d } : {}),
+    ...(overlay.accentDecoration
+      ? {
+          accentDecoration: overlay.accentDecoration,
+          accentDecorationColor: overlay.accentDecorationColor || '#10B981',
+        }
+      : {}),
+    ...(overlay.styleRuns?.length ? { styleRuns: overlay.styleRuns } : {}),
   };
 }
 
@@ -275,6 +284,44 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
 
   // AI text generation tier
   const [textTier] = useState<'flash' | 'standard' | 'pro'>('standard');
+
+  // Cached foreground subject cutout mattes keyed by source image URL (0 extra credits)
+  const [foregroundMatteBySource, setForegroundMatteBySource] = useState<Record<string, string>>({});
+  const [isMattingSubject, setIsMattingSubject] = useState(false);
+
+  const handleToggleBehindSubject = useCallback(async (overlayId: string) => {
+    const target = textOverlaysRef.current.find(o => o.id === overlayId);
+    if (!target) return;
+    if (target.behindSubject) {
+      updateOverlayProp(overlayId, { behindSubject: false });
+      return;
+    }
+    const srcUrl = resultImageUrlRef.current;
+    if (!srcUrl) return;
+    if (foregroundMatteBySource[srcUrl]) {
+      updateOverlayProp(overlayId, { behindSubject: true });
+      return;
+    }
+    setIsMattingSubject(true);
+    try {
+      const res = await authPost('/api/thumbnails/depth-matte', { imageUrl: srcUrl });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({} as { error?: string }));
+        throw new Error(body.error || `Subject matting failed (${res.status})`);
+      }
+      const data = await res.json() as { foregroundSubjectUrl?: string };
+      if (!data.foregroundSubjectUrl) {
+        throw new Error('Matting response did not include a cutout image.');
+      }
+      setForegroundMatteBySource(prev => ({ ...prev, [srcUrl]: data.foregroundSubjectUrl! }));
+      if (resultImageUrlRef.current !== srcUrl) return;
+      updateOverlayProp(overlayId, { behindSubject: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to isolate subject');
+    } finally {
+      setIsMattingSubject(false);
+    }
+  }, [foregroundMatteBySource, setError, updateOverlayProp]);
 
   // Refs for stable hook callbacks
   const textOverlaysRef = useRef(textOverlays);
@@ -552,24 +599,45 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     if (!ctx) return null;
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-    const textLayers = textOverlays.map((overlay) =>
-      overlayToTextLayer(overlay, canvas.width, canvas.height)
-    );
-    await ensureFontsLoaded(textLayers);
+    const drawOverlayList = (layers: ReturnType<typeof overlayToTextLayer>[]) => {
+      for (const layer of layers) {
+        ctx.save();
+        ctx.translate(layer.transform.x, layer.transform.y);
+        const isFlat = (layer.curve ?? 0) === 0 && (layer.warpType ?? 'none') === 'none';
+        const padOpts = isFlat
+          ? { padX: layer.backgroundColor ? 12 : 0, padY: layer.backgroundColor ? 4 : 0 }
+          : undefined;
+        renderEnhancedTextLayer(ctx, layer, padOpts);
+        ctx.restore();
+      }
+    };
 
-    for (const layer of textLayers) {
-      ctx.save();
-      ctx.translate(layer.transform.x, layer.transform.y);
-      const isFlat = (layer.curve ?? 0) === 0 && (layer.warpType ?? 'none') === 'none';
-      const padOpts = isFlat
-        ? { padX: layer.backgroundColor ? 12 : 0, padY: layer.backgroundColor ? 4 : 0 }
-        : undefined;
-      renderEnhancedTextLayer(ctx, layer, padOpts);
-      ctx.restore();
+    const behindOverlays = textOverlays.filter(o => o.behindSubject);
+    const frontOverlays = textOverlays.filter(o => !o.behindSubject);
+    const activeMatteUrl = foregroundMatteBySource[resultImageUrl];
+    const behindLayers = behindOverlays.map(o =>
+      overlayToTextLayer(o, canvas.width, canvas.height)
+    );
+    const frontLayers = frontOverlays.map(o =>
+      overlayToTextLayer(o, canvas.width, canvas.height)
+    );
+    await ensureFontsLoaded([...behindLayers, ...frontLayers]);
+
+    drawOverlayList(behindLayers);
+    if (behindLayers.length > 0 && activeMatteUrl) {
+      const fgImg = new window.Image();
+      fgImg.crossOrigin = 'anonymous';
+      fgImg.src = activeMatteUrl;
+      await new Promise((resolve, reject) => {
+        fgImg.onload = resolve;
+        fgImg.onerror = reject;
+      });
+      ctx.drawImage(fgImg, 0, 0, canvas.width, canvas.height);
     }
+    drawOverlayList(frontLayers);
 
     return safeCanvasToDataURL(canvas, 'image/jpeg', 0.92);
-  }, [resultImageUrl, textOverlays]);
+  }, [resultImageUrl, textOverlays, foregroundMatteBySource]);
 
   const handleSave = async () => {
     if (!resultImageUrl) return;
@@ -703,6 +771,19 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
               />
             )}
 
+            {resultImageUrl &&
+              textOverlays.some(o => o.behindSubject) &&
+              foregroundMatteBySource[resultImageUrl] && (
+                <img
+                  src={foregroundMatteBySource[resultImageUrl]}
+                  alt=""
+                  aria-hidden="true"
+                  className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                  style={{ zIndex: 15 }}
+                  draggable={false}
+                />
+              )}
+
             {/* Text Overlays */}
             {textOverlays.map(overlay => {
               const hasBg = !!overlay.backgroundColor;
@@ -717,6 +798,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                   ref={el => { overlayDivRefs.current[overlay.id] = el; }}
                   style={{
                     position: 'absolute',
+                    zIndex: overlay.behindSubject && inlineEditingId !== overlay.id ? 10 : 20,
                     left: `${overlay.x}%`,
                     top: `${overlay.y}%`,
                     maxWidth: `${overlay.maxWidth || 90}%`,
@@ -737,8 +819,11 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                     userSelect: inlineEditingId === overlay.id ? 'text' : 'none',
                     wordWrap: 'break-word',
                     overflowWrap: 'break-word',
-                    textTransform: 'uppercase' as const,
+                    textTransform: overlay.textTransform ?? 'uppercase',
                     lineHeight: 1.15,
+                    fontStyle: overlay.fontStyle ?? 'normal',
+                    transform: overlay.rotation ? `rotate(${overlay.rotation}deg)` : undefined,
+                    transformOrigin: 'center center',
                     outline: (isActive && inlineEditingId !== overlay.id)
                       ? '1.5px dashed rgba(168,85,247,0.85)' : undefined,
                     outlineOffset: (isActive && inlineEditingId !== overlay.id) ? '4px' : undefined,
@@ -768,7 +853,13 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                       style={{ ...INLINE_EDIT_STYLES, height: 'auto', caretColor: '#a855f7' }}
                       className="inline-edit-textarea"
                     />
-                  ) : (overlay.curve ?? 0) !== 0 || (overlay.warpType && overlay.warpType !== 'none') ? (
+                  ) : (overlay.curve ?? 0) !== 0 ||
+                    (overlay.warpType && overlay.warpType !== 'none') ||
+                    Boolean(overlay.styleRuns?.length) ||
+                    Boolean(overlay.fillGradient) ||
+                    Boolean(overlay.extrude3d) ||
+                    overlay.accentDecoration === 'brush-underline' ||
+                    overlay.fontStyle === 'italic' ? (
                     <QuickEditWarpedTextCanvas
                       overlay={overlay}
                       scaledFontSize={scaledFontSize}
@@ -955,6 +1046,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                   anchorRef={smartTextBtnRef}
                   onClose={() => setActiveOverlayId(null)}
                   onUpdate={updates => updateOverlayProp(activeOverlayId, updates)}
+                  onToggleBehindSubject={() => void handleToggleBehindSubject(activeOverlayId)}
+                  isMattingSubject={isMattingSubject}
                   savedPosRef={editPanelSavedPos}
                 />
               </div>

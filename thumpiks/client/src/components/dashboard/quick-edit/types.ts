@@ -26,6 +26,15 @@ export interface TextOverlay {
   liftShadow?: boolean;
   hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
   outerStroke?: boolean;
+  rotation?: number;
+  fontStyle?: 'normal' | 'italic';
+  textTransform?: 'none' | 'uppercase';
+  fillGradient?: { top: string; bottom: string } | null;
+  extrude3d?: { depth: number; dx: number; dy: number; color?: string } | null;
+  behindSubject?: boolean;
+  accentDecoration?: 'none' | 'brush-underline';
+  accentDecorationColor?: string;
+  styleRuns?: import('../../editor/types/editor.types').TextStyleRun[];
 }
 
 export interface QuickEditViewProps {

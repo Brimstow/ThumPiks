@@ -69,7 +69,9 @@ export class FalAIService {
   }
 
   isConfigured(): boolean {
-    return this.apiKey.trim().length > 0;
+    const effectiveKey =
+      this.apiKey.trim() || (process.env.FAL_KEY || '').trim();
+    return effectiveKey.length > 0;
   }
 
   getModelForTool(tool: keyof typeof FalAIService.DEFAULT_MODELS): string {
@@ -105,7 +107,9 @@ export class FalAIService {
     payload: Record<string, unknown>,
     timeoutMs = FAL_REQUEST_TIMEOUT_MS
   ): Promise<T> {
-    if (!this.isConfigured()) {
+    const effectiveKey =
+      this.apiKey.trim() || (process.env.FAL_KEY || '').trim();
+    if (!effectiveKey) {
       throw new Error('FAL_KEY is not configured');
     }
 
@@ -124,7 +128,7 @@ export class FalAIService {
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: {
-            Authorization: `Key ${this.apiKey}`,
+            Authorization: `Key ${effectiveKey}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(payload),
@@ -179,7 +183,10 @@ export class FalAIService {
    * Soft foreground matting via BiRefNet v2 (`model: "Matting"`, `refine_foreground: true`).
    * Returns RGBA PNG URL plus optional raw mask URL in one call.
    */
-  async removeBackground(imageUrl: string): Promise<FalRemoveBgResult> {
+  async removeBackground(
+    imageUrl: string,
+    options?: { operatingResolution?: '1024x1024' | '2048x2048' }
+  ): Promise<FalRemoveBgResult> {
     const model = this.getModelForTool('birefnet');
     const data = await this.runModel<{
       image?: FalImageRef;
@@ -187,7 +194,7 @@ export class FalAIService {
     }>(model, {
       image_url: imageUrl,
       model: 'Matting',
-      operating_resolution: '2048x2048',
+      operating_resolution: options?.operatingResolution ?? '2048x2048',
       refine_foreground: true,
       output_mask: true,
       output_format: 'png',

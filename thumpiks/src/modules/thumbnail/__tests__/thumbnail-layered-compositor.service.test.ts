@@ -4,12 +4,19 @@ import fs from 'fs';
 import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
 import {
+  buildHeadlineTypographySpec,
   buildLayeredCanvasDocument,
   buildLayeredOverlaySvg,
+  buildHeadlineOnlySvg,
+  buildPostSubjectOverlaySvg,
   BUNDLED_FONT_FILES,
+  darkenHexColor,
   escapeXml,
+  extrudeStepColor,
   hexContrastRatio,
   hexRelativeLuminance,
+  measureBundledTextWidth,
+  measureHeadlineSubjectOcclusion,
   MIN_SIBLING_GAP,
   padFaceBox,
   rectsOverlap,
@@ -21,6 +28,7 @@ import {
   SAFE_ZONE_DURATION_Y,
   scrimOpacityAtHeadlineFarEdge,
   scrimSpecForLane,
+  subtleSurfaceGradient,
   TEXT_PRESET_STYLES,
   textBoxForLane,
 } from '../thumbnail-layered-compositor.service';
@@ -139,7 +147,7 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(outPng.length).toBeGreaterThan(5000);
   });
 
-  it('uses Studio percentage opacity (100), matches lineHeight 0.96, and avoids logo/headline/screenshot overlap', () => {
+  it('uses Studio percentage opacity (100), matches lineHeight 0.88, and avoids logo/headline/screenshot overlap', () => {
     const rectsOverlap = (
       a: { x: number; y: number; width: number; height: number },
       b: { x: number; y: number; width: number; height: number }
@@ -184,7 +192,7 @@ describe('thumbnail-layered-compositor.service', () => {
         transform: { x: number; y: number; width: number; height: number };
       };
 
-      expect(headline.lineHeight).toBe(0.96);
+      expect(headline.lineHeight).toBe(0.88);
       expect(rectsOverlap(logo.transform, headline.transform)).toBe(false);
       if (lane === 'right-third') {
         expect(rectsOverlap(logo.transform, shot.transform)).toBe(false);
@@ -364,7 +372,7 @@ describe('thumbnail-layered-compositor.service', () => {
   });
 
   it('bundles static non-variable TTF fonts with strictly increasing Montserrat weights (400 < 700 < 900)', () => {
-    expect(BUNDLED_FONT_FILES).toHaveLength(5);
+    expect(BUNDLED_FONT_FILES).toHaveLength(8);
     for (const fontPath of BUNDLED_FONT_FILES) {
       const buf = fs.readFileSync(fontPath);
       const numTables = buf.readUInt16BE(4);
@@ -491,7 +499,7 @@ describe('thumbnail-layered-compositor.service', () => {
         scrimColor: '#FFFFFF',
       },
     });
-    expect(scrim.color).toBe('#090B10');
+    expect(scrim.color).toBe('#05070B');
 
     // Valid bright palette.primary is preserved untouched
     const brightDoc = buildLayeredCanvasDocument({
@@ -634,10 +642,930 @@ describe('thumbnail-layered-compositor.service', () => {
       basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
     });
     const svg = buildLayeredOverlaySvg(markerDoc);
-    // 3-stop directional scrim gradient with mid-stop
-    const stopMatches = svg.match(/<stop\s/g) ?? [];
-    expect(stopMatches).toHaveLength(3);
+    // 11-stop eased directional scrim gradient with monotonically decreasing alpha ending at 0
+    const scrimMatch = svg.match(
+      /<linearGradient id="scrim"[^>]*>([\s\S]*?)<\/linearGradient>/
+    );
+    const stopMatches = scrimMatch?.[1]?.match(/<stop\s/g) ?? [];
+    expect(stopMatches).toHaveLength(11);
+    const stopOpacities = Array.from(
+      (scrimMatch?.[1] ?? '').matchAll(/stop-opacity="([^"]+)"/g),
+      m => Number(m[1])
+    );
+    expect(stopOpacities).toHaveLength(11);
+    expect(stopOpacities[stopOpacities.length - 1]).toBe(0);
+    for (let i = 1; i < stopOpacities.length; i += 1) {
+      expect(stopOpacities[i]!).toBeLessThanOrEqual(stopOpacities[i - 1]!);
+    }
     expect(svg).toContain('fill="#E11D48" fill-opacity="1"');
     expect(svg).not.toContain('fill-opacity="0.92"');
+  });
+
+  it('measures real bundled TTF glyph advances accurately (W > I) for tight word pills', () => {
+    const wWidth = measureBundledTextWidth('WWW', 'Montserrat', 900, 80, 0);
+    const iWidth = measureBundledTextWidth('III', 'Montserrat', 900, 80, 0);
+    expect(wWidth).toBeGreaterThan(iWidth * 2);
+
+    const antonW = measureBundledTextWidth('M', 'Anton', 400, 90, 0);
+    const antonI = measureBundledTextWidth('I', 'Anton', 400, 90, 0);
+    expect(antonW).toBeGreaterThan(antonI * 1.5);
+  });
+
+  it('maps TypographyDna to native TextStyleRun[], rotation, skewX italic, liftShadow, tight word pills, and rasterizes cleanly via resvg', async () => {
+    const spec = buildHeadlineTypographySpec({
+      headline: 'NOT SO FAST',
+      preset: TEXT_PRESET_STYLES.clean,
+      dna: {
+        emphasisStrategy: 'accent-word-pill',
+        emphasisWord: 'FAST',
+        scaleBoost: 'punch-boost',
+        tilt: 'subtle-ccw',
+        shadowStyle: 'dual',
+        strokeWeight: 'heavy',
+        italic: true,
+      },
+      palettePrimary: '#FFFFFF',
+      paletteAccent: '#E11D48',
+      scrimColor: '#090B10',
+      scrimOpacity: 0.67,
+    });
+    expect(spec.rotation).toBe(-3);
+    expect(spec.fontStyle).toBe('italic');
+    expect(spec.liftShadow).toBe(true);
+    expect(spec.hardShadow).not.toBeNull();
+    expect(spec.backgroundColor).toBeUndefined();
+    expect(spec.styleRuns).toHaveLength(1);
+    expect(spec.styleRuns[0]).toMatchObject({
+      start: 7,
+      end: 11,
+      highlightBg: '#E11D48',
+      fill: '#FFFFFF',
+    });
+
+    const doc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        headline: 'NOT SO FAST',
+        textPreset: 'clean',
+        textLane: 'left-third',
+        typographyDna: {
+          emphasisStrategy: 'accent-word-pill',
+          emphasisWord: 'FAST',
+          scaleBoost: 'punch-boost',
+          tilt: 'subtle-ccw',
+          shadowStyle: 'dual',
+          strokeWeight: 'heavy',
+          italic: true,
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#E11D48',
+          scrimColor: '#090B10',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+
+    const svg = buildLayeredOverlaySvg(doc);
+    expect(svg).toContain('rotate(-3 ');
+    expect(svg).toContain('skewX(-8)');
+    expect(svg).toContain('filter="url(#lift-shadow)"');
+    expect(svg).toContain('filterUnits="userSpaceOnUse"');
+    expect(svg).toContain('fill="#E11D48" fill-opacity="1"');
+
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 3,
+        background: { r: 16, g: 24, b: 40 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const png = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc,
+    });
+    expect(png.length).toBeGreaterThan(5000);
+    const meta = await sharp(png).metadata();
+    expect(meta.width).toBe(1280);
+    expect(meta.height).toBe(720);
+  });
+
+  it('supports giant line-fitted scale, strokeWidth 0, line-split two-tone runs, vertical linearGradient, and proof sub-badge via real resvg', async () => {
+    // Top-band 1-line giant headline with single-line phrase half-split + gold vertical gradient
+    const topDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'top-band',
+        textPreset: 'beast',
+        headline: "LOCAL AI DOESN'T SUCK.",
+        subBadge: '3 DEVS · 1 AI BUG',
+        typographyDna: {
+          emphasisStrategy: 'line-split',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'gold-gradient',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+
+    const topHl = topDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      fontSize: number;
+      strokeWidth: number;
+      fill: string;
+      styleRuns?: Array<{
+        start: number;
+        end: number;
+        fillGradient?: { top: string; bottom: string };
+      }>;
+    };
+    const topBadge = topDoc.layers.find(
+      l => (l as { id?: string }).id === 'sub-badge'
+    ) as
+      | { content: string; transform: { y: number; height: number } }
+      | undefined;
+
+    expect(topHl.fontSize).toBeGreaterThanOrEqual(110);
+    expect(topHl.strokeWidth).toBe(0);
+    expect(topHl.fill).toBe('#FFFFFF');
+    expect(topHl.styleRuns).toHaveLength(1);
+    expect(topHl.styleRuns![0]?.fillGradient).toEqual({
+      top: '#FFF380',
+      bottom: '#F59E0B',
+    });
+    expect(topBadge?.content).toBe('3 DEVS · 1 AI BUG');
+
+    const topSvg = buildLayeredOverlaySvg(topDoc);
+    expect(topSvg).toContain('<linearGradient id="tg-');
+    expect(topSvg).toContain('gradientUnits="userSpaceOnUse"');
+    expect(topSvg).toContain('stop-color="#FFF380"');
+    expect(topSvg).toContain('stop-color="#F59E0B"');
+    // Zero-stroke omits Pass 2 fill="none" stroke outline
+    expect(topSvg).not.toContain('fill="none" stroke=');
+    expect(topSvg).toContain('3 DEVS · 1 AI BUG');
+
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 3,
+        background: { r: 5, g: 7, b: 11 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const topPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: topDoc,
+    });
+    expect(topPng.length).toBeGreaterThan(5000);
+    const meta = await sharp(topPng).metadata();
+    expect(meta.width).toBe(1280);
+    expect(meta.height).toBe(720);
+
+    // Side-lane 2-line split ("CLAUDE IS" white / "WATCHING?!" fire-gradient)
+    const sideDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'left-third',
+        textPreset: 'beast',
+        headline: 'CLAUDE IS WATCHING?!',
+        typographyDna: {
+          emphasisStrategy: 'line-split',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'hairline',
+          italic: false,
+          fillStyle: 'fire-gradient',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FF2E2E',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const sideHl = sideDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      fontSize: number;
+      strokeWidth: number;
+      styleRuns?: Array<{ start: number; end: number }>;
+    };
+    expect(sideHl.fontSize).toBeGreaterThanOrEqual(98);
+    expect(sideHl.strokeWidth).toBe(2);
+    expect(sideHl.styleRuns).toHaveLength(1);
+    expect(sideHl.styleRuns![0]?.start).toBe('CLAUDE IS '.length);
+    const sidePng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: sideDoc,
+    });
+    expect(sidePng.length).toBeGreaterThan(5000);
+  });
+
+  it('composites screenshot-card ABOVE adaptive-scrim so UI proof stays bright and crisp', async () => {
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 3,
+        background: { r: 10, g: 12, b: 18 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const brightGreenShot = await sharp({
+      create: {
+        width: 470,
+        height: 220,
+        channels: 3,
+        background: { r: 20, g: 220, b: 90 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const doc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'left-third',
+        textPreset: 'clean',
+        headline: 'CRISP UI',
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#F43F5E',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      screenshotUrl: 'https://res.cloudinary.com/demo/shot.png',
+    });
+
+    const shotLayer = doc.layers.find(
+      l => (l as { id?: string }).id === 'screenshot-card'
+    ) as { transform: { x: number; y: number; width: number; height: number } };
+    const png = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc,
+      screenshotBuffer: brightGreenShot,
+    });
+    const raw = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+    const sx = Math.round(
+      shotLayer.transform.x + shotLayer.transform.width / 2
+    );
+    const sy = Math.round(
+      shotLayer.transform.y + shotLayer.transform.height / 2
+    );
+    const idx = (sy * raw.info.width + sx) * raw.info.channels;
+    const gChannel = raw.data[idx + 1] ?? 0;
+    // Previously darkened by 85% black scrim (~g < 60); now stays vivid green (> 180)
+    expect(gChannel).toBeGreaterThan(180);
+  });
+
+  it('uses crisp #FFFFFF ink on coral #F43F5E pills and #0A0A0A ink on yellow #FACC15 pills', () => {
+    const coralDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'left-third',
+        textPreset: 'clean',
+        headline: 'AI BUG',
+        subBadge: '3 DEVS · 1 BUG',
+        typographyDna: {
+          emphasisStrategy: 'accent-word-pill',
+          emphasisWord: 'BUG',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#F43F5E',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const coralHl = coralDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { styleRuns?: Array<{ fill?: string }> };
+    const coralBadge = coralDoc.layers.find(
+      l => (l as { id?: string }).id === 'sub-badge'
+    ) as { fill?: string };
+    expect(coralHl.styleRuns?.[0]?.fill).toBe('#FFFFFF');
+    expect(coralBadge?.fill).toBe('#FFFFFF');
+
+    const yellowDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'left-third',
+        textPreset: 'clean',
+        headline: 'AI BUG',
+        subBadge: '3 DEVS · 1 BUG',
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const yellowBadge = yellowDoc.layers.find(
+      l => (l as { id?: string }).id === 'sub-badge'
+    ) as { fill?: string };
+    expect(yellowBadge?.fill).toBe('#0A0A0A');
+  });
+
+  it('supports Wave 2A extrude-3d, white-sticker stroke, mixed-case weight-hierarchy, and multi-line-rhythm via real resvg', async () => {
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 3,
+        background: { r: 5, g: 7, b: 11 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    // 1. 3D extrusion + multi-line-rhythm
+    const extrudeDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'right-third',
+        textPreset: 'beast',
+        headline: 'WE BROKE THE BENCH',
+        typographyDna: {
+          emphasisStrategy: 'multi-line-rhythm',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'extrude-3d',
+          strokeWeight: 'thin',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FF2E2E',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const extHl = extrudeDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      extrude3d?: { depth: number; dx: number; dy: number };
+      strokeWidth: number;
+      styleRuns?: unknown[];
+    };
+    expect(extHl.extrude3d?.depth).toBe(18);
+    expect(extHl.strokeWidth).toBe(0);
+    expect(extHl.styleRuns?.length).toBeGreaterThanOrEqual(2);
+    const extSvg = buildLayeredOverlaySvg(extrudeDoc);
+    expect(extSvg).toContain('id="text-bloom"');
+    const extPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: extrudeDoc,
+    });
+    expect(extPng.length).toBeGreaterThan(5000);
+
+    // Verify warm bronze/amber hue-shift on yellow shadows (NOT olive-green mud)
+    const shadedYellow = darkenHexColor('#FACC15', 0.5);
+    const sr = parseInt(shadedYellow.slice(1, 3), 16);
+    const sg = parseInt(shadedYellow.slice(3, 5), 16);
+    expect(sr).toBeGreaterThan(sg * 1.15);
+    expect(
+      hexRelativeLuminance(extrudeStepColor('#FACC15', 1, 18))
+    ).toBeGreaterThan(
+      hexRelativeLuminance(extrudeStepColor('#FACC15', 18, 18))
+    );
+    expect(subtleSurfaceGradient('#121212')).toBeNull();
+    expect(subtleSurfaceGradient('#FFFFFF')).toEqual({
+      top: '#FFFFFF',
+      bottom: '#E2E8F0',
+    });
+
+    // Per-line slab-fit + lane-aware 3D pull + condensed Anton upgrade + bevel-surface filter
+    const rightSlabDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'right-third',
+        textPreset: 'clean',
+        headline: 'AI BROKE MY CODE',
+        typographyDna: {
+          emphasisStrategy: 'multi-line-rhythm',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'extrude-3d',
+          strokeWeight: 'thin',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FF2E2E',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const slabHl = rightSlabDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      fontFamily: string;
+      slabFit?: boolean;
+      extrude3d?: { dx: number; dy: number; depth: number };
+      transform: { rotation: number };
+    };
+    expect(slabHl.fontFamily).toBe('Anton');
+    expect(slabHl.slabFit).toBe(true);
+    expect(slabHl.extrude3d?.dx).toBeLessThan(0);
+    expect(slabHl.transform.rotation).toBe(-3);
+
+    const slabSvg = buildLayeredOverlaySvg(rightSlabDoc);
+    expect(slabSvg).toContain('id="bevel-surface"');
+    const aiMatch = slabSvg.match(/font-size="(\d+)"[^>]*>AI<\/text>/);
+    const codeMatch = slabSvg.match(/font-size="(\d+)"[^>]*>CODE<\/text>/);
+    expect(Number(codeMatch?.[1] ?? 0)).toBeGreaterThan(
+      Number(aiMatch?.[1] ?? 999)
+    );
+
+    // Left-third pulls down-right (dx > 0)
+    const leftSpec = buildHeadlineTypographySpec({
+      headline: 'AI BROKE MY CODE',
+      preset: TEXT_PRESET_STYLES.clean,
+      wrappedLines: ['AI BROKE MY', 'CODE'],
+      textAlign: 'left',
+      dna: {
+        emphasisStrategy: 'multi-line-rhythm',
+        emphasisWord: '',
+        scaleBoost: 'uniform',
+        tilt: 'none',
+        shadowStyle: 'extrude-3d',
+        strokeWeight: 'thin',
+        italic: false,
+        fillStyle: 'solid',
+        strokeStyle: 'dark',
+        caseStyle: 'uppercase',
+      },
+      palettePrimary: '#FFFFFF',
+      paletteAccent: '#FF2E2E',
+      scrimColor: '#05070B',
+      scrimOpacity: 0.85,
+    });
+    expect(leftSpec.extrude3d?.dx).toBeGreaterThan(0);
+
+    // Edge-placed screenshot card shadow must clamp cleanly without Sharp error
+    const edgeShot = await sharp({
+      create: {
+        width: 240,
+        height: 120,
+        channels: 3,
+        background: { r: 20, g: 220, b: 90 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const edgeDoc = structuredClone(extrudeDoc) as typeof extrudeDoc;
+    edgeDoc.layers.push({
+      id: 'screenshot-card',
+      type: 'image',
+      visible: true,
+      opacity: 100,
+      transform: { x: 8, y: 8, width: 240, height: 120 },
+    } as unknown as (typeof edgeDoc.layers)[number]);
+    const edgePng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: edgeDoc,
+      screenshotBuffer: edgeShot,
+    });
+    const edgeRaw = await sharp(edgePng)
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const eIdx = (68 * edgeRaw.info.width + 128) * edgeRaw.info.channels;
+    expect(edgeRaw.data[eIdx + 1] ?? 0).toBeGreaterThan(180);
+
+    // 2. Inverted white-sticker outline
+    const stickerDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'top-band',
+        textPreset: 'beast',
+        headline: 'WE WARNED YOU',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'bold',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'white-sticker',
+          caseStyle: 'uppercase',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#DC2626',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const stHl = stickerDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { stroke: string; strokeWidth: number; fill: string };
+    expect(stHl.stroke).toBe('#FFFFFF');
+    expect(stHl.strokeWidth).toBeGreaterThanOrEqual(8);
+    expect(hexContrastRatio(stHl.fill, '#FFFFFF')).toBeGreaterThanOrEqual(4.0);
+    const stPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: stickerDoc,
+    });
+    expect(stPng.length).toBeGreaterThan(5000);
+
+    // 3. Mixed-case weight-hierarchy (Montserrat 400 italic + 900 normal)
+    const whDoc = buildLayeredCanvasDocument({
+      bet: {
+        ...sampleBet,
+        textLane: 'right-third',
+        textPreset: 'beast',
+        headline: 'A reset is coming',
+        typographyDna: {
+          emphasisStrategy: 'weight-hierarchy',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'mixed',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#A855F7',
+          scrimColor: '#05070B',
+        },
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const whHl = whDoc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      content: string;
+      textTransform: string;
+      fontFamily: string;
+      fontWeight: number;
+    };
+    expect(whHl.content).toBe('A reset is coming');
+    expect(whHl.textTransform).toBe('none');
+    expect(whHl.fontFamily).toBe('Montserrat');
+    expect(whHl.fontWeight).toBe(400);
+    const whSvg = buildLayeredOverlaySvg(whDoc);
+    expect(whSvg).toContain('font-weight="400"');
+    expect(whSvg).toContain('font-weight="900"');
+    const whPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: whDoc,
+    });
+    expect(whPng.length).toBeGreaterThan(5000);
+  });
+
+  it('sandwiches headline behind foreground-subject cutout with cast shadow and measures occlusion', async () => {
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 8, g: 12, b: 22, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    // Opaque vertical silhouette in center band covering middle of top-band headline
+    const fgSvg = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">` +
+        `<rect x="520" y="90" width="240" height="630" rx="120" fill="#22c55e" />` +
+        `</svg>`
+    );
+    const fgCutout = await sharp(fgSvg).png().toBuffer();
+
+    const depthDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'emotion-reaction',
+        headline: 'AI BROKE IT',
+        textPreset: 'beast',
+        subBadge: 'LIVE TEST',
+        typographyDna: {
+          emphasisStrategy: 'line-split',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'extrude-3d',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'gold-gradient',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'behind-subject',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Studio portrait',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      foregroundSubjectUrl: 'https://res.cloudinary.com/demo/fg.png',
+      foregroundPlateHash: 'abc123def4567890',
+    });
+
+    expect(depthDoc.layerOrder).toEqual([
+      'bg-plate',
+      'adaptive-scrim',
+      'headline-text',
+      'foreground-subject',
+      'sub-badge',
+    ]);
+    const hlSvg = buildHeadlineOnlySvg(depthDoc) ?? '';
+    expect(hlSvg).toContain('>AI<');
+    expect(hlSvg).toContain('>BROKE<');
+    expect(hlSvg).toContain('>IT<');
+    expect(buildPostSubjectOverlaySvg(depthDoc)).toContain('LIVE TEST');
+
+    const metrics = await measureHeadlineSubjectOcclusion(depthDoc, fgCutout);
+    expect(metrics.subjectCoverageRatio).toBeGreaterThan(0.05);
+    expect(metrics.subjectCoverageRatio).toBeLessThan(0.4);
+    expect(metrics.headlinePixels).toBeGreaterThan(100);
+    expect(metrics.totalOverlapRatio).toBeGreaterThan(0.05);
+
+    const png = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: depthDoc,
+      foregroundSubjectBuffer: fgCutout,
+    });
+    const meta = await sharp(png).metadata();
+    expect(meta.width).toBe(1280);
+    expect(meta.height).toBe(720);
+
+    // Center pixel inside subject cutout (x=640, y=180) must retain green foreground subject color
+    const raw = await sharp(png).ensureAlpha().raw().toBuffer();
+    const px = (180 * 1280 + 640) * 4;
+    expect(raw[px + 1]!).toBeGreaterThan(raw[px]! + 60);
+
+    // Regression: far-right headline region (x=1020, far from x=520..760 subject cutout)
+    // must have zero periodic horizontal cast-shadow stride-wrap drops.
+    let drops = 0;
+    for (let y = 90; y <= 210; y += 2) {
+      const prev = raw[((y - 2) * 1280 + 1020) * 4]!;
+      const cur = raw[(y * 1280 + 1020) * 4]!;
+      const next = raw[((y + 2) * 1280 + 1020) * 4]!;
+      if (
+        cur > 80 &&
+        prev > 80 &&
+        next > 80 &&
+        cur < prev - 6 &&
+        cur < next - 6
+      ) {
+        drops += 1;
+      }
+    }
+    expect(drops).toBe(0);
+  });
+
+  it('supports Wave 2B bundled Bangers/Playfair fonts, outer frame-border, header-bar, brush-underline, editorial-card, and jagged-brush badges', async () => {
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 10, g: 14, b: 24, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    // Bundled TTF advance metrics work for both new font families
+    const bangersW = measureBundledTextWidth('BOOM!', 'Bangers', 400, 120, -1);
+    const playfairW = measureBundledTextWidth(
+      'STOP',
+      'Playfair Display',
+      900,
+      120,
+      -1
+    );
+    expect(bangersW).toBeGreaterThan(150);
+    expect(playfairW).toBeGreaterThan(150);
+
+    // Outer frame border + Bangers + jagged-brush badge
+    const framedDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'emotion-reaction',
+        headline: 'AI BROKE IT!',
+        subBadge: '3 DEVS · 1 BUG',
+        textPreset: 'beast',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'extrude-3d',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'front',
+          fontFamily: 'Bangers',
+          accentDecoration: 'brush-underline',
+          subBadgeStyle: 'jagged-brush',
+          frameStyle: 'outer-border',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#F97316',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Test',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    expect(framedDoc.layerOrder[framedDoc.layerOrder.length - 1]).toBe(
+      'frame-border'
+    );
+    const framedSvg = buildLayeredOverlaySvg(framedDoc);
+    expect(framedSvg).toContain('font-family="Bangers"');
+    expect(framedSvg).toContain('fill-rule="evenodd"');
+    expect(framedSvg).toContain('id="brush-swoop-grad"');
+    expect(framedSvg).toContain('rotate(-1.5');
+    const framedPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: framedDoc,
+    });
+    const framedRaw = await sharp(framedPng).raw().toBuffer();
+    // Top-left corner (4,4) must be painted solid orange (#F97316) by frame-border
+    const cornerIdx = (4 * 1280 + 4) * 4;
+    expect(framedRaw[cornerIdx]!).toBeGreaterThan(180);
+    expect(framedRaw[cornerIdx + 2]!).toBeLessThan(60);
+
+    // Header bar + Playfair Display + editorial-card badge + headline backing card
+    const headerDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'proof-closeup',
+        headline: 'STOP ERASING DEVS',
+        subBadge: 'FULL BREAKDOWN',
+        textPreset: 'clean',
+        typographyDna: {
+          emphasisStrategy: 'line-split',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'hairline',
+          italic: false,
+          fillStyle: 'gold-gradient',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'front',
+          fontFamily: 'Playfair Display',
+          accentDecoration: 'none',
+          subBadgeStyle: 'editorial-card',
+          frameStyle: 'header-bar',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Test',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    expect(headerDoc.layerOrder).toContain('header-bar');
+    const headerSvg = buildLayeredOverlaySvg(headerDoc);
+    expect(headerSvg).toContain('font-family="Playfair Display"');
+    expect(headerSvg).toContain('id="hb-shadow"');
+    expect(headerSvg).toContain('stroke="#FACC15" stroke-width="2"');
+    const headerPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: headerDoc,
+    });
+    expect(headerPng.length).toBeGreaterThan(5000);
+  });
+
+  it('supports Wave 2C light-mode WCAG guards, white scrims, dark ink, and skips dark corner vignette', async () => {
+    expect(resolveSafeScrimColor('#05070B', '#FFFFFF', 'light')).toBe(
+      '#FFFFFF'
+    );
+    expect(resolveSafeScrimColor('#F8FAFC', '#FFFFFF', 'light')).toBe(
+      '#F8FAFC'
+    );
+    expect(
+      resolveHighContrastHeadlineFill({
+        candidatePrimary: '#FFFFFF',
+        presetFill: '#FFFFFF',
+        strokeColor: '#0A0A0A',
+        scrimColor: '#FFFFFF',
+        scrimOpacity: 0.92,
+        theme: 'light',
+      })
+    ).toBe('#0A0A0A');
+
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 255, g: 255, b: 255, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const lightDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'proof-closeup',
+        headline: 'github/ai-editing',
+        textPreset: 'clean',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'mixed',
+          textDepth: 'front',
+          fontFamily: 'Montserrat',
+          accentDecoration: 'brush-underline',
+          subBadgeStyle: 'pill',
+          frameStyle: 'header-bar',
+          theme: 'light',
+        },
+        palette: {
+          primary: '#0A0A0A',
+          accent: '#10B981',
+          scrimColor: '#FFFFFF',
+        },
+        scenePrompt: 'Bright white studio',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+
+    expect(lightDoc.canvas?.backgroundColor).toBe('#FFFFFF');
+    const lightSvg = buildLayeredOverlaySvg(lightDoc);
+    expect(lightSvg).not.toContain('id="text-bloom"');
+    const lightPng = await renderLayeredPreviewPng({
+      basePlateBuffer: basePlate,
+      doc: lightDoc,
+    });
+    const raw = await sharp(lightPng).ensureAlpha().raw().toBuffer();
+    // Top-left corner (8,8) must remain dazzling white (>= 245) — no dark vignette!
+    const px = (8 * 1280 + 8) * 4;
+    expect(raw[px]!).toBeGreaterThanOrEqual(245);
+    expect(raw[px + 1]!).toBeGreaterThanOrEqual(245);
+    expect(raw[px + 2]!).toBeGreaterThanOrEqual(245);
   });
 });

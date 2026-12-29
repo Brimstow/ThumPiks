@@ -110,15 +110,26 @@ export async function ensureFontsLoaded(layers: Layer[]): Promise<void> {
     const text = applyTextTransform(tl.content || ' ', tl.textTransform);
     const family = tl.fontFamily.split(',')[0].trim();
     const weight = tl.fontWeight || 700;
+    const stylePrefix = tl.fontStyle === 'italic' ? 'italic ' : '';
     const size = Math.max(12, Math.round(tl.fontSize || 48));
-    loads.push(document.fonts.load(`${weight} ${size}px ${family}`, text).catch(() => []));
-    // Also load any styleRun custom weights
+    loads.push(
+      document.fonts
+        .load(`${stylePrefix}${weight} ${size}px ${family}`, text)
+        .catch(() => [])
+    );
+    // Also load any styleRun custom weights / italic styles with their actual text subset
     if (tl.styleRuns) {
       for (const run of tl.styleRuns) {
-        if (run.fontWeight) {
+        if (run.fontWeight || run.fontStyle) {
+          const runWeight = run.fontWeight ?? weight;
+          const runStylePrefix =
+            (run.fontStyle ?? tl.fontStyle) === 'italic' ? 'italic ' : '';
           loads.push(
             document.fonts
-              .load(`${run.fontWeight} ${size}px ${family}`, text.slice(run.start, run.end) || ' ')
+              .load(
+                `${runStylePrefix}${runWeight} ${size}px ${family}`,
+                text.slice(run.start, run.end) || ' '
+              )
               .catch(() => [])
           );
         }
@@ -135,6 +146,7 @@ export async function ensureFontsLoaded(layers: Layer[]): Promise<void> {
 
 export interface ResolvedCharStyle {
   fill: string;
+  fillGradient?: { top: string; bottom: string } | undefined;
   stroke: string | undefined;
   highlightBg: string | undefined;
   highlightPadX: number;
@@ -151,6 +163,7 @@ export function getStyleAtIndex(
 ): ResolvedCharStyle {
   let style: ResolvedCharStyle = {
     fill: layer.fill,
+    ...(layer.fillGradient ? { fillGradient: layer.fillGradient } : {}),
     stroke: layer.stroke,
     highlightBg: undefined,
     highlightPadX: 8,
@@ -165,6 +178,7 @@ export function getStyleAtIndex(
     if (charIndex >= run.start && charIndex < run.end) {
       style = {
         fill: run.fill ?? style.fill,
+        fillGradient: run.fillGradient ?? (run.fill ? undefined : style.fillGradient),
         stroke: run.strokeColor ?? style.stroke,
         highlightBg: run.highlightBg ?? style.highlightBg,
         highlightPadX: run.highlightPadX ?? style.highlightPadX,
@@ -495,6 +509,62 @@ function resetShadow(ctx: CanvasRenderingContext2D): void {
   ctx.shadowBlur = 0;
 }
 
+function darkenHexColor(hex: string, factor = 0.42): string {
+  const trimmed = hex.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) return '#1F2937';
+  const f = Math.max(0, Math.min(1, factor));
+  const r = parseInt(trimmed.slice(1, 3), 16);
+  const g = parseInt(trimmed.slice(3, 5), 16);
+  const b = parseInt(trimmed.slice(5, 7), 16);
+  const lum = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255;
+  if (lum > 0.9) {
+    const v = Math.max(0, Math.min(255, Math.round(55 + f * 190)))
+      .toString(16)
+      .padStart(2, '0');
+    return `#${v}${v}${v}`;
+  }
+  const ch = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v)))
+      .toString(16)
+      .padStart(2, '0');
+  if (r > 180 && g > 140 && b < 110) {
+    return `#${ch(r * f)}${ch(g * f ** 1.38)}${ch(b * f ** 1.85)}`;
+  }
+  return `#${ch(r * f)}${ch(g * f ** 1.12)}${ch(b * f ** 1.12)}`;
+}
+
+function extrudeStepColor(
+  baseHex: string,
+  step: number,
+  depth: number,
+  overrideColor?: string
+): string {
+  const t = depth <= 1 ? 1 : (step - 1) / (depth - 1);
+  if (overrideColor && /^#[0-9a-fA-F]{6}$/.test(overrideColor.trim())) {
+    return darkenHexColor(overrideColor.trim(), 1 - t * 0.45);
+  }
+  return darkenHexColor(baseHex, 0.54 - t * 0.36);
+}
+
+function subtleSurfaceGradient(hex: string): { top: string; bottom: string } | null {
+  const trimmed = hex.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) return null;
+  const r = parseInt(trimmed.slice(1, 3), 16);
+  const g = parseInt(trimmed.slice(3, 5), 16);
+  const b = parseInt(trimmed.slice(5, 7), 16);
+  const lum = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255;
+  if (lum < 0.12) return null;
+  if (lum > 0.9) return { top: '#FFFFFF', bottom: '#E2E8F0' };
+  const lift = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v + (255 - v) * 0.16)))
+      .toString(16)
+      .padStart(2, '0');
+  return {
+    top: `#${lift(r)}${lift(g)}${lift(b)}`,
+    bottom: darkenHexColor(trimmed, 0.85),
+  };
+}
+
 /** Splits a single line into contiguous styled runs for flat multi-color/highlight rendering. */
 interface FlatRunSegment {
   text: string;
@@ -539,6 +609,8 @@ function splitLineIntoSegments(
       !prev.isEmoji &&
       supportsCanvasLetterSpacing(ctx) &&
       prev.style.fill === st.fill &&
+      prev.style.fillGradient?.top === st.fillGradient?.top &&
+      prev.style.fillGradient?.bottom === st.fillGradient?.bottom &&
       prev.style.stroke === st.stroke &&
       prev.style.highlightBg === st.highlightBg &&
       prev.style.fontWeight === st.fontWeight &&
@@ -981,19 +1053,24 @@ function renderFlatTextInternal(
   const padY = renderOpts?.padY ?? (TEXT_BOX_PAD_Y + strokePad + bgPad);
   const isFlat = (layer.warpType ?? 'none') === 'none' && (layer.curve ?? 0) === 0;
   const availInnerW = isFlat ? Math.max(24, boxWidth - padX * 2) : undefined;
+  const isPointHeadline = isFlat && availInnerW !== undefined && layer.autoWidth !== false;
   let wrappedLines = layoutFlatTextLines(
     ctx,
     layer,
     layer.autoWidth === false ? availInnerW : undefined
   );
-  // Defense-in-depth overflow guard: never draw flat text wider than boxWidth
-  if (
-    isFlat &&
-    availInnerW !== undefined &&
-    layer.autoWidth !== false &&
-    wrappedLines.some((wl) => wl.width > availInnerW)
-  ) {
-    wrappedLines = layoutFlatTextLines(ctx, layer, availInnerW);
+  // Headline parity guard: for Point/server-fitted headlines (autoWidth !== false),
+  // wrap multi-word lines only if scale would drop below 0.55; otherwise scale uniformly
+  // down to fit strictly inside availInnerW without ever spilling out of boxWidth.
+  if (isPointHeadline && availInnerW !== undefined) {
+    const initialMaxW = wrappedLines.reduce((m, wl) => Math.max(m, wl.width), 0);
+    if (
+      initialMaxW > 0 &&
+      availInnerW / initialMaxW < 0.55 &&
+      wrappedLines.some((wl) => /\s+/.test(wl.text.trim()))
+    ) {
+      wrappedLines = layoutFlatTextLines(ctx, layer, availInnerW);
+    }
   }
   const lineHeightPx = layer.fontSize * (layer.lineHeight || 1.15);
   const totalTextHeight =
@@ -1091,11 +1168,69 @@ function renderFlatTextInternal(
     });
   }
 
+  // Uniform scale-to-fit for Point/server-fitted headlines (matching resvg fitScale)
+  if (isFlat && availInnerW !== undefined && layer.autoWidth !== false && lineLayouts.length > 0) {
+    const maxRenderedW = lineLayouts.reduce((m, ll) => Math.max(m, ll.totalW), 0);
+    const italicPad = layer.fontStyle === 'italic' ? Math.ceil(layer.fontSize * 0.08) : 0;
+    const effectiveMaxW = maxRenderedW + italicPad;
+    if (effectiveMaxW > availInnerW) {
+      const overflowScale = Math.max(0.05, availInnerW / effectiveMaxW);
+      const anchorX =
+        layer.textAlign === 'center'
+          ? boxWidth / 2
+          : layer.textAlign === 'right'
+            ? boxWidth - padX
+            : padX;
+      const anchorY = boxHeight / 2;
+      ctx.translate(anchorX, anchorY);
+      ctx.scale(overflowScale, overflowScale);
+      ctx.translate(-anchorX, -anchorY);
+    }
+  }
+
   const useOuterStroke = layer.outerStroke !== false;
   const rawStrokeW = layer.strokeWidth || 0;
   const strokeDrawWidth = rawStrokeW > 0 ? (useOuterStroke ? rawStrokeW * 2 : rawStrokeW) : 0;
 
   // Pass 1A: Layer-level background banner
+  // Pass 0: Optional dark rounded editorial backing card snugly hugging laid-out headline
+  if (layer.backingCard && lineLayouts.length > 0) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const ll of lineLayouts) {
+      minX = Math.min(minX, ll.startX);
+      maxX = Math.max(maxX, ll.startX + ll.totalW);
+      minY = Math.min(minY, ll.y);
+      maxY = Math.max(maxY, ll.y + layer.fontSize);
+    }
+    if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+      const padX = 24;
+      const padY = 18;
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.72)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 6;
+      ctx.globalAlpha = layer.backingCard.opacity ?? 0.92;
+      ctx.fillStyle = layer.backingCard.color || '#05070B';
+      drawRoundedRectPath(
+        ctx,
+        minX - padX,
+        minY - padY,
+        maxX - minX + padX * 2,
+        maxY - minY + padY * 2,
+        layer.backingCard.radius ?? 24
+      );
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = layer.backingCard.borderColor || 'rgba(255,255,255,0.14)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   if (layer.backgroundColor) {
     const pad = layer.backgroundPadding ?? 10;
     ctx.save();
@@ -1187,6 +1322,35 @@ function renderFlatTextInternal(
     ctx.shadowColor = legacyShadow.color;
   }
 
+  // Pass 2C-ext: Smooth font-proportional 3D stacked extrusion (zero stroke bloat, sharp 90° bevel)
+  if (layer.extrude3d && layer.extrude3d.depth > 0) {
+    const depth = Math.max(1, Math.min(24, Math.round(layer.extrude3d.depth)));
+    const dx = layer.extrude3d.dx ?? 0.45;
+    const dy = layer.extrude3d.dy ?? 0.85;
+    resetShadow(ctx);
+    for (const ll of lineLayouts) {
+      for (const { seg, x } of ll.placed) {
+        const segSize = Math.max(8, layer.fontSize * seg.style.fontScale);
+        const sizeScale = Math.max(0.45, Math.min(1.25, segSize / 150));
+        const baseFor3d = seg.style.fillGradient?.bottom ?? seg.style.fill;
+        ctx.font = buildFontString(layer, seg.style);
+        for (let step = depth; step >= 1; step -= 1) {
+          ctx.fillStyle = extrudeStepColor(
+            baseFor3d,
+            step,
+            depth,
+            layer.extrude3d.color
+          );
+          ctx.fillText(
+            seg.text,
+            x + step * dx * sizeScale,
+            ll.y + step * dy * sizeScale
+          );
+        }
+      }
+    }
+  }
+
   // Pass 2D: ALL outer strokes across ALL segments (never overlaps neighbor fills!)
   if (strokeDrawWidth > 0) {
     for (const ll of lineLayouts) {
@@ -1209,13 +1373,71 @@ function renderFlatTextInternal(
   for (const ll of lineLayouts) {
     for (const { seg, x } of ll.placed) {
       ctx.font = buildFontString(layer, seg.style);
-      ctx.fillStyle = seg.style.fill;
+      const segSize = Math.max(8, layer.fontSize * seg.style.fontScale);
+      const activeGrad =
+        seg.style.fillGradient ??
+        (!seg.style.highlightBg && segSize >= 56
+          ? subtleSurfaceGradient(seg.style.fill)
+          : null);
+      if (activeGrad) {
+        const grad = ctx.createLinearGradient(0, ll.y + segSize * 0.06, 0, ll.y + segSize * 0.96);
+        grad.addColorStop(0, activeGrad.top);
+        grad.addColorStop(1, activeGrad.bottom);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = seg.style.fill;
+      }
       ctx.fillText(seg.text, x, ll.y);
+    }
+  }
+  // Pass 3B: Safari-safe crisp top inner bevel catch-light on giant display text (1 scratch slot)
+  if (
+    layer.fontSize >= 64 &&
+    !layer.backgroundColor &&
+    (layer.extrude3d || layer.liftShadow) &&
+    boxWidth > 0 &&
+    boxHeight > 0
+  ) {
+    const bevelScratch = acquireScratchCanvas(Math.ceil(boxWidth), Math.ceil(boxHeight));
+    try {
+      const bCtx = getSrgbContext(bevelScratch);
+      if (bCtx) {
+        bCtx.lineJoin = 'round';
+        bCtx.lineCap = 'round';
+        bCtx.textAlign = 'left';
+        bCtx.textBaseline = 'top';
+        if (layer.textDirection) bCtx.direction = layer.textDirection;
+        setLetterSpacing(bCtx, spacing);
+        bCtx.fillStyle = '#FFFFFF';
+        for (const ll of lineLayouts) {
+          for (const { seg, x } of ll.placed) {
+            if (seg.isEmoji || seg.style.highlightBg) continue;
+            bCtx.font = buildFontString(layer, seg.style);
+            bCtx.fillText(seg.text, x, ll.y);
+          }
+        }
+        bCtx.globalCompositeOperation = 'destination-out';
+        for (const ll of lineLayouts) {
+          for (const { seg, x } of ll.placed) {
+            if (seg.isEmoji || seg.style.highlightBg) continue;
+            bCtx.font = buildFontString(layer, seg.style);
+            bCtx.fillText(seg.text, x, ll.y + 2.5);
+          }
+        }
+        bCtx.globalCompositeOperation = 'source-over';
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.globalAlpha = 0.42;
+        ctx.drawImage(bevelScratch, 0, 0, boxWidth, boxHeight);
+        ctx.restore();
+      }
+    } finally {
+      releaseScratchCanvas(bevelScratch);
     }
   }
   resetShadow(ctx);
 
-  // Pass 4: textDecoration (underline / line-through)
+  // Pass 4: textDecoration (underline / line-through) + organic tapered brush underline swoop
   if (layer.textDecoration === 'underline' || layer.textDecoration === 'line-through') {
     const lineW = Math.max(2, Math.round(layer.fontSize * 0.06));
     ctx.lineWidth = lineW;
@@ -1230,6 +1452,30 @@ function renderFlatTextInternal(
       ctx.lineTo(ll.startX + ll.totalW, decY);
       ctx.stroke();
     }
+  }
+  if (layer.accentDecoration === 'brush-underline' && lineLayouts.length > 0) {
+    const lastLine = lineLayouts[lineLayouts.length - 1]!;
+    const sx1 = lastLine.startX - 6;
+    const sx2 = lastLine.startX + lastLine.totalW + 10;
+    const sy = lastLine.y + layer.fontSize * 1.06;
+    const midX = sx1 + Math.max(40, sx2 - sx1) * 0.48;
+    const midY = sy - 7;
+    const swoopCol = layer.accentDecorationColor || '#10B981';
+    ctx.save();
+    const grad = ctx.createLinearGradient(sx1, sy, sx2, sy);
+    grad.addColorStop(0, swoopCol);
+    grad.addColorStop(0.75, swoopCol);
+    grad.addColorStop(1, 'rgba(16,185,129,0.5)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(sx1, sy - 5);
+    ctx.quadraticCurveTo(midX, midY - 7, sx2, sy - 11);
+    ctx.quadraticCurveTo(sx2 + 4, sy - 8, sx2 + 1, sy - 5);
+    ctx.quadraticCurveTo(midX, midY + 6, sx1 + 2, sy + 11);
+    ctx.quadraticCurveTo(sx1 - 6, sy + 4, sx1, sy - 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
 
   ctx.restore();
@@ -1321,6 +1567,34 @@ function renderCurvedTextInternal(
     ctx.restore();
   }
 
+  // Pass 1C: Smooth font-proportional 3D stacked extrusion on curved glyphs
+  if (layer.extrude3d && layer.extrude3d.depth > 0) {
+    const depth = Math.max(1, Math.min(24, Math.round(layer.extrude3d.depth)));
+    const dx = layer.extrude3d.dx ?? 0.45;
+    const dy = layer.extrude3d.dy ?? 0.85;
+    resetShadow(ctx);
+    for (const g of layout.glyphs) {
+      const st = getStyleAtIndex(layer, g.startIndex);
+      const segSize = Math.max(8, layer.fontSize * st.fontScale);
+      const sizeScale = Math.max(0.45, Math.min(1.25, segSize / 150));
+      const baseFor3d = st.fillGradient?.bottom ?? st.fill;
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(g.rotation);
+      ctx.font = buildFontString(layer, st);
+      for (let step = depth; step >= 1; step -= 1) {
+        ctx.fillStyle = extrudeStepColor(
+          baseFor3d,
+          step,
+          depth,
+          layer.extrude3d.color
+        );
+        ctx.fillText(g.seg, step * dx * sizeScale, step * dy * sizeScale);
+      }
+      ctx.restore();
+    }
+  }
+
   // Pass 2: ALL outer strokes across ALL glyphs (zero adjacent-letter seam overlap)
   if (strokeDrawWidth > 0) {
     resetShadow(ctx);
@@ -1348,7 +1622,20 @@ function renderCurvedTextInternal(
     ctx.translate(g.x, g.y);
     ctx.rotate(g.rotation);
     ctx.font = buildFontString(layer, st);
-    ctx.fillStyle = st.fill;
+    const segSize = Math.max(8, layer.fontSize * st.fontScale);
+    const activeGrad =
+      st.fillGradient ??
+      (!st.highlightBg && segSize >= 56
+        ? subtleSurfaceGradient(st.fill)
+        : null);
+    if (activeGrad) {
+      const grad = ctx.createLinearGradient(0, -segSize * 0.45, 0, segSize * 0.45);
+      grad.addColorStop(0, activeGrad.top);
+      grad.addColorStop(1, activeGrad.bottom);
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = st.fill;
+    }
     ctx.fillText(g.seg, 0, 0);
     ctx.restore();
   }

@@ -60,6 +60,11 @@ interface AdaptiveToolRailProps {
   onApplyLayoutToEditor: () => void;
   onUpdateAdjustments: (updates: Partial<AdjustmentState>) => void;
   onAddScrim: (targetTextLayer?: TextLayer) => void;
+  onAddFrameBorder?: () => void;
+  onAddHeaderBar?: () => void;
+  onToggleTheme?: (textLayer: TextLayer) => void;
+  onToggleBehindSubject?: (textLayer: TextLayer) => void;
+  isMattingSubject?: boolean;
   onAddCallout: (style: CalloutStyle) => void;
   onAddBuiltinLogo: (logoId: string) => void;
   onUploadLogoFile: (file: File) => void;
@@ -120,6 +125,11 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   onApplyLayoutToEditor,
   onUpdateAdjustments,
   onAddScrim,
+  onAddFrameBorder,
+  onAddHeaderBar,
+  onToggleTheme,
+  onToggleBehindSubject,
+  isMattingSubject,
   onAddCallout,
   onAddBuiltinLogo,
   onUploadLogoFile,
@@ -359,6 +369,11 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   selectedLayers={selectedLayers}
                   onUpdateLayer={onLayerUpdate}
                   onAddScrim={onAddScrim}
+                  onAddFrameBorder={onAddFrameBorder}
+                  onAddHeaderBar={onAddHeaderBar}
+                  onToggleTheme={onToggleTheme}
+                  onToggleBehindSubject={onToggleBehindSubject}
+                  isMattingSubject={isMattingSubject}
                   onAddCallout={onAddCallout}
                   onAddBuiltinLogo={onAddBuiltinLogo}
                   onUploadLogoFile={onUploadLogoFile}

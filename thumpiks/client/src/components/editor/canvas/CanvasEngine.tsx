@@ -20,7 +20,12 @@ import {
   applyPreDrawEffects,
   resetEffectState,
 } from './layerEffects';
-import { renderEnhancedImageLayer, renderCalloutShape } from './cutoutCompositor';
+import {
+  renderEnhancedImageLayer,
+  renderCalloutShape,
+  renderFrameBorderLayer,
+  renderHeaderBarLayer,
+} from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
   isAnyModalOpen,
@@ -284,7 +289,15 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     void ensureFontsLoaded(layers).then(() => {
       if (!cancelled) setFontsLoadedTick(prev => prev + 1);
     });
-    return () => { cancelled = true; };
+    const onFontDone = () => {
+      if (!cancelled) setFontsLoadedTick(prev => prev + 1);
+    };
+    const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
+    fontSet?.addEventListener('loadingdone', onFontDone);
+    return () => {
+      cancelled = true;
+      fontSet?.removeEventListener('loadingdone', onFontDone);
+    };
   }, [layers]);
 
   // Effect rendering helpers imported from ./layerEffects (shared with canvasExport.ts)
@@ -488,6 +501,14 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   const renderShapeLayer = (ctx: CanvasRenderingContext2D, layer: ShapeLayer) => {
     if (layer.scrimConfig) {
       renderScrimLayer(ctx, layer);
+      return;
+    }
+    if (layer.frameBorderConfig) {
+      renderFrameBorderLayer(ctx, layer);
+      return;
+    }
+    if (layer.headerBarConfig) {
+      renderHeaderBarLayer(ctx, layer);
       return;
     }
     if (layer.calloutStyle) {

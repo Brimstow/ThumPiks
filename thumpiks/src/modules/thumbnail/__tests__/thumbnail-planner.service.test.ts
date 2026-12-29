@@ -500,4 +500,405 @@ describe('thumbnail-planner.service', () => {
     expect(scene).toMatch(/abstract code bars/i);
     expect(scene).toMatch(/glowing AI\/atom icons/i);
   });
+
+  it('requests strict-mode typographyDna with all 7 required fields and injects varied defaults on fallback', async () => {
+    let capturedBody: {
+      messages?: Array<{ role: string; content: string }>;
+      response_format?: {
+        json_schema?: {
+          schema?: {
+            properties?: {
+              bets?: {
+                items?: {
+                  required?: string[];
+                  properties?: {
+                    typographyDna?: {
+                      required?: string[];
+                      additionalProperties?: boolean;
+                      properties?: Record<string, unknown>;
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    } | null = null;
+
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(JSON.stringify({ error: 'down' }), { status: 500 });
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Developer reacts to AI diff',
+      style: 'bold',
+      variants: 3,
+      inspireImageDataUri: 'data:image/png;base64,iVBORw0KGgo=',
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    const typoSchema =
+      capturedBody!.response_format?.json_schema?.schema?.properties?.bets
+        ?.items?.properties?.typographyDna;
+    expect(typoSchema?.additionalProperties).toBe(false);
+    expect(typoSchema?.required).toEqual([
+      'emphasisStrategy',
+      'emphasisWord',
+      'scaleBoost',
+      'tilt',
+      'shadowStyle',
+      'strokeWeight',
+      'italic',
+      'fillStyle',
+      'strokeStyle',
+      'caseStyle',
+      'textDepth',
+      'fontFamily',
+      'accentDecoration',
+      'subBadgeStyle',
+      'frameStyle',
+      'theme',
+    ]);
+    expect(
+      capturedBody!.response_format?.json_schema?.schema?.properties?.bets
+        ?.items?.required
+    ).toEqual(expect.arrayContaining(['typographyDna', 'subBadge']));
+
+    const systemContent =
+      capturedBody!.messages?.find(m => m.role === 'system')?.content ?? '';
+    expect(systemContent).toMatch(/Extract Typography DNA/i);
+    expect(systemContent).toMatch(/line-split/i);
+    expect(systemContent).toMatch(/extrude-3d/i);
+    expect(systemContent).toMatch(/white-sticker/i);
+    expect(systemContent).toMatch(/pitch-black obsidian/i);
+    expect(systemContent).toMatch(
+      /strictly grounded in facts from the user prompt/i
+    );
+    expect(systemContent).not.toContain('3 DEVS · 1 AI BUG');
+    expect(systemContent).not.toContain('78 of 100 words wrong');
+
+    expect(res.plannerFallback).toBe(true);
+    const strategies = res.bets.map(b => b.typographyDna?.emphasisStrategy);
+    expect(strategies).toContain('line-split');
+    expect(strategies).toContain('weight-hierarchy');
+    expect(res.bets.map(b => b.typographyDna?.fillStyle)).toContain(
+      'gold-gradient'
+    );
+    expect(res.bets.map(b => b.typographyDna?.caseStyle)).toContain('mixed');
+  });
+
+  it('accepts backward-compatible 7-field typographyDna without fillStyle or subBadge', async () => {
+    const mockFetch = jest.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    bets: [
+                      {
+                        textLane: 'left-third',
+                        archetype: 'emotion-reaction',
+                        headline: 'LEGACY OK',
+                        textPreset: 'beast',
+                        palette: {
+                          primary: '#FFFFFF',
+                          accent: '#FACC15',
+                          scrimColor: '#05070B',
+                        },
+                        typographyDna: {
+                          emphasisStrategy: 'accent-word-color',
+                          emphasisWord: 'OK',
+                          scaleBoost: 'punch-boost',
+                          tilt: 'none',
+                          shadowStyle: 'soft-lift',
+                          strokeWeight: 'thin',
+                          italic: false,
+                        },
+                        scenePrompt:
+                          'Pitch-black left void with glowing red rim light behind subject on right. No text, no watermark.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+    ) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Backward compatibility test',
+      style: 'bold',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.typographyDna?.fillStyle).toBe('solid');
+    expect(res.bets[0]?.typographyDna?.textDepth).toBe('front');
+    expect(res.bets[0]?.subBadge).toBeUndefined();
+  });
+
+  it('supports textDepth behind-subject and appends depth framing cue before TEXT_FREE_DIRECTIVE', async () => {
+    let capturedSystemPrompt = '';
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      capturedSystemPrompt = body.messages?.[0]?.content ?? '';
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'top-band',
+                      archetype: 'emotion-reaction',
+                      headline: 'AI BROKE IT',
+                      subBadge: '',
+                      textPreset: 'beast',
+                      palette: {
+                        primary: '#FFFFFF',
+                        accent: '#FACC15',
+                        scrimColor: '#05070B',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'multi-line-rhythm',
+                        emphasisWord: '',
+                        scaleBoost: 'hero-word',
+                        tilt: 'none',
+                        shadowStyle: 'extrude-3d',
+                        strokeWeight: 'thin',
+                        italic: false,
+                        fillStyle: 'solid',
+                        strokeStyle: 'dark',
+                        caseStyle: 'uppercase',
+                        textDepth: 'behind-subject',
+                      },
+                      scenePrompt:
+                        'Dramatic studio portrait with bright crimson rim light against obsidian black void, top band reserved.',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Poster depth portrait',
+      style: 'bold',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.typographyDna?.textDepth).toBe('behind-subject');
+    expect(res.bets[0]?.scenePrompt).toContain(
+      'crest slightly (12-18%) into the edge of the headline band'
+    );
+    expect(capturedSystemPrompt).toContain(
+      'For textDepth: set "behind-subject"'
+    );
+  });
+
+  it('supports Wave 2B fontFamily, accentDecoration, subBadgeStyle, and frameStyle fields', async () => {
+    let capturedSystemPrompt = '';
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      capturedSystemPrompt = body.messages?.[0]?.content ?? '';
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'left-third',
+                      archetype: 'versus-contrast',
+                      headline: 'STOP ERASING DEVS',
+                      subBadge: 'FULL BREAKDOWN',
+                      textPreset: 'clean',
+                      palette: {
+                        primary: '#FFFFFF',
+                        accent: '#FACC15',
+                        scrimColor: '#05070B',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'line-split',
+                        emphasisWord: '',
+                        scaleBoost: 'uniform',
+                        tilt: 'none',
+                        shadowStyle: 'soft-lift',
+                        strokeWeight: 'hairline',
+                        italic: false,
+                        fillStyle: 'gold-gradient',
+                        strokeStyle: 'dark',
+                        caseStyle: 'uppercase',
+                        textDepth: 'front',
+                        fontFamily: 'Playfair Display',
+                        accentDecoration: 'brush-underline',
+                        subBadgeStyle: 'editorial-card',
+                        frameStyle: 'editorial-card',
+                      },
+                      scenePrompt:
+                        'Dramatic editorial portrait right side against deep obsidian void with gold rim light.',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Editorial documentary commentary',
+      style: 'dramatic',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.typographyDna?.fontFamily).toBe('Playfair Display');
+    expect(res.bets[0]?.typographyDna?.accentDecoration).toBe(
+      'brush-underline'
+    );
+    expect(res.bets[0]?.typographyDna?.subBadgeStyle).toBe('editorial-card');
+    expect(res.bets[0]?.typographyDna?.frameStyle).toBe('editorial-card');
+    expect(capturedSystemPrompt).toContain('For Wave 2B fonts & framing');
+  });
+
+  it('supports Wave 2C theme light with bright white lane instructions', async () => {
+    let capturedSystemPrompt = '';
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      capturedSystemPrompt = body.messages?.[0]?.content ?? '';
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'top-band',
+                      archetype: 'proof-closeup',
+                      headline: 'github/ai-editing',
+                      subBadge: '',
+                      textPreset: 'clean',
+                      palette: {
+                        primary: '#0A0A0A',
+                        accent: '#10B981',
+                        scrimColor: '#FFFFFF',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'clean-impact',
+                        emphasisWord: '',
+                        scaleBoost: 'uniform',
+                        tilt: 'none',
+                        shadowStyle: 'soft-lift',
+                        strokeWeight: 'none',
+                        italic: false,
+                        fillStyle: 'solid',
+                        strokeStyle: 'dark',
+                        caseStyle: 'mixed',
+                        textDepth: 'front',
+                        fontFamily: 'Montserrat',
+                        accentDecoration: 'brush-underline',
+                        subBadgeStyle: 'pill',
+                        frameStyle: 'header-bar',
+                        theme: 'light',
+                      },
+                      scenePrompt:
+                        'Minimalist bright white studio portrait of creator looking upward with crisp daylight.',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Clean minimalist light editorial tutorial',
+      style: 'minimalist',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.typographyDna?.theme).toBe('light');
+    expect(res.bets[0]?.scenePrompt).toContain('high-key studio white');
+    expect(capturedSystemPrompt).toContain('For theme: default "dark"');
+  });
+
+  it('sends provider.sort="throughput" to OpenRouter and forbids letterbox bars in top-band prompts', async () => {
+    let capturedBody:
+      | { provider?: { sort?: string; require_parameters?: boolean } }
+      | undefined;
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(JSON.stringify({ error: 'force fallback' }), {
+        status: 500,
+      });
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Local AI coding breakthrough on laptop',
+      style: 'bold',
+      variants: 3,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    expect(capturedBody?.provider).toEqual({
+      require_parameters: true,
+      sort: 'throughput',
+    });
+    const topBandBet = res.bets.find(b => b.textLane === 'top-band');
+    expect(topBandBet).toBeDefined();
+    expect(topBandBet!.scenePrompt).toMatch(/NO black letterbox bar/i);
+    expect(topBandBet!.scenePrompt).toMatch(/NO hard horizontal split line/i);
+  });
+
+  it('does not retry after AbortError timeout and scopes dark/light prompt rules explicitly', async () => {
+    let capturedSystemPrompt = '';
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      capturedSystemPrompt = body.messages?.[0]?.content ?? '';
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Clean light editorial dev tutorial',
+      style: 'minimalist',
+      variants: 2,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(res.plannerFallback).toBe(true);
+    expect(res.fallbackReason).toBe('timeout');
+    expect(capturedSystemPrompt).toContain('For theme "dark" (default):');
+    expect(capturedSystemPrompt).toContain('For theme "light":');
+  });
 });
