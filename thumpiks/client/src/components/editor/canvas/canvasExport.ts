@@ -21,6 +21,7 @@ import {
   renderCalloutShape,
   renderFrameBorderLayer,
   renderHeaderBarLayer,
+  resolveSyncedForegroundLayer,
 } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
@@ -215,31 +216,39 @@ export async function renderSceneToSrgbCanvas(opts: {
         for (const childId of gl.children) {
           const child = layers.find((l) => l.id === childId);
           if (!child || !child.visible || child.type === 'group') continue;
+          const effectiveChild: Layer =
+            child.type === 'image'
+              ? resolveSyncedForegroundLayer(child as ImageLayer, layers)
+              : child;
           hiCtx.save();
-          hiCtx.globalAlpha = child.opacity / 100;
-          hiCtx.globalCompositeOperation = child.blendMode as GlobalCompositeOperation;
-          hiCtx.translate(child.transform.x + child.transform.width / 2, child.transform.y + child.transform.height / 2);
-          hiCtx.rotate((child.transform.rotation * Math.PI) / 180);
-          hiCtx.scale(child.transform.scaleX, child.transform.scaleY);
-          hiCtx.translate(-child.transform.width / 2, -child.transform.height / 2);
-          drawSingleWithEffects(hiCtx, child);
+          hiCtx.globalAlpha = effectiveChild.opacity / 100;
+          hiCtx.globalCompositeOperation = effectiveChild.blendMode as GlobalCompositeOperation;
+          hiCtx.translate(effectiveChild.transform.x + effectiveChild.transform.width / 2, effectiveChild.transform.y + effectiveChild.transform.height / 2);
+          hiCtx.rotate((effectiveChild.transform.rotation * Math.PI) / 180);
+          hiCtx.scale(effectiveChild.transform.scaleX, effectiveChild.transform.scaleY);
+          hiCtx.translate(-effectiveChild.transform.width / 2, -effectiveChild.transform.height / 2);
+          drawSingleWithEffects(hiCtx, effectiveChild);
           hiCtx.restore();
         }
         hiCtx.restore();
         continue;
       }
 
+      const effectiveLayer: Layer =
+        layer.type === 'image'
+          ? resolveSyncedForegroundLayer(layer as ImageLayer, layers)
+          : layer;
       hiCtx.save();
-      hiCtx.globalAlpha = layer.opacity / 100;
-      hiCtx.globalCompositeOperation = layer.blendMode as GlobalCompositeOperation;
-      if (layer.parentId) {
-        applyParentTransformChain(hiCtx, layer, layers);
+      hiCtx.globalAlpha = effectiveLayer.opacity / 100;
+      hiCtx.globalCompositeOperation = effectiveLayer.blendMode as GlobalCompositeOperation;
+      if (effectiveLayer.parentId) {
+        applyParentTransformChain(hiCtx, effectiveLayer, layers);
       }
-      hiCtx.translate(layer.transform.x + layer.transform.width / 2, layer.transform.y + layer.transform.height / 2);
-      hiCtx.rotate((layer.transform.rotation * Math.PI) / 180);
-      hiCtx.scale(layer.transform.scaleX, layer.transform.scaleY);
-      hiCtx.translate(-layer.transform.width / 2, -layer.transform.height / 2);
-      drawSingleWithEffects(hiCtx, layer);
+      hiCtx.translate(effectiveLayer.transform.x + effectiveLayer.transform.width / 2, effectiveLayer.transform.y + effectiveLayer.transform.height / 2);
+      hiCtx.rotate((effectiveLayer.transform.rotation * Math.PI) / 180);
+      hiCtx.scale(effectiveLayer.transform.scaleX, effectiveLayer.transform.scaleY);
+      hiCtx.translate(-effectiveLayer.transform.width / 2, -effectiveLayer.transform.height / 2);
+      drawSingleWithEffects(hiCtx, effectiveLayer);
       hiCtx.restore();
     }
 

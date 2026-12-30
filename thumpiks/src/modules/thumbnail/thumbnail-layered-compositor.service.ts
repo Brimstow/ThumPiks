@@ -29,6 +29,7 @@ import type {
   TypographyDna,
 } from './thumbnail-planner.service';
 import type { CanvasDocument } from './types';
+import { logger } from '../../utils/logger';
 
 if (typeof sharp.cache === 'function') {
   sharp.cache(false);
@@ -691,21 +692,37 @@ export function resolveHighContrastHeadlineFill(
       '#111827',
       '#1E293B',
     ];
+    let bestLightFallback = '#0A0A0A';
+    let bestLightScore = -1;
+    let bestLightMatchesScrim = false;
     for (const raw of lightCandidates) {
       const candidate = raw?.trim();
       if (!candidate || !HEX_COLOR_RE.test(candidate)) continue;
-      if (hexContrastRatio(candidate, scrim) < MIN_HEADLINE_CONTRAST_RATIO) {
-        continue;
-      }
+      const passesScrim =
+        hexContrastRatio(candidate, scrim) >= MIN_HEADLINE_CONTRAST_RATIO;
+      const blendedContrast = hexContrastRatio(candidate, blendedScrim);
       if (
-        hexContrastRatio(candidate, blendedScrim) <
-        MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+        (passesScrim && !bestLightMatchesScrim) ||
+        (passesScrim === bestLightMatchesScrim &&
+          blendedContrast > bestLightScore)
       ) {
+        bestLightMatchesScrim = passesScrim;
+        bestLightScore = blendedContrast;
+        bestLightFallback = candidate;
+      }
+      if (!passesScrim) continue;
+      if (blendedContrast < MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST) {
         continue;
       }
       return candidate;
     }
-    return '#0A0A0A';
+    logger.warn('Light headline fill fell back to highest-contrast candidate', {
+      scrim,
+      scrimOpacity: options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY,
+      fallback: bestLightFallback,
+      blendedContrast: Number(bestLightScore.toFixed(2)),
+    });
+    return bestLightFallback;
   }
 
   const stroke = HEX_COLOR_RE.test(options.strokeColor.trim())
@@ -729,32 +746,41 @@ export function resolveHighContrastHeadlineFill(
     '#FACC15',
   ];
 
+  let bestFallback = '#FFFFFF';
+  let bestFallbackScore = -1;
+  let bestFallbackPassesBase = false;
   for (const raw of candidates) {
     const candidate = raw?.trim();
     if (!candidate || !HEX_COLOR_RE.test(candidate)) continue;
-    if (hexContrastRatio(candidate, stroke) < MIN_HEADLINE_CONTRAST_RATIO) {
-      continue;
-    }
-    if (hexContrastRatio(candidate, scrim) < MIN_HEADLINE_CONTRAST_RATIO) {
-      continue;
-    }
+    const passesBase =
+      hexContrastRatio(candidate, stroke) >= MIN_HEADLINE_CONTRAST_RATIO &&
+      hexContrastRatio(candidate, scrim) >= MIN_HEADLINE_CONTRAST_RATIO &&
+      (!pill ||
+        hexContrastRatio(candidate, pill) >= MIN_HEADLINE_CONTRAST_RATIO);
+    const blendedContrast = hexContrastRatio(candidate, blendedScrim);
     if (
-      !pill &&
-      hexContrastRatio(candidate, blendedScrim) <
-        MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+      (passesBase && !bestFallbackPassesBase) ||
+      (passesBase === bestFallbackPassesBase &&
+        blendedContrast > bestFallbackScore)
     ) {
-      continue;
+      bestFallbackPassesBase = passesBase;
+      bestFallbackScore = blendedContrast;
+      bestFallback = candidate;
     }
-    if (
-      pill &&
-      hexContrastRatio(candidate, pill) < MIN_HEADLINE_CONTRAST_RATIO
-    ) {
+    if (!passesBase) continue;
+    if (!pill && blendedContrast < MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST) {
       continue;
     }
     return candidate;
   }
 
-  return '#FFFFFF';
+  logger.warn('Headline fill fell back to highest-contrast candidate', {
+    scrim,
+    scrimOpacity: options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY,
+    fallback: bestFallback,
+    blendedContrast: Number(bestFallbackScore.toFixed(2)),
+  });
+  return bestFallback;
 }
 
 function resolveLightModeAccentFill(
@@ -2876,10 +2902,47 @@ export function buildLayeredCanvasDocument(
       Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
     );
   }
-  const headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(
-    scrim,
-    textRect
-  );
+  let headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(scrim, textRect);
+  const scrimTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
+  const edgeContrastForBestInk = (opacityAtEdge: number): number =>
+    scrimTheme === 'light'
+      ? hexContrastRatio(
+          '#0A0A0A',
+          blendScrimOverBlack(scrim.color, opacityAtEdge)
+        )
+      : hexContrastRatio(
+          '#FFFFFF',
+          blendScrimOverWhite(scrim.color, opacityAtEdge)
+        );
+  if (
+    edgeContrastForBestInk(headlineEdgeScrimOpacity) <
+    MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+  ) {
+    scrim.coverage = Math.min(
+      1.0,
+      Math.max(
+        scrim.coverage,
+        Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
+      )
+    );
+    scrim.opacity = Math.min(0.95, Math.max(scrim.opacity, 0.95));
+    headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(scrim, textRect);
+    if (
+      edgeContrastForBestInk(headlineEdgeScrimOpacity) <
+      MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+    ) {
+      logger.warn(
+        'Tall headline strip scrim cannot reach 3:1 contrast at far edge',
+        {
+          lane: effectiveLane,
+          farFrac: Number(farFrac.toFixed(3)),
+          coverage: scrim.coverage,
+          opacity: scrim.opacity,
+          edgeOpacity: Number(headlineEdgeScrimOpacity.toFixed(3)),
+        }
+      );
+    }
+  }
 
   const layers: Prisma.InputJsonObject[] = [];
   const layerOrder: string[] = [];
@@ -3530,17 +3593,20 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
         lineIdx: number
       ): void => {
         const nextGap = Math.max(
-          4,
-          Math.round(lineWordGaps[lineIdx]! * factor)
+          1,
+          Number((lineWordGaps[lineIdx]! * factor).toFixed(2))
         );
         lineWordGaps[lineIdx] = nextGap;
         lineLetterScales[lineIdx] = lineLetterScales[lineIdx]! * factor;
         tokens.forEach(tok => {
-          tok.fontSize = Math.max(24, Math.round(tok.fontSize * factor));
+          tok.fontSize = Math.max(
+            6,
+            Number((tok.fontSize * factor).toFixed(2))
+          );
           tok.strokeWidth =
             tok.strokeWidth === 0
               ? 0
-              : Math.max(2, Math.round(tok.strokeWidth * factor));
+              : Math.max(0.5, Number((tok.strokeWidth * factor).toFixed(2)));
           tok.highlightPadX = Math.round(tok.highlightPadX * factor);
           tok.highlightPadY = Math.round(tok.highlightPadY * factor);
           tok.width = measureBundledTextWidth(
@@ -3579,7 +3645,7 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
           measureLineWidth(tokens, lineWordGaps[lineIdx]!)
         );
         const widestLine = Math.max(0, ...lineWidths);
-        fitScale = widestLine > tw ? Math.max(0.65, tw / widestLine) : 1;
+        fitScale = widestLine > tw ? Math.max(0.05, tw / widestLine) : 1;
         if (fitScale < 1) {
           linesTokens.forEach((tokens, lineIdx) => {
             scaleLineTokens(tokens, fitScale, lineIdx);
@@ -3609,7 +3675,7 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
 
       const lineMaxSizes = linesTokens.map(tokens =>
         useSlabFit
-          ? Math.max(24, ...tokens.map(tok => tok.fontSize))
+          ? Math.max(6, ...tokens.map(tok => tok.fontSize))
           : Math.max(fontSize * fitScale, ...tokens.map(tok => tok.fontSize))
       );
       const lineSteps = lineMaxSizes.map(sz =>

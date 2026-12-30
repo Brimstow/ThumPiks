@@ -16,13 +16,47 @@
  * - Bold YouTube Callout Shapes (arrow-bold, circle-highlight, strikethrough, marker-box)
  */
 
-import type { ImageLayer, ShapeLayer } from '../types/editor.types';
+import type { ImageLayer, Layer, ShapeLayer } from '../types/editor.types';
 import {
   acquireScratchCanvas,
   getSrgbContext,
   releaseScratchCanvas,
   supportsCanvasFilter,
 } from './scratchCanvasPool';
+
+/**
+ * Locate the primary background photo layer (preferring explicit `'bg-plate'`,
+ * otherwise the first image layer that is not `'foreground-subject'`).
+ */
+export function findBackgroundPlateLayer(layers: Layer[]): ImageLayer | undefined {
+  return (layers.find((l) => l.id === 'bg-plate') ||
+    layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as
+    | ImageLayer
+    | undefined;
+}
+
+/**
+ * Derive affine transform and tonal color filters for `'foreground-subject'`
+ * from the active background plate so moving, scaling, rotating, or grading
+ * the photo never causes subject cutout drift. Background depth-blur is
+ * excluded (`blur: 0`) so the subject remains crisp.
+ */
+export function resolveSyncedForegroundLayer(
+  layer: ImageLayer,
+  layers: Layer[]
+): ImageLayer {
+  if (layer.id !== 'foreground-subject') return layer;
+  const bgPlate = findBackgroundPlateLayer(layers);
+  if (!bgPlate) return layer;
+  return {
+    ...layer,
+    transform: { ...bgPlate.transform },
+    filters: {
+      ...bgPlate.filters,
+      blur: 0,
+    },
+  };
+}
 
 function hexToRgba(hex: string, alpha01: number): string {
   const h = hex.replace(/^#/, '');

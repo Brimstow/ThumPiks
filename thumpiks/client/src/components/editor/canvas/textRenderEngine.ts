@@ -509,13 +509,119 @@ function resetShadow(ctx: CanvasRenderingContext2D): void {
   ctx.shadowBlur = 0;
 }
 
-function darkenHexColor(hex: string, factor = 0.42): string {
-  const trimmed = hex.trim();
-  if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) return '#1F2937';
+let colorParseScratchCtx: CanvasRenderingContext2D | null | undefined;
+
+function getColorParseScratchCtx(): CanvasRenderingContext2D | null {
+  if (colorParseScratchCtx !== undefined) return colorParseScratchCtx;
+  if (typeof document === 'undefined') {
+    colorParseScratchCtx = null;
+    return null;
+  }
+  try {
+    const c = document.createElement('canvas');
+    c.width = 1;
+    c.height = 1;
+    colorParseScratchCtx = c.getContext('2d');
+  } catch {
+    colorParseScratchCtx = null;
+  }
+  return colorParseScratchCtx;
+}
+
+function parseRgbChannels(
+  input: string
+): { r: number; g: number; b: number; a: number } | null {
+  const m = input.match(
+    /^rgba?\(\s*([0-9.]+%?)\s*(?:,\s*|\s+)([0-9.]+%?)\s*(?:,\s*|\s+)([0-9.]+%?)(?:\s*(?:,|\/)\s*([0-9.]+%?))?\s*\)$/i
+  );
+  if (!m) return null;
+  const parseChan = (val: string) =>
+    val.endsWith('%')
+      ? Math.max(0, Math.min(255, Math.round((parseFloat(val) / 100) * 255)))
+      : Math.max(0, Math.min(255, Math.round(parseFloat(val))));
+  const parseAlpha = (val: string | undefined) => {
+    if (val === undefined) return 1;
+    const raw = val.endsWith('%') ? parseFloat(val) / 100 : parseFloat(val);
+    return Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 1;
+  };
+  const r = parseChan(m[1]!);
+  const g = parseChan(m[2]!);
+  const b = parseChan(m[3]!);
+  const a = parseAlpha(m[4]);
+  if (![r, g, b, a].every(Number.isFinite)) return null;
+  return { r, g, b, a };
+}
+
+function parseCssColorToRgb(
+  color: string
+): { r: number; g: number; b: number; a: number } | null {
+  const trimmed = color.trim();
+  if (!trimmed) return null;
+  if (/^#[0-9a-fA-F]{3,4}$/.test(trimmed)) {
+    const r = parseInt(trimmed[1]! + trimmed[1]!, 16);
+    const g = parseInt(trimmed[2]! + trimmed[2]!, 16);
+    const b = parseInt(trimmed[3]! + trimmed[3]!, 16);
+    const a =
+      trimmed.length === 5
+        ? parseInt(trimmed[4]! + trimmed[4]!, 16) / 255
+        : 1;
+    return { r, g, b, a };
+  }
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return {
+      r: parseInt(trimmed.slice(1, 3), 16),
+      g: parseInt(trimmed.slice(3, 5), 16),
+      b: parseInt(trimmed.slice(5, 7), 16),
+      a: 1,
+    };
+  }
+  if (/^#[0-9a-fA-F]{8}$/.test(trimmed)) {
+    return {
+      r: parseInt(trimmed.slice(1, 3), 16),
+      g: parseInt(trimmed.slice(3, 5), 16),
+      b: parseInt(trimmed.slice(5, 7), 16),
+      a: parseInt(trimmed.slice(7, 9), 16) / 255,
+    };
+  }
+  const rgbParsed = parseRgbChannels(trimmed);
+  if (rgbParsed) return rgbParsed;
+
+  // Browser fallback for named colors (e.g. 'red', 'gold') and hsl()/oklch()
+  // using two-sentinel validation per WHATWG Canvas 2D serialization spec.
+  const ctx = getColorParseScratchCtx();
+  if (!ctx) return null;
+  ctx.fillStyle = '#010203';
+  ctx.fillStyle = trimmed;
+  if (ctx.fillStyle === '#010203') {
+    ctx.fillStyle = '#040506';
+    ctx.fillStyle = trimmed;
+    if (ctx.fillStyle === '#040506') return null;
+  }
+  const normalized = ctx.fillStyle;
+  if (typeof normalized !== 'string') return null;
+  if (/^#[0-9a-fA-F]{6}$/.test(normalized)) {
+    return {
+      r: parseInt(normalized.slice(1, 3), 16),
+      g: parseInt(normalized.slice(3, 5), 16),
+      b: parseInt(normalized.slice(5, 7), 16),
+      a: 1,
+    };
+  }
+  return parseRgbChannels(normalized);
+}
+
+function colorWithAlpha(color: string, alpha: number, fallback: string): string {
+  const rgb = parseCssColorToRgb(color);
+  if (!rgb) return fallback;
+  const clamped = Math.max(0, Math.min(1, alpha));
+  return `rgba(${rgb.r},${rgb.g},${rgb.b},${clamped})`;
+}
+
+function darkenHexColor(color: string, factor = 0.42): string {
+  const parsed = parseCssColorToRgb(color);
+  if (!parsed) return '#1F2937';
   const f = Math.max(0, Math.min(1, factor));
-  const r = parseInt(trimmed.slice(1, 3), 16);
-  const g = parseInt(trimmed.slice(3, 5), 16);
-  const b = parseInt(trimmed.slice(5, 7), 16);
+  const { r, g, b } = parsed;
   const lum = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255;
   if (lum > 0.9) {
     const v = Math.max(0, Math.min(255, Math.round(55 + f * 190)))
@@ -1465,7 +1571,7 @@ function renderFlatTextInternal(
     const grad = ctx.createLinearGradient(sx1, sy, sx2, sy);
     grad.addColorStop(0, swoopCol);
     grad.addColorStop(0.75, swoopCol);
-    grad.addColorStop(1, 'rgba(16,185,129,0.5)');
+    grad.addColorStop(1, colorWithAlpha(swoopCol, 0.5, 'rgba(16,185,129,0.5)'));
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.moveTo(sx1, sy - 5);

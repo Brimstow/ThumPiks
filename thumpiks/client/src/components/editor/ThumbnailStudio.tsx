@@ -26,6 +26,10 @@ import {
   ingestImageBlob,
 } from './canvas/imageIngest';
 import {
+  findBackgroundPlateLayer,
+  resolveSyncedForegroundLayer,
+} from './canvas/cutoutCompositor';
+import {
   sampleRegionPercentileRgb,
   solveScrimOpacityForContrast,
 } from './canvas/scrimContrast';
@@ -340,10 +344,9 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       const doc = thumbnailData.parameters?.canvasDocument;
       if (doc && Array.isArray(doc.layers)) {
         hydratedThumbnailIdRef.current = thumbnailData.id;
-        const hydratedBg = (doc.layers.find((l) => l.id === 'bg-plate') ||
-          doc.layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
+        const hydratedBg = findBackgroundPlateLayer(doc.layers);
         const hydratedBgSig = hydratedBg?.src
-          ? `${hydratedBg.src.length}:${hydratedBg.src.slice(0, 64)}:${hydratedBg.src.slice(-32)}|${Math.round(hydratedBg.transform.x)},${Math.round(hydratedBg.transform.y)},${Math.round(hydratedBg.transform.width)},${Math.round(hydratedBg.transform.height)}`
+          ? `${hydratedBg.src.length}:${hydratedBg.src.slice(0, 64)}:${hydratedBg.src.slice(-32)}`
           : null;
         persistedBgPlateRef.current = hydratedBgSig;
         const hydratedFg = doc.layers.find((l) => l.id === 'foreground-subject') as ImageLayer | undefined;
@@ -1134,18 +1137,29 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
     };
 
-    const bgPlate = (state.layers.find((l) => l.id === 'bg-plate') ||
-      state.layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
-    const currentPlateSig = bgPlate?.src
-      ? `${bgPlate.src.length}:${bgPlate.src.slice(0, 64)}:${bgPlate.src.slice(-32)}|${Math.round(bgPlate.transform.x)},${Math.round(bgPlate.transform.y)},${Math.round(bgPlate.transform.width)},${Math.round(bgPlate.transform.height)}`
-      : null;
+    const computePlateSourceSig = (layers: Layer[]): string | null => {
+      const plate = findBackgroundPlateLayer(layers);
+      return plate?.src
+        ? `${plate.src.length}:${plate.src.slice(0, 64)}:${plate.src.slice(-32)}`
+        : null;
+    };
+
+    const bgPlate = findBackgroundPlateLayer(state.layers);
+    const currentPlateSig = computePlateSourceSig(state.layers);
 
     if (
       existingFg?.src &&
       currentPlateSig !== null &&
       lastMattedPlateSigRef.current === currentPlateSig
     ) {
-      dispatch({ type: 'UPDATE_LAYER', layerId: existingFg.id, updates: { visible: true } });
+      const syncedUpdates = bgPlate
+        ? {
+            visible: true,
+            transform: { ...bgPlate.transform },
+            filters: { ...bgPlate.filters, blur: 0 },
+          }
+        : { visible: true };
+      dispatch({ type: 'UPDATE_LAYER', layerId: existingFg.id, updates: syncedUpdates });
       dispatch({ type: 'UPDATE_LAYER', layerId: textLayer.id, updates: { textDepth: 'behind-subject' } });
       reorderAfterHeadline(existingFg.id);
       return;
@@ -1174,51 +1188,26 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       if (!data.foregroundSubjectUrl) {
         throw new Error('Matting response did not include a cutout image.');
       }
-      // Drop stale in-flight cutout if user swapped/moved the background plate during matting.
-      const latestBg = (layersRef.current.find((l) => l.id === 'bg-plate') ||
-        layersRef.current.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
-      const latestBgSig = latestBg?.src
-        ? `${latestBg.src.length}:${latestBg.src.slice(0, 64)}:${latestBg.src.slice(-32)}|${Math.round(latestBg.transform.x)},${Math.round(latestBg.transform.y)},${Math.round(latestBg.transform.width)},${Math.round(latestBg.transform.height)}`
-        : null;
+      // Drop stale in-flight cutout if user swapped the background plate during matting.
+      const latestBg = findBackgroundPlateLayer(layersRef.current);
+      const latestBgSig = computePlateSourceSig(layersRef.current);
       if (latestBgSig !== currentPlateSig) {
         return;
       }
-      if (existingFg) {
-        dispatch({
-          type: 'UPDATE_LAYER',
-          layerId: existingFg.id,
-          updates: {
-            src: data.foregroundSubjectUrl,
-            visible: true,
-            ...(data.plateHash ? { plateHash: data.plateHash } : {}),
-          },
-        });
-      } else {
-        const fgLayer: ImageLayer = {
-          id: 'foreground-subject',
-          name: 'Subject Foreground',
-          type: 'image',
-          visible: true,
-          locked: false,
-          opacity: 100,
-          blendMode: 'normal',
-          transform: {
-            x: 0,
-            y: 0,
-            width: state.canvas.width,
-            height: state.canvas.height,
-            rotation: 0,
-            scaleX: 1,
-            scaleY: 1,
-            skewX: 0,
-            skewY: 0,
-          },
-          effects: [],
-          src: data.foregroundSubjectUrl,
-          ...(data.plateHash ? { plateHash: data.plateHash } : {}),
-          originalWidth: state.canvas.width,
-          originalHeight: state.canvas.height,
-          filters: {
+      const baseTransform = latestBg?.transform ?? {
+        x: 0,
+        y: 0,
+        width: state.canvas.width,
+        height: state.canvas.height,
+        rotation: 0,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      };
+      const baseFilters = latestBg?.filters
+        ? { ...latestBg.filters, blur: 0 }
+        : {
             brightness: 100,
             contrast: 100,
             saturation: 100,
@@ -1229,8 +1218,39 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             sepia: 0,
             grayscale: 0,
             invert: 0,
+          };
+      if (existingFg) {
+        dispatch({
+          type: 'UPDATE_LAYER',
+          layerId: existingFg.id,
+          updates: {
+            src: data.foregroundSubjectUrl,
+            visible: true,
+            transform: { ...baseTransform },
+            filters: baseFilters,
+            ...(data.plateHash ? { plateHash: data.plateHash } : {}),
           },
-        };
+        });
+      } else {
+        const fgLayer: ImageLayer = resolveSyncedForegroundLayer(
+          {
+            id: 'foreground-subject',
+            name: 'Subject Foreground',
+            type: 'image',
+            visible: true,
+            locked: false,
+            opacity: 100,
+            blendMode: 'normal',
+            transform: { ...baseTransform },
+            effects: [],
+            src: data.foregroundSubjectUrl,
+            ...(data.plateHash ? { plateHash: data.plateHash } : {}),
+            originalWidth: state.canvas.width,
+            originalHeight: state.canvas.height,
+            filters: baseFilters,
+          },
+          layersRef.current
+        );
         dispatch({ type: 'ADD_LAYER', layer: fgLayer });
       }
       lastMattedPlateSigRef.current = currentPlateSig;
@@ -1305,15 +1325,16 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         backgroundColor: state.canvas.backgroundColor,
       },
       getEditVersion: () => editVersionRef.current,
-      markSaved: () => {
-        const savedBg = (layersRef.current.find((l) => l.id === 'bg-plate') ||
-          layersRef.current.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as ImageLayer | undefined;
-        persistedBgPlateRef.current = savedBg?.src
-          ? `${savedBg.src.length}:${savedBg.src.slice(0, 64)}:${savedBg.src.slice(-32)}|${Math.round(savedBg.transform.x)},${Math.round(savedBg.transform.y)},${Math.round(savedBg.transform.width)},${Math.round(savedBg.transform.height)}`
-          : null;
-        markSaved();
+      markSaved,
+      onSave: (data) => {
+        if (data.savedOnServer) {
+          const savedBg = findBackgroundPlateLayer(data.layers);
+          persistedBgPlateRef.current = savedBg?.src
+            ? `${savedBg.src.length}:${savedBg.src.slice(0, 64)}:${savedBg.src.slice(-32)}`
+            : null;
+        }
+        onSave?.(data);
       },
-      onSave,
     });
   }, [hookHandleSave, thumbnailId, state.adjustments, state.layers, state.layerOrder, state.canvas, markSaved, onSave]);
 

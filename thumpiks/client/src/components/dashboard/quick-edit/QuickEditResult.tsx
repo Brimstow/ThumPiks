@@ -602,7 +602,14 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     const drawOverlayList = (layers: ReturnType<typeof overlayToTextLayer>[]) => {
       for (const layer of layers) {
         ctx.save();
-        ctx.translate(layer.transform.x, layer.transform.y);
+        const { x, y, width, height, rotation } = layer.transform;
+        if (rotation) {
+          ctx.translate(x + width / 2, y + height / 2);
+          ctx.rotate((rotation * Math.PI) / 180);
+          ctx.translate(-width / 2, -height / 2);
+        } else {
+          ctx.translate(x, y);
+        }
         const isFlat = (layer.curve ?? 0) === 0 && (layer.warpType ?? 'none') === 'none';
         const padOpts = isFlat
           ? { padX: layer.backgroundColor ? 12 : 0, padY: layer.backgroundColor ? 4 : 0 }

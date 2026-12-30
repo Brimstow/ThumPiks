@@ -2489,4 +2489,184 @@ describe('thumbnail-surgical-edit.service', () => {
     expect(border.fill).toBe('#22C55E');
     expect(border.frameBorderConfig.color).toBe('#22C55E');
   });
+
+  it('preserves fillGradient, styleRuns, and extrude3d across single-field edits (PR 53 Qodo #2)', async () => {
+    const existingGradient = { top: '#FFE066', bottom: '#F59E0B' };
+    const existingExtrude = { depth: 8, dx: 0.45, dy: 0.85, color: '#78350F' };
+    const existingRuns = [
+      { start: 0, end: 4, fill: '#FACC15', highlightBg: '#DC2626' },
+    ];
+    mockFindFirst.mockResolvedValue({
+      id: 't-preserve-rich',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      displayImageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      parameters: {
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'GOLD RUSH!',
+              fontFamily: 'Anton',
+              fontWeight: 400,
+              fill: '#FACC15',
+              fillGradient: existingGradient,
+              extrude3d: existingExtrude,
+              styleRuns: existingRuns,
+              stroke: '#0A0A0A',
+              strokeWidth: 8,
+              hardShadow: { offsetX: 6, offsetY: 6, color: '#000000' },
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'GOLD RUSH!',
+        },
+      },
+    });
+
+    for (const patch of [
+      { scope: 'text', italic: true },
+      { scope: 'text', tilt: -4 },
+      { scope: 'text', frameColor: '#FF5500' },
+      { scope: 'text', fontFamily: 'Bangers' },
+    ]) {
+      const res = await performSurgicalEdit('u1', 't-preserve-rich', patch);
+      expect(res.statusCode).toBe(200);
+      const update =
+        mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+      const hl = update.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'headline-text'
+      );
+      expect(hl.fillGradient).toEqual(existingGradient);
+      expect(hl.extrude3d).toEqual(existingExtrude);
+      expect(hl.styleRuns).toEqual(existingRuns);
+      expect(hl.stroke).toBe('#0A0A0A');
+      expect(hl.strokeWidth).toBe(8);
+    }
+  });
+
+  it('rejects unmatched accentWord with 400 INVALID_EDIT and accepts punctuation variant (PR 53 Qodo #7)', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't-accent-val',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      displayImageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      parameters: {
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'STOP EVERYTHING!',
+              fontFamily: 'Anton',
+              fontWeight: 400,
+              fill: '#FFFFFF',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'STOP EVERYTHING!',
+        },
+      },
+    });
+
+    const bad = await performSurgicalEdit('u1', 't-accent-val', {
+      scope: 'text',
+      accentWord: 'TYPO_MISSING',
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.body.code).toBe('INVALID_EDIT');
+
+    const ok = await performSurgicalEdit('u1', 't-accent-val', {
+      scope: 'text',
+      accentWord: 'EVERYTHING',
+    });
+    expect(ok.statusCode).toBe(200);
+  });
 });

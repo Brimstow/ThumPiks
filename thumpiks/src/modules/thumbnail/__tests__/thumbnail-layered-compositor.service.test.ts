@@ -1115,8 +1115,12 @@ describe('thumbnail-layered-compositor.service', () => {
 
     const slabSvg = buildLayeredOverlaySvg(rightSlabDoc);
     expect(slabSvg).toContain('id="bevel-surface"');
-    const aiMatch = slabSvg.match(/font-size="(\d+)"[^>]*>AI<\/text>/);
-    const codeMatch = slabSvg.match(/font-size="(\d+)"[^>]*>CODE<\/text>/);
+    const aiMatch = slabSvg.match(
+      /font-size="(\d+(?:\.\d+)?)"[^>]*>AI<\/text>/
+    );
+    const codeMatch = slabSvg.match(
+      /font-size="(\d+(?:\.\d+)?)"[^>]*>CODE<\/text>/
+    );
     expect(Number(codeMatch?.[1] ?? 0)).toBeGreaterThan(
       Number(aiMatch?.[1] ?? 999)
     );
@@ -1567,5 +1571,98 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(raw[px]!).toBeGreaterThanOrEqual(245);
     expect(raw[px + 1]!).toBeGreaterThanOrEqual(245);
     expect(raw[px + 2]!).toBeGreaterThanOrEqual(245);
+  });
+
+  it('scales ultra-wide styled headlines below 0.65 down to the 0.05 floor (PR 53 Qodo #4)', () => {
+    const longToken =
+      'SUPERLONGUNBROKENHEADLINETOKENFOROVERFLOWTESTING1234567890';
+    const doc = {
+      schemaVersion: 1 as const,
+      canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+      layers: [
+        {
+          id: 'headline-text',
+          name: 'Headline Text',
+          type: 'text' as const,
+          content: longToken,
+          fontFamily: 'Anton',
+          fontSize: 120,
+          fontWeight: 400,
+          textAlign: 'left' as const,
+          verticalAlign: 'middle' as const,
+          fill: '#FFFFFF',
+          stroke: '#0A0A0A',
+          strokeWidth: 8,
+          letterSpacing: -1,
+          lineHeight: 0.9,
+          textDecoration: 'none' as const,
+          textTransform: 'uppercase' as const,
+          styleRuns: [{ start: 0, end: 10, fill: '#FACC15' }],
+          visible: true,
+          locked: false,
+          opacity: 100,
+          blendMode: 'normal' as const,
+          transform: {
+            x: 56,
+            y: 120,
+            width: 320,
+            height: 200,
+            rotation: 0,
+            scaleX: 1,
+            scaleY: 1,
+            skewX: 0,
+            skewY: 0,
+          },
+        },
+      ],
+      layerOrder: ['headline-text'],
+    };
+    const svg = buildLayeredOverlaySvg(doc);
+    const sizes = [...svg.matchAll(/font-size="([0-9.]+)"/g)].map(m =>
+      parseFloat(m[1]!)
+    );
+    expect(sizes.length).toBeGreaterThan(0);
+    // Must shrink well below old 0.65 * 120 = 78px and below old 24px clamp
+    expect(Math.max(...sizes)).toBeLessThan(24);
+  });
+
+  it('extends scrim coverage/opacity for tall top-band strips to keep contrast check meaningful (PR 53 Qodo #9)', () => {
+    const doc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'proof-closeup',
+        headline: 'HUGE TALL MULTILINE STRIP',
+        textPreset: 'beast',
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Low subject with tall headline band',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      faceBoxes: [{ x: 0.35, y: 0.82, width: 0.3, height: 0.16 }],
+    });
+    const scrimLayer = doc.layers.find(
+      l => (l as { id?: string }).id === 'adaptive-scrim'
+    ) as {
+      scrimConfig: {
+        coverage: number;
+        opacity: number;
+        direction: 'left' | 'right' | 'top' | 'bottom';
+        color: string;
+        targetContrast: number;
+      };
+    };
+    const headlineLayer = doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { transform: { x: number; y: number; width: number; height: number } };
+    const edgeOpacity = scrimOpacityAtHeadlineFarEdge(
+      scrimLayer.scrimConfig,
+      headlineLayer.transform
+    );
+    expect(scrimLayer.scrimConfig.coverage).toBeGreaterThanOrEqual(0.68);
+    expect(scrimLayer.scrimConfig.opacity).toBeGreaterThanOrEqual(0.85);
+    expect(edgeOpacity).toBeGreaterThan(0);
   });
 });

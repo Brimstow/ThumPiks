@@ -1618,6 +1618,47 @@ export async function performSurgicalEdit(
           validated.frameStyle !== undefined ||
           validated.frameColor !== undefined ||
           validated.theme !== undefined;
+        // Validate explicit accentWord against headline tokens before mutating doc
+        // so typos fail loudly instead of silently highlighting an unrelated word.
+        if (
+          validated.accentWord !== undefined &&
+          validated.accentWord.trim().length > 0
+        ) {
+          const cleanedTarget = validated.accentWord.trim().toUpperCase();
+          const bareTarget = cleanedTarget.replace(/[^A-Za-z0-9]/g, '');
+          const contentTokens = [...content.matchAll(/\S+/g)].map(m => ({
+            upper: m[0].toUpperCase(),
+            bare: m[0].replace(/[^A-Za-z0-9]/g, '').toUpperCase(),
+          }));
+          const accentFound = contentTokens.some(
+            t =>
+              t.upper === cleanedTarget ||
+              (bareTarget.length > 0 && t.bare === bareTarget)
+          );
+          if (!accentFound) {
+            return errRes(
+              400,
+              'INVALID_EDIT',
+              `accentWord "${validated.accentWord}" was not found in headline "${content}"`
+            );
+          }
+        }
+        const isAccentColorForText =
+          validated.accentColor !== undefined &&
+          validated.accentDecoration !== 'brush-underline' &&
+          validated.frameStyle !== 'header-bar' &&
+          validated.frameStyle !== 'editorial-card' &&
+          validated.frameStyle !== 'outer-border';
+        const hasStructuralTypoOverride =
+          validated.emphasisStrategy !== undefined ||
+          validated.accentWord !== undefined ||
+          validated.pillColor !== undefined ||
+          validated.fillStyle !== undefined ||
+          validated.strokeStyle !== undefined ||
+          validated.strokeWeight !== undefined ||
+          validated.shadowStyle !== undefined ||
+          validated.theme !== undefined ||
+          isAccentColorForText;
         const existingTransform = existingText?.transform as
           | { rotation?: number }
           | undefined;
@@ -1631,6 +1672,27 @@ export async function performSurgicalEdit(
           typeof existingText.fillGradient === 'object'
             ? (existingText.fillGradient as { top: string; bottom: string })
             : undefined;
+        const existingStroke =
+          typeof existingText?.stroke === 'string' &&
+          HEX_COLOR_RE.test(existingText.stroke)
+            ? existingText.stroke
+            : undefined;
+        const existingStrokeWidth =
+          typeof existingText?.strokeWidth === 'number' &&
+          Number.isFinite(existingText.strokeWidth)
+            ? existingText.strokeWidth
+            : undefined;
+        const existingHardShadow =
+          existingText?.hardShadow &&
+          typeof existingText.hardShadow === 'object'
+            ? (existingText.hardShadow as {
+                offsetX: number;
+                offsetY: number;
+                color: string;
+              })
+            : existingText?.hardShadow === null
+              ? null
+              : undefined;
         const existingExtrude3d =
           existingText?.extrude3d && typeof existingText.extrude3d === 'object'
             ? (existingText.extrude3d as {
@@ -1643,6 +1705,14 @@ export async function performSurgicalEdit(
         const existingRuns = Array.isArray(existingText?.styleRuns)
           ? existingText.styleRuns
           : undefined;
+        const existingBg =
+          typeof existingText?.backgroundColor === 'string'
+            ? existingText.backgroundColor
+            : undefined;
+        const existingBgPad =
+          typeof existingText?.backgroundPadding === 'number'
+            ? existingText.backgroundPadding
+            : undefined;
         const existingFontStyle =
           existingText?.fontStyle === 'italic' ? 'italic' : 'normal';
         const existingLiftShadow = existingText?.liftShadow === true;
@@ -1692,15 +1762,23 @@ export async function performSurgicalEdit(
             ? existingText.fontWeight
             : undefined;
         let nextFontFamily: BundledFontFamily =
-          validated.preset === undefined && existingFontFamily
-            ? existingFontFamily
-            : preset.fontFamily;
+          validated.fontFamily !== undefined && validated.fontFamily !== 'auto'
+            ? (validated.fontFamily as BundledFontFamily)
+            : validated.preset === undefined && existingFontFamily
+              ? existingFontFamily
+              : preset.fontFamily;
         let nextFontWeight =
-          validated.preset === undefined && existingFontWeight
+          validated.preset === undefined &&
+          (validated.fontFamily === undefined ||
+            validated.fontFamily === 'auto' ||
+            validated.fontFamily === existingFontFamily) &&
+          existingFontWeight
             ? existingFontWeight
             : nextFontFamily === 'Montserrat'
               ? 900
-              : 400;
+              : nextFontFamily === 'Playfair Display'
+                ? 900
+                : 400;
         let nextAccentDecoration: HeadlineAccentDecoration | undefined =
           validated.accentDecoration === 'none'
             ? undefined
@@ -1734,15 +1812,22 @@ export async function performSurgicalEdit(
               : null;
         let nextTextTransform: 'uppercase' | 'none' =
           effectiveCaseStyle === 'mixed' ? 'none' : 'uppercase';
-        let nextFill = preset.fill;
+        let nextFill =
+          validated.preset === undefined && existingFill
+            ? existingFill
+            : preset.fill;
         let nextFillGradient: { top: string; bottom: string } | undefined =
           validated.preset === undefined && validated.text === undefined
             ? existingFillGradient
             : undefined;
-        let nextStroke = preset.stroke;
-        let nextStrokeWidth = preset.strokeWidth;
-        const nextStrokeWidthInit = preset.strokeWidth;
-        void nextStrokeWidthInit;
+        let nextStroke =
+          validated.preset === undefined && existingStroke
+            ? existingStroke
+            : preset.stroke;
+        let nextStrokeWidth =
+          validated.preset === undefined && existingStrokeWidth !== undefined
+            ? existingStrokeWidth
+            : preset.strokeWidth;
         let nextFontStyle: 'normal' | 'italic' =
           validated.italic !== undefined
             ? validated.italic
@@ -1757,7 +1842,10 @@ export async function performSurgicalEdit(
           offsetX: number;
           offsetY: number;
           color: string;
-        } | null = preset.hardShadow;
+        } | null =
+          validated.preset === undefined && existingHardShadow !== undefined
+            ? existingHardShadow
+            : preset.hardShadow;
         let nextExtrude3d: {
           depth: number;
           dx: number;
@@ -1771,8 +1859,14 @@ export async function performSurgicalEdit(
           (typeof existingTransform?.rotation === 'number'
             ? existingTransform.rotation
             : 0);
-        let nextBg: string | undefined = preset.highlightBg;
-        let nextBgPad: number | undefined = preset.highlightBg ? 14 : undefined;
+        let nextBg: string | undefined =
+          validated.preset === undefined ? existingBg : preset.highlightBg;
+        let nextBgPad: number | undefined =
+          validated.preset === undefined
+            ? existingBgPad
+            : preset.highlightBg
+              ? 14
+              : undefined;
         let nextStyleRuns: unknown[] | undefined =
           validated.preset === undefined && validated.text === undefined
             ? existingRuns
@@ -1793,37 +1887,48 @@ export async function performSurgicalEdit(
           nextFill = existingFill;
           nextFillGradient =
             validated.text === undefined ? existingFillGradient : undefined;
-          nextBg =
-            typeof existingText?.backgroundColor === 'string'
-              ? existingText.backgroundColor
-              : undefined;
-          nextBgPad =
-            typeof existingText?.backgroundPadding === 'number'
-              ? existingText.backgroundPadding
-              : undefined;
+          nextBg = existingBg;
+          nextBgPad = existingBgPad;
           nextStyleRuns =
             validated.text === undefined ? existingRuns : undefined;
         }
 
-        if (hasTypoOverride) {
+        if (
+          validated.frameStyle === 'header-bar' ||
+          validated.frameStyle === 'editorial-card'
+        ) {
+          nextRotation = validated.tilt ?? 0;
+        }
+
+        if (hasStructuralTypoOverride || validated.preset !== undefined) {
           const defaultCleanShadow: HeadlineShadowStyle =
             validated.strokeWeight === 'none' ||
             validated.strokeWeight === 'hairline' ||
             validated.strokeStyle === 'white-sticker' ||
             validated.emphasisStrategy === 'weight-hierarchy'
               ? 'soft-lift'
-              : nextLiftShadow
-                ? 'dual'
-                : 'hard-sticker';
+              : existingExtrude3d
+                ? 'extrude-3d'
+                : existingHardShadow && nextLiftShadow
+                  ? 'dual'
+                  : existingHardShadow
+                    ? 'hard-sticker'
+                    : nextLiftShadow
+                      ? 'dual'
+                      : 'hard-sticker';
+          const inferredFillStyle = existingFillGradient
+            ? 'gold-gradient'
+            : 'solid';
+          const inferredStrokeStyle =
+            existingStroke?.toUpperCase() === '#FFFFFF'
+              ? 'white-sticker'
+              : 'dark';
           const overrideDna: TypographyDna = {
             emphasisStrategy:
               validated.emphasisStrategy ??
               (validated.pillColor
                 ? 'accent-word-pill'
-                : validated.accentWord ||
-                    (validated.accentColor &&
-                      validated.accentDecoration !== 'brush-underline' &&
-                      validated.frameStyle !== 'header-bar')
+                : validated.accentWord || isAccentColorForText
                   ? 'accent-word-color'
                   : 'clean-impact'),
             emphasisWord: validated.accentWord ?? '',
@@ -1837,8 +1942,8 @@ export async function performSurgicalEdit(
               validated.strokeWeight ??
               (validated.strokeStyle === 'white-sticker' ? 'bold' : 'heavy'),
             italic: nextFontStyle === 'italic',
-            fillStyle: validated.fillStyle ?? 'solid',
-            strokeStyle: validated.strokeStyle ?? 'dark',
+            fillStyle: validated.fillStyle ?? inferredFillStyle,
+            strokeStyle: validated.strokeStyle ?? inferredStrokeStyle,
             caseStyle: effectiveCaseStyle,
             fontFamily:
               validated.fontFamily ??
@@ -1846,7 +1951,9 @@ export async function performSurgicalEdit(
                 ? existingFontFamily
                 : 'auto'),
             accentDecoration: nextAccentDecoration ?? 'none',
-            frameStyle: validated.frameStyle ?? 'none',
+            frameStyle:
+              validated.frameStyle ??
+              (existingBackingCard ? 'editorial-card' : 'none'),
             theme: nextTheme,
           };
           const scrim = scrimSpecForLane(pseudoBet);
@@ -1864,28 +1971,70 @@ export async function performSurgicalEdit(
             scrimColor: scrim.color,
             scrimOpacity: scrim.opacity,
           });
-          nextFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
-          nextFontWeight =
-            validated.preset === undefined &&
-            validated.fontFamily === undefined &&
-            existingFontFamily === nextFontFamily &&
-            existingFontWeight
-              ? existingFontWeight
-              : (typo.fontWeightOverride ??
-                (nextFontFamily === 'Montserrat' ? 900 : 400));
+          const rebuildAll =
+            validated.preset !== undefined || validated.theme !== undefined;
+          const updateFill = rebuildAll || validated.fillStyle !== undefined;
+          const updateStroke =
+            rebuildAll ||
+            validated.strokeStyle !== undefined ||
+            validated.strokeWeight !== undefined;
+          const updateShadow =
+            rebuildAll ||
+            validated.shadowStyle !== undefined ||
+            validated.liftShadow !== undefined ||
+            validated.strokeStyle !== undefined ||
+            validated.strokeWeight !== undefined;
+          const updateRuns =
+            rebuildAll ||
+            validated.emphasisStrategy !== undefined ||
+            validated.accentWord !== undefined ||
+            validated.pillColor !== undefined ||
+            isAccentColorForText ||
+            validated.text !== undefined;
+          const updateBg = rebuildAll || validated.pillColor !== undefined;
+
+          if (
+            validated.fontFamily !== undefined ||
+            rebuildAll ||
+            (validated.emphasisStrategy !== undefined &&
+              typo.fontFamilyOverride !== undefined)
+          ) {
+            nextFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+            nextFontWeight =
+              validated.preset === undefined &&
+              validated.fontFamily === undefined &&
+              existingFontFamily === nextFontFamily &&
+              existingFontWeight
+                ? existingFontWeight
+                : (typo.fontWeightOverride ??
+                  (nextFontFamily === 'Montserrat' ? 900 : 400));
+          }
           nextFontStyle = typo.fontStyle;
           nextTextTransform = typo.textTransform ?? nextTextTransform;
-          if (validated.tilt === undefined && typo.rotation !== 0) {
+          if (
+            validated.tilt === undefined &&
+            typo.rotation !== 0 &&
+            rebuildAll
+          ) {
             nextRotation = typo.rotation;
           }
-          nextFill = typo.fill;
-          nextFillGradient = typo.fillGradient;
-          nextStroke = typo.stroke;
-          nextStrokeWidth = typo.strokeWidth;
-          nextHardShadow = typo.hardShadow;
-          nextLiftShadow = typo.liftShadow;
-          nextExtrude3d = typo.extrude3d ?? null;
-          nextSlabFit = Boolean(typo.slabFit);
+          if (updateFill) {
+            nextFill = typo.fill;
+            nextFillGradient = typo.fillGradient;
+          }
+          if (updateStroke) {
+            nextStroke = typo.stroke;
+            nextStrokeWidth = typo.strokeWidth;
+          }
+          if (updateShadow) {
+            nextHardShadow = typo.hardShadow;
+            nextLiftShadow = typo.liftShadow;
+            nextExtrude3d = typo.extrude3d ?? null;
+          }
+          if (updateRuns) {
+            nextSlabFit = Boolean(typo.slabFit);
+            nextStyleRuns = typo.styleRuns;
+          }
           if (typo.accentDecoration) {
             nextAccentDecoration = typo.accentDecoration;
             nextAccentDecorationColor =
@@ -1917,9 +2066,10 @@ export async function performSurgicalEdit(
           } else if (validated.frameStyle !== undefined) {
             nextBackingCard = null;
           }
-          nextBg = typo.backgroundColor;
-          nextBgPad = typo.backgroundPadding;
-          nextStyleRuns = typo.styleRuns;
+          if (updateBg) {
+            nextBg = typo.backgroundColor;
+            nextBgPad = typo.backgroundPadding;
+          }
         }
 
         const computedFontSize = computeHeadlineFontSize(

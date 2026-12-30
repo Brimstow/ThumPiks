@@ -25,6 +25,7 @@ import {
   renderCalloutShape,
   renderFrameBorderLayer,
   renderHeaderBarLayer,
+  resolveSyncedForegroundLayer,
 } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
 import {
@@ -339,15 +340,21 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
         ctx.translate(-parentTransform.width / 2, -parentTransform.height / 2);
       }
 
+      // Sync foreground subject cutout transform & tonal filters from bg-plate
+      const effectiveLayer: Layer =
+        layer.type === 'image'
+          ? resolveSyncedForegroundLayer(layer as ImageLayer, layers)
+          : layer;
+
       // Apply layer's own transform
-      const { x, y, width, height, rotation, scaleX, scaleY } = layer.transform;
+      const { x, y, width, height, rotation, scaleX, scaleY } = effectiveLayer.transform;
       ctx.translate(x + width / 2, y + height / 2);
       ctx.rotate((rotation * Math.PI) / 180);
       ctx.scale(scaleX, scaleY);
       ctx.translate(-width / 2, -height / 2);
 
       // Apply layer effects (pre-draw: shadow, glow, blur, bevel)
-      const layerEffects: LayerEffect[] = layer.effects || [];
+      const layerEffects: LayerEffect[] = effectiveLayer.effects || [];
       const enabledPreEffects = layerEffects.filter(
         e => e.enabled && e.type !== 'stroke'
       );
@@ -356,22 +363,22 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       }
 
       // Render based on layer type
-      switch (layer.type) {
+      switch (effectiveLayer.type) {
         case 'image':
-          renderImageLayer(ctx, layer as ImageLayer);
+          renderImageLayer(ctx, effectiveLayer as ImageLayer);
           break;
         case 'text':
           // Keep live curved/warped text visible while editing via floating pill;
           // hide flat canvas text when in-place textarea is active (prevents ghosting)
-          if (editingTextLayerId !== layer.id || isCurvedOrWarpedText(layer as TextLayer)) {
-            renderTextLayer(ctx, layer as TextLayer);
+          if (editingTextLayerId !== effectiveLayer.id || isCurvedOrWarpedText(effectiveLayer as TextLayer)) {
+            renderTextLayer(ctx, effectiveLayer as TextLayer);
           }
           break;
         case 'shape':
-          renderShapeLayer(ctx, layer as ShapeLayer);
+          renderShapeLayer(ctx, effectiveLayer as ShapeLayer);
           break;
         case 'drawing':
-          renderDrawingLayer(ctx, layer as DrawingLayer);
+          renderDrawingLayer(ctx, effectiveLayer as DrawingLayer);
           break;
       }
 
@@ -381,7 +388,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       );
       if (enabledPostEffects.length > 0) {
         resetEffectState(ctx);
-        applyPostDrawEffects(ctx, layer, enabledPostEffects);
+        applyPostDrawEffects(ctx, effectiveLayer, enabledPostEffects);
       }
 
       // Reset effect state before restore
@@ -430,11 +437,15 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       // Skip nested groups - they'll be handled when we encounter them in layerOrder
       if (childLayer.type === 'group') return;
       
-      const { x: cx, y: cy, width: cw, height: ch, rotation: cr, scaleX: csx, scaleY: csy } = childLayer.transform;
+      const effectiveChild: Layer =
+        childLayer.type === 'image'
+          ? resolveSyncedForegroundLayer(childLayer as ImageLayer, layers)
+          : childLayer;
+      const { x: cx, y: cy, width: cw, height: ch, rotation: cr, scaleX: csx, scaleY: csy } = effectiveChild.transform;
       
       ctx.save();
-      ctx.globalAlpha = (childLayer.opacity / 100);
-      ctx.globalCompositeOperation = childLayer.blendMode as GlobalCompositeOperation;
+      ctx.globalAlpha = (effectiveChild.opacity / 100);
+      ctx.globalCompositeOperation = effectiveChild.blendMode as GlobalCompositeOperation;
       
       // Apply child's own transform (relative to group)
       ctx.translate(cx + cw / 2, cy + ch / 2);
@@ -442,20 +453,20 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       ctx.scale(csx, csy);
       ctx.translate(-cw / 2, -ch / 2);
       
-      switch (childLayer.type) {
+      switch (effectiveChild.type) {
         case 'image':
-          renderImageLayer(ctx, childLayer as ImageLayer);
+          renderImageLayer(ctx, effectiveChild as ImageLayer);
           break;
         case 'text':
-          if (editingTextLayerId !== childLayer.id || isCurvedOrWarpedText(childLayer as TextLayer)) {
-            renderTextLayer(ctx, childLayer as TextLayer);
+          if (editingTextLayerId !== effectiveChild.id || isCurvedOrWarpedText(effectiveChild as TextLayer)) {
+            renderTextLayer(ctx, effectiveChild as TextLayer);
           }
           break;
         case 'shape':
-          renderShapeLayer(ctx, childLayer as ShapeLayer);
+          renderShapeLayer(ctx, effectiveChild as ShapeLayer);
           break;
         case 'drawing':
-          renderDrawingLayer(ctx, childLayer as DrawingLayer);
+          renderDrawingLayer(ctx, effectiveChild as DrawingLayer);
           break;
       }
       
