@@ -44,6 +44,9 @@ export interface SavedTypographyStyleItem {
       radius: number;
       borderColor?: string;
     } | null;
+    curve?: number;
+    warpType?: TextWarpType;
+    warpIntensity?: number;
     theme?: 'dark' | 'light';
   };
 }
@@ -1446,7 +1449,7 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                     </div>
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                       <a
-                        href="/pricing"
+                        href="/dashboard/pricing"
                         style={{
                           color: '#38BDF8',
                           fontWeight: 600,
@@ -1557,8 +1560,10 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                                 accentDecorationColor:
                                   d.accentDecorationColor ?? '#10B981',
                                 backingCard: d.backingCard ?? null,
+                                curve: d.curve ?? 0,
+                                warpType: d.warpType ?? 'none',
+                                warpIntensity: d.warpIntensity ?? 50,
                                 theme: d.theme ?? 'dark',
-                                styleRuns: undefined,
                               } as Partial<TextLayer>)
                             }
                             title={`Apply saved style: ${item.name}`}

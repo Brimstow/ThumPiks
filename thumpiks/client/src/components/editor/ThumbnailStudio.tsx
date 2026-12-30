@@ -252,7 +252,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             fill: /^#[0-9A-Fa-f]{6}$/.test(textLayer.fill || '') ? textLayer.fill : '#FFFFFF',
             ...(textLayer.fillGradient ? { fillGradient: textLayer.fillGradient } : {}),
             stroke: textLayer.stroke || '#000000',
-            strokeWidth: Math.max(0, Math.min(24, Number(textLayer.strokeWidth ?? 0))),
+            strokeWidth: Math.max(0, Math.min(30, Number(textLayer.strokeWidth ?? 0))),
             outerStroke: textLayer.outerStroke !== false,
             ...(typeof textLayer.textShadow === 'string' ? { textShadow: textLayer.textShadow.slice(0, 160) } : {}),
             liftShadow: Boolean(textLayer.liftShadow),
@@ -268,6 +268,9 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
               ? { accentDecorationColor: textLayer.accentDecorationColor }
               : {}),
             ...(textLayer.backingCard ? { backingCard: textLayer.backingCard } : {}),
+            curve: Math.max(-100, Math.min(100, Number(textLayer.curve ?? 0))),
+            warpType: textLayer.warpType ?? 'none',
+            warpIntensity: Math.max(0, Math.min(100, Number(textLayer.warpIntensity ?? 50))),
             theme: textLayer.theme === 'light' ? 'light' : 'dark',
           },
         });

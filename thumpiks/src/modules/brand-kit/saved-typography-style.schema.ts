@@ -179,7 +179,7 @@ export const SavedTypographyDnaSchema = z
       .nullable()
       .optional(),
     stroke: ColorOrTransparentSchema.default('#000000'),
-    strokeWidth: z.number().finite().min(0).max(24).default(0),
+    strokeWidth: z.number().finite().min(0).max(30).default(0),
     outerStroke: z.boolean().default(true),
     textShadow: z
       .string()
@@ -231,6 +231,11 @@ export const SavedTypographyDnaSchema = z
       .strict()
       .nullable()
       .optional(),
+    curve: z.number().finite().min(-100).max(100).default(0),
+    warpType: z
+      .enum(['none', 'arch', 'wave', 'bulge', 'perspective'])
+      .default('none'),
+    warpIntensity: z.number().finite().min(0).max(100).default(50),
     theme: z.enum(['dark', 'light']).default('dark'),
   })
   .strict();

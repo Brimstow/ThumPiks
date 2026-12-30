@@ -373,4 +373,31 @@ describe('Wave 3C-1 Saved Typography DNA Styles', () => {
     );
     expect(del).not.toHaveBeenCalled();
   });
+
+  it('supports Studio strokeWidth up to 30 and bounded curve/warp fields', () => {
+    expect(
+      SavedTypographyDnaSchema.safeParse({
+        ...VALID_DNA,
+        strokeWidth: 30,
+        curve: -45,
+        warpType: 'arch',
+        warpIntensity: 75,
+      }).success
+    ).toBe(true);
+    expect(
+      SavedTypographyDnaSchema.safeParse({ ...VALID_DNA, strokeWidth: 31 })
+        .success
+    ).toBe(false);
+    expect(
+      SavedTypographyDnaSchema.safeParse({ ...VALID_DNA, curve: 101 }).success
+    ).toBe(false);
+    expect(
+      SavedTypographyDnaSchema.safeParse({ ...VALID_DNA, warpType: 'spiral' })
+        .success
+    ).toBe(false);
+    expect(
+      SavedTypographyDnaSchema.safeParse({ ...VALID_DNA, warpIntensity: 101 })
+        .success
+    ).toBe(false);
+  });
 });
