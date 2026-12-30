@@ -11,6 +11,7 @@ import type {
   TextWarpType,
 } from '../types/editor.types';
 import { BUILTIN_TEXTURE_PRESETS } from '../canvas/textTextureCache';
+import type { CustomFontItem } from '../canvas/customFontCache';
 import {
   THUMBNAIL_FONTS,
   TEXT_COLOR_PRESETS,
@@ -90,6 +91,12 @@ interface PropertiesPanelProps {
   customTextureLimit?: number;
   onUploadTextTexture?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
   onDeleteTextTexture?: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  customFontsEnabled?: boolean;
+  customFonts?: CustomFontItem[];
+  customFontLimit?: number;
+  canUploadCustomFontTier?: boolean;
+  onUploadCustomFont?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
+  onDeleteCustomFont?: (id: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const WARP_OPTIONS: Array<{ id: TextWarpType; label: string }> = [
@@ -137,6 +144,12 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   customTextureLimit = 0,
   onUploadTextTexture,
   onDeleteTextTexture,
+  customFontsEnabled,
+  customFonts = [],
+  customFontLimit = 0,
+  canUploadCustomFontTier = false,
+  onUploadCustomFont,
+  onDeleteCustomFont,
 }) => {
   const [isSavingStyleOpen, setIsSavingStyleOpen] = React.useState(false);
   const [newStyleName, setNewStyleName] = React.useState('');
@@ -147,6 +160,9 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   const [textureUpsell, setTextureUpsell] = React.useState<'pro' | 'ultra_pro' | null>(null);
   const [isUploadingTexture, setIsUploadingTexture] = React.useState(false);
   const textureFileInputRef = React.useRef<HTMLInputElement>(null);
+  const [fontError, setFontError] = React.useState<string | null>(null);
+  const [isUploadingFont, setIsUploadingFont] = React.useState(false);
+  const fontFileInputRef = React.useRef<HTMLInputElement>(null);
   const toggleWordHighlight = (
     textLayer: TextLayer,
     start: number,
@@ -992,8 +1008,147 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                     {f.label}
                   </option>
                 ))}
+                {customFontsEnabled && customFonts.length > 0 && (
+                  <optgroup label="My Fonts (Ultra Pro)">
+                    {customFonts.map((f) => (
+                      <option key={f.id} value={f.alias}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </div>
+
+            {customFontsEnabled && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                {!canUploadCustomFontTier ? (
+                  <a
+                    href="/dashboard/pricing"
+                    className="properties-btn"
+                    style={{
+                      textAlign: 'center',
+                      textDecoration: 'none',
+                      fontSize: 11,
+                      padding: '5px 8px',
+                    }}
+                  >
+                    + Upload Font (.ttf/.otf) — Ultra Pro
+                  </a>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="properties-btn"
+                        disabled={isUploadingFont || (customFontLimit > 0 && customFonts.length >= customFontLimit)}
+                        onClick={() => {
+                          setFontError(null);
+                          fontFileInputRef.current?.click();
+                        }}
+                        style={{ flex: 1, fontSize: 11, padding: '5px 8px' }}
+                      >
+                        {isUploadingFont ? 'Sanitizing...' : '+ Upload Font (.ttf/.otf)'}
+                      </button>
+                      <span style={{ fontSize: 10, opacity: 0.65 }}>
+                        {customFonts.length}/{customFontLimit || 25}
+                      </span>
+                    </div>
+                    <input
+                      ref={fontFileInputRef}
+                      type="file"
+                      accept=".ttf,.otf"
+                      style={{ display: 'none' }}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file || !onUploadCustomFont) return;
+                        const lower = file.name.toLowerCase();
+                        if (!lower.endsWith('.ttf') && !lower.endsWith('.otf')) {
+                          setFontError('Only static .ttf or .otf font files are supported.');
+                          return;
+                        }
+                        if (file.size > 2 * 1024 * 1024) {
+                          setFontError('Font file must be 2 MB or smaller.');
+                          return;
+                        }
+                        const displayName = file.name.replace(/\.(ttf|otf)$/i, '').trim().slice(0, 40) || 'Custom Font';
+                        setIsUploadingFont(true);
+                        setFontError(null);
+                        try {
+                          const result = await onUploadCustomFont(displayName, file);
+                          if (!result.ok) {
+                            setFontError(result.error || 'Font upload failed.');
+                          }
+                        } finally {
+                          setIsUploadingFont(false);
+                        }
+                      }}
+                    />
+                    {fontError && (
+                      <div style={{ fontSize: 11, color: '#fca5a5', lineHeight: 1.3 }}>
+                        {fontError}
+                      </div>
+                    )}
+                    {customFonts.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {customFonts.map((f) => (
+                          <div
+                            key={f.id}
+                            className={`properties-chip ${textLayer.fontFamily === f.alias ? 'properties-chip--active' : ''}`}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10 }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateLayer(textLayer.id, {
+                                  fontFamily: f.alias,
+                                } as Partial<TextLayer>)
+                              }
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: 'inherit',
+                                cursor: 'pointer',
+                                padding: 0,
+                                fontSize: 'inherit',
+                              }}
+                              title={`Use ${f.name}`}
+                            >
+                              {f.name}
+                            </button>
+                            {onDeleteCustomFont && (
+                              <button
+                                type="button"
+                                aria-label={`Delete custom font ${f.name}`}
+                                onClick={async () => {
+                                  const res = await onDeleteCustomFont(f.id);
+                                  if (res && !res.ok) {
+                                    setFontError(res.error || 'Could not delete font.');
+                                  }
+                                }}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  color: 'inherit',
+                                  cursor: 'pointer',
+                                  opacity: 0.7,
+                                  padding: '0 2px',
+                                  fontSize: 11,
+                                  lineHeight: 1,
+                                }}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="properties-row">
               <span className="properties-label">Size</span>

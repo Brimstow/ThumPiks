@@ -326,7 +326,10 @@ export async function exportUserData(
         weights: true,
         role: true,
         previewText: true,
+        fontAlias: true,
+        fontFormat: true,
         createdAt: true,
+        // EXCLUDED: fileUrl, publicId (internal storage references)
       },
       orderBy: { createdAt: 'desc' },
     }),

@@ -51,6 +51,11 @@ import {
   getTextTextureContent,
   deleteTextTexture,
   authorizeTextureExport,
+  // Custom Fonts (Wave 3C-3)
+  listCustomFonts,
+  uploadCustomFont,
+  getCustomFontFile,
+  deleteCustomFont,
   // Custom Categories
   addCustomCategory,
   deleteCustomCategory,
@@ -296,6 +301,30 @@ router.get('/text-textures/:id/content', (req, res) =>
 // DELETE /api/brand-kit/text-textures/:id — Delete a custom text texture
 router.delete('/text-textures/:id', (req, res) =>
   deleteTextTexture(req as unknown as AuthRequest, res)
+);
+
+// ============================================
+// WAVE 3C-3: SANDBOXED CUSTOM FONT UPLOADS
+// ============================================
+
+// GET /api/brand-kit/custom-fonts — List user's custom uploaded fonts (Ultra Pro)
+router.get('/custom-fonts', (req, res) =>
+  listCustomFonts(req as unknown as AuthRequest, res)
+);
+
+// POST /api/brand-kit/custom-fonts — Upload a sanitized .ttf/.otf custom font (Ultra Pro)
+router.post('/custom-fonts', (req, res) =>
+  uploadCustomFont(req as unknown as AuthRequest, res)
+);
+
+// GET /api/brand-kit/custom-fonts/:id/file — IDOR-scoped same-origin font proxy
+router.get('/custom-fonts/:id/file', (req, res) =>
+  getCustomFontFile(req as unknown as AuthRequest, res)
+);
+
+// DELETE /api/brand-kit/custom-fonts/:id — Delete a custom uploaded font
+router.delete('/custom-fonts/:id', (req, res) =>
+  deleteCustomFont(req as unknown as AuthRequest, res)
 );
 
 // ============================================

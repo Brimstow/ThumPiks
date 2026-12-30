@@ -3,6 +3,7 @@ import {
   StorageProvider,
   StorageUploadOptions,
   StorageUploadResult,
+  StorageDeleteOptions,
   StorageDeleteResult,
   ImageTransformation,
 } from './storage.types';
@@ -129,15 +130,22 @@ export class CloudinaryProvider implements StorageProvider {
     return this.mapUploadResult(result, options.expiresIn);
   }
 
-  async delete(publicId: string): Promise<StorageDeleteResult> {
+  async delete(
+    publicId: string,
+    options?: StorageDeleteOptions
+  ): Promise<StorageDeleteResult> {
     if (!this.configured) {
       throw new Error('Cloudinary not configured');
     }
 
     try {
-      await cloudinary.uploader.destroy(publicId);
+      const res = await cloudinary.uploader.destroy(publicId, {
+        resource_type: options?.resourceType ?? 'image',
+        invalidate: true,
+      });
+      const ok = !res || res.result === 'ok' || res.result === 'not found';
       return {
-        success: true,
+        success: ok,
         publicId,
         provider: 'cloudinary',
       };

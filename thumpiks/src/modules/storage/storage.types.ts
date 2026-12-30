@@ -61,6 +61,11 @@ export interface StorageUploadResult {
   rawResponse?: unknown;
 }
 
+export interface StorageDeleteOptions {
+  /** Resource type: image, video, raw */
+  resourceType?: 'image' | 'video' | 'raw';
+}
+
 export interface StorageDeleteResult {
   success: boolean;
   publicId: string;
@@ -93,7 +98,10 @@ export interface StorageProvider {
   ): Promise<StorageUploadResult>;
 
   /** Delete an asset by public ID */
-  delete(publicId: string): Promise<StorageDeleteResult>;
+  delete(
+    publicId: string,
+    options?: StorageDeleteOptions
+  ): Promise<StorageDeleteResult>;
 
   /** Get a transformed URL (Cloudinary only) */
   getTransformedUrl?(

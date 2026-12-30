@@ -391,19 +391,42 @@ function getBundledTtfMetrics(
   }
 }
 
+function getCustomTtfMetrics(
+  fontPath: string,
+  cache?: Map<string, ParsedTtfMetrics | null>
+): ParsedTtfMetrics | null {
+  if (cache?.has(fontPath)) {
+    return cache.get(fontPath) ?? null;
+  }
+  try {
+    const parsed = parseTtfMetricsFromBuffer(fs.readFileSync(fontPath));
+    cache?.set(fontPath, parsed);
+    return parsed;
+  } catch {
+    cache?.set(fontPath, null);
+    return null;
+  }
+}
+
 /**
  * Measure exact rendered horizontal advance width (px) for text using the
- * bundled static TTF `cmap` + `hmtx` tables (matching Resvg & Canvas 2D).
+ * bundled static TTF `cmap` + `hmtx` tables (matching Resvg & Canvas 2D),
+ * or an owner-verified custom font binary path when provided.
  */
 export function measureBundledTextWidth(
   text: string,
   fontFamily: string,
   fontWeight: number,
   fontSize: number,
-  letterSpacing = 0
+  letterSpacing = 0,
+  customFontPathsByAlias?: Record<string, string>,
+  customMetricsCache?: Map<string, ParsedTtfMetrics | null>
 ): number {
   if (!text) return 0;
-  const metrics = getBundledTtfMetrics(fontFamily, fontWeight);
+  const customPath = customFontPathsByAlias?.[fontFamily];
+  const metrics = customPath
+    ? getCustomTtfMetrics(customPath, customMetricsCache)
+    : getBundledTtfMetrics(fontFamily, fontWeight);
   const chars = Array.from(text);
   if (!metrics) {
     return (
@@ -4058,8 +4081,12 @@ function buildScrimSvgParts(doc: CanvasDocument): string[] {
 
 function buildHeadlineSvgParts(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string[] {
+  const customMetricsCache = customFontPathsByAlias
+    ? new Map<string, ParsedTtfMetrics | null>()
+    : undefined;
   const parts: string[] = [];
   const textLayer = doc.layers.find(
     l => (l as { id?: string }).id === 'headline-text'
@@ -4266,7 +4293,9 @@ function buildHeadlineSvgParts(
             fontFamily,
             wordFontWeight,
             wordFontSize,
-            letterSpacing
+            letterSpacing,
+            customFontPathsByAlias,
+            customMetricsCache
           );
           return {
             word,
@@ -4332,7 +4361,9 @@ function buildHeadlineSvgParts(
             fontFamily,
             tok.fontWeight,
             tok.fontSize,
-            letterSpacing * lineLetterScales[lineIdx]!
+            letterSpacing * lineLetterScales[lineIdx]!,
+            customFontPathsByAlias,
+            customMetricsCache
           );
         });
       };
@@ -5331,11 +5362,16 @@ function buildSocialCardSvgParts(doc: CanvasDocument): string[] {
 
 function buildForegroundSvgParts(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string[] {
   return [
     ...buildCalloutSvgParts(doc).underHeadline,
-    ...buildHeadlineSvgParts(doc, textureBase64ByLayerId),
+    ...buildHeadlineSvgParts(
+      doc,
+      textureBase64ByLayerId,
+      customFontPathsByAlias
+    ),
     ...buildPostSubjectSvgParts(doc),
   ];
 }
@@ -5350,9 +5386,14 @@ export function buildScrimOnlySvg(doc: CanvasDocument): string | null {
 
 export function buildHeadlineOnlySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string | null {
-  const parts = buildHeadlineSvgParts(doc, textureBase64ByLayerId);
+  const parts = buildHeadlineSvgParts(
+    doc,
+    textureBase64ByLayerId,
+    customFontPathsByAlias
+  );
   if (parts.length === 0) return null;
   return `${SVG_OPEN}${parts.join('')}</svg>`;
 }
@@ -5365,9 +5406,10 @@ export function buildPostSubjectOverlaySvg(doc: CanvasDocument): string | null {
 
 export function buildForegroundOverlaySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string {
-  return `${SVG_OPEN}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
+  return `${SVG_OPEN}${buildForegroundSvgParts(doc, textureBase64ByLayerId, customFontPathsByAlias).join('')}</svg>`;
 }
 
 /**
@@ -5377,9 +5419,10 @@ export function buildForegroundOverlaySvg(
  */
 export function buildLayeredOverlaySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string {
-  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
+  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc, textureBase64ByLayerId, customFontPathsByAlias).join('')}</svg>`;
 }
 
 async function buildRoundedCardBuffer(
@@ -5556,6 +5599,8 @@ export interface RenderLayeredPreviewParams {
   logoBuffer?: Buffer;
   foregroundSubjectBuffer?: Buffer;
   fontFiles?: string[];
+  /** Optional owner-verified local custom font paths keyed by `tp_u_<16hex>` alias for exact glyph-width measurement */
+  customFontPathsByAlias?: Record<string, string>;
   /** Optional sanitized PNG base64 textures by layer ID (custom uploads resolved by caller with DB access) */
   textureBase64ByLayerId?: Record<string, string>;
 }
@@ -5642,7 +5687,11 @@ export async function renderLayeredPreviewPng(
         top: 0,
       });
     }
-    const headlineSvg = buildHeadlineOnlySvg(params.doc, resolvedTextures);
+    const headlineSvg = buildHeadlineOnlySvg(
+      params.doc,
+      resolvedTextures,
+      params.customFontPathsByAlias
+    );
     if (headlineSvg) {
       const headlineBuf = rasterizeSvg(headlineSvg);
       const castShadowBuf = await buildClippedSubjectCastShadow(
@@ -5786,8 +5835,16 @@ export async function renderLayeredPreviewPng(
     }
   } else {
     const topSvg = hasCards
-      ? buildForegroundOverlaySvg(params.doc, resolvedTextures)
-      : buildLayeredOverlaySvg(params.doc, resolvedTextures);
+      ? buildForegroundOverlaySvg(
+          params.doc,
+          resolvedTextures,
+          params.customFontPathsByAlias
+        )
+      : buildLayeredOverlaySvg(
+          params.doc,
+          resolvedTextures,
+          params.customFontPathsByAlias
+        );
     composites.push({ input: rasterizeSvg(topSvg), left: 0, top: 0 });
   }
 

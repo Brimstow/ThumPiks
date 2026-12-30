@@ -4,6 +4,7 @@ import PropertiesPanel, {
   type CustomTextTextureItem,
   type SavedTypographyStyleItem,
 } from './PropertiesPanel';
+import type { CustomFontItem } from '../canvas/customFontCache';
 import AIToolsPanel from './AIToolsPanel';
 import AdjustmentsPanel from './AdjustmentsPanel';
 import VideoFrameExtractor from './VideoFrameExtractor';
@@ -85,6 +86,12 @@ interface AdaptiveToolRailProps {
   customTextureLimit?: number;
   onUploadTextTexture?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
   onDeleteTextTexture?: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  customFontsEnabled?: boolean;
+  customFonts?: CustomFontItem[];
+  customFontLimit?: number;
+  canUploadCustomFontTier?: boolean;
+  onUploadCustomFont?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
+  onDeleteCustomFont?: (id: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const SUGGESTION_LABELS: Record<AdaptivePanelId, string> = {
@@ -164,6 +171,12 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   customTextureLimit,
   onUploadTextTexture,
   onDeleteTextTexture,
+  customFontsEnabled,
+  customFonts,
+  customFontLimit,
+  canUploadCustomFontTier,
+  onUploadCustomFont,
+  onDeleteCustomFont,
 }) => {
   const [imageSubView, setImageSubView] = useState<'props' | 'ai'>('props');
   const contextLabel = useMemo(() => getContextLabel(selectedLayers), [selectedLayers]);
@@ -422,6 +435,12 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   customTextureLimit={customTextureLimit}
                   onUploadTextTexture={onUploadTextTexture}
                   onDeleteTextTexture={onDeleteTextTexture}
+                  customFontsEnabled={customFontsEnabled}
+                  customFonts={customFonts}
+                  customFontLimit={customFontLimit}
+                  canUploadCustomFontTier={canUploadCustomFontTier}
+                  onUploadCustomFont={onUploadCustomFont}
+                  onDeleteCustomFont={onDeleteCustomFont}
                 />
                 {selectedLayers.length === 0 && (
                   <div className="adaptive-rail__start-grid">

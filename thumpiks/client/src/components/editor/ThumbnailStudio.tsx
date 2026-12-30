@@ -94,6 +94,12 @@ import {
   clearAllCustomTexturesFromCache,
   clearCustomTextureFromCache,
 } from './canvas/textTextureCache';
+import {
+  clearAllCustomFontsFromCache,
+  ensureCustomFontLoaded,
+  unregisterCustomFont,
+  type CustomFontItem,
+} from './canvas/customFontCache';
 import { useTypographyFeatures } from '../../hooks/useFeatureFlags';
 import { useSubscription } from '../../hooks/useSubscription';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
@@ -220,7 +226,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   // Subscription state for watermark enforcement
   const { shouldWatermark, watermarkFreeRemaining, refreshSubscription } = useSubscription();
-  const { canSaveStyles, canUseTextureFills } = useTypographyFeatures();
+  const { canSaveStyles, canUseTextureFills, canUploadCustomFonts } = useTypographyFeatures();
   const [savedStylesEnabled, setSavedStylesEnabled] = useState(false);
   const [savedTypographyStyles, setSavedTypographyStyles] = useState<SavedTypographyStyleItem[]>([]);
   const [savedStylesLimit, setSavedStylesLimit] = useState(0);
@@ -229,6 +235,15 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [textureMode, setTextureMode] = useState<'preview' | 'builtin' | 'custom'>('preview');
   const [customTextures, setCustomTextures] = useState<CustomTextTextureItem[]>([]);
   const [customTextureLimit, setCustomTextureLimit] = useState(0);
+  const [customFontsEnabled, setCustomFontsEnabled] = useState(false);
+  const [customFonts, setCustomFonts] = useState<CustomFontItem[]>([]);
+  const customFontsRef = useRef<CustomFontItem[]>([]);
+  useEffect(() => {
+    customFontsRef.current = customFonts;
+  }, [customFonts]);
+  const [customFontLimit, setCustomFontLimit] = useState(0);
+  const [canUploadCustomFontTier, setCanUploadCustomFontTier] = useState(false);
+  const [, setCustomFontRenderTick] = useState(0);
   const [textureExportGate, setTextureExportGate] = useState<{
     requiredTier: 'pro' | 'ultra_pro';
     message: string;
@@ -240,6 +255,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     return () => {
       savedStylesMountedRef.current = false;
       clearAllCustomTexturesFromCache();
+      clearAllCustomFontsFromCache();
     };
   }, []);
 
@@ -367,6 +383,112 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
     }
   }, [dispatch]);
+
+  const refreshCustomFonts = useCallback(async () => {
+    if (!canUploadCustomFonts) return;
+    try {
+      const res = await authGet('/api/brand-kit/custom-fonts');
+      if (!res.ok || !savedStylesMountedRef.current) return;
+      const data = await res.json();
+      if (!savedStylesMountedRef.current) return;
+      setCustomFontsEnabled(Boolean(data.enabled));
+      setCustomFontLimit(typeof data.limit === 'number' ? data.limit : 0);
+      setCanUploadCustomFontTier(Boolean(data.canUpload));
+      const fontsList = Array.isArray(data.fonts) ? (data.fonts as CustomFontItem[]) : [];
+      const nextIds = new Set(fontsList.map((f) => f.id));
+      let removedAny = false;
+      for (const prevFont of customFontsRef.current) {
+        if (!nextIds.has(prevFont.id)) {
+          unregisterCustomFont(prevFont.id);
+          removedAny = true;
+        }
+      }
+      setCustomFonts(fontsList);
+      if (removedAny && savedStylesMountedRef.current) {
+        setCustomFontRenderTick((t) => t + 1);
+      }
+      if (fontsList.length > 0) {
+        void Promise.allSettled(fontsList.map((f) => ensureCustomFontLoaded(f))).then(() => {
+          if (savedStylesMountedRef.current) {
+            setCustomFontRenderTick((t) => t + 1);
+          }
+        });
+      }
+    } catch {
+      // Keep custom font UI cleanly hidden on network failure
+    }
+  }, [canUploadCustomFonts]);
+
+  useEffect(() => {
+    if (!canUploadCustomFonts) return;
+    void refreshCustomFonts();
+    const handleFocus = () => {
+      void refreshCustomFonts();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [canUploadCustomFonts, refreshCustomFonts]);
+
+  const handleUploadCustomFont = useCallback(async (name: string, file: File) => {
+    if (file.size > 2 * 1024 * 1024) {
+      return { ok: false, error: 'Font file must be 2 MB or smaller.' };
+    }
+    try {
+      const fontData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read font file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await authPost('/api/brand-kit/custom-fonts', { name, fontData });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.font) {
+        const created = data.font as CustomFontItem;
+        setCustomFonts((prev) => [created, ...prev]);
+        const loaded = await ensureCustomFontLoaded(created);
+        if (loaded && savedStylesMountedRef.current) {
+          setCustomFontRenderTick((t) => t + 1);
+        }
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        requiredTier: data.requiredTier,
+        error: data.error || 'Could not upload custom font',
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
+  }, []);
+
+  const handleDeleteCustomFont = useCallback(async (fontId: string) => {
+    const targetAlias = customFonts.find((f) => f.id === fontId)?.alias;
+    try {
+      const res = await authDelete(`/api/brand-kit/custom-fonts/${encodeURIComponent(fontId)}`);
+      if (res.ok) {
+        unregisterCustomFont(fontId);
+        setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
+        if (targetAlias) {
+          for (const l of layersRef.current) {
+            if (l.type === 'text' && l.fontFamily === targetAlias) {
+              dispatch({
+                type: 'UPDATE_LAYER',
+                layerId: l.id,
+                updates: { fontFamily: 'Anton' } as Partial<TextLayer>,
+              });
+            }
+          }
+        }
+        return { ok: true };
+      }
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data.error || 'Could not delete custom font' };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
+  }, [customFonts, dispatch]);
 
   const handleBeforeExportTextureGate = useCallback(
     async (layers: Layer[]): Promise<{ allowed: boolean; message?: string }> => {
@@ -2906,6 +3028,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     customTextureLimit={customTextureLimit}
                     onUploadTextTexture={handleUploadTextTexture}
                     onDeleteTextTexture={handleDeleteTextTexture}
+                    customFontsEnabled={canUploadCustomFonts && customFontsEnabled}
+                    customFonts={customFonts}
+                    customFontLimit={customFontLimit}
+                    canUploadCustomFontTier={canUploadCustomFontTier}
+                    onUploadCustomFont={handleUploadCustomFont}
+                    onDeleteCustomFont={handleDeleteCustomFont}
                   />
                 ) : (
                   <>
@@ -3098,6 +3226,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         customTextureLimit={customTextureLimit}
                         onUploadTextTexture={handleUploadTextTexture}
                         onDeleteTextTexture={handleDeleteTextTexture}
+                        customFontsEnabled={canUploadCustomFonts && customFontsEnabled}
+                        customFonts={customFonts}
+                        customFontLimit={customFontLimit}
+                        canUploadCustomFontTier={canUploadCustomFontTier}
+                        onUploadCustomFont={handleUploadCustomFont}
+                        onDeleteCustomFont={handleDeleteCustomFont}
                       />
                     </div>
                   )}
