@@ -20,7 +20,7 @@ const OTS_TIMEOUT_MS = 3000;
 const WORKER_TIMEOUT_MS = 6000;
 const WORKER_RSS_POLL_MS = 100;
 const WORKER_MAX_RSS_BYTES = 256 * 1024 * 1024;
-const REMOTE_TIMEOUT_MS = 8000;
+const REMOTE_TIMEOUT_MS = 12_000;
 const MAX_TRACKED_USERS = 10_000;
 
 export interface SanitizedFontResult {
@@ -206,6 +206,7 @@ async function withSanitizerGuards<T>(
 // ── Optional `ots-sanitize` Binary Probe ─────────────────────────────────────
 
 let otsProbePromise: Promise<string | null> | null = null;
+let warnedMissingOts = false;
 
 function resolveOtsBinaryPath(): Promise<string | null> {
   if (otsProbePromise) return otsProbePromise;
@@ -221,7 +222,11 @@ function resolveOtsBinaryPath(): Promise<string | null> {
         env: { NODE_ENV: 'production' },
       },
       err => {
-        if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (err) {
+          logger.warn('[FontSanitizer] ots-sanitize probe failed', {
+            candidate,
+            code: (err as NodeJS.ErrnoException).code ?? 'unknown',
+          });
           resolve(null);
           return;
         }
@@ -251,9 +256,14 @@ async function runOtsSanitize(
           env: { NODE_ENV: 'production' },
           maxBuffer: 256 * 1024,
         },
-        err => {
+        (err, _stdout, stderr) => {
           if (err) {
-            if ((err as { killed?: boolean }).killed) {
+            const execErr = err as {
+              killed?: boolean;
+              signal?: string | null;
+              code?: string | number;
+            };
+            if (execErr.killed || execErr.signal === 'SIGKILL') {
               reject(
                 new CustomFontError(
                   'FONT_SANITIZE_TIMEOUT',
@@ -264,12 +274,37 @@ async function runOtsSanitize(
               );
               return;
             }
+            // Only numeric exit code 1 with no signal indicates a malformed font file.
+            // Spawn errors (ENOENT/EACCES/ENOMEM/126/127) are infra failures (503, no SecOps strike).
+            if (
+              typeof execErr.code === 'number' &&
+              execErr.code === 1 &&
+              !execErr.signal
+            ) {
+              reject(
+                new CustomFontError(
+                  'INVALID_FONT_STRUCTURE',
+                  'Font file failed OpenType structural validation.',
+                  422,
+                  'malformed_binary'
+                )
+              );
+              return;
+            }
+            logger.error(
+              '[FontSanitizer] ots-sanitize failed with infrastructure error',
+              undefined,
+              {
+                code: execErr.code ?? 'unknown',
+                signal: execErr.signal ?? null,
+                stderr: String(stderr ?? '').slice(0, 300),
+              }
+            );
             reject(
               new CustomFontError(
-                'INVALID_FONT_STRUCTURE',
-                'Font file failed OpenType structural validation.',
-                422,
-                'malformed_binary'
+                'FONT_SANITIZER_UNAVAILABLE',
+                'Font validation service is temporarily unavailable.',
+                503
               )
             );
             return;
@@ -488,7 +523,10 @@ export class LocalForkFontSanitizer implements FontSanitizerClient {
 
         let workingBuffer = params.buffer;
         let otsSanitized = false;
-        const requireOts = process.env.FONT_SANITIZER_REQUIRE_OTS === 'true';
+        const requireOts =
+          process.env.NODE_ENV === 'production'
+            ? process.env.FONT_SANITIZER_REQUIRE_OTS !== 'false'
+            : process.env.FONT_SANITIZER_REQUIRE_OTS === 'true';
         const otsPath = await resolveOtsBinaryPath();
 
         if (otsPath) {
@@ -499,6 +537,11 @@ export class LocalForkFontSanitizer implements FontSanitizerClient {
             'FONT_SANITIZER_UNAVAILABLE',
             'Font sanitizer service is temporarily unavailable.',
             503
+          );
+        } else if (!warnedMissingOts) {
+          warnedMissingOts = true;
+          logger.warn(
+            '[FontSanitizer] ots-sanitize binary not found; running JS SFNT allowlist + forked smoke render only (non-production posture)'
           );
         }
 
@@ -594,6 +637,7 @@ export class RemoteWorkerFontSanitizer implements FontSanitizerClient {
       try {
         response = await fetch(`${this.baseUrl}/sanitize`, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'Content-Type': 'application/json',
             'X-Font-Sanitizer-Secret': this.secret,
@@ -719,4 +763,5 @@ export function resetFontSanitizerGuardsForTesting(): void {
   inFlightUsers.clear();
   hourlyUploadsByUser.clear();
   otsProbePromise = null;
+  warnedMissingOts = false;
 }

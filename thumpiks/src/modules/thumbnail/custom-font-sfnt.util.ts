@@ -38,7 +38,6 @@ export const VARIABLE_FONT_TABLES: ReadonlySet<string> = new Set([
   'fvar',
   'gvar',
   'avar',
-  'STAT',
   'cvar',
   'HVAR',
   'VVAR',

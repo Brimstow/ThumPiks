@@ -97,6 +97,7 @@ import {
 import {
   clearAllCustomFontsFromCache,
   ensureCustomFontLoaded,
+  setKnownCustomFonts,
   unregisterCustomFont,
   type CustomFontItem,
 } from './canvas/customFontCache';
@@ -238,12 +239,14 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [customFontsEnabled, setCustomFontsEnabled] = useState(false);
   const [customFonts, setCustomFonts] = useState<CustomFontItem[]>([]);
   const customFontsRef = useRef<CustomFontItem[]>([]);
+  const customFontsMutationGenRef = useRef(0);
   useEffect(() => {
     customFontsRef.current = customFonts;
+    setKnownCustomFonts(customFonts);
   }, [customFonts]);
   const [customFontLimit, setCustomFontLimit] = useState(0);
   const [canUploadCustomFontTier, setCanUploadCustomFontTier] = useState(false);
-  const [, setCustomFontRenderTick] = useState(0);
+  const [customFontRenderTick, setCustomFontRenderTick] = useState(0);
   const [textureExportGate, setTextureExportGate] = useState<{
     requiredTier: 'pro' | 'ultra_pro';
     message: string;
@@ -386,11 +389,23 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   const refreshCustomFonts = useCallback(async () => {
     if (!canUploadCustomFonts) return;
+    const reqGen = customFontsMutationGenRef.current;
     try {
       const res = await authGet('/api/brand-kit/custom-fonts');
-      if (!res.ok || !savedStylesMountedRef.current) return;
+      if (
+        !res.ok ||
+        !savedStylesMountedRef.current ||
+        customFontsMutationGenRef.current !== reqGen
+      ) {
+        return;
+      }
       const data = await res.json();
-      if (!savedStylesMountedRef.current) return;
+      if (
+        !savedStylesMountedRef.current ||
+        customFontsMutationGenRef.current !== reqGen
+      ) {
+        return;
+      }
       setCustomFontsEnabled(Boolean(data.enabled));
       setCustomFontLimit(typeof data.limit === 'number' ? data.limit : 0);
       setCanUploadCustomFontTier(Boolean(data.canUpload));
@@ -403,13 +418,17 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           removedAny = true;
         }
       }
+      setKnownCustomFonts(fontsList);
       setCustomFonts(fontsList);
       if (removedAny && savedStylesMountedRef.current) {
         setCustomFontRenderTick((t) => t + 1);
       }
       if (fontsList.length > 0) {
         void Promise.allSettled(fontsList.map((f) => ensureCustomFontLoaded(f))).then(() => {
-          if (savedStylesMountedRef.current) {
+          if (
+            savedStylesMountedRef.current &&
+            customFontsMutationGenRef.current === reqGen
+          ) {
             setCustomFontRenderTick((t) => t + 1);
           }
         });
@@ -445,8 +464,13 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       const res = await authPost('/api/brand-kit/custom-fonts', { name, fontData });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.font) {
+        customFontsMutationGenRef.current += 1;
         const created = data.font as CustomFontItem;
-        setCustomFonts((prev) => [created, ...prev]);
+        setCustomFonts((prev) => {
+          const next = [created, ...prev];
+          setKnownCustomFonts(next);
+          return next;
+        });
         const loaded = await ensureCustomFontLoaded(created);
         if (loaded && savedStylesMountedRef.current) {
           setCustomFontRenderTick((t) => t + 1);
@@ -468,8 +492,13 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     try {
       const res = await authDelete(`/api/brand-kit/custom-fonts/${encodeURIComponent(fontId)}`);
       if (res.ok) {
+        customFontsMutationGenRef.current += 1;
         unregisterCustomFont(fontId);
-        setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
+        setCustomFonts((prev) => {
+          const next = prev.filter((f) => f.id !== fontId);
+          setKnownCustomFonts(next);
+          return next;
+        });
         if (targetAlias) {
           for (const l of layersRef.current) {
             if (l.type === 'text' && l.fontFamily === targetAlias) {
@@ -2633,6 +2662,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           <CanvasWithDragPreview
             state={state}
             documentKey={thumbnailData?.id || initialImage || 'blank'}
+            fontRevision={customFontRenderTick}
             onZoomChange={handleZoomChange}
             onPanChange={handlePanChange}
             onLayerSelect={handleLayerSelect}

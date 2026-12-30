@@ -1966,12 +1966,13 @@ export async function performSurgicalEdit(
           'JetBrains Mono',
           'Permanent Marker',
         ];
-        const existingFontFamily: BundledFontFamily | undefined =
+        const existingFontFamily: string | undefined =
           typeof existingFontFamilyRaw === 'string' &&
-          (allowedBundledFonts as readonly string[]).includes(
+          ((allowedBundledFonts as readonly string[]).includes(
             existingFontFamilyRaw
-          )
-            ? (existingFontFamilyRaw as BundledFontFamily)
+          ) ||
+            CUSTOM_FONT_ALIAS_RE.test(existingFontFamilyRaw))
+            ? existingFontFamilyRaw
             : undefined;
         const existingFontWeight =
           typeof existingText?.fontWeight === 'number' &&
@@ -1979,7 +1980,7 @@ export async function performSurgicalEdit(
           existingText.fontWeight > 0
             ? existingText.fontWeight
             : undefined;
-        let nextFontFamily: BundledFontFamily =
+        let nextFontFamily: string =
           validated.fontFamily !== undefined && validated.fontFamily !== 'auto'
             ? (validated.fontFamily as BundledFontFamily)
             : validated.preset === undefined && existingFontFamily
@@ -2169,8 +2170,10 @@ export async function performSurgicalEdit(
             caseStyle: effectiveCaseStyle,
             fontFamily:
               validated.fontFamily ??
-              (validated.preset === undefined && existingFontFamily
-                ? existingFontFamily
+              (validated.preset === undefined &&
+              existingFontFamily &&
+              !CUSTOM_FONT_ALIAS_RE.test(existingFontFamily)
+                ? (existingFontFamily as HeadlineFontChoice)
                 : 'auto'),
             accentDecoration: nextAccentDecoration ?? 'none',
             frameStyle:
@@ -3187,44 +3190,55 @@ export async function performSurgicalEdit(
           fontPaidActive
         );
         if (fontEntitlements.customFontUploads > 0) {
-          for (const alias of requestedAliases) {
-            try {
-              const fontRecord =
-                await getBrandKitService().getCustomFontByAliasForUser(
-                  alias,
-                  userId
-                );
-              if (fontRecord?.fileUrl) {
-                const fontBuf = await safeFetchBuffer(fontRecord.fileUrl, {
-                  maxBytes: CUSTOM_FONT_MAX_BYTES,
-                  timeoutMs: 10_000,
-                });
-                const ext = fontRecord.fontFormat === 'otf' ? 'otf' : 'ttf';
-                const tempPath = path.join(
-                  os.tmpdir(),
-                  `tp-render-font-${uuidv4()}.${ext}`
-                );
-                await fs.promises.writeFile(tempPath, fontBuf, {
-                  mode: 0o600,
-                });
-                customFontTempPaths.push(tempPath);
-                customFontPathsByAlias[alias] = tempPath;
-              }
-            } catch (fontErr) {
+          const brandKitSvc = getBrandKitService();
+          const fetchResults = await Promise.allSettled(
+            Array.from(requestedAliases).map(async alias => {
+              const fontRecord = await brandKitSvc.getCustomFontByAliasForUser(
+                alias,
+                userId
+              );
+              if (!fontRecord) return null;
+              const downloadUrl =
+                typeof brandKitSvc.resolveCustomFontDownloadUrl === 'function'
+                  ? brandKitSvc.resolveCustomFontDownloadUrl(fontRecord)
+                  : fontRecord.fileUrl;
+              if (!downloadUrl) return null;
+              const fontBuf = await safeFetchBuffer(downloadUrl, {
+                maxBytes: CUSTOM_FONT_MAX_BYTES,
+                timeoutMs: 5_000,
+              });
+              const ext = fontRecord.fontFormat === 'otf' ? 'otf' : 'ttf';
+              const tempPath = path.join(
+                os.tmpdir(),
+                `tp-render-font-${uuidv4()}.${ext}`
+              );
+              await fs.promises.writeFile(tempPath, fontBuf, {
+                mode: 0o600,
+              });
+              return { alias, tempPath };
+            })
+          );
+          const aliasesList = Array.from(requestedAliases);
+          fetchResults.forEach((result, idx) => {
+            if (result.status === 'fulfilled' && result.value) {
+              customFontTempPaths.push(result.value.tempPath);
+              customFontPathsByAlias[result.value.alias] =
+                result.value.tempPath;
+            } else if (result.status === 'rejected') {
               logger.warn(
                 'Custom font fetch failed during surgical edit; falling back to bundled fonts',
                 {
                   userId,
                   thumbnailId,
-                  alias,
+                  alias: aliasesList[idx],
                   error:
-                    fontErr instanceof Error
-                      ? fontErr.message
-                      : String(fontErr),
+                    result.reason instanceof Error
+                      ? result.reason.message
+                      : String(result.reason),
                 }
               );
             }
-          }
+          });
         }
       }
     }

@@ -9,6 +9,7 @@
  */
 
 import { authGet } from '../../../utils/api';
+import type { Layer, TextLayer } from '../types/editor.types';
 
 export interface CustomFontItem {
   id: string;
@@ -24,8 +25,51 @@ const FAILURE_BACKOFF_MS = 30_000;
 let cacheGeneration = 0;
 const idGenerationById = new Map<string, number>();
 const loadedFacesById = new Map<string, FontFace>();
+const knownFontsByAlias = new Map<string, Pick<CustomFontItem, 'id' | 'alias'>>();
 const inFlightById = new Map<string, Promise<boolean>>();
 const failedUntilById = new Map<string, number>();
+
+export function setKnownCustomFonts(
+  fonts: Array<Pick<CustomFontItem, 'id' | 'alias'>>
+): void {
+  knownFontsByAlias.clear();
+  for (const font of fonts) {
+    if (font.id && isCustomFontAlias(font.alias)) {
+      knownFontsByAlias.set(font.alias, { id: font.id, alias: font.alias });
+    }
+  }
+}
+
+export async function preloadCustomFontsForLayers(
+  layers: Layer[]
+): Promise<{ failedAliases: string[] }> {
+  const aliases = new Set<string>();
+  for (const layer of layers) {
+    if (layer.type !== 'text' || !layer.visible) continue;
+    const tl = layer as TextLayer;
+    if (isCustomFontAlias(tl.fontFamily)) {
+      aliases.add(tl.fontFamily);
+    }
+  }
+  if (aliases.size === 0) {
+    return { failedAliases: [] };
+  }
+  const failedAliases: string[] = [];
+  await Promise.all(
+    Array.from(aliases).map(async (alias) => {
+      const known = knownFontsByAlias.get(alias);
+      if (!known) {
+        failedAliases.push(alias);
+        return;
+      }
+      const ok = await ensureCustomFontLoaded(known);
+      if (!ok) {
+        failedAliases.push(alias);
+      }
+    })
+  );
+  return { failedAliases };
+}
 
 export function isCustomFontAlias(family: string | undefined | null): boolean {
   return typeof family === 'string' && CUSTOM_FONT_ALIAS_RE.test(family);
@@ -139,6 +183,7 @@ export function clearAllCustomFontsFromCache(): void {
     }
   }
   loadedFacesById.clear();
+  knownFontsByAlias.clear();
   inFlightById.clear();
   failedUntilById.clear();
 }

@@ -47,6 +47,7 @@ const mockPrisma: any = {
   teamInvitation: { deleteMany: jest.fn() },
   team: { deleteMany: jest.fn() },
   project: { deleteMany: jest.fn() },
+  brandFont: { findMany: jest.fn().mockResolvedValue([]) },
   apiKey: {
     updateMany: jest.fn().mockResolvedValue({ count: 0 }),
     deleteMany: jest.fn(),
@@ -81,6 +82,7 @@ describe('UserManagementService', () => {
     service = new UserManagementService();
     // Default: auditLog.create always succeeds
     mockPrisma.auditLog.create.mockResolvedValue({});
+    mockPrisma.brandFont.findMany.mockResolvedValue([]);
   });
 
   // ═════════════════════════════════════════════════════════════

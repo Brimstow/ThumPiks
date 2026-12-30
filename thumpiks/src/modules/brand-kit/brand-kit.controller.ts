@@ -1725,12 +1725,20 @@ export const getCustomFontFile = async (req: AuthRequest, res: Response) => {
     }
 
     const id = String(req.params.id);
-    const record = await getBrandKitService().getCustomFontForUser(id, user.id);
-    if (!record?.fileUrl) {
+    const brandKitSvc = getBrandKitService();
+    const record = await brandKitSvc.getCustomFontForUser(id, user.id);
+    if (!record) {
+      return res.status(404).json({ error: 'Font not found' });
+    }
+    const downloadUrl =
+      typeof brandKitSvc.resolveCustomFontDownloadUrl === 'function'
+        ? brandKitSvc.resolveCustomFontDownloadUrl(record)
+        : record.fileUrl;
+    if (!downloadUrl) {
       return res.status(404).json({ error: 'Font not found' });
     }
 
-    const buffer = await safeFetchBuffer(record.fileUrl, {
+    const buffer = await safeFetchBuffer(downloadUrl, {
       maxBytes: CUSTOM_FONT_MAX_BYTES,
       timeoutMs: 10_000,
     });

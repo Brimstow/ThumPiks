@@ -1,3 +1,5 @@
+jest.mock('sharp', () => jest.requireActual('sharp'));
+
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -9,7 +11,10 @@ import {
   CustomFontError,
   sanitizeAndRewriteSfntFont,
 } from '../custom-font-sfnt.util';
-import { measureBundledTextWidth } from '../thumbnail-layered-compositor.service';
+import {
+  measureBundledTextWidth,
+  renderLayeredPreviewPng,
+} from '../thumbnail-layered-compositor.service';
 import {
   FontRateLimitError,
   FontSanitizerBusyError,
@@ -35,6 +40,10 @@ jest.mock('../../../services/notification-router.service', () => ({
 const mockCloudinary = {
   uploadFromBuffer: jest.fn(),
   delete: jest.fn(),
+  getPrivateDownloadUrl: jest.fn(
+    (publicId: string) =>
+      `https://api.cloudinary.com/v1_1/demo/raw/download?public_id=${encodeURIComponent(publicId)}&signature=abc`
+  ),
 };
 jest.mock('../../storage/cloudinary.provider', () => ({
   getCloudinaryProvider: () => mockCloudinary,
@@ -331,6 +340,15 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
         expect(sanitizeAndRewriteSfntFont(ok, TEST_ALIAS).format).toBe('ttf');
       }
     );
+
+    it('allows static fonts containing an OpenType STAT table', () => {
+      const staticWithStat = cloneFontWithMutation(antonBuf, {
+        extraTables: [{ tag: 'STAT', data: Buffer.alloc(20) }],
+      });
+      expect(
+        sanitizeAndRewriteSfntFont(staticWithStat, TEST_ALIAS).format
+      ).toBe('ttf');
+    });
 
     it('rejects variable font (fvar) benignly with NO exploitSignal', () => {
       const varFont = cloneFontWithMutation(antonBuf, {
@@ -931,12 +949,12 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
       );
       expect(mockCloudinary.delete).toHaveBeenCalledWith(
         'brand-kit/u1/custom-fonts/tp_u_123.ttf',
-        { resourceType: 'raw' }
+        { resourceType: 'raw', deliveryType: 'authenticated' }
       );
       expect(mockPrisma.brandFont.delete).not.toHaveBeenCalled();
     });
 
-    it('enforces pg_advisory_xact_lock 25-font cap and rolls back raw Cloudinary upload on DB error', async () => {
+    it('enforces pg_advisory_xact_lock 25-font cap and rolls back authenticated raw Cloudinary upload on DB error', async () => {
       const txExecuteRaw = jest.fn().mockResolvedValue(1);
       const txCount = jest.fn().mockResolvedValue(25);
       const txCreate = jest.fn();
@@ -972,11 +990,147 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
 
       expect(txExecuteRaw).toHaveBeenCalledTimes(1);
       expect(txCreate).not.toHaveBeenCalled();
+      expect(mockCloudinary.uploadFromBuffer).toHaveBeenCalledWith(
+        antonBuf,
+        expect.objectContaining({
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+        })
+      );
       expect(mockCloudinary.delete).toHaveBeenCalledWith(
         'brand-kit/u1/custom-fonts/tp_u_cap.ttf',
-        { resourceType: 'raw' }
+        { resourceType: 'raw', deliveryType: 'authenticated' }
       );
     });
+
+    it('resolves private signed download URL for authenticated custom font records', () => {
+      const svc = new BrandKitService({} as PrismaClient);
+      const url = svc.resolveCustomFontDownloadUrl({
+        publicId: 'brand-kit/u1/custom-fonts/tp_u_123.ttf',
+        fileUrl: 'https://res.cloudinary.com/demo/raw/upload/font.ttf',
+      });
+      expect(mockCloudinary.getPrivateDownloadUrl).toHaveBeenCalledWith(
+        'brand-kit/u1/custom-fonts/tp_u_123.ttf',
+        {
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+          expiresInSeconds: 120,
+        }
+      );
+      expect(url).toContain('api.cloudinary.com');
+    });
+
+    it('RemoteWorkerFontSanitizer sends redirect: error and fails closed in prod when ots-sanitize is missing', async () => {
+      const origFetch = global.fetch;
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          bufferBase64: antonBuf.toString('base64'),
+          format: 'ttf',
+          sha256: 'a'.repeat(64),
+          glyphCount: 10,
+          otsSanitized: true,
+        }),
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+      try {
+        const remote = new RemoteWorkerFontSanitizer(
+          'https://sanitizer.internal',
+          'shared-secret'
+        );
+        await remote.sanitizeAndSmokeTest({
+          buffer: antonBuf,
+          alias: TEST_ALIAS,
+          userId: 'user-redirect-check',
+        });
+        expect(fetchMock).toHaveBeenCalledWith(
+          'https://sanitizer.internal/sanitize',
+          expect.objectContaining({ redirect: 'error' })
+        );
+      } finally {
+        global.fetch = origFetch;
+      }
+
+      const prevEnv = process.env.NODE_ENV;
+      const prevOtsPath = process.env.OTS_SANITIZE_PATH;
+      process.env.NODE_ENV = 'production';
+      process.env.OTS_SANITIZE_PATH = 'definitely-nonexistent-ots-bin-xyz';
+      resetFontSanitizerGuardsForTesting();
+      try {
+        const local = new LocalForkFontSanitizer();
+        await expect(
+          local.sanitizeAndSmokeTest({
+            buffer: antonBuf,
+            alias: TEST_ALIAS,
+            userId: 'user-prod-no-ots',
+          })
+        ).rejects.toMatchObject({
+          code: 'FONT_SANITIZER_UNAVAILABLE',
+          statusCode: 503,
+        });
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevOtsPath === undefined) delete process.env.OTS_SANITIZE_PATH;
+        else process.env.OTS_SANITIZE_PATH = prevOtsPath;
+        resetFontSanitizerGuardsForTesting();
+      }
+    });
+
+    it('renderLayeredPreviewPng rasterizes custom font headline in forked worker', async () => {
+      const sanitized = sanitizeAndRewriteSfntFont(antonBuf, TEST_ALIAS);
+      const tmpPath = path.join(os.tmpdir(), `${TEST_ALIAS}-fork-preview.ttf`);
+      fs.writeFileSync(tmpPath, sanitized.buffer);
+      try {
+        const basePlate = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+          'base64'
+        );
+        const out = await renderLayeredPreviewPng({
+          basePlateBuffer: basePlate,
+          doc: {
+            version: 1,
+            canvas: { width: 1280, height: 720, backgroundColor: '#000000' },
+            layers: [
+              {
+                id: 'headline-text',
+                type: 'text',
+                name: 'Headline',
+                visible: true,
+                locked: false,
+                opacity: 1,
+                blendMode: 'normal',
+                content: 'CUSTOM FONT',
+                fontFamily: TEST_ALIAS,
+                fontSize: 96,
+                fontWeight: 400,
+                fill: '#FFFFFF',
+                stroke: '#000000',
+                strokeWidth: 4,
+                textAlign: 'left',
+                transform: {
+                  x: 80,
+                  y: 80,
+                  width: 800,
+                  height: 220,
+                  rotation: 0,
+                  scaleX: 1,
+                  scaleY: 1,
+                },
+              },
+            ],
+            layerOrder: ['headline-text'],
+          } as unknown as Parameters<typeof renderLayeredPreviewPng>[0]['doc'],
+          fontFiles: [tmpPath],
+          customFontPathsByAlias: { [TEST_ALIAS]: tmpPath },
+        });
+        expect(out.length).toBeGreaterThan(500);
+        expect(out.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+      } finally {
+        fs.unlinkSync(tmpPath);
+      }
+    }, 15_000);
 
     it('verifies custom font alias ownership when saving a Typography DNA style', async () => {
       process.env.FEATURE_TYPOGRAPHY_SAVED_STYLES = 'true';

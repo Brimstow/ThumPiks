@@ -652,6 +652,23 @@ export class BrandKitService {
     return count > 0;
   }
 
+  resolveCustomFontDownloadUrl(record: {
+    fileUrl?: string | null;
+    publicId?: string | null;
+  }): string | null {
+    if (record.publicId) {
+      const cloudinary = getCloudinaryProvider();
+      if (typeof cloudinary.getPrivateDownloadUrl === 'function') {
+        return cloudinary.getPrivateDownloadUrl(record.publicId, {
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+          expiresInSeconds: 120,
+        });
+      }
+    }
+    return record.fileUrl ?? null;
+  }
+
   async createCustomFontWithCap(params: {
     userId: string;
     name: string;
@@ -676,6 +693,7 @@ export class BrandKitService {
       params.sanitizedBuffer,
       {
         resourceType: 'raw',
+        deliveryType: 'authenticated',
         folder: `brand-kit/${params.userId}/custom-fonts`,
         publicId: `${params.alias}.${params.format}`,
         tags: ['custom-font', params.userId],
@@ -736,6 +754,7 @@ export class BrandKitService {
         try {
           const delRes = await cloudinary.delete(uploadResult.publicId, {
             resourceType: 'raw',
+            deliveryType: 'authenticated',
           });
           if (!delRes?.success) {
             logger.warn(
@@ -770,6 +789,7 @@ export class BrandKitService {
       try {
         delRes = await cloudinary.delete(font.publicId, {
           resourceType: 'raw',
+          deliveryType: 'authenticated',
         });
       } catch (err) {
         logger.warn('Cloudinary delete failed for custom font', {

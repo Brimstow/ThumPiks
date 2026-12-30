@@ -8,7 +8,9 @@
  * containers without OS `fontconfig` dependencies.
  */
 
+import { fork } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
@@ -5611,19 +5613,134 @@ export interface RenderLayeredPreviewParams {
  * depth sandwiching + clipped cast shadow, and @resvg/resvg-js rasterized
  * scrim + headline overlay.
  */
+function resolveSvgRasterWorkerPath(): string {
+  const sameDir = path.join(__dirname, 'font-svg-raster.worker.cjs');
+  if (fs.existsSync(sameDir)) return sameDir;
+  return path.resolve(
+    process.cwd(),
+    'src/modules/thumbnail/font-svg-raster.worker.cjs'
+  );
+}
+
+function readWorkerLinuxRssBytes(pid: number): number | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    const statm = fs.readFileSync(`/proc/${pid}/statm`, 'utf8').trim();
+    const residentPages = Number(statm.split(/\s+/)[1]);
+    if (!Number.isFinite(residentPages) || residentPages < 0) return null;
+    return residentPages * 4096;
+  } catch {
+    return null;
+  }
+}
+
+async function rasterizeSvgInForkedWorker(
+  svg: string,
+  width: number,
+  fontFiles: string[]
+): Promise<Buffer> {
+  const workerPath = resolveSvgRasterWorkerPath();
+  return new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, buf?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (rssTimer) clearInterval(rssTimer);
+      if (err) reject(err);
+      else resolve(buf!);
+    };
+
+    const child = fork(workerPath, [], {
+      cwd: os.tmpdir(),
+      env: {
+        NODE_ENV: 'production',
+        RAYON_NUM_THREADS: '1',
+        UV_THREADPOOL_SIZE: '1',
+      },
+      execArgv: ['--max-old-space-size=128'],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited child
+      }
+      finish(new Error('Custom font SVG rasterization timed out'));
+    }, 5000);
+
+    const rssTimer =
+      process.platform === 'linux' && child.pid
+        ? setInterval(() => {
+            const rss = child.pid ? readWorkerLinuxRssBytes(child.pid) : null;
+            if (rss !== null && rss > 256 * 1024 * 1024) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Ignore already-exited child
+              }
+              finish(
+                new Error('Custom font SVG rasterization exceeded memory limit')
+              );
+            }
+          }, 100)
+        : null;
+
+    child.on(
+      'message',
+      (msg: { ok?: boolean; pngBase64?: string; error?: string }) => {
+        if (msg?.ok && typeof msg.pngBase64 === 'string') {
+          finish(undefined, Buffer.from(msg.pngBase64, 'base64'));
+          return;
+        }
+        finish(new Error(msg?.error || 'Custom font SVG rasterization failed'));
+      }
+    );
+
+    child.on('error', err => finish(err));
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        finish(
+          new Error(
+            `Custom font SVG raster worker exited unexpectedly (code=${code}, signal=${signal})`
+          )
+        );
+      }
+    });
+
+    child.send({ svg, width, fontFiles });
+  });
+}
+
 export async function renderLayeredPreviewPng(
   params: RenderLayeredPreviewParams
 ): Promise<Buffer> {
+  const effectiveFontFiles = params.fontFiles ?? BUNDLED_FONT_FILES;
+  const hasCustomFontFiles = Boolean(
+    params.customFontPathsByAlias &&
+      Object.keys(params.customFontPathsByAlias).length > 0
+  );
   const rasterizeSvg = (svg: string, width = CANVAS_WIDTH): Buffer => {
     const resvg = new Resvg(svg, {
       fitTo: { mode: 'width', value: width },
       font: {
-        fontFiles: params.fontFiles ?? BUNDLED_FONT_FILES,
+        fontFiles: effectiveFontFiles,
         loadSystemFonts: false,
         defaultFontFamily: 'Anton',
       },
     });
     return Buffer.from(resvg.render().asPng());
+  };
+  const rasterizeTextSvg = async (
+    svg: string,
+    width = CANVAS_WIDTH
+  ): Promise<Buffer> => {
+    if (hasCustomFontFiles) {
+      return rasterizeSvgInForkedWorker(svg, width, effectiveFontFiles);
+    }
+    return rasterizeSvg(svg, width);
   };
 
   const headlineMeta = params.doc.layers.find(
@@ -5693,7 +5810,7 @@ export async function renderLayeredPreviewPng(
       params.customFontPathsByAlias
     );
     if (headlineSvg) {
-      const headlineBuf = rasterizeSvg(headlineSvg);
+      const headlineBuf = await rasterizeTextSvg(headlineSvg);
       const castShadowBuf = await buildClippedSubjectCastShadow(
         params.foregroundSubjectBuffer
       );
@@ -5845,7 +5962,7 @@ export async function renderLayeredPreviewPng(
           resolvedTextures,
           params.customFontPathsByAlias
         );
-    composites.push({ input: rasterizeSvg(topSvg), left: 0, top: 0 });
+    composites.push({ input: await rasterizeTextSvg(topSvg), left: 0, top: 0 });
   }
 
   // Global post-composite optical unification (skip dark corner vignette on light mode so white stays pure)

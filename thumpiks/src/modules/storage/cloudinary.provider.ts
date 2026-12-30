@@ -141,6 +141,7 @@ export class CloudinaryProvider implements StorageProvider {
     try {
       const res = await cloudinary.uploader.destroy(publicId, {
         resource_type: options?.resourceType ?? 'image',
+        ...(options?.deliveryType ? { type: options.deliveryType } : {}),
         invalidate: true,
       });
       const ok = !res || res.result === 'ok' || res.result === 'not found';
@@ -222,6 +223,27 @@ export class CloudinaryProvider implements StorageProvider {
     return result;
   }
 
+  getPrivateDownloadUrl(
+    publicId: string,
+    options: {
+      resourceType?: 'image' | 'video' | 'raw';
+      deliveryType?: 'authenticated' | 'private';
+      expiresInSeconds?: number;
+    } = {}
+  ): string {
+    if (!this.configured) {
+      throw new Error('Cloudinary not configured');
+    }
+    const expiresAt =
+      Math.floor(Date.now() / 1000) + (options.expiresInSeconds ?? 120);
+    return cloudinary.utils.private_download_url(publicId, '', {
+      resource_type: options.resourceType ?? 'raw',
+      type: options.deliveryType ?? 'authenticated',
+      expires_at: expiresAt,
+      attachment: true,
+    });
+  }
+
   private buildUploadOptions(
     options: StorageUploadOptions
   ): Record<string, unknown> {
@@ -230,6 +252,10 @@ export class CloudinaryProvider implements StorageProvider {
       unique_filename: true,
       overwrite: false,
     };
+
+    if (options.deliveryType) {
+      uploadOptions.type = options.deliveryType;
+    }
 
     if (options.folder) {
       uploadOptions.folder = options.folder;
