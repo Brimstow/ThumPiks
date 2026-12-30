@@ -73,6 +73,7 @@ interface PropertiesPanelProps {
   savedStylesTier?: string;
   onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
   onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
+  onRefreshTypographyStyles?: () => Promise<{ enabled: boolean; limit: number; count: number; tier: string } | null>;
 }
 
 const WARP_OPTIONS: Array<{ id: TextWarpType; label: string }> = [
@@ -113,6 +114,7 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   savedStylesTier = 'free',
   onSaveTypographyStyle,
   onDeleteTypographyStyle,
+  onRefreshTypographyStyles,
 }) => {
   const [isSavingStyleOpen, setIsSavingStyleOpen] = React.useState(false);
   const [newStyleName, setNewStyleName] = React.useState('');
@@ -1404,17 +1406,27 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                       type="button"
                       className="properties-chip"
                       style={{ padding: '2px 8px', fontSize: 10, minHeight: 22 }}
-                      onClick={() => {
+                      onClick={async () => {
                         setStyleError(null);
-                        if (savedStylesLimit === 0) {
+                        let effectiveLimit = savedStylesLimit;
+                        let effectiveCount = savedTypographyStyles.length;
+                        if (
+                          onRefreshTypographyStyles &&
+                          (effectiveLimit === 0 ||
+                            (effectiveLimit > 0 && effectiveCount >= effectiveLimit))
+                        ) {
+                          const fresh = await onRefreshTypographyStyles();
+                          if (fresh) {
+                            effectiveLimit = fresh.limit;
+                            effectiveCount = fresh.count;
+                          }
+                        }
+                        if (effectiveLimit === 0) {
                           setUpsellTier('pro');
                           setIsSavingStyleOpen(false);
                           return;
                         }
-                        if (
-                          savedStylesLimit > 0 &&
-                          savedTypographyStyles.length >= savedStylesLimit
-                        ) {
+                        if (effectiveLimit > 0 && effectiveCount >= effectiveLimit) {
                           setUpsellTier('ultra_pro');
                           setIsSavingStyleOpen(false);
                           return;

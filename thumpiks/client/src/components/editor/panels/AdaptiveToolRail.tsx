@@ -75,6 +75,7 @@ interface AdaptiveToolRailProps {
   savedStylesTier?: string;
   onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
   onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
+  onRefreshTypographyStyles?: () => Promise<{ enabled: boolean; limit: number; count: number; tier: string } | null>;
 }
 
 const SUGGESTION_LABELS: Record<AdaptivePanelId, string> = {
@@ -147,6 +148,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   savedStylesTier,
   onSaveTypographyStyle,
   onDeleteTypographyStyle,
+  onRefreshTypographyStyles,
 }) => {
   const [imageSubView, setImageSubView] = useState<'props' | 'ai'>('props');
   const contextLabel = useMemo(() => getContextLabel(selectedLayers), [selectedLayers]);
@@ -398,6 +400,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   savedStylesTier={savedStylesTier}
                   onSaveTypographyStyle={onSaveTypographyStyle}
                   onDeleteTypographyStyle={onDeleteTypographyStyle}
+                  onRefreshTypographyStyles={onRefreshTypographyStyles}
                 />
                 {selectedLayers.length === 0 && (
                   <div className="adaptive-rail__start-grid">

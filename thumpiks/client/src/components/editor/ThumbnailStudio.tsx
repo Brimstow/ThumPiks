@@ -218,27 +218,53 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [savedTypographyStyles, setSavedTypographyStyles] = useState<SavedTypographyStyleItem[]>([]);
   const [savedStylesLimit, setSavedStylesLimit] = useState(0);
   const [savedStylesTier, setSavedStylesTier] = useState<string>('free');
+  const savedStylesMountedRef = useRef(true);
+
+  useEffect(() => {
+    savedStylesMountedRef.current = true;
+    return () => {
+      savedStylesMountedRef.current = false;
+    };
+  }, []);
+
+  const refreshSavedTypographyStyles = useCallback(async (): Promise<{
+    enabled: boolean;
+    limit: number;
+    count: number;
+    tier: string;
+  } | null> => {
+    if (!canSaveStyles) return null;
+    try {
+      const res = await authGet('/api/brand-kit/typography-styles');
+      if (!res.ok || !savedStylesMountedRef.current) return null;
+      const data = await res.json();
+      if (!savedStylesMountedRef.current) return null;
+      const enabled = Boolean(data.enabled);
+      const styles = Array.isArray(data.styles) ? data.styles : [];
+      const limit = typeof data.limit === 'number' ? data.limit : 0;
+      const tier = typeof data.tier === 'string' ? data.tier : 'free';
+      setSavedStylesEnabled(enabled);
+      setSavedTypographyStyles(styles);
+      setSavedStylesLimit(limit);
+      setSavedStylesTier(tier);
+      return { enabled, limit, count: styles.length, tier };
+    } catch {
+      // Keep existing state cleanly on network failure
+      return null;
+    }
+  }, [canSaveStyles]);
 
   useEffect(() => {
     if (!canSaveStyles) return;
-    let cancelled = false;
-    void authGet('/api/brand-kit/typography-styles')
-      .then(async (res) => {
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        if (cancelled) return;
-        setSavedStylesEnabled(Boolean(data.enabled));
-        setSavedTypographyStyles(Array.isArray(data.styles) ? data.styles : []);
-        setSavedStylesLimit(typeof data.limit === 'number' ? data.limit : 0);
-        setSavedStylesTier(typeof data.tier === 'string' ? data.tier : 'free');
-      })
-      .catch(() => {
-        // Keep UI cleanly hidden on network failure
-      });
-    return () => {
-      cancelled = true;
+    void refreshSavedTypographyStyles();
+    const handleFocus = () => {
+      void refreshSavedTypographyStyles();
     };
-  }, [canSaveStyles]);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [canSaveStyles, refreshSavedTypographyStyles]);
 
   const handleSaveTypographyStyle = useCallback(
     async (name: string, textLayer: TextLayer) => {
@@ -2620,6 +2646,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     savedStylesTier={savedStylesTier}
                     onSaveTypographyStyle={handleSaveTypographyStyle}
                     onDeleteTypographyStyle={handleDeleteTypographyStyle}
+                    onRefreshTypographyStyles={refreshSavedTypographyStyles}
                   />
                 ) : (
                   <>
@@ -2805,6 +2832,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         savedStylesTier={savedStylesTier}
                         onSaveTypographyStyle={handleSaveTypographyStyle}
                         onDeleteTypographyStyle={handleDeleteTypographyStyle}
+                        onRefreshTypographyStyles={refreshSavedTypographyStyles}
                       />
                     </div>
                   )}
