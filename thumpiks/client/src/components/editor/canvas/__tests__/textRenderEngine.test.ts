@@ -328,7 +328,7 @@ describe('textRenderEngine', () => {
     expect(fillCalls.map((c) => c.slice('fillText:'.length)).join('')).toBe('GOLD');
   });
 
-  it('renders two-layer base + texture pattern fill when createPattern is supported', () => {
+  it('renders single-pass opaque built-in texture fill without double-alpha and guards unknown presets', () => {
     const origCreateElement = document.createElement.bind(document);
     const fakePattern = { setTransform: jest.fn() };
     const { ctx, calls } = createMockCtx();
@@ -360,7 +360,21 @@ describe('textRenderEngine', () => {
       );
       expect((ctx as unknown as { createPattern: jest.Mock }).createPattern).toHaveBeenCalled();
       const fillCalls = calls.filter((c) => c.startsWith('fillText:'));
-      expect(fillCalls.length).toBe(8); // 4 graphemes * (base fill + texture overlay)
+      expect(fillCalls.length).toBe(4); // single pass for opaque built-in tile
+
+      // Unknown preset must fall back cleanly without throwing
+      expect(() =>
+        renderEnhancedTextLayer(
+          ctx,
+          makeTextLayer({
+            content: 'SAFE',
+            fillTexture: {
+              kind: 'builtin',
+              presetId: 'unknown-preset' as never,
+            },
+          })
+        )
+      ).not.toThrow();
     } finally {
       spy.mockRestore();
     }

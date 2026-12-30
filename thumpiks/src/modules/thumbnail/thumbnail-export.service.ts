@@ -279,7 +279,15 @@ export async function exportThumbnailForUser(
     : Array.isArray(paramsObj?.layers)
       ? (paramsObj.layers as unknown[])
       : [];
-  if (docLayers.length > 0 && getTypographyFeatureFlags().textureFills) {
+  // Wave 3C-2: Enforce server-side texture-fill entitlements on export when enabled
+  // Only block edited/textured renders so unedited plain AI plates remain downloadable
+  const rasterMayContainTextures =
+    (thumbnail.editCount ?? 0) > 0 || paramsObj?.texturedRenderApplied === true;
+  if (
+    docLayers.length > 0 &&
+    rasterMayContainTextures &&
+    getTypographyFeatureFlags().textureFills
+  ) {
     const texReq = extractLayerTextureRequirements(docLayers);
     if (texReq.hasCustom || texReq.hasBuiltin) {
       const texEntitlements = getTypographyEntitlements(

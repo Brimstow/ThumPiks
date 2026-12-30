@@ -135,9 +135,10 @@ function samplePresetRgb(
       return mixRgb(base, [255, 246, 194], sheen * 0.85);
     }
     case 'brushed-chrome': {
+      // Integer periods on both U and V guarantee seamless horizontal & vertical tiling
       const brush =
-        periodicNoise(u * 0.25, v, 64, 29) * 0.55 +
-        periodicNoise(u, v, 8, 31) * 0.45;
+        periodicNoise(u, v, 16, 29) * 0.45 +
+        periodicNoise(u, v * 4, 16, 31) * 0.55;
       const band = Math.pow(Math.abs(Math.sin(diag * Math.PI * 2)), 1.6);
       const dark = mixRgb([58, 67, 78], [160, 174, 192], brush);
       return mixRgb(dark, [255, 255, 255], band * 0.82);
@@ -162,7 +163,8 @@ function samplePresetRgb(
         ? Math.sin(localX * Math.PI)
         : Math.sin(localY * Math.PI);
       const base = parity ? 34 + rib * 44 : 20 + rib * 30;
-      const sheen = Math.pow(Math.max(0, 1 - v * 0.9), 1.8) * 95;
+      // Periodic macro sheen wraps seamlessly across top/bottom tile edges
+      const sheen = (0.5 + 0.5 * Math.cos(v * Math.PI * 2)) * 88;
       const g = clampByte(base + sheen);
       return [g, clampByte(g + 4), clampByte(g + 12)];
     }
@@ -204,14 +206,22 @@ function samplePresetRgb(
   }
 }
 
+const KNOWN_PRESET_IDS = new Set<string>(
+  BUILTIN_TEXTURE_PRESETS.map((p) => p.id)
+);
+const FAILED_RETRY_MS = 30_000;
+
 const builtinCanvasCache = new Map<BuiltinTexturePresetId, HTMLCanvasElement>();
 const customImageCache = new Map<string, HTMLImageElement>();
 const customObjectUrlCache = new Map<string, string>();
 const customLoadingPromises = new Map<string, Promise<HTMLImageElement | null>>();
+const failedCustomTextureAt = new Map<string, number>();
+const customTextureGen = new Map<string, number>();
 
 function getBuiltinTextureCanvas(
   presetId: BuiltinTexturePresetId
 ): HTMLCanvasElement | null {
+  if (!KNOWN_PRESET_IDS.has(presetId)) return null;
   const cached = builtinCanvasCache.get(presetId);
   if (cached) return cached;
   if (typeof document === 'undefined') return null;
@@ -254,6 +264,10 @@ export function getResolvedTextureSource(
     if (existing && existing.complete && existing.naturalWidth > 0) {
       return existing;
     }
+    const failedAt = failedCustomTextureAt.get(texture.assetId);
+    if (failedAt !== undefined && Date.now() - failedAt < FAILED_RETRY_MS) {
+      return null;
+    }
     if (!customLoadingPromises.has(texture.assetId)) {
       void ensureCustomTextureLoaded(texture.assetId).then((img) => {
         if (img && onReady) onReady();
@@ -269,17 +283,29 @@ export async function ensureCustomTextureLoaded(
   const cached = customImageCache.get(assetId);
   if (cached && cached.complete && cached.naturalWidth > 0) return cached;
 
+  const failedAt = failedCustomTextureAt.get(assetId);
+  if (failedAt !== undefined && Date.now() - failedAt < FAILED_RETRY_MS) {
+    return null;
+  }
+
   const inflight = customLoadingPromises.get(assetId);
   if (inflight) return inflight;
 
+  const genAtStart = customTextureGen.get(assetId) ?? 0;
   const promise = (async () => {
+    let objUrl: string | null = null;
     try {
       const res = await authGet(
         `/api/brand-kit/text-textures/${encodeURIComponent(assetId)}/content`
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if ((customTextureGen.get(assetId) ?? 0) === genAtStart) {
+          failedCustomTextureAt.set(assetId, Date.now());
+        }
+        return null;
+      }
       const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
+      objUrl = URL.createObjectURL(blob);
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.src = objUrl;
@@ -291,13 +317,31 @@ export async function ensureCustomTextureLoaded(
           img.onerror = () => reject(new Error('Image decode failed'));
         });
       }
+      // Abort storing if deleted or cache cleared while request was in flight
+      if ((customTextureGen.get(assetId) ?? 0) !== genAtStart) {
+        URL.revokeObjectURL(objUrl);
+        return null;
+      }
+      const prevUrl = customObjectUrlCache.get(assetId);
+      if (prevUrl && prevUrl !== objUrl) {
+        URL.revokeObjectURL(prevUrl);
+      }
+      failedCustomTextureAt.delete(assetId);
       customObjectUrlCache.set(assetId, objUrl);
       customImageCache.set(assetId, img);
       return img;
     } catch {
+      if (objUrl) {
+        URL.revokeObjectURL(objUrl);
+      }
+      if ((customTextureGen.get(assetId) ?? 0) === genAtStart) {
+        failedCustomTextureAt.set(assetId, Date.now());
+      }
       return null;
     } finally {
-      customLoadingPromises.delete(assetId);
+      if ((customTextureGen.get(assetId) ?? 0) === genAtStart) {
+        customLoadingPromises.delete(assetId);
+      }
     }
   })();
 
@@ -329,7 +373,8 @@ export async function preloadLayerTextures(
 export function createScaledTexturePattern(
   ctx: CanvasRenderingContext2D,
   texture: TextFillTexture | null | undefined,
-  onReady?: () => void
+  onReady?: () => void,
+  glyphTransform?: { x: number; y: number; rotationRad: number }
 ): CanvasPattern | null {
   if (!texture || typeof ctx.createPattern !== 'function') return null;
   const source = getResolvedTextureSource(texture, onReady);
@@ -353,12 +398,21 @@ export function createScaledTexturePattern(
     typeof pat.setTransform === 'function' &&
     typeof DOMMatrix === 'function'
   ) {
-    pat.setTransform(new DOMMatrix().scale(factor, factor));
+    let m = new DOMMatrix();
+    // Compensate per-glyph transform on curved text so texture stays continuous across letters
+    if (glyphTransform) {
+      m = m
+        .rotate((-glyphTransform.rotationRad * 180) / Math.PI)
+        .translate(-glyphTransform.x, -glyphTransform.y);
+    }
+    m = m.scale(factor, factor);
+    pat.setTransform(m);
   }
   return pat;
 }
 
 export function clearCustomTextureFromCache(assetId: string): void {
+  customTextureGen.set(assetId, (customTextureGen.get(assetId) ?? 0) + 1);
   const objUrl = customObjectUrlCache.get(assetId);
   if (objUrl) {
     URL.revokeObjectURL(objUrl);
@@ -366,4 +420,24 @@ export function clearCustomTextureFromCache(assetId: string): void {
   }
   customImageCache.delete(assetId);
   customLoadingPromises.delete(assetId);
+  failedCustomTextureAt.delete(assetId);
+}
+
+export function clearAllCustomTexturesFromCache(): void {
+  const allIds = new Set<string>([
+    ...customObjectUrlCache.keys(),
+    ...customImageCache.keys(),
+    ...customLoadingPromises.keys(),
+    ...failedCustomTextureAt.keys(),
+  ]);
+  for (const id of allIds) {
+    customTextureGen.set(id, (customTextureGen.get(id) ?? 0) + 1);
+  }
+  for (const objUrl of customObjectUrlCache.values()) {
+    URL.revokeObjectURL(objUrl);
+  }
+  customObjectUrlCache.clear();
+  customImageCache.clear();
+  customLoadingPromises.clear();
+  failedCustomTextureAt.clear();
 }

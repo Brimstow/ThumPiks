@@ -14,6 +14,16 @@ import {
   TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
 } from '../thumbnail/text-texture.util';
 
+export const ALLOWED_LEGACY_GRAPHIC_TYPES = new Set([
+  'overlay',
+  'shape',
+  'pattern',
+  'sticker',
+  'badge',
+  'decorative',
+  'custom',
+]);
+
 const RASTER_ALLOWED_FORMATS = [
   'png',
   'jpg',
@@ -646,9 +656,12 @@ export class BrandKitService {
     imageData?: string;
     imageUrl?: string;
   }) {
-    if (data.type === TEXT_TEXTURE_BRAND_GRAPHIC_TYPE) {
+    if (
+      typeof data.type !== 'string' ||
+      !ALLOWED_LEGACY_GRAPHIC_TYPES.has(data.type)
+    ) {
       throw new SafeUrlError(
-        'Use the dedicated text-textures endpoint for custom text textures'
+        'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.'
       );
     }
     let url = '';
@@ -688,9 +701,25 @@ export class BrandKitService {
     userId: string,
     updates: Partial<{ name: string; type: string }>
   ) {
-    if (updates.type === TEXT_TEXTURE_BRAND_GRAPHIC_TYPE) {
-      throw new Error('Graphic not found');
+    const safeUpdates: { name?: string; type?: string } = {};
+    if (updates.name !== undefined) {
+      if (typeof updates.name !== 'string' || !updates.name.trim()) {
+        throw new SafeUrlError('Graphic name must be a non-empty string');
+      }
+      safeUpdates.name = updates.name.trim();
     }
+    if (updates.type !== undefined) {
+      if (
+        typeof updates.type !== 'string' ||
+        !ALLOWED_LEGACY_GRAPHIC_TYPES.has(updates.type)
+      ) {
+        throw new SafeUrlError(
+          'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.'
+        );
+      }
+      safeUpdates.type = updates.type;
+    }
+
     const graphic = await this.prisma.brandGraphic.findUnique({
       where: { id },
     });
@@ -703,7 +732,7 @@ export class BrandKitService {
 
     return this.prisma.brandGraphic.update({
       where: { id },
-      data: updates,
+      data: safeUpdates,
     });
   }
 
@@ -880,21 +909,32 @@ export class BrandKitService {
     }
 
     if (graphic.publicId) {
+      const cloudinary = getCloudinaryProvider();
+      let delRes: { success?: boolean } | undefined;
       try {
-        const cloudinary = getCloudinaryProvider();
-        const delRes = await cloudinary.delete(graphic.publicId);
-        if (!delRes?.success) {
-          logger.warn('Cloudinary delete returned failure for text texture', {
-            publicId: graphic.publicId,
-            userId,
-          });
-        }
+        delRes = await cloudinary.delete(graphic.publicId);
       } catch (err) {
         logger.warn('Cloudinary delete failed for text texture', {
           publicId: graphic.publicId,
           userId,
           error: String(err),
         });
+        const storageErr = new Error(
+          'TEXTURE_STORAGE_DELETE_FAILED'
+        ) as Error & { code: string };
+        storageErr.code = 'TEXTURE_STORAGE_DELETE_FAILED';
+        throw storageErr;
+      }
+      if (!delRes?.success) {
+        logger.warn('Cloudinary delete returned failure for text texture', {
+          publicId: graphic.publicId,
+          userId,
+        });
+        const storageErr = new Error(
+          'TEXTURE_STORAGE_DELETE_FAILED'
+        ) as Error & { code: string };
+        storageErr.code = 'TEXTURE_STORAGE_DELETE_FAILED';
+        throw storageErr;
       }
     }
 

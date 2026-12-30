@@ -1495,9 +1495,15 @@ function renderFlatTextInternal(
       } else {
         ctx.fillStyle = seg.style.fill;
       }
-      ctx.fillText(seg.text, x, ll.y);
-      if (layer.fillTexture) {
-        const texPat = createScaledTexturePattern(ctx, layer.fillTexture);
+      const texPat = layer.fillTexture
+        ? createScaledTexturePattern(ctx, layer.fillTexture)
+        : null;
+      if (texPat && layer.fillTexture?.kind === 'builtin') {
+        // Opaque built-in tiles draw in a single pass so layer opacity (< 100%) never double-blends
+        ctx.fillStyle = texPat;
+        ctx.fillText(seg.text, x, ll.y);
+      } else {
+        ctx.fillText(seg.text, x, ll.y);
         if (texPat) {
           ctx.fillStyle = texPat;
           ctx.fillText(seg.text, x, ll.y);
@@ -1751,9 +1757,18 @@ function renderCurvedTextInternal(
     } else {
       ctx.fillStyle = st.fill;
     }
-    ctx.fillText(g.seg, 0, 0);
-    if (layer.fillTexture) {
-      const texPat = createScaledTexturePattern(ctx, layer.fillTexture);
+    const texPat = layer.fillTexture
+      ? createScaledTexturePattern(ctx, layer.fillTexture, undefined, {
+          x: g.x,
+          y: g.y,
+          rotationRad: g.rotation,
+        })
+      : null;
+    if (texPat && layer.fillTexture?.kind === 'builtin') {
+      ctx.fillStyle = texPat;
+      ctx.fillText(g.seg, 0, 0);
+    } else {
+      ctx.fillText(g.seg, 0, 0);
       if (texPat) {
         ctx.fillStyle = texPat;
         ctx.fillText(g.seg, 0, 0);

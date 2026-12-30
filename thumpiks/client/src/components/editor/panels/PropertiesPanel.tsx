@@ -1463,10 +1463,6 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                                 const res = await onDeleteTextTexture(tex.id);
                                 if (!res.ok) {
                                   setTextureError(res.error || 'Could not delete texture');
-                                } else if (isActive) {
-                                  onUpdateLayer(textLayer.id, {
-                                    fillTexture: null,
-                                  } as Partial<TextLayer>);
                                 }
                               }}
                               style={{

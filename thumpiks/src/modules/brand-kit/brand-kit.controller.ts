@@ -2,7 +2,10 @@ import { Response } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { logger } from '../../utils/logger';
-import { getBrandKitService } from './brand-kit.service';
+import {
+  ALLOWED_LEGACY_GRAPHIC_TYPES,
+  getBrandKitService,
+} from './brand-kit.service';
 import {
   extractBrandFromUrl,
   BrandExtractionResult,
@@ -624,16 +627,26 @@ export const addGraphic = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { name, type, imageData, imageUrl } = req.body;
+    const { name, type, imageData, imageUrl } = req.body ?? {};
 
-    if (!name) {
+    if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Name is required' });
+    }
+    const resolvedType = type === undefined ? 'custom' : type;
+    if (
+      typeof resolvedType !== 'string' ||
+      !ALLOWED_LEGACY_GRAPHIC_TYPES.has(resolvedType)
+    ) {
+      return res.status(400).json({
+        error:
+          'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.',
+      });
     }
 
     const graphic = await getBrandKitService().addGraphic({
       userId: user.id,
-      name,
-      type: type || 'custom',
+      name: name.trim(),
+      type: resolvedType,
       imageData,
       imageUrl,
     });
@@ -658,8 +671,26 @@ export const updateGraphic = async (req: AuthRequest, res: Response) => {
 
     const id = String(req.params.id);
     const updates: { name?: string; type?: string } = {};
-    if (req.body?.name !== undefined) updates.name = req.body.name;
-    if (req.body?.type !== undefined) updates.type = req.body.type;
+    if (req.body?.name !== undefined) {
+      if (typeof req.body.name !== 'string' || !req.body.name.trim()) {
+        return res
+          .status(400)
+          .json({ error: 'Graphic name must be a non-empty string' });
+      }
+      updates.name = req.body.name.trim();
+    }
+    if (req.body?.type !== undefined) {
+      if (
+        typeof req.body.type !== 'string' ||
+        !ALLOWED_LEGACY_GRAPHIC_TYPES.has(req.body.type)
+      ) {
+        return res.status(400).json({
+          error:
+            'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.',
+        });
+      }
+      updates.type = req.body.type;
+    }
 
     const graphic = await getBrandKitService().updateGraphic(
       id,
@@ -668,6 +699,9 @@ export const updateGraphic = async (req: AuthRequest, res: Response) => {
     );
     return res.status(200).json({ graphic });
   } catch (error: unknown) {
+    if (error instanceof SafeUrlError) {
+      return res.status(400).json({ error: error.message });
+    }
     if (error instanceof Error && error.message === 'Graphic not found') {
       return res.status(404).json({ error: 'Graphic not found' });
     }
@@ -1249,7 +1283,8 @@ export const getTextTextureContent = async (
     });
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Vary', 'Cookie, Authorization');
     return res.status(200).send(buffer);
   } catch (error: unknown) {
     logger.error(
@@ -1278,6 +1313,15 @@ export const deleteTextTexture = async (req: AuthRequest, res: Response) => {
   } catch (error: unknown) {
     if (error instanceof Error && error.message === 'Texture not found') {
       return res.status(404).json({ error: 'Texture not found' });
+    }
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'TEXTURE_STORAGE_DELETE_FAILED'
+    ) {
+      return res.status(502).json({
+        code: 'STORAGE_DELETE_FAILED',
+        error: 'Failed to delete texture from storage; please retry.',
+      });
     }
     logger.error(
       'Error deleting text texture',

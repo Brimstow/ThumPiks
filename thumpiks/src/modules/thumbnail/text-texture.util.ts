@@ -216,9 +216,10 @@ function samplePresetRgb(
       return mixRgb(base, [255, 246, 194], sheen * 0.85);
     }
     case 'brushed-chrome': {
+      // Integer periods on both U and V guarantee seamless horizontal & vertical tiling
       const brush =
-        periodicNoise(u * 0.25, v, 64, 29) * 0.55 +
-        periodicNoise(u, v, 8, 31) * 0.45;
+        periodicNoise(u, v, 16, 29) * 0.45 +
+        periodicNoise(u, v * 4, 16, 31) * 0.55;
       const band = Math.pow(Math.abs(Math.sin(diag * Math.PI * 2)), 1.6);
       const dark = mixRgb([58, 67, 78], [160, 174, 192], brush);
       return mixRgb(dark, [255, 255, 255], band * 0.82);
@@ -243,8 +244,8 @@ function samplePresetRgb(
         ? Math.sin(localX * Math.PI)
         : Math.sin(localY * Math.PI);
       const base = parity ? 34 + rib * 44 : 20 + rib * 30;
-      // Macro top sheen so carbon stays legible on dark thumbnails
-      const sheen = Math.pow(Math.max(0, 1 - v * 0.9), 1.8) * 95;
+      // Periodic macro sheen wraps seamlessly across top/bottom tile edges
+      const sheen = (0.5 + 0.5 * Math.cos(v * Math.PI * 2)) * 88;
       const g = clampByte(base + sheen);
       return [g, clampByte(g + 4), clampByte(g + 12)];
     }
@@ -450,14 +451,11 @@ export function extractLayerTextureRequirements(
   for (const raw of layers) {
     if (!raw || typeof raw !== 'object') continue;
     const layer = raw as {
-      id?: unknown;
       type?: unknown;
       visible?: unknown;
       fillTexture?: unknown;
     };
-    const isHeadline = layer.id === 'headline-text';
-    if (layer.type !== 'text') continue;
-    if (!isHeadline && layer.visible === false) continue;
+    if (layer.type !== 'text' || layer.visible === false) continue;
     if (!layer.fillTexture) continue;
 
     const parsed = TextFillTextureSchema.safeParse(layer.fillTexture);

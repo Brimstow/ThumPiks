@@ -10,6 +10,7 @@ import {
   getTextTextureContent,
   deleteTextTexture,
   authorizeTextureExport,
+  updateGraphic,
 } from '../brand-kit.controller';
 import {
   BUILTIN_TEXTURE_PRESET_IDS,
@@ -34,8 +35,24 @@ const mockDeleteTextTexture = jest.fn();
 const mockGetCurrentSubscription = jest.fn();
 const mockSafeFetchBuffer = jest.fn();
 const mockFindThumbnailUnique = jest.fn();
+const mockCloudinaryDelete = jest.fn();
+
+jest.mock('../../storage/cloudinary.provider', () => ({
+  getCloudinaryProvider: () => ({
+    delete: (...args: unknown[]) => mockCloudinaryDelete(...args),
+  }),
+}));
 
 jest.mock('../brand-kit.service', () => ({
+  ALLOWED_LEGACY_GRAPHIC_TYPES: new Set([
+    'overlay',
+    'shape',
+    'pattern',
+    'sticker',
+    'badge',
+    'decorative',
+    'custom',
+  ]),
   getBrandKitService: () => ({
     listTextTextures: mockListTextTextures,
     createTextTextureWithCap: mockCreateTextTextureWithCap,
@@ -337,6 +354,51 @@ describe('Wave 3C-2 Texture-Masked Text Fills', () => {
     expect(hitRes.statusCode).toBe(200);
     expect(hitRes.headers['content-type']).toBe('image/png');
     expect(hitRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(hitRes.headers['cache-control']).toBe('private, no-store');
+    expect(hitRes.headers['vary']).toBe('Cookie, Authorization');
+  });
+
+  it('blocks Prisma structured type reclassification on updateGraphic and aborts DB delete on storage failure', async () => {
+    const structRes = makeRes();
+    await updateGraphic(
+      makeReq({
+        params: { id: VALID_UUID },
+        body: { type: { set: 'text-texture' } },
+      }),
+      structRes
+    );
+    expect(structRes.statusCode).toBe(400);
+
+    const reservedRes = makeRes();
+    await updateGraphic(
+      makeReq({
+        params: { id: VALID_UUID },
+        body: { type: 'text-texture' },
+      }),
+      reservedRes
+    );
+    expect(reservedRes.statusCode).toBe(400);
+
+    const { BrandKitService } = jest.requireActual<
+      typeof import('../brand-kit.service')
+    >('../brand-kit.service');
+    const del = jest.fn();
+    mockCloudinaryDelete.mockResolvedValueOnce({ success: false });
+    const service = new BrandKitService({
+      brandGraphic: {
+        findUnique: jest.fn().mockResolvedValueOnce({
+          id: 't1',
+          userId: 'u1',
+          type: 'text-texture',
+          publicId: 'brand-kit/u1/text-textures/t1',
+        }),
+        delete: del,
+      },
+    } as unknown as PrismaClient);
+    await expect(service.deleteTextTexture('t1', 'u1')).rejects.toMatchObject({
+      code: 'TEXTURE_STORAGE_DELETE_FAILED',
+    });
+    expect(del).not.toHaveBeenCalled();
   });
 
   it('isolates text-texture rows from legacy BrandGraphic and enforces pg_advisory_xact_lock cap', async () => {
@@ -382,8 +444,8 @@ describe('Wave 3C-2 Texture-Masked Text Fills', () => {
       ])
     ).toEqual({
       hasBuiltin: true,
-      hasCustom: true,
-      customAssetIds: [VALID_UUID],
+      hasCustom: false,
+      customAssetIds: [],
     });
   });
 

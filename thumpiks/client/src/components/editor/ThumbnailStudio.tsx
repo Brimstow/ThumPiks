@@ -90,7 +90,10 @@ import PropertiesPanel, {
   type CustomTextTextureItem,
   type SavedTypographyStyleItem,
 } from './panels/PropertiesPanel';
-import { clearCustomTextureFromCache } from './canvas/textTextureCache';
+import {
+  clearAllCustomTexturesFromCache,
+  clearCustomTextureFromCache,
+} from './canvas/textTextureCache';
 import { useTypographyFeatures } from '../../hooks/useFeatureFlags';
 import { useSubscription } from '../../hooks/useSubscription';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
@@ -236,6 +239,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     savedStylesMountedRef.current = true;
     return () => {
       savedStylesMountedRef.current = false;
+      clearAllCustomTexturesFromCache();
     };
   }, []);
 
@@ -341,8 +345,8 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       if (res.ok) {
         clearCustomTextureFromCache(textureId);
         setCustomTextures((prev) => prev.filter((t) => t.id !== textureId));
-        // Clear dangling assetId references across ALL layers (not just currently selected)
-        for (const l of state.layers) {
+        // Clear dangling assetId references using latest live layersRef (never stale pre-DELETE snapshot)
+        for (const l of layersRef.current) {
           if (
             l.type === 'text' &&
             l.fillTexture?.kind === 'custom' &&
@@ -362,7 +366,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
     }
-  }, [state.layers, dispatch]);
+  }, [dispatch]);
 
   const handleBeforeExportTextureGate = useCallback(
     async (layers: Layer[]): Promise<{ allowed: boolean; message?: string }> => {

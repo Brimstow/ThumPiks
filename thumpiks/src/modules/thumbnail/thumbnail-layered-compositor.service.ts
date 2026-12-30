@@ -20,6 +20,7 @@ import {
   TEXTURE_SCALE_MIN,
   TextFillTextureSchema,
 } from './text-texture.util';
+import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
 import type {
   AssetSlot,
   GraphicFrameStyle,
@@ -5590,10 +5591,15 @@ export async function renderLayeredPreviewPng(
         fillTexture?: unknown;
       }
     | undefined;
-  const resolvedTextures: Record<string, string> = {
-    ...(params.textureBase64ByLayerId ?? {}),
-  };
-  if (headlineMeta?.fillTexture && !resolvedTextures['headline-text']) {
+  const textureFillsEnabled = getTypographyFeatureFlags().textureFills;
+  const resolvedTextures: Record<string, string> = textureFillsEnabled
+    ? { ...(params.textureBase64ByLayerId ?? {}) }
+    : {};
+  if (
+    textureFillsEnabled &&
+    headlineMeta?.fillTexture &&
+    !resolvedTextures['headline-text']
+  ) {
     const parsedTex = TextFillTextureSchema.safeParse(headlineMeta.fillTexture);
     if (
       parsedTex.success &&
