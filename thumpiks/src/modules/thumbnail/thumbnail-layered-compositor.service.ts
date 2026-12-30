@@ -2293,26 +2293,40 @@ export function wrapHeadlineLines(
   text: string,
   maxCharsPerLine: number
 ): string[] {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [''];
-  const lines: string[] = [];
-  let current = '';
+  const trimmed = text.trim();
+  if (!trimmed) return [''];
+  // Wrap each explicit \n paragraph independently against maxCharsPerLine (capped at 3 lines)
+  const hardLines = trimmed
+    .split('\n')
+    .map(l => l.trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+  if (hardLines.length === 0) return [''];
 
-  for (const word of words) {
-    if (!current) {
-      current = word;
-    } else if ((current + ' ' + word).length <= maxCharsPerLine) {
-      current = `${current} ${word}`;
-    } else {
-      lines.push(current);
-      current = word;
+  const lines: string[] = [];
+  for (const paragraph of hardLines) {
+    if (lines.length >= 3) break;
+    const words = paragraph.split(/\s+/).filter(Boolean);
+    let current = '';
+    for (const word of words) {
+      if (!current) {
+        current = word;
+      } else if ((current + ' ' + word).length <= maxCharsPerLine) {
+        current = `${current} ${word}`;
+      } else {
+        lines.push(current);
+        current = word;
+        if (lines.length >= 3) {
+          current = '';
+          break;
+        }
+      }
+      if (lines.length === 2 && current.length > maxCharsPerLine) {
+        break;
+      }
     }
-    if (lines.length === 2 && current.length > maxCharsPerLine) {
-      break;
-    }
+    if (current && lines.length < 3) lines.push(current);
   }
-  if (current) lines.push(current);
-  return lines.slice(0, 3);
+  return lines.length > 0 ? lines.slice(0, 3) : [''];
 }
 
 const TILT_TO_DEGREES: Record<HeadlineTilt, number> = {

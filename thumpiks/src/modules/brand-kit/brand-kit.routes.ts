@@ -43,6 +43,9 @@ import {
   addStyle,
   updateStyle,
   deleteStyle,
+  listTypographyStyles,
+  createTypographyStyle,
+  deleteTypographyStyle,
   // Custom Categories
   addCustomCategory,
   deleteCustomCategory,
@@ -240,6 +243,25 @@ router.put('/styles/:id', (req, res) =>
 // DELETE /api/brand-kit/styles/:id — Delete a style preset
 router.delete('/styles/:id', (req, res) =>
   deleteStyle(req as unknown as AuthRequest, res)
+);
+
+// ============================================
+// WAVE 3C-1: SAVED TYPOGRAPHY DNA STYLES
+// ============================================
+
+// GET /api/brand-kit/typography-styles — List saved Studio Typography DNA presets
+router.get('/typography-styles', (req, res) =>
+  listTypographyStyles(req as unknown as AuthRequest, res)
+);
+
+// POST /api/brand-kit/typography-styles — Save a Studio Typography DNA preset (Pro: 5, Ultra Pro: unlimited)
+router.post('/typography-styles', (req, res) =>
+  createTypographyStyle(req as unknown as AuthRequest, res)
+);
+
+// DELETE /api/brand-kit/typography-styles/:id — Delete a saved Typography DNA preset
+router.delete('/typography-styles/:id', (req, res) =>
+  deleteTypographyStyle(req as unknown as AuthRequest, res)
 );
 
 // ============================================

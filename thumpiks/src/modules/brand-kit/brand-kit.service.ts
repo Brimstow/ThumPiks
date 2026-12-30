@@ -122,7 +122,10 @@ export class BrandKitService {
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandStylePreset.findMany({
-        where: { userId },
+        where: {
+          userId,
+          typographyDna: { equals: Prisma.DbNull },
+        },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandCustomCategory.findMany({
@@ -757,6 +760,56 @@ export class BrandKitService {
 
   // ── STYLE PRESETS ─────────────────────────────────────────────────────
 
+  async listTypographyStyles(userId: string) {
+    return this.prisma.brandStylePreset.findMany({
+      where: {
+        userId,
+        typographyDna: { not: Prisma.AnyNull },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createTypographyStyleWithCap(
+    userId: string,
+    name: string,
+    typographyDna: Record<string, unknown>,
+    limit: number
+  ) {
+    return this.prisma.$transaction(async tx => {
+      if (limit >= 0) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('brand_style_preset'), hashtext(${userId}))`;
+        const count = await tx.brandStylePreset.count({
+          where: {
+            userId,
+            typographyDna: { not: Prisma.AnyNull },
+          },
+        });
+        if (count >= limit) {
+          const err = new Error('STYLE_LIMIT_REACHED') as Error & {
+            code: string;
+          };
+          err.code = 'STYLE_LIMIT_REACHED';
+          throw err;
+        }
+      }
+      return tx.brandStylePreset.create({
+        data: {
+          id: uuidv4(),
+          userId,
+          name,
+          previewUrl: null,
+          textPlacement: 'center',
+          overlayColor: '#000000',
+          overlayOpacity: 0.5,
+          fontPairing: {} as unknown as Prisma.InputJsonValue,
+          colorScheme: [],
+          typographyDna: typographyDna as unknown as Prisma.InputJsonValue,
+        },
+      });
+    });
+  }
+
   async addStyle(data: {
     userId: string;
     name: string;
@@ -799,7 +852,9 @@ export class BrandKitService {
     const style = await this.prisma.brandStylePreset.findUnique({
       where: { id },
     });
-    if (style?.userId !== userId) throw new Error('Style not found');
+    if (style?.userId !== userId || style.typographyDna != null) {
+      throw new Error('Style not found');
+    }
 
     return this.prisma.brandStylePreset.update({
       where: { id },
@@ -811,7 +866,21 @@ export class BrandKitService {
     const style = await this.prisma.brandStylePreset.findUnique({
       where: { id },
     });
-    if (style?.userId !== userId) throw new Error('Style not found');
+    if (style?.userId !== userId || style.typographyDna != null) {
+      throw new Error('Style not found');
+    }
+
+    await this.prisma.brandStylePreset.delete({ where: { id } });
+    return { success: true };
+  }
+
+  async deleteTypographyStyle(id: string, userId: string) {
+    const style = await this.prisma.brandStylePreset.findUnique({
+      where: { id },
+    });
+    if (style?.userId !== userId || style.typographyDna == null) {
+      throw new Error('Style not found');
+    }
 
     await this.prisma.brandStylePreset.delete({ where: { id } });
     return { success: true };

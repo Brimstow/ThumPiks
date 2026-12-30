@@ -85,8 +85,9 @@ import type {
 } from './types/editor.types';
 import type { ExtractedFrame } from '../../services/video';
 import { config } from '../../config/environment';
-import { authPost } from '../../utils/api';
-import PropertiesPanel from './panels/PropertiesPanel';
+import { authDelete, authGet, authPost } from '../../utils/api';
+import PropertiesPanel, { type SavedTypographyStyleItem } from './panels/PropertiesPanel';
+import { useTypographyFeatures } from '../../hooks/useFeatureFlags';
 import { useSubscription } from '../../hooks/useSubscription';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
 import { useEditorKeyboardShortcuts } from './hooks/useEditorKeyboardShortcuts';
@@ -212,6 +213,98 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   // Subscription state for watermark enforcement
   const { shouldWatermark, watermarkFreeRemaining, refreshSubscription } = useSubscription();
+  const { canSaveStyles } = useTypographyFeatures();
+  const [savedStylesEnabled, setSavedStylesEnabled] = useState(false);
+  const [savedTypographyStyles, setSavedTypographyStyles] = useState<SavedTypographyStyleItem[]>([]);
+  const [savedStylesLimit, setSavedStylesLimit] = useState(0);
+  const [savedStylesTier, setSavedStylesTier] = useState<string>('free');
+
+  useEffect(() => {
+    if (!canSaveStyles) return;
+    let cancelled = false;
+    void authGet('/api/brand-kit/typography-styles')
+      .then(async (res) => {
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        setSavedStylesEnabled(Boolean(data.enabled));
+        setSavedTypographyStyles(Array.isArray(data.styles) ? data.styles : []);
+        setSavedStylesLimit(typeof data.limit === 'number' ? data.limit : 0);
+        setSavedStylesTier(typeof data.tier === 'string' ? data.tier : 'free');
+      })
+      .catch(() => {
+        // Keep UI cleanly hidden on network failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canSaveStyles]);
+
+  const handleSaveTypographyStyle = useCallback(
+    async (name: string, textLayer: TextLayer) => {
+      try {
+        const res = await authPost('/api/brand-kit/typography-styles', {
+          name,
+          typographyDna: {
+            fontFamily: textLayer.fontFamily,
+            fontWeight: textLayer.fontWeight ?? 900,
+            fontStyle: textLayer.fontStyle === 'italic' ? 'italic' : 'normal',
+            fill: /^#[0-9A-Fa-f]{6}$/.test(textLayer.fill || '') ? textLayer.fill : '#FFFFFF',
+            ...(textLayer.fillGradient ? { fillGradient: textLayer.fillGradient } : {}),
+            stroke: textLayer.stroke || '#000000',
+            strokeWidth: Math.max(0, Math.min(24, Number(textLayer.strokeWidth ?? 0))),
+            outerStroke: textLayer.outerStroke !== false,
+            ...(typeof textLayer.textShadow === 'string' ? { textShadow: textLayer.textShadow.slice(0, 160) } : {}),
+            liftShadow: Boolean(textLayer.liftShadow),
+            ...(textLayer.hardShadow ? { hardShadow: textLayer.hardShadow } : {}),
+            ...(textLayer.extrude3d ? { extrude3d: textLayer.extrude3d } : {}),
+            ...(typeof textLayer.backgroundColor === 'string' ? { backgroundColor: textLayer.backgroundColor } : {}),
+            ...(typeof textLayer.backgroundPadding === 'number' ? { backgroundPadding: textLayer.backgroundPadding } : {}),
+            letterSpacing: Math.max(-10, Math.min(40, Number(textLayer.letterSpacing ?? 0))),
+            lineHeight: Math.max(0.6, Math.min(2.0, Number(textLayer.lineHeight ?? 0.95))),
+            textTransform: textLayer.textTransform ?? 'uppercase',
+            accentDecoration: textLayer.accentDecoration === 'brush-underline' ? 'brush-underline' : 'none',
+            ...(textLayer.accentDecorationColor && /^#[0-9A-Fa-f]{6}$/.test(textLayer.accentDecorationColor)
+              ? { accentDecorationColor: textLayer.accentDecorationColor }
+              : {}),
+            ...(textLayer.backingCard ? { backingCard: textLayer.backingCard } : {}),
+            theme: textLayer.theme === 'light' ? 'light' : 'dark',
+          },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.style) {
+          setSavedTypographyStyles((prev) => [data.style as SavedTypographyStyleItem, ...prev]);
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          code: data.code,
+          requiredTier: data.requiredTier,
+          error: data.error || 'Could not save style',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Network error',
+        };
+      }
+    },
+    []
+  );
+
+  const handleDeleteTypographyStyle = useCallback(async (styleId: string) => {
+    try {
+      const res = await authDelete(`/api/brand-kit/typography-styles/${encodeURIComponent(styleId)}`);
+      if (res.ok) {
+        setSavedTypographyStyles((prev) => prev.filter((s) => s.id !== styleId));
+        return { ok: true };
+      }
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data.error || 'Could not delete style' };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
+  }, []);
 
   // UI State
   const [activeTab, setActiveTab] = useState<PanelTab>('layers');
@@ -2518,6 +2611,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     onAddCallout={handleAddCallout}
                     onAddBuiltinLogo={handleAddBuiltinLogo}
                     onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}
+                    savedStylesEnabled={canSaveStyles && savedStylesEnabled}
+                    savedTypographyStyles={savedTypographyStyles}
+                    savedStylesLimit={savedStylesLimit}
+                    savedStylesTier={savedStylesTier}
+                    onSaveTypographyStyle={handleSaveTypographyStyle}
+                    onDeleteTypographyStyle={handleDeleteTypographyStyle}
                   />
                 ) : (
                   <>
@@ -2697,6 +2796,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         onAddCallout={handleAddCallout}
                         onAddBuiltinLogo={handleAddBuiltinLogo}
                         onUploadLogoFile={(file) => void handleIngestBlobAsLayer(file, file.name || 'Logo')}
+                        savedStylesEnabled={canSaveStyles && savedStylesEnabled}
+                        savedTypographyStyles={savedTypographyStyles}
+                        savedStylesLimit={savedStylesLimit}
+                        savedStylesTier={savedStylesTier}
+                        onSaveTypographyStyle={handleSaveTypographyStyle}
+                        onDeleteTypographyStyle={handleDeleteTypographyStyle}
                       />
                     </div>
                   )}

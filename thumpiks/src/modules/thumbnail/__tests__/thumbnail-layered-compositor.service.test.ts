@@ -32,6 +32,7 @@ import {
   subtleSurfaceGradient,
   TEXT_PRESET_STYLES,
   textBoxForLane,
+  wrapHeadlineLines,
 } from '../thumbnail-layered-compositor.service';
 import { CanvasDocumentSchema } from '../types';
 
@@ -2159,5 +2160,39 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(multiSvg).not.toContain('social-card-clip-2');
     const rendered = new Resvg(multiSvg).render();
     expect(rendered.width).toBe(1280);
+  });
+
+  it('preserves single-line headline content and explicit user-entered \\n breaks in wrapHeadlineLines', () => {
+    const doc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'left-third',
+        archetype: 'emotion-reaction',
+        headline: 'NIGHT CAMERA BATTLE',
+        textPreset: 'beast',
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FACC15',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Dramatic dark split night cityscape comparison.',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    const hl = doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as {
+      content: string;
+      styleRuns?: Array<{ start: number; end: number }>;
+    };
+    expect(hl.content).toBe('NIGHT CAMERA BATTLE');
+    for (const run of hl.styleRuns ?? []) {
+      expect(run.start).toBeGreaterThanOrEqual(0);
+      expect(run.end).toBeLessThanOrEqual(hl.content.length);
+    }
+    expect(wrapHeadlineLines('FIRST\nSECOND', 40)).toEqual(['FIRST', 'SECOND']);
+    expect(
+      wrapHeadlineLines('ONE TWO THREE FOUR FIVE\nSIX SEVEN EIGHT', 10)
+    ).toEqual(['ONE TWO', 'THREE FOUR', 'FIVE']);
+    expect(wrapHeadlineLines('A\nB\nC\nD', 10)).toEqual(['A', 'B', 'C']);
   });
 });

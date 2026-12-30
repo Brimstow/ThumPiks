@@ -15,6 +15,39 @@ import {
 } from '../../../constants/text-styles';
 import { BUILTIN_LOGOS } from '../canvas/imageIngest';
 
+export interface SavedTypographyStyleItem {
+  id: string;
+  name: string;
+  typographyDna: {
+    fontFamily: string;
+    fontWeight?: number;
+    fontStyle?: 'normal' | 'italic';
+    fill: string;
+    fillGradient?: { top: string; bottom: string } | null;
+    stroke: string;
+    strokeWidth: number;
+    outerStroke?: boolean;
+    textShadow?: string;
+    liftShadow?: boolean;
+    hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
+    extrude3d?: { depth: number; dx: number; dy: number; color?: string } | null;
+    backgroundColor?: string;
+    backgroundPadding?: number;
+    letterSpacing?: number;
+    lineHeight?: number;
+    textTransform?: 'none' | 'uppercase' | 'lowercase' | 'capitalize';
+    accentDecoration?: 'none' | 'brush-underline';
+    accentDecorationColor?: string;
+    backingCard?: {
+      color: string;
+      opacity: number;
+      radius: number;
+      borderColor?: string;
+    } | null;
+    theme?: 'dark' | 'light';
+  };
+}
+
 interface PropertiesPanelProps {
   selectedLayers: Layer[];
   onUpdateLayer: (
@@ -31,6 +64,12 @@ interface PropertiesPanelProps {
   onAddCallout?: (style: CalloutStyle) => void;
   onAddBuiltinLogo?: (logoId: string) => void;
   onUploadLogoFile?: (file: File) => void;
+  savedStylesEnabled?: boolean;
+  savedTypographyStyles?: SavedTypographyStyleItem[];
+  savedStylesLimit?: number;
+  savedStylesTier?: string;
+  onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
+  onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
 }
 
 const WARP_OPTIONS: Array<{ id: TextWarpType; label: string }> = [
@@ -65,7 +104,18 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onAddCallout,
   onAddBuiltinLogo,
   onUploadLogoFile,
+  savedStylesEnabled,
+  savedTypographyStyles = [],
+  savedStylesLimit = 0,
+  savedStylesTier = 'free',
+  onSaveTypographyStyle,
+  onDeleteTypographyStyle,
 }) => {
+  const [isSavingStyleOpen, setIsSavingStyleOpen] = React.useState(false);
+  const [newStyleName, setNewStyleName] = React.useState('');
+  const [styleError, setStyleError] = React.useState<string | null>(null);
+  const [upsellTier, setUpsellTier] = React.useState<string | null>(null);
+  const [isSubmittingStyle, setIsSubmittingStyle] = React.useState(false);
   const toggleWordHighlight = (
     textLayer: TextLayer,
     start: number,
@@ -1315,6 +1365,258 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Wave 3C-1: Saved Typography DNA Presets ("My Styles", feature-flagged) */}
+            {savedStylesEnabled && (
+              <div style={{ marginTop: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="properties-label" style={{ margin: 0 }}>
+                      My Styles
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        fontWeight: 700,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background:
+                          savedStylesLimit === 0
+                            ? 'rgba(245, 158, 11, 0.2)'
+                            : 'rgba(14, 165, 233, 0.2)',
+                        color: savedStylesLimit === 0 ? '#FBBF24' : '#38BDF8',
+                      }}
+                    >
+                      {savedStylesLimit === 0
+                        ? 'PRO'
+                        : savedStylesLimit === -1
+                          ? '∞'
+                          : `${savedTypographyStyles.length}/${savedStylesLimit}`}
+                    </span>
+                  </div>
+                  {onSaveTypographyStyle && (
+                    <button
+                      type="button"
+                      className="properties-chip"
+                      style={{ padding: '2px 8px', fontSize: 10, minHeight: 22 }}
+                      onClick={() => {
+                        setStyleError(null);
+                        if (savedStylesLimit === 0) {
+                          setUpsellTier('pro');
+                          setIsSavingStyleOpen(false);
+                          return;
+                        }
+                        if (
+                          savedStylesLimit > 0 &&
+                          savedTypographyStyles.length >= savedStylesLimit
+                        ) {
+                          setUpsellTier('ultra_pro');
+                          setIsSavingStyleOpen(false);
+                          return;
+                        }
+                        setUpsellTier(null);
+                        setIsSavingStyleOpen((prev) => !prev);
+                      }}
+                    >
+                      + Save Style
+                    </button>
+                  )}
+                </div>
+
+                {upsellTier && (
+                  <div
+                    role="status"
+                    style={{
+                      padding: '8px 10px',
+                      marginBottom: 8,
+                      borderRadius: 8,
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      background: 'rgba(245, 158, 11, 0.08)',
+                      fontSize: 11,
+                      color: '#FDE68A',
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                      {upsellTier === 'ultra_pro'
+                        ? 'Upgrade to Ultra Pro for unlimited My Styles'
+                        : 'Upgrade to Creator Pro to save up to 5 My Styles'}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <a
+                        href="/pricing"
+                        style={{
+                          color: '#38BDF8',
+                          fontWeight: 600,
+                          textDecoration: 'underline',
+                        }}
+                      >
+                        View plans ({savedStylesTier === 'pro' ? 'Ultra Pro' : 'Creator Pro'})
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setUpsellTier(null)}
+                        style={{
+                          marginLeft: 'auto',
+                          background: 'transparent',
+                          border: 'none',
+                          color: '#9CA3AF',
+                          cursor: 'pointer',
+                          fontSize: 11,
+                        }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isSavingStyleOpen && onSaveTypographyStyle && (
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+                    <input
+                      type="text"
+                      className="properties-input"
+                      placeholder="Style name..."
+                      maxLength={40}
+                      value={newStyleName}
+                      onChange={(e) => setNewStyleName(e.target.value)}
+                      style={{ flex: 1, fontSize: 11 }}
+                    />
+                    <button
+                      type="button"
+                      className="properties-chip"
+                      disabled={isSubmittingStyle || !newStyleName.trim()}
+                      onClick={async () => {
+                        setIsSubmittingStyle(true);
+                        setStyleError(null);
+                        try {
+                          const res = await onSaveTypographyStyle(
+                            newStyleName.trim(),
+                            textLayer
+                          );
+                          if (res.ok) {
+                            setNewStyleName('');
+                            setIsSavingStyleOpen(false);
+                          } else if (
+                            res.code === 'UPGRADE_REQUIRED' ||
+                            res.code === 'STYLE_LIMIT_REACHED'
+                          ) {
+                            setUpsellTier(res.requiredTier || 'pro');
+                            setIsSavingStyleOpen(false);
+                          } else {
+                            setStyleError(res.error || 'Could not save style');
+                          }
+                        } finally {
+                          setIsSubmittingStyle(false);
+                        }
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+
+                {styleError && (
+                  <div style={{ color: '#FCA5A5', fontSize: 10, marginBottom: 6 }}>
+                    {styleError}
+                  </div>
+                )}
+
+                {savedTypographyStyles.length > 0 && (
+                  <div className="style-presets-grid" style={{ marginBottom: 6 }}>
+                    {savedTypographyStyles.map((item) => {
+                      const d = item.typographyDna;
+                      return (
+                        <div key={item.id} style={{ position: 'relative' }}>
+                          <button
+                            type="button"
+                            className="style-preset-card"
+                            style={{ width: '100%' }}
+                            onClick={() =>
+                              onUpdateLayer(textLayer.id, {
+                                fontFamily: d.fontFamily,
+                                fontWeight: d.fontWeight ?? 900,
+                                fontStyle: d.fontStyle ?? 'normal',
+                                fill: d.fill,
+                                fillGradient: d.fillGradient ?? undefined,
+                                stroke: d.stroke,
+                                strokeWidth: d.strokeWidth,
+                                outerStroke: d.outerStroke ?? true,
+                                textShadow: d.textShadow ?? '',
+                                liftShadow: d.liftShadow ?? false,
+                                hardShadow: d.hardShadow ?? null,
+                                extrude3d: d.extrude3d ?? null,
+                                backgroundColor: d.backgroundColor ?? '',
+                                backgroundPadding: d.backgroundPadding ?? 10,
+                                letterSpacing: d.letterSpacing ?? 0,
+                                lineHeight: d.lineHeight ?? 0.95,
+                                textTransform: d.textTransform ?? 'uppercase',
+                                accentDecoration: d.accentDecoration ?? 'none',
+                                accentDecorationColor:
+                                  d.accentDecorationColor ?? '#10B981',
+                                backingCard: d.backingCard ?? null,
+                                theme: d.theme ?? 'dark',
+                                styleRuns: undefined,
+                              } as Partial<TextLayer>)
+                            }
+                            title={`Apply saved style: ${item.name}`}
+                          >
+                            <span
+                              className="style-preset-preview"
+                              style={{
+                                fontFamily: d.fontFamily,
+                                color: d.fill,
+                                WebkitTextStroke: d.strokeWidth
+                                  ? `${Math.min(d.strokeWidth, 2)}px ${d.stroke}`
+                                  : undefined,
+                                textShadow: d.textShadow || undefined,
+                                backgroundColor: d.backgroundColor || undefined,
+                                padding: d.backgroundColor ? '2px 6px' : undefined,
+                                borderRadius: d.backgroundColor ? 3 : undefined,
+                              }}
+                            >
+                              Aa
+                            </span>
+                            <span className="style-preset-label">{item.name}</span>
+                          </button>
+                          {onDeleteTypographyStyle && (
+                            <button
+                              type="button"
+                              aria-label={`Delete saved style ${item.name}`}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setStyleError(null);
+                                const result = await onDeleteTypographyStyle(item.id);
+                                if (result && !result.ok) {
+                                  setStyleError(result.error || 'Could not delete style');
+                                }
+                              }}
+                              style={{
+                                position: 'absolute',
+                                top: 2,
+                                right: 2,
+                                width: 16,
+                                height: 16,
+                                borderRadius: '50%',
+                                border: 'none',
+                                background: 'rgba(0,0,0,0.65)',
+                                color: '#E5E7EB',
+                                fontSize: 10,
+                                lineHeight: '16px',
+                                cursor: 'pointer',
+                                padding: 0,
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

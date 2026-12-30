@@ -40,6 +40,14 @@ export interface SubscriptionPlan {
     watermarkFreeExports: number;
     /** BullMQ queue priority — lower number = higher priority. 1 = Ultra Pro, 10 = standard. */
     queuePriority: number;
+    /** Wave 3C: Saved Typography DNA presets ("My Styles"): 0 = locked, -1 = unlimited */
+    savedTypographyStyles: number;
+    /** Wave 3C: Texture-masked headline fills tier */
+    textureFills: 'preview' | 'builtin' | 'custom';
+    /** Wave 3C: Sandboxed custom .ttf/.otf font uploads (Ultra Pro only at launch) */
+    customFontUploads: number;
+    /** Wave 3C: AI Brand Lock mode */
+    aiBrandLock: 'none' | 'manual' | 'auto';
   };
   /** Provider-specific product/price IDs — never exposed in public API responses */
   stripe: {
@@ -78,6 +86,10 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       frameRegeneratesPerUrl: 1,
       watermarkFreeExports: 1,
       queuePriority: 10,
+      savedTypographyStyles: 0,
+      textureFills: 'preview',
+      customFontUploads: 0,
+      aiBrandLock: 'none',
     },
     stripe: { monthlyPriceId: '', annualPriceId: '' },
     polar: { monthlyProductId: '', annualProductId: '' },
@@ -103,6 +115,10 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       frameRegeneratesPerUrl: 3,
       watermarkFreeExports: -1,
       queuePriority: 10,
+      savedTypographyStyles: 0,
+      textureFills: 'preview',
+      customFontUploads: 0,
+      aiBrandLock: 'none',
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_STARTER_MONTHLY || '',
@@ -136,6 +152,10 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       frameRegeneratesPerUrl: -1,
       watermarkFreeExports: -1,
       queuePriority: 10,
+      savedTypographyStyles: 5,
+      textureFills: 'builtin',
+      customFontUploads: 0,
+      aiBrandLock: 'manual',
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_PRO_MONTHLY || '',
@@ -170,6 +190,10 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       frameRegeneratesPerUrl: -1,
       watermarkFreeExports: -1,
       queuePriority: 1,
+      savedTypographyStyles: -1,
+      textureFills: 'custom',
+      customFontUploads: 25,
+      aiBrandLock: 'auto',
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_ULTRA_PRO_MONTHLY || '',
@@ -583,4 +607,33 @@ export function canPerformAction(
   }
 
   return { allowed: true };
+}
+
+export interface TypographyEntitlements {
+  tier: 'free' | 'starter' | 'pro' | 'ultra_pro';
+  savedTypographyStyles: number;
+  textureFills: 'preview' | 'builtin' | 'custom';
+  customFontUploads: number;
+  aiBrandLock: 'none' | 'manual' | 'auto';
+}
+
+/**
+ * Resolves Wave 3C typography & upsell entitlements from a user's plan ID.
+ * Fails closed to `free` entitlements when the paid subscription is inactive.
+ */
+export function getTypographyEntitlements(
+  planId: string | null | undefined,
+  isPaidActive: boolean
+): TypographyEntitlements {
+  const normalized = (planId || 'free').toLowerCase();
+  const effectiveId =
+    isPaidActive && normalized in SUBSCRIPTION_PLANS ? normalized : 'free';
+  const plan = SUBSCRIPTION_PLANS[effectiveId] ?? SUBSCRIPTION_PLANS.free!;
+  return {
+    tier: effectiveId as TypographyEntitlements['tier'],
+    savedTypographyStyles: plan.features.savedTypographyStyles,
+    textureFills: plan.features.textureFills,
+    customFontUploads: plan.features.customFontUploads,
+    aiBrandLock: plan.features.aiBrandLock,
+  };
 }

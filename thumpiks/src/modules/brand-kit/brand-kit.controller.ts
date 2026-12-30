@@ -15,6 +15,13 @@ import {
   assertSafeExternalUrl,
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
+import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
+import { getCurrentSubscription } from '../subscription/subscription.service';
+import {
+  getTypographyEntitlements,
+  isPaidSubscriptionActive,
+} from '../subscription/subscription.config';
+import { CreateSavedTypographyStyleSchema } from './saved-typography-style.schema';
 
 // ============================================
 // AI BRAND GENERATOR
@@ -804,7 +811,25 @@ export const updateStyle = async (req: AuthRequest, res: Response) => {
     if (!user) return;
 
     const id = String(req.params.id);
-    const updates = req.body;
+    const {
+      name,
+      previewUrl,
+      textPlacement,
+      overlayColor,
+      overlayOpacity,
+      fontPairing,
+      colorScheme,
+    } = req.body ?? {};
+    const updates: Parameters<
+      ReturnType<typeof getBrandKitService>['updateStyle']
+    >[2] = {};
+    if (name !== undefined) updates.name = name;
+    if (previewUrl !== undefined) updates.previewUrl = previewUrl;
+    if (textPlacement !== undefined) updates.textPlacement = textPlacement;
+    if (overlayColor !== undefined) updates.overlayColor = overlayColor;
+    if (overlayOpacity !== undefined) updates.overlayOpacity = overlayOpacity;
+    if (fontPairing !== undefined) updates.fontPairing = fontPairing;
+    if (colorScheme !== undefined) updates.colorScheme = colorScheme;
 
     const style = await getBrandKitService().updateStyle(id, user.id, updates);
     return res.status(200).json({ style });
@@ -837,6 +862,151 @@ export const deleteStyle = async (req: AuthRequest, res: Response) => {
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Failed to delete style' });
+  }
+};
+
+// ============================================
+// WAVE 3C-1: SAVED TYPOGRAPHY DNA STYLES
+// ============================================
+
+async function resolveUserTypographyEntitlements(userId: string) {
+  const sub = await getCurrentSubscription(userId);
+  const paidActive = sub ? isPaidSubscriptionActive(sub) : false;
+  return getTypographyEntitlements(sub?.planType, paidActive);
+}
+
+export const listTypographyStyles = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const flags = getTypographyFeatureFlags();
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (!flags.savedStyles) {
+      return res.status(200).json({
+        enabled: false,
+        tier: entitlements.tier,
+        limit: entitlements.savedTypographyStyles,
+        count: 0,
+        styles: [],
+        upgradeTier:
+          entitlements.savedTypographyStyles === 0
+            ? 'pro'
+            : entitlements.savedTypographyStyles > 0
+              ? 'ultra_pro'
+              : null,
+      });
+    }
+
+    const styles = await getBrandKitService().listTypographyStyles(user.id);
+    return res.status(200).json({
+      enabled: true,
+      tier: entitlements.tier,
+      limit: entitlements.savedTypographyStyles,
+      count: styles.length,
+      styles,
+      upgradeTier:
+        entitlements.savedTypographyStyles === 0
+          ? 'pro'
+          : entitlements.savedTypographyStyles > 0
+            ? 'ultra_pro'
+            : null,
+    });
+  } catch (error: unknown) {
+    logger.error(
+      'Error listing typography styles',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to load typography styles' });
+  }
+};
+
+export const createTypographyStyle = async (
+  req: AuthRequest,
+  res: Response
+) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().savedStyles) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Saved Typography Styles is not yet enabled.',
+      });
+    }
+
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (entitlements.savedTypographyStyles === 0) {
+      return res.status(403).json({
+        code: 'UPGRADE_REQUIRED',
+        requiredTier: 'pro',
+        error: 'Upgrade to Creator Pro to save custom typography styles.',
+      });
+    }
+
+    const parsed = CreateSavedTypographyStyleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        code: 'INVALID_STYLE',
+        error: parsed.error.issues[0]?.message ?? 'Invalid typography style',
+      });
+    }
+
+    const style = await getBrandKitService().createTypographyStyleWithCap(
+      user.id,
+      parsed.data.name,
+      parsed.data.typographyDna as unknown as Record<string, unknown>,
+      entitlements.savedTypographyStyles
+    );
+    return res.status(201).json({ style });
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'STYLE_LIMIT_REACHED'
+    ) {
+      return res.status(403).json({
+        code: 'STYLE_LIMIT_REACHED',
+        requiredTier: 'ultra_pro',
+        error:
+          'You reached the Creator Pro limit of 5 saved styles. Upgrade to Ultra Pro for unlimited saved styles.',
+      });
+    }
+    logger.error(
+      'Error creating typography style',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to save typography style' });
+  }
+};
+
+export const deleteTypographyStyle = async (
+  req: AuthRequest,
+  res: Response
+) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().savedStyles) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Saved Typography Styles is not yet enabled.',
+      });
+    }
+
+    const id = String(req.params.id);
+    await getBrandKitService().deleteTypographyStyle(id, user.id);
+    return res.status(200).json({ success: true });
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message === 'Style not found') {
+      return res.status(404).json({ error: 'Style not found' });
+    }
+    logger.error(
+      'Error deleting typography style',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to delete typography style' });
   }
 };
 

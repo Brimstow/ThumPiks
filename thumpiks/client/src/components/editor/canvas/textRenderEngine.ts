@@ -760,7 +760,8 @@ function measureTextAdvance(
 export function layoutFlatTextLines(
   ctx: CanvasRenderingContext2D,
   layer: TextLayer,
-  maxInnerWidth?: number
+  maxInnerWidth?: number,
+  breakWords = true
 ): WrappedTextLine[] {
   const transformed = applyTextTransform(layer.content || '', layer.textTransform);
   const spacing = isRtlText(transformed) ? 0 : layer.letterSpacing || 0;
@@ -829,9 +830,9 @@ export function layoutFlatTextLines(
         }
       }
 
-      // Single token exceeds maxInnerWidth: wrap at grapheme boundaries
+      // Single token exceeds maxInnerWidth: wrap at grapheme boundaries unless breakWords is false
       const tokenW = measureCandidateWidth(token, cursor);
-      if (tokenW <= maxInnerWidth || /^\s+$/.test(token)) {
+      if (!breakWords || tokenW <= maxInnerWidth || /^\s+$/.test(token)) {
         currentStart = cursor;
         currentText = token;
         cursor += token.length;
@@ -1175,7 +1176,7 @@ function renderFlatTextInternal(
       availInnerW / initialMaxW < 0.55 &&
       wrappedLines.some((wl) => /\s+/.test(wl.text.trim()))
     ) {
-      wrappedLines = layoutFlatTextLines(ctx, layer, availInnerW);
+      wrappedLines = layoutFlatTextLines(ctx, layer, availInnerW, false);
     }
   }
   const lineHeightPx = layer.fontSize * (layer.lineHeight || 1.15);

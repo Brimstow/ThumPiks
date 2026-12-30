@@ -25,6 +25,14 @@ export interface FeatureFlags {
     /** Global AI chatbot widget on all dashboard pages */
     enabled: boolean;
   };
+  typography: {
+    /** Wave 3C-1: Save & apply custom Typography DNA presets ("My Styles") */
+    savedStyles: boolean;
+    /** Wave 3C-2: Built-in & custom texture-masked headline fills */
+    textureFills: boolean;
+    /** Wave 3C-3: Sandboxed Ultra Pro custom .ttf/.otf font uploads */
+    customFonts: boolean;
+  };
 }
 
 /**
@@ -44,6 +52,11 @@ export const featureFlags: FeatureFlags = {
   },
   globalChat: {
     enabled: true,       // Global AI chatbot widget
+  },
+  typography: {
+    savedStyles: import.meta.env.VITE_FEATURE_TYPOGRAPHY_SAVED_STYLES === 'true',
+    textureFills: import.meta.env.VITE_FEATURE_TYPOGRAPHY_TEXTURE_FILLS === 'true',
+    customFonts: import.meta.env.VITE_FEATURE_TYPOGRAPHY_CUSTOM_FONTS === 'true',
   },
 };
 
