@@ -493,5 +493,30 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
     if (zeroEd.kind === 'command' && zeroEd.command === 'edit') {
       assert.equal((zeroEd.options as Record<string, unknown>).textMode, 'none');
     }
+
+    const noVerEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'social-card',
+      '--no-verified',
+    ]);
+    assert.equal(noVerEd.kind, 'command');
+    if (noVerEd.kind === 'command' && noVerEd.command === 'edit') {
+      assert.equal((noVerEd.options as Record<string, unknown>).verified, false);
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs([
+          'edit',
+          'thumb-1',
+          '--scope',
+          'social-card',
+          '--verified',
+          '--no-verified',
+        ]),
+      /Cannot pass both --verified and --no-verified/
+    );
   });
 });

@@ -2057,4 +2057,107 @@ describe('thumbnail-layered-compositor.service', () => {
     const rendered = new Resvg(compactSvg).render();
     expect(rendered.width).toBe(1280);
   });
+
+  it('avoids faceBoxes on social-card placement, renders duplicated cards with unique IDs/opacity/scale, preserves words on wrapped final line, and skips malformed card fields safely', () => {
+    // 1. Face-aware placement: left-third headline + face in top-right pushes card away from top-right face
+    const faceDoc = {
+      width: 1280,
+      height: 720,
+      backgroundColor: '#000000',
+      layers: [
+        {
+          id: 'headline-text',
+          type: 'text',
+          visible: true,
+          transform: { x: 48, y: 180, width: 460, height: 220 },
+        },
+      ],
+      layerOrder: ['headline-text'],
+    } as unknown as Parameters<typeof computeDefaultSocialCardRect>[0];
+    const topRightFace = { x: 760, y: 60, width: 320, height: 340 };
+    const cardAvoidingFace = computeDefaultSocialCardRect(faceDoc, 520, 230, [
+      topRightFace,
+    ]);
+    expect(rectsOverlap(cardAvoidingFace, padFaceBox(topRightFace))).toBe(
+      false
+    );
+
+    // 2. Duplicated social cards render in layerOrder with unique clip/shadow IDs + opacity & scale + no word loss on 2-line wrap
+    const multiDoc = {
+      width: 1280,
+      height: 720,
+      backgroundColor: '#000000',
+      layers: [
+        {
+          id: 'social-card',
+          type: 'shape',
+          visible: true,
+          opacity: 70,
+          transform: {
+            x: 60,
+            y: 60,
+            width: 360,
+            height: 200,
+            rotation: -2,
+            scaleX: 0.9,
+            scaleY: 0.9,
+          },
+          socialCardConfig: {
+            author: 'Alex',
+            quote:
+              'One two three four five six seven eight nine ten eleven twelve',
+            theme: 'light',
+            verified: true,
+          },
+        },
+        {
+          id: 'social-card-copy-1',
+          type: 'shape',
+          visible: true,
+          opacity: 100,
+          transform: {
+            x: 620,
+            y: 120,
+            width: 480,
+            height: 220,
+            rotation: 3,
+            scaleX: 1,
+            scaleY: 1,
+          },
+          socialCardConfig: {
+            author: 'Maya',
+            quote: 'Second card renders cleanly.',
+            theme: 'dark',
+            verified: false,
+          },
+        },
+        {
+          id: 'social-card-bad',
+          type: 'shape',
+          visible: true,
+          transform: { x: 100, y: 400, width: 400, height: 200 },
+          socialCardConfig: {
+            author: 123 as unknown as string,
+            quote: { bad: true } as unknown as string,
+            theme: 'dark',
+          },
+        },
+      ],
+      layerOrder: ['social-card', 'social-card-copy-1', 'social-card-bad'],
+    } as unknown as Parameters<typeof buildLayeredOverlaySvg>[0];
+
+    const multiSvg = buildLayeredOverlaySvg(multiDoc);
+    expect(multiSvg).toContain('id="social-card-clip"');
+    expect(multiSvg).toContain('id="social-card-clip-1"');
+    expect(multiSvg).toContain('id="social-card-shadow-1"');
+    expect(multiSvg).toContain('opacity="0.700"');
+    expect(multiSvg).toContain('scale(0.900 0.900)');
+    expect(multiSvg).toContain('Second card');
+    expect(multiSvg).toContain('renders cleanly.');
+    // Confirm words weren't dropped mid-sentence before ellipsis
+    expect(multiSvg).toContain('One two three');
+    expect(multiSvg).not.toContain('social-card-clip-2');
+    const rendered = new Resvg(multiSvg).render();
+    expect(rendered.width).toBe(1280);
+  });
 });

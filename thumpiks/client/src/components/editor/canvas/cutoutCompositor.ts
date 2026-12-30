@@ -516,7 +516,8 @@ export function renderSocialCardLayer(
   const padX = Math.max(14, Math.round(28 * Math.min(1, w / 520)));
   const hScale = Math.min(1, h / 230);
   const padY = Math.max(12, Math.round(24 * hScale));
-  const author = (cfg.author || 'Creator').trim().slice(0, 28);
+  const authorRaw = typeof cfg.author === 'string' ? cfg.author : 'Creator';
+  const author = (authorRaw.trim() || 'Creator').slice(0, 28);
   const initials =
     author
       .split(/\s+/)
@@ -524,9 +525,17 @@ export function renderSocialCardLayer(
       .slice(0, 2)
       .map((s) => s[0]!.toUpperCase())
       .join('') || 'C';
-  const handle = cfg.handle?.trim().slice(0, 28);
-  const badge = cfg.badgeLabel?.trim().slice(0, 16);
-  const quoteRaw = cfg.quote.trim().slice(0, 90);
+  const handle =
+    typeof cfg.handle === 'string' && cfg.handle.trim()
+      ? cfg.handle.trim().slice(0, 28)
+      : undefined;
+  const badge =
+    typeof cfg.badgeLabel === 'string' && cfg.badgeLabel.trim()
+      ? cfg.badgeLabel.trim().slice(0, 16)
+      : undefined;
+  const quoteRaw =
+    typeof cfg.quote === 'string' ? cfg.quote.trim().slice(0, 90) : '';
+  if (!quoteRaw) return;
   let qSize = quoteRaw.length > 48 ? 30 : quoteRaw.length > 28 ? 36 : 42;
   if (hScale < 1) {
     qSize = Math.max(18, Math.round(qSize * hScale));
@@ -651,17 +660,25 @@ export function renderSocialCardLayer(
 
   const fitEllipsis = (str: string): string => {
     if (ctx.measureText(str).width <= maxQuoteW) return str;
+    const chars = Array.from(str);
     let lo = 0;
-    let hi = str.length;
+    let hi = chars.length;
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (ctx.measureText(`${str.slice(0, mid)}…`).width <= maxQuoteW) {
+      const candidate = `${chars.slice(0, mid).join('').trimEnd().replace(/[,;:\-–—]+$/, '')}…`;
+      if (ctx.measureText(candidate).width <= maxQuoteW) {
         lo = mid;
       } else {
         hi = mid - 1;
       }
     }
-    return lo > 0 ? `${str.slice(0, lo)}…` : '…';
+    if (lo <= 0) return ctx.measureText('…').width <= maxQuoteW ? '…' : '';
+    const prefix = chars
+      .slice(0, lo)
+      .join('')
+      .trimEnd()
+      .replace(/[,;:\-–—]+$/, '');
+    return prefix.length > 0 ? `${prefix}…` : '…';
   };
 
   const splitLongToken = (token: string): string[] => {
@@ -687,7 +704,7 @@ export function renderSocialCardLayer(
     tokens.push(...splitLongToken(rw));
   }
 
-  const lines: string[] = [];
+  const allLines: string[] = [];
   if (tokens.length > 0) {
     let cur = tokens[0]!;
     for (let i = 1; i < tokens.length; i += 1) {
@@ -695,19 +712,22 @@ export function renderSocialCardLayer(
       if (ctx.measureText(next).width <= maxQuoteW) {
         cur = next;
       } else {
-        lines.push(cur);
-        if (lines.length === maxLines - 1) {
-          cur = fitEllipsis(tokens.slice(i).join(' '));
-          break;
-        }
+        allLines.push(cur);
         cur = tokens[i]!;
       }
     }
-    lines.push(fitEllipsis(cur));
+    allLines.push(cur);
   }
+  const lines =
+    allLines.length <= maxLines
+      ? allLines
+      : [
+          ...allLines.slice(0, maxLines - 1),
+          fitEllipsis(allLines.slice(maxLines - 1).join(' ')),
+        ];
 
   const quoteStartY = quoteTop + Math.round(qSize * 0.85);
-  lines.slice(0, maxLines).forEach((line, idx) => {
+  lines.forEach((line, idx) => {
     ctx.fillText(line, padX, quoteStartY + idx * lineStep);
   });
   ctx.restore();

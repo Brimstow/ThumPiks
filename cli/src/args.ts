@@ -183,7 +183,7 @@ Commands:
     --text <text> | --preset <beast|fire|neon|clean|marker> | --lane <left-third|right-third|top-band|bottom-band>
     --accent-word <word> | --accent-color <#RRGGBB> | --pill-color <#RRGGBB> | --tilt <-15..15> | --italic | --lift-shadow
     --stroke-weight <none|hairline|thin|bold|heavy> | --fill-style <solid|gold-gradient|fire-gradient|ice-gradient> | --emphasis <accent-word-color|accent-word-pill|scale-hierarchy|line-split|weight-hierarchy|multi-line-rhythm|clean-impact> | --shadow-style <hard-sticker|soft-lift|dual|extrude-3d> | --stroke-style <dark|white-sticker> | --case-style <uppercase|mixed> | --text-depth <front|behind-subject> | --font-family <auto|Anton|Bebas Neue|Montserrat|Bangers|Playfair Display|Black Ops One|Chakra Petch|JetBrains Mono|Permanent Marker> | --accent-decoration <none|brush-underline> | --sub-badge-style <pill|jagged-brush|editorial-card> | --frame-style <none|outer-border|header-bar|editorial-card> | --frame-color <#RRGGBB> | --theme <dark|light> | --text-mode <headline|none> | --sub-badge <text>
-    --quote <text> | --author <name> | --handle <@handle> | --badge-label <label> | --verified
+    --quote <text> | --author <name> | --handle <@handle> | --badge-label <label> | --verified | --no-verified
     --scrim-opacity <0-1> | --scrim-direction <left|right|top|bottom> | --scrim-color <#RRGGBB>
     --asset <path> | --remove | --callout-style <arrow-bold|arrow-curved|arrow-hand-drawn|circle-highlight|strikethrough|marker-box>
     --prompt <text> | --tier <flash|standard|pro> | --out <file.png> [--idempotency-key <key>]
@@ -953,6 +953,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       handle: { type: 'string' },
       'badge-label': { type: 'string' },
       verified: { type: 'boolean' },
+      'no-verified': { type: 'boolean' },
       'scrim-opacity': { type: 'string' },
       'scrim-direction': { type: 'string' },
       'scrim-color': { type: 'string' },
@@ -1090,6 +1091,15 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       );
     }
 
+    const wantsVerified = getBoolFlag(sub.values, 'verified');
+    const wantsNoVerified = getBoolFlag(sub.values, 'no-verified');
+    if (wantsVerified && wantsNoVerified) {
+      throw new CliError(
+        'Cannot pass both --verified and --no-verified on the same edit.',
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
     const scrimOpacity = parseUnit('scrim-opacity');
     const x = parseUnit('x');
     const y = parseUnit('y');
@@ -1171,7 +1181,11 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(getStringFlag(sub.values, 'badge-label') !== undefined
           ? { badgeLabel: getStringFlag(sub.values, 'badge-label') }
           : {}),
-        ...(getBoolFlag(sub.values, 'verified') ? { verified: true } : {}),
+        ...(wantsVerified
+          ? { verified: true }
+          : wantsNoVerified
+            ? { verified: false }
+            : {}),
         ...(scrimOpacity !== undefined ? { scrimOpacity } : {}),
         ...(getStringFlag(sub.values, 'scrim-direction')
           ? { scrimDirection: getStringFlag(sub.values, 'scrim-direction') }

@@ -990,7 +990,8 @@ export function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
 export function computeDefaultSocialCardRect(
   doc: CanvasDocument,
   width = 520,
-  height = 230
+  height = 230,
+  faceBoxes?: BoxRect[]
 ): BoxRect {
   const w = Math.max(240, Math.min(CANVAS_WIDTH - 32, Math.round(width)));
   const h = Math.max(140, Math.min(CANVAS_HEIGHT - 32, Math.round(height)));
@@ -1003,6 +1004,19 @@ export function computeDefaultSocialCardRect(
   const layers = Array.isArray(doc.layers) ? doc.layers : [];
   let headlineRect: BoxRect | null = null;
   const obstacles: Obstacle[] = [];
+
+  for (const fb of faceBoxes ?? []) {
+    if (
+      Number.isFinite(fb.x) &&
+      Number.isFinite(fb.y) &&
+      Number.isFinite(fb.width) &&
+      Number.isFinite(fb.height) &&
+      fb.width > 0 &&
+      fb.height > 0
+    ) {
+      obstacles.push({ rect: padFaceBox(fb), weight: 3.0 });
+    }
+  }
 
   for (const raw of layers) {
     const layer = raw as {
@@ -1074,7 +1088,9 @@ export function computeDefaultSocialCardRect(
         { x: CANVAS_WIDTH - w - 48, y: 64 },
         { x: CANVAS_WIDTH - w - 48, y: Math.round((CANVAS_HEIGHT - h) / 2) },
         { x: Math.round((CANVAS_WIDTH - w) / 2), y: 56 },
+        { x: Math.round((CANVAS_WIDTH - w) / 2), y: CANVAS_HEIGHT - h - 64 },
         { x: 48, y: CANVAS_HEIGHT - h - 56 },
+        { x: 48, y: 64 },
       ];
     } else {
       // right-third headline
@@ -1082,6 +1098,8 @@ export function computeDefaultSocialCardRect(
         { x: 48, y: CANVAS_HEIGHT - h - 64 },
         { x: 48, y: 64 },
         { x: 48, y: Math.round((CANVAS_HEIGHT - h) / 2) },
+        { x: Math.round((CANVAS_WIDTH - w) / 2), y: CANVAS_HEIGHT - h - 64 },
+        { x: Math.round((CANVAS_WIDTH - w) / 2), y: 56 },
       ];
     }
   } else {
@@ -3590,7 +3608,8 @@ export function buildLayeredCanvasDocument(
         layerOrder,
       } as unknown as CanvasDocument,
       cardW,
-      cardH
+      cardH,
+      params.faceBoxes
     );
     const cardTheme = bet.socialCard.theme === 'dark' ? 'dark' : 'light';
     layers.push({
@@ -4940,17 +4959,29 @@ function wrapTextToWidth(
     measureBundledTextWidth(s, fontFamily, fontWeight, fontSize, 0);
   const fitEllipsis = (str: string): string => {
     if (measure(str) <= maxWidth) return str;
+    const chars = Array.from(str);
     let lo = 0;
-    let hi = str.length;
+    let hi = chars.length;
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      if (measure(`${str.slice(0, mid)}…`) <= maxWidth) {
+      const candidate = `${chars
+        .slice(0, mid)
+        .join('')
+        .trimEnd()
+        .replace(/[,;:\-–—]+$/, '')}…`;
+      if (measure(candidate) <= maxWidth) {
         lo = mid;
       } else {
         hi = mid - 1;
       }
     }
-    return lo > 0 ? `${str.slice(0, lo)}…` : '…';
+    if (lo <= 0) return measure('…') <= maxWidth ? '…' : '';
+    const prefix = chars
+      .slice(0, lo)
+      .join('')
+      .trimEnd()
+      .replace(/[,;:\-–—]+$/, '');
+    return prefix.length > 0 ? `${prefix}…` : '…';
   };
   const splitLongToken = (token: string): string[] => {
     if (measure(token) <= maxWidth) return [token];
@@ -4975,187 +5006,267 @@ function wrapTextToWidth(
   for (const rw of rawWords) {
     words.push(...splitLongToken(rw));
   }
-  const lines: string[] = [];
+  const allLines: string[] = [];
   let cur = words[0]!;
   for (let i = 1; i < words.length; i += 1) {
     const next = `${cur} ${words[i]}`;
     if (measure(next) <= maxWidth) {
       cur = next;
     } else {
-      lines.push(cur);
-      if (lines.length === maxLines - 1) {
-        cur = fitEllipsis(words.slice(i).join(' '));
-        break;
-      }
+      allLines.push(cur);
       cur = words[i]!;
     }
   }
-  lines.push(fitEllipsis(cur));
-  return lines.slice(0, maxLines);
+  allLines.push(cur);
+  if (allLines.length <= maxLines) return allLines;
+  const kept = allLines.slice(0, maxLines - 1);
+  const tail = allLines.slice(maxLines - 1).join(' ');
+  kept.push(fitEllipsis(tail));
+  return kept;
 }
 
 function buildSocialCardSvgParts(doc: CanvasDocument): string[] {
-  const cardLayer = doc.layers.find(
-    l =>
-      (l as { id?: string; visible?: boolean }).id === 'social-card' &&
-      (l as { visible?: boolean }).visible !== false
-  ) as
-    | {
-        socialCardConfig?: SocialCardConfig;
-        transform?: BoxRect & { rotation?: number };
+  const orderedIds = Array.isArray(doc.layerOrder) ? doc.layerOrder : [];
+  const layerMap = new Map<string, unknown>();
+  for (const l of doc.layers) {
+    const id = (l as { id?: unknown })?.id;
+    if (typeof id === 'string') layerMap.set(id, l);
+  }
+  const orderedLayers: unknown[] = [];
+  const seen = new Set<string>();
+  for (const id of orderedIds) {
+    const l = layerMap.get(id);
+    if (l && !seen.has(id)) {
+      orderedLayers.push(l);
+      seen.add(id);
+    }
+  }
+  for (const l of doc.layers) {
+    const id = (l as { id?: unknown })?.id;
+    if (typeof id === 'string' && !seen.has(id)) {
+      orderedLayers.push(l);
+      seen.add(id);
+    }
+  }
+
+  interface CardLayerShape {
+    id?: string;
+    visible?: boolean;
+    opacity?: unknown;
+    socialCardConfig?: Partial<Record<keyof SocialCardConfig, unknown>>;
+    transform?: Partial<
+      BoxRect & { rotation?: unknown; scaleX?: unknown; scaleY?: unknown }
+    >;
+  }
+
+  const results: string[] = [];
+  let cardIdx = 0;
+
+  for (const rawLayer of orderedLayers) {
+    const cardLayer = rawLayer as CardLayerShape;
+    if (cardLayer.visible === false) continue;
+    if (
+      !cardLayer.socialCardConfig ||
+      typeof cardLayer.socialCardConfig !== 'object' ||
+      !cardLayer.transform ||
+      typeof cardLayer.transform !== 'object'
+    ) {
+      continue;
+    }
+    const cfg = cardLayer.socialCardConfig;
+    const rawQuote = typeof cfg.quote === 'string' ? cfg.quote.trim() : '';
+    if (!rawQuote) continue;
+
+    const tx = finiteNum(cardLayer.transform.x);
+    const ty = finiteNum(cardLayer.transform.y);
+    const tw = finiteNum(cardLayer.transform.width);
+    const th = finiteNum(cardLayer.transform.height);
+    if (
+      tx === null ||
+      ty === null ||
+      tw === null ||
+      th === null ||
+      tw < 120 ||
+      th < 80
+    ) {
+      continue;
+    }
+
+    const rot = finiteNumOr(cardLayer.transform.rotation, 0, -180, 180);
+    const scaleX = finiteNumOr(cardLayer.transform.scaleX, 1, 0.1, 4);
+    const scaleY = finiteNumOr(cardLayer.transform.scaleY, 1, 0.1, 4);
+    const opacityPct = finiteNumOr(cardLayer.opacity, 100, 0, 100);
+    if (opacityPct <= 0) continue;
+
+    const isDark = cfg.theme === 'dark';
+    const bg = isDark ? '#0F1419' : '#FFFFFF';
+    const border = isDark ? '#2F3336' : '#E2E8F0';
+    const textCol = isDark ? '#F8FAFC' : '#111827';
+    const mutedCol = isDark ? '#94A3B8' : '#64748B';
+    const rawAccent =
+      typeof cfg.accentColor === 'string' ? cfg.accentColor : '';
+    const accent = HEX_COLOR_RE.test(rawAccent) ? rawAccent : '#0EA5E9';
+    const r = Math.min(20, tw / 2, th / 2);
+    const padX = Math.max(14, Math.round(28 * Math.min(1, tw / 520)));
+    const hScale = Math.min(1, th / 230);
+    const padY = Math.max(12, Math.round(24 * hScale));
+    const authorRaw = typeof cfg.author === 'string' ? cfg.author : 'Creator';
+    const author = (authorRaw.trim() || 'Creator').slice(0, 28);
+    const initials =
+      author
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map(s => s[0]!.toUpperCase())
+        .join('') || 'C';
+    const handle =
+      typeof cfg.handle === 'string' && cfg.handle.trim()
+        ? cfg.handle.trim().slice(0, 28)
+        : undefined;
+    const badge =
+      typeof cfg.badgeLabel === 'string' && cfg.badgeLabel.trim()
+        ? cfg.badgeLabel.trim().slice(0, 16)
+        : undefined;
+    const quoteRaw = rawQuote.slice(0, 90);
+    let qSize = quoteRaw.length > 48 ? 30 : quoteRaw.length > 28 ? 36 : 42;
+    if (hScale < 1) {
+      qSize = Math.max(18, Math.round(qSize * hScale));
+    }
+    const avatarR = Math.max(16, Math.round(24 * hScale));
+    const quoteTop =
+      ty + padY + avatarR * 2 + Math.max(12, Math.round(24 * hScale));
+    const availH = Math.max(24, ty + th - padY - quoteTop);
+    let lineStep = Math.round(qSize * 1.18);
+    while (qSize > 18 && availH < lineStep) {
+      qSize = Math.max(18, qSize - 2);
+      lineStep = Math.round(qSize * 1.18);
+    }
+    const maxLines = Math.max(1, Math.min(3, Math.floor(availH / lineStep)));
+    const quoteLines = wrapTextToWidth(
+      quoteRaw,
+      'Montserrat',
+      900,
+      qSize,
+      Math.max(60, tw - padX * 2),
+      maxLines
+    );
+    const f = (n: number) => n.toFixed(1);
+    const cx = tx + tw / 2;
+    const cy = ty + th / 2;
+    const avatarCx = tx + padX + avatarR;
+    const avatarCy = ty + padY + avatarR;
+    const authorX = avatarCx + avatarR + 14;
+    const authorY = avatarCy - (handle ? 3 : -7);
+    const authorSize = Math.max(16, Math.round(22 * hScale));
+    const authorW = measureBundledTextWidth(
+      author,
+      'Montserrat',
+      700,
+      authorSize,
+      0
+    );
+    const checkCx = authorX + authorW + 14;
+    const checkCy = authorY - Math.round(authorSize * 0.32);
+    const badgeInk =
+      hexContrastRatio('#FFFFFF', accent) >= 3.0 ? '#FFFFFF' : '#0A0A0A';
+
+    const shadowId =
+      cardIdx === 0 ? 'social-card-shadow' : `social-card-shadow-${cardIdx}`;
+    const clipId =
+      cardIdx === 0 ? 'social-card-clip' : `social-card-clip-${cardIdx}`;
+    cardIdx += 1;
+
+    const defs =
+      `<defs>` +
+      `<filter id="${shadowId}" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="6" result="sb1" />` +
+      `<feOffset in="sb1" dx="0" dy="6" result="so1" />` +
+      `<feFlood flood-color="#000000" flood-opacity="0.38" result="sc1" />` +
+      `<feComposite in="sc1" in2="so1" operator="in" result="sh1" />` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="20" result="sb2" />` +
+      `<feOffset in="sb2" dx="0" dy="18" result="so2" />` +
+      `<feFlood flood-color="#000000" flood-opacity="0.52" result="sc2" />` +
+      `<feComposite in="sc2" in2="so2" operator="in" result="sh2" />` +
+      `<feMerge><feMergeNode in="sh2" /><feMergeNode in="sh1" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+      `</filter>` +
+      `<clipPath id="${clipId}" clipPathUnits="userSpaceOnUse">` +
+      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" />` +
+      `</clipPath>` +
+      `</defs>`;
+
+    const contentParts: string[] = [
+      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />`,
+      `<circle cx="${f(avatarCx)}" cy="${f(avatarCy)}" r="${avatarR}" fill="${accent}" />`,
+      `<text x="${f(avatarCx)}" y="${f(avatarCy + Math.round(avatarR * 0.3))}" text-anchor="middle" font-family="Montserrat" font-size="${Math.max(14, Math.round(20 * hScale))}" font-weight="900" fill="${badgeInk}">${escapeXml(initials)}</text>`,
+      `<text x="${f(authorX)}" y="${f(authorY)}" font-family="Montserrat" font-size="${authorSize}" font-weight="700" fill="${textCol}">${escapeXml(author)}</text>`,
+    ];
+    if (cfg.verified === true) {
+      contentParts.push(
+        `<circle cx="${f(checkCx)}" cy="${f(checkCy)}" r="9" fill="${accent}" />` +
+          `<polyline points="${f(checkCx - 4)},${f(checkCy)} ${f(checkCx - 1)},${f(checkCy + 3)} ${f(checkCx + 4.5)},${f(checkCy - 3)}" fill="none" stroke="${badgeInk}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`
+      );
+    }
+    if (handle) {
+      contentParts.push(
+        `<text x="${f(authorX)}" y="${f(authorY + Math.max(16, Math.round(22 * hScale)))}" font-family="Montserrat" font-size="${Math.max(12, Math.round(16 * hScale))}" font-weight="400" fill="${mutedCol}">${escapeXml(handle)}</text>`
+      );
+    }
+    if (badge) {
+      const bW = Math.max(
+        76,
+        measureBundledTextWidth(
+          badge.toUpperCase(),
+          'Montserrat',
+          700,
+          14,
+          0.5
+        ) + 24
+      );
+      const bH = Math.max(22, Math.round(28 * hScale));
+      const bX = tx + tw - padX - bW;
+      const bY = ty + padY + 4;
+      contentParts.push(
+        `<rect x="${f(bX)}" y="${f(bY)}" width="${f(bW)}" height="${bH}" rx="${f(bH / 2)}" ry="${f(bH / 2)}" fill="${accent}" />` +
+          `<text x="${f(bX + bW / 2)}" y="${f(bY + bH / 2 + 5)}" text-anchor="middle" font-family="Montserrat" font-size="14" font-weight="700" fill="${badgeInk}">${escapeXml(badge.toUpperCase())}</text>`
+      );
+    }
+
+    const quoteStartY = quoteTop + Math.round(qSize * 0.85);
+    quoteLines.forEach((line, idx) => {
+      contentParts.push(
+        `<text x="${f(tx + padX)}" y="${f(quoteStartY + idx * lineStep)}" font-family="Montserrat" font-size="${qSize}" font-weight="900" fill="${textCol}">${escapeXml(line)}</text>`
+      );
+    });
+
+    const opacityAttr =
+      opacityPct < 100 ? ` opacity="${(opacityPct / 100).toFixed(3)}"` : '';
+    const transformParts: string[] = [];
+    if (rot !== 0 || scaleX !== 1 || scaleY !== 1) {
+      transformParts.push(`translate(${f(cx)} ${f(cy)})`);
+      if (rot !== 0) transformParts.push(`rotate(${f(rot)})`);
+      if (scaleX !== 1 || scaleY !== 1) {
+        transformParts.push(`scale(${scaleX.toFixed(3)} ${scaleY.toFixed(3)})`);
       }
-    | undefined;
-  if (!cardLayer?.socialCardConfig || !cardLayer.transform) return [];
-  const cfg = cardLayer.socialCardConfig;
-  const tx = finiteNum(cardLayer.transform.x);
-  const ty = finiteNum(cardLayer.transform.y);
-  const tw = finiteNum(cardLayer.transform.width);
-  const th = finiteNum(cardLayer.transform.height);
-  if (
-    tx === null ||
-    ty === null ||
-    tw === null ||
-    th === null ||
-    tw < 120 ||
-    th < 80
-  ) {
-    return [];
-  }
-  const rot = finiteNumOr(cardLayer.transform.rotation, 0, -15, 15);
-  const isDark = cfg.theme === 'dark';
-  const bg = isDark ? '#0F1419' : '#FFFFFF';
-  const border = isDark ? '#2F3336' : '#E2E8F0';
-  const textCol = isDark ? '#F8FAFC' : '#111827';
-  const mutedCol = isDark ? '#94A3B8' : '#64748B';
-  const accent = HEX_COLOR_RE.test(cfg.accentColor ?? '')
-    ? cfg.accentColor!
-    : '#0EA5E9';
-  const r = Math.min(20, tw / 2, th / 2);
-  const padX = Math.max(14, Math.round(28 * Math.min(1, tw / 520)));
-  const hScale = Math.min(1, th / 230);
-  const padY = Math.max(12, Math.round(24 * hScale));
-  const author = (cfg.author || 'Creator').trim().slice(0, 28);
-  const initials =
-    author
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map(s => s[0]!.toUpperCase())
-      .join('') || 'C';
-  const handle = cfg.handle?.trim().slice(0, 28);
-  const badge = cfg.badgeLabel?.trim().slice(0, 16);
-  const quoteRaw = cfg.quote.trim().slice(0, 90);
-  let qSize = quoteRaw.length > 48 ? 30 : quoteRaw.length > 28 ? 36 : 42;
-  if (hScale < 1) {
-    qSize = Math.max(18, Math.round(qSize * hScale));
-  }
-  const avatarR = Math.max(16, Math.round(24 * hScale));
-  const quoteTop =
-    ty + padY + avatarR * 2 + Math.max(12, Math.round(24 * hScale));
-  const availH = Math.max(24, ty + th - padY - quoteTop);
-  let lineStep = Math.round(qSize * 1.18);
-  while (qSize > 18 && availH < lineStep) {
-    qSize = Math.max(18, qSize - 2);
-    lineStep = Math.round(qSize * 1.18);
-  }
-  const maxLines = Math.max(1, Math.min(3, Math.floor(availH / lineStep)));
-  const quoteLines = wrapTextToWidth(
-    quoteRaw,
-    'Montserrat',
-    900,
-    qSize,
-    Math.max(60, tw - padX * 2),
-    maxLines
-  );
-  const f = (n: number) => n.toFixed(1);
-  const cx = tx + tw / 2;
-  const cy = ty + th / 2;
-  const avatarCx = tx + padX + avatarR;
-  const avatarCy = ty + padY + avatarR;
-  const authorX = avatarCx + avatarR + 14;
-  const authorY = avatarCy - (handle ? 3 : -7);
-  const authorSize = Math.max(16, Math.round(22 * hScale));
-  const authorW = measureBundledTextWidth(
-    author,
-    'Montserrat',
-    700,
-    authorSize,
-    0
-  );
-  const checkCx = authorX + authorW + 14;
-  const checkCy = authorY - Math.round(authorSize * 0.32);
-  const badgeInk =
-    hexContrastRatio('#FFFFFF', accent) >= 3.0 ? '#FFFFFF' : '#0A0A0A';
+      transformParts.push(`translate(${f(-cx)} ${f(-cy)})`);
+    }
+    const transformAttr =
+      transformParts.length > 0
+        ? ` transform="${transformParts.join(' ')}"`
+        : '';
 
-  const defs =
-    `<defs>` +
-    `<filter id="social-card-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
-    `<feGaussianBlur in="SourceAlpha" stdDeviation="6" result="sb1" />` +
-    `<feOffset in="sb1" dx="0" dy="6" result="so1" />` +
-    `<feFlood flood-color="#000000" flood-opacity="0.38" result="sc1" />` +
-    `<feComposite in="sc1" in2="so1" operator="in" result="sh1" />` +
-    `<feGaussianBlur in="SourceAlpha" stdDeviation="20" result="sb2" />` +
-    `<feOffset in="sb2" dx="0" dy="18" result="so2" />` +
-    `<feFlood flood-color="#000000" flood-opacity="0.52" result="sc2" />` +
-    `<feComposite in="sc2" in2="so2" operator="in" result="sh2" />` +
-    `<feMerge><feMergeNode in="sh2" /><feMergeNode in="sh1" /><feMergeNode in="SourceGraphic" /></feMerge>` +
-    `</filter>` +
-    `<clipPath id="social-card-clip" clipPathUnits="userSpaceOnUse">` +
-    `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" />` +
-    `</clipPath>` +
-    `</defs>`;
-
-  const contentParts: string[] = [
-    `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />`,
-    `<circle cx="${f(avatarCx)}" cy="${f(avatarCy)}" r="${avatarR}" fill="${accent}" />`,
-    `<text x="${f(avatarCx)}" y="${f(avatarCy + Math.round(avatarR * 0.3))}" text-anchor="middle" font-family="Montserrat" font-size="${Math.max(14, Math.round(20 * hScale))}" font-weight="900" fill="${badgeInk}">${escapeXml(initials)}</text>`,
-    `<text x="${f(authorX)}" y="${f(authorY)}" font-family="Montserrat" font-size="${authorSize}" font-weight="700" fill="${textCol}">${escapeXml(author)}</text>`,
-  ];
-  if (cfg.verified) {
-    contentParts.push(
-      `<circle cx="${f(checkCx)}" cy="${f(checkCy)}" r="9" fill="${accent}" />` +
-        `<polyline points="${f(checkCx - 4)},${f(checkCy)} ${f(checkCx - 1)},${f(checkCy + 3)} ${f(checkCx + 4.5)},${f(checkCy - 3)}" fill="none" stroke="${badgeInk}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`
-    );
-  }
-  if (handle) {
-    contentParts.push(
-      `<text x="${f(authorX)}" y="${f(authorY + Math.max(16, Math.round(22 * hScale)))}" font-family="Montserrat" font-size="${Math.max(12, Math.round(16 * hScale))}" font-weight="400" fill="${mutedCol}">${escapeXml(handle)}</text>`
-    );
-  }
-  if (badge) {
-    const bW = Math.max(
-      76,
-      measureBundledTextWidth(badge.toUpperCase(), 'Montserrat', 700, 14, 0.5) +
-        24
-    );
-    const bH = Math.max(22, Math.round(28 * hScale));
-    const bX = tx + tw - padX - bW;
-    const bY = ty + padY + 4;
-    contentParts.push(
-      `<rect x="${f(bX)}" y="${f(bY)}" width="${f(bW)}" height="${bH}" rx="${f(bH / 2)}" ry="${f(bH / 2)}" fill="${accent}" />` +
-        `<text x="${f(bX + bW / 2)}" y="${f(bY + bH / 2 + 5)}" text-anchor="middle" font-family="Montserrat" font-size="14" font-weight="700" fill="${badgeInk}">${escapeXml(badge.toUpperCase())}</text>`
+    results.push(
+      defs +
+        `<g${opacityAttr}${transformAttr}>` +
+        `<g filter="url(#${shadowId})">` +
+        `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />` +
+        `</g>` +
+        `<g clip-path="url(#${clipId})">${contentParts.join('')}</g>` +
+        `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="none" stroke="${border}" stroke-width="2" />` +
+        `</g>`
     );
   }
 
-  const quoteStartY = quoteTop + Math.round(qSize * 0.85);
-  quoteLines.forEach((line, idx) => {
-    contentParts.push(
-      `<text x="${f(tx + padX)}" y="${f(quoteStartY + idx * lineStep)}" font-family="Montserrat" font-size="${qSize}" font-weight="900" fill="${textCol}">${escapeXml(line)}</text>`
-    );
-  });
-
-  const groupOpen =
-    rot !== 0 ? `<g transform="rotate(${f(rot)} ${f(cx)} ${f(cy)})">` : '<g>';
-  return [
-    defs +
-      groupOpen +
-      `<g filter="url(#social-card-shadow)">` +
-      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />` +
-      `</g>` +
-      `<g clip-path="url(#social-card-clip)">${contentParts.join('')}</g>` +
-      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="none" stroke="${border}" stroke-width="2" />` +
-      `</g>`,
-  ];
+  return results;
 }
 
 function buildForegroundSvgParts(doc: CanvasDocument): string[] {

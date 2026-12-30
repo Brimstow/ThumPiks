@@ -1,5 +1,6 @@
 import {
   extractFallbackHeadline,
+  isVisualSpectaclePrompt,
   planThumbnailBets,
   sanitizePlannerFallbackReason,
   supportsCustomTemperature,
@@ -1321,5 +1322,116 @@ describe('thumbnail-planner.service', () => {
     expect(
       longSocialRes.bets[0]?.socialCard?.badgeLabel?.length
     ).toBeLessThanOrEqual(16);
+  });
+
+  it('includes socialCard.accentColor in strict schema and blocks tech comparisons from auto zero-text', async () => {
+    expect(
+      isVisualSpectaclePrompt('iPhone vs Pixel camera test', 'cinematic')
+    ).toBe(false);
+    expect(isVisualSpectaclePrompt('React vs Vue in 2026', 'editorial')).toBe(
+      false
+    );
+    expect(
+      isVisualSpectaclePrompt(
+        'Extreme 24 hours cooking giant wagyu steak challenge',
+        'cinematic'
+      )
+    ).toBe(true);
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const res = await planThumbnailBets({
+      prompt: 'Product launch showcase',
+      style: 'cinematic',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async (_url: unknown, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}'));
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    bets: [
+                      {
+                        textLane: 'left-third',
+                        archetype: 'proof-closeup',
+                        headline: 'FAST LAUNCH',
+                        subBadge: '',
+                        textPreset: 'beast',
+                        palette: {
+                          primary: '#FFFFFF',
+                          accent: '#FACC15',
+                          scrimColor: '#05070B',
+                        },
+                        typographyDna: {
+                          emphasisStrategy: 'clean-impact',
+                          emphasisWord: '',
+                          scaleBoost: 'uniform',
+                          fillStyle: 'solid',
+                          strokeStyle: 'dark',
+                          strokeWeight: 'bold',
+                          shadowStyle: 'soft-lift',
+                          caseStyle: 'uppercase',
+                          tilt: 'none',
+                          italic: false,
+                          textDepth: 'front',
+                          fontFamily: 'Montserrat',
+                          accentDecoration: 'none',
+                          subBadgeStyle: 'pill',
+                          frameStyle: 'none',
+                          theme: 'dark',
+                          calloutArrow: 'none',
+                          textMode: 'headline',
+                        },
+                        socialCard: {
+                          author: 'Alex',
+                          handle: '@alex',
+                          quote: 'Shipped faster.',
+                          theme: 'light',
+                          badgeLabel: 'PROOF',
+                          verified: true,
+                          accentColor: '#10B981',
+                        },
+                        scenePrompt:
+                          'Dramatic dark studio product launch with warm edge rim light.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.socialCard?.accentColor).toBe('#10B981');
+    const schema = (
+      capturedBody as unknown as {
+        response_format?: {
+          json_schema?: {
+            schema?: {
+              properties?: {
+                bets?: {
+                  items?: {
+                    properties?: {
+                      socialCard?: {
+                        properties?: Record<string, unknown>;
+                        required?: string[];
+                      };
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+      }
+    )?.response_format?.json_schema?.schema?.properties?.bets?.items?.properties
+      ?.socialCard;
+    expect(schema?.properties?.accentColor).toBeDefined();
+    expect(schema?.required).toContain('accentColor');
   });
 });

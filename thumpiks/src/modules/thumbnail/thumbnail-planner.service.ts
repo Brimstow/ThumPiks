@@ -280,14 +280,18 @@ const SocialCardSchema = z.object({
     .default('')
     .transform(s => s.trim().slice(0, 24)),
   verified: z.boolean().optional().default(false),
-  accentColor: z.string().regex(HEX_COLOR_RE).optional(),
+  accentColor: z
+    .string()
+    .optional()
+    .default('')
+    .transform(s => (HEX_COLOR_RE.test(s.trim()) ? s.trim() : '')),
 });
 
 const NON_ZERO_TEXT_NICHE_RE =
-  /\b(finance|stock|stocks|invest|investing|tax|taxes|crypto|commentary|tutorial|guide|review|verdict|news|podcast|interview|coding|code|programming|developer|ai tool|ai tools|saas|explained|essay|how to)\b/i;
+  /\b(finance|stock|stocks|invest|investing|tax|taxes|crypto|commentary|tutorial|guide|review|verdict|news|podcast|interview|coding|code|programming|developer|ai tool|ai tools|saas|explained|essay|how to|iphone|pixel|android|apple|samsung|mac|pc|windows|linux|laptop|gpu|cpu|react|vue|nextjs|python|rust|benchmark|comparison|compared|ranked|tier list|debate)\b/i;
 
 const VISUAL_SPECTACLE_NICHE_RE =
-  /\b(challenge|mrbeast|survive|vs|before and after|transformation|cooking|recipe|steak|burger|ramen|food|travel|supercar|hypercar|lamborghini|ferrari|minecraft|fortnite|gta|gaming|extreme|stunt|100 days|24 hours)\b/i;
+  /\b(challenge|mrbeast|survive|before and after|transformation|cooking|recipe|steak|burger|ramen|food|travel|supercar|hypercar|lamborghini|ferrari|minecraft|fortnite|gta|extreme|stunt|100 days|24 hours|waterfall|volcano|lava|canyon)\b/i;
 
 /**
  * Deterministic genre guard for automatic `textMode: 'none'` (zero-text thumbnails).
@@ -1434,6 +1438,12 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                 theme: { type: 'string', enum: ['light', 'dark'] },
                 badgeLabel: { type: 'string', maxLength: 24 },
                 verified: { type: 'boolean' },
+                accentColor: {
+                  type: 'string',
+                  maxLength: 16,
+                  description:
+                    'Optional #RRGGBB hex accent color or empty string "" if unused.',
+                },
               },
               required: [
                 'author',
@@ -1442,6 +1452,7 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                 'theme',
                 'badgeLabel',
                 'verified',
+                'accentColor',
               ],
               additionalProperties: false,
             },

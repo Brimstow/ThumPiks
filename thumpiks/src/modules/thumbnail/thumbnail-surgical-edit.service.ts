@@ -405,10 +405,17 @@ function findUnsupportedLayers(
   ) {
     for (const layer of (rawDoc as { layers: unknown[] }).layers) {
       if (!layer || typeof layer !== 'object') continue;
-      const rec = layer as { id?: unknown; visible?: unknown };
+      const rec = layer as {
+        id?: unknown;
+        visible?: unknown;
+        socialCardConfig?: unknown;
+      };
       if (rec.visible === false) continue;
       const id = typeof rec.id === 'string' ? rec.id : '(unnamed)';
-      if (!SUPPORTED_LAYER_IDS.has(id)) {
+      const isSupportedSocialCard =
+        Boolean(rec.socialCardConfig) &&
+        typeof rec.socialCardConfig === 'object';
+      if (!SUPPORTED_LAYER_IDS.has(id) && !isSupportedSocialCard) {
         unsupported.push(id);
       }
     }
@@ -1029,6 +1036,13 @@ export function validateSurgicalEditInput(
     if (accentColor !== undefined && !HEX_COLOR_RE.test(accentColor)) {
       return errRes(400, 'INVALID_EDIT', 'color must be a #RRGGBB hex string');
     }
+    const xCheck = parseOptionalNorm(raw.x, 'x');
+    const yCheck = parseOptionalNorm(raw.y, 'y');
+    const wCheck = parseOptionalNorm(raw.width, 'width');
+    const hCheck = parseOptionalNorm(raw.height, 'height');
+    const coordErr =
+      xCheck.error || yCheck.error || wCheck.error || hCheck.error;
+    if (coordErr) return errRes(400, 'INVALID_EDIT', coordErr);
     if (
       !remove &&
       !quote &&
@@ -1037,21 +1051,18 @@ export function validateSurgicalEditInput(
       badgeLabel === undefined &&
       themeRaw === undefined &&
       raw.verified === undefined &&
-      accentColor === undefined
+      accentColor === undefined &&
+      xCheck.value === undefined &&
+      yCheck.value === undefined &&
+      wCheck.value === undefined &&
+      hCheck.value === undefined
     ) {
       return errRes(
         400,
         'INVALID_EDIT',
-        'social-card scope requires quote/author/options or remove: true'
+        'social-card scope requires quote/author/options/geometry or remove: true'
       );
     }
-    const xCheck = parseOptionalNorm(raw.x, 'x');
-    const yCheck = parseOptionalNorm(raw.y, 'y');
-    const wCheck = parseOptionalNorm(raw.width, 'width');
-    const hCheck = parseOptionalNorm(raw.height, 'height');
-    const coordErr =
-      xCheck.error || yCheck.error || wCheck.error || hCheck.error;
-    if (coordErr) return errRes(400, 'INVALID_EDIT', coordErr);
     return {
       scope,
       tier,
@@ -1708,6 +1719,19 @@ export async function performSurgicalEdit(
           removeLayer(doc, 'adaptive-scrim');
           removeLayer(doc, 'callout-shape');
           removeLayer(doc, 'header-bar');
+          // Also remove primary social-card and any duplicated card layers
+          const cardIds = doc.layers
+            .filter(
+              l =>
+                (l as { id?: string; socialCardConfig?: unknown }).id ===
+                  'social-card' ||
+                Boolean((l as { socialCardConfig?: unknown }).socialCardConfig)
+            )
+            .map(l => String((l as { id?: string }).id ?? ''));
+          for (const cid of cardIds) {
+            if (cid) removeLayer(doc, cid);
+          }
+          manifest.textMode = 'none';
         }
         delete manifest.headline;
         delete manifest.subBadge;
@@ -1726,9 +1750,14 @@ export async function performSurgicalEdit(
           existingTextTransform === 'none'
             ? 'mixed'
             : 'uppercase');
-        const rawContent = (
-          validated.text ?? String(existingText?.content ?? pseudoBet.headline)
-        ).trim();
+        const isZeroTextDoc =
+          manifest.textMode === 'none' || (!existingText && !manifest.headline);
+        const rawContent =
+          validated.text !== undefined
+            ? validated.text.trim()
+            : isZeroTextDoc
+              ? ''
+              : String(existingText?.content ?? manifest.headline ?? '').trim();
         if (rawContent.length === 0) {
           await releaseClaim();
           return errRes(
@@ -1736,6 +1765,36 @@ export async function performSurgicalEdit(
             'INVALID_EDIT',
             'Provide non-empty text when restoring headline mode on a zero-text thumbnail'
           );
+        }
+        manifest.textMode = 'headline';
+        // Recreate adaptive-scrim when restoring headline on a zero-text doc
+        const hasScrim = doc.layers.some(
+          l => (l as { id?: string }).id === 'adaptive-scrim'
+        );
+        if (!hasScrim) {
+          const restoredScrim = scrimSpecForLane(pseudoBet);
+          const scrimLayer = {
+            ...makeBaseLayerFields(
+              'adaptive-scrim',
+              'Contrast Scrim',
+              'shape',
+              {
+                x: 0,
+                y: 0,
+                width: CANVAS_WIDTH,
+                height: CANVAS_HEIGHT,
+              }
+            ),
+            shapeType: 'rectangle',
+            fill: restoredScrim.color,
+            stroke: 'transparent',
+            strokeWidth: 0,
+            scrimConfig: restoredScrim,
+          } as unknown as Prisma.InputJsonObject;
+          doc.layers.push(scrimLayer);
+          const bgIdx = doc.layerOrder.indexOf('bg-plate');
+          const insertIdx = bgIdx >= 0 ? bgIdx + 1 : 0;
+          doc.layerOrder.splice(insertIdx, 0, 'adaptive-scrim');
         }
         const content =
           effectiveCaseStyle === 'mixed'
@@ -2791,7 +2850,7 @@ export async function performSurgicalEdit(
           !existingCard &&
           validated.x === undefined &&
           validated.y === undefined
-            ? computeDefaultSocialCardRect(doc, w, h)
+            ? computeDefaultSocialCardRect(doc, w, h, storedFaceBoxes)
             : null;
         const x =
           validated.x !== undefined

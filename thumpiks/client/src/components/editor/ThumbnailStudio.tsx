@@ -1101,8 +1101,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     }
     const cw = state.canvas.width;
     const ch = state.canvas.height;
-    const cardW = Math.min(520, Math.max(160, cw - 32));
-    const cardH = Math.min(230, Math.max(120, ch - 32));
+    const cardW = Math.max(1, Math.min(520, cw > 32 ? cw - 32 : cw));
+    const cardH = Math.max(1, Math.min(230, ch > 32 ? ch - 32 : ch));
+    const marginX = Math.min(16, Math.max(0, Math.floor((cw - cardW) / 2)));
+    const marginY = Math.min(16, Math.max(0, Math.floor((ch - cardH) / 2)));
     const obstacles: Array<{ x: number; y: number; width: number; height: number; weight: number }> = [];
     let headlineRect: { x: number; y: number; width: number; height: number } | null = null;
     for (const l of state.layers) {
@@ -1165,10 +1167,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     let bestY = Math.round((ch - cardH) / 2);
     let bestScore = Infinity;
     candidates.forEach((cand, idx) => {
-      let cx = Math.max(16, Math.min(cw - cardW - 16, cand.x));
-      let cy = Math.max(16, Math.min(ch - cardH - 16, cand.y));
+      const cx = Math.max(marginX, Math.min(cw - cardW - marginX, cand.x));
+      let cy = Math.max(marginY, Math.min(ch - cardH - marginY, cand.y));
       if (cx + cardW > cw - 220 && cy + cardH > ch - 120) {
-        cy = Math.max(16, ch - 120 - cardH - 16);
+        cy = Math.max(marginY, ch - 120 - cardH - marginY);
       }
       const rect = { x: cx, y: cy, width: cardW, height: cardH };
       let score = idx * 0.01;

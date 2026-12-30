@@ -3294,4 +3294,305 @@ describe('thumbnail-surgical-edit.service', () => {
     });
     expect(emptyHlRes.statusCode).toBe(400);
   });
+
+  it('handles geometry-only social-card moves, zero-text removes social-card & persists textMode, blocks title resurrection, and recreates adaptive-scrim on restore', async () => {
+    // 1. Geometry-only social-card move succeeds and keeps existing quote
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-geom',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'social-card',
+              name: 'Social Quote Card',
+              type: 'shape',
+              shapeType: 'rectangle',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 700,
+                y: 64,
+                width: 520,
+                height: 230,
+                rotation: -2,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: {
+                author: 'Alex',
+                quote: 'Keep me here.',
+                theme: 'light',
+                verified: true,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'social-card'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'H',
+        },
+      },
+    });
+    const geomRes = await performSurgicalEdit('u1', 't-pr54-geom', {
+      scope: 'social-card',
+      x: 0.1,
+      y: 0.2,
+    });
+    expect(geomRes.statusCode).toBe(200);
+    const geomUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const movedCard = geomUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'social-card'
+    );
+    expect(movedCard.transform.x).toBe(Math.round(0.1 * 1280));
+    expect(movedCard.socialCardConfig.quote).toBe('Keep me here.');
+
+    // 2. textMode: 'none' removes social-card (including duplicates) and persists manifest.textMode = 'none'
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-zerotext',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'adaptive-scrim',
+              name: 'Contrast Scrim',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'social-card',
+              name: 'Social Quote Card',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 600,
+                y: 64,
+                width: 520,
+                height: 230,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: { author: 'A', quote: 'Gone', theme: 'light' },
+            },
+            {
+              id: 'social-card-copy-1',
+              name: 'Social Quote Card Copy',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 600,
+                y: 320,
+                width: 520,
+                height: 230,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: {
+                author: 'B',
+                quote: 'Also gone',
+                theme: 'dark',
+              },
+            },
+          ],
+          layerOrder: [
+            'bg-plate',
+            'adaptive-scrim',
+            'social-card',
+            'social-card-copy-1',
+          ],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'OLD',
+        },
+      },
+    });
+    const zeroRes = await performSurgicalEdit('u1', 't-pr54-zerotext', {
+      scope: 'text',
+      textMode: 'none',
+    });
+    expect(zeroRes.statusCode).toBe(200);
+    const zUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(zUpdate.data.parameters.generationManifest.textMode).toBe('none');
+    expect(zUpdate.data.parameters.canvasDocument.layerOrder).toEqual([
+      'bg-plate',
+    ]);
+
+    // 3. Subsequent typography-only edit on zero-text doc does NOT resurrect thumbnail.title
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-no-resurrect',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [],
+          layerOrder: [],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          textMode: 'none',
+        },
+      },
+    });
+    const noResurrect = await performSurgicalEdit('u1', 't-pr54-no-resurrect', {
+      scope: 'text',
+      fontFamily: 'Anton',
+    });
+    expect(noResurrect.statusCode).toBe(400);
+
+    // 4. Explicit text restore recreates adaptive-scrim right after bg-plate and sets textMode = 'headline'
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-restore-scrim',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          textMode: 'none',
+        },
+      },
+    });
+    const restoreRes = await performSurgicalEdit('u1', 't-pr54-restore-scrim', {
+      scope: 'text',
+      textMode: 'headline',
+      text: 'BACK AGAIN',
+    });
+    expect(restoreRes.statusCode).toBe(200);
+    const rUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(rUpdate.data.parameters.generationManifest.textMode).toBe(
+      'headline'
+    );
+    expect(
+      rUpdate.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'adaptive-scrim'
+      )
+    ).toBeDefined();
+    expect(rUpdate.data.parameters.canvasDocument.layerOrder[1]).toBe(
+      'adaptive-scrim'
+    );
+  });
 });
