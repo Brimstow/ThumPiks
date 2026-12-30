@@ -2224,7 +2224,15 @@ export async function performSurgicalEdit(
             (validated.emphasisStrategy !== undefined &&
               typo.fontFamilyOverride !== undefined)
           ) {
-            nextFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+            const keepExistingCustomFont =
+              validated.preset === undefined &&
+              (validated.fontFamily === undefined ||
+                validated.fontFamily === 'auto') &&
+              existingFontFamily !== undefined &&
+              CUSTOM_FONT_ALIAS_RE.test(existingFontFamily);
+            nextFontFamily = keepExistingCustomFont
+              ? existingFontFamily
+              : (typo.fontFamilyOverride ?? preset.fontFamily);
             nextFontWeight =
               validated.preset === undefined &&
               validated.fontFamily === undefined &&

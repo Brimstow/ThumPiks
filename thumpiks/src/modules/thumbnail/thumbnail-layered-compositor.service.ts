@@ -5669,7 +5669,7 @@ async function rasterizeSvgInForkedWorker(
         // Ignore already-exited child
       }
       finish(new Error('Custom font SVG rasterization timed out'));
-    }, 5000);
+    }, 8000);
 
     const rssTimer =
       process.platform === 'linux' && child.pid
@@ -5722,11 +5722,12 @@ export async function renderLayeredPreviewPng(
     params.customFontPathsByAlias &&
       Object.keys(params.customFontPathsByAlias).length > 0
   );
+  // In-process Resvg strictly uses BUNDLED_FONT_FILES — never parse user-uploaded fonts in the API process.
   const rasterizeSvg = (svg: string, width = CANVAS_WIDTH): Buffer => {
     const resvg = new Resvg(svg, {
       fitTo: { mode: 'width', value: width },
       font: {
-        fontFiles: effectiveFontFiles,
+        fontFiles: BUNDLED_FONT_FILES,
         loadSystemFonts: false,
         defaultFontFamily: 'Anton',
       },
@@ -5738,7 +5739,17 @@ export async function renderLayeredPreviewPng(
     width = CANVAS_WIDTH
   ): Promise<Buffer> => {
     if (hasCustomFontFiles) {
-      return rasterizeSvgInForkedWorker(svg, width, effectiveFontFiles);
+      try {
+        return await rasterizeSvgInForkedWorker(svg, width, effectiveFontFiles);
+      } catch (err) {
+        logger.warn(
+          '[Compositor] Forked custom font render failed; falling back to bundled fonts',
+          {
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
+        return rasterizeSvg(svg, width);
+      }
     }
     return rasterizeSvg(svg, width);
   };

@@ -139,19 +139,40 @@ export async function recordFontSecuritySignal(
   logger.warn('[AI-SecOps] Font upload threat signal', metadata);
 
   try {
-    await NotificationRouter.getInstance().route({
+    const router = NotificationRouter.getInstance() as NotificationRouter & {
+      routeWithResult?: (payload: {
+        eventKey: string;
+        title: string;
+        message: string;
+        type: string;
+        priority?: string;
+        metadata?: Record<string, unknown>;
+      }) => Promise<{ enabled: boolean; delivered: number; failed: number }>;
+    };
+    const payload = {
       eventKey: 'secops.font_threat',
       title: `SecOps Font Threat: ${effectiveSignal}`,
       message: `Custom font upload blocked with exploit signal "${effectiveSignal}" (user hash ${userIdHash}). Temporary ${cooldownSeconds}s upload cooldown applied; account remains active.`,
       type: 'security_alert',
       priority: 'high',
       metadata,
-    });
-    // Record dedupe window ONLY after route() resolves without throwing
-    if (!alertDedupeUntilBySig.has(failureSignature)) {
-      trimMapIfNeeded(alertDedupeUntilBySig);
+    };
+
+    let delivered = true;
+    if (typeof router.routeWithResult === 'function') {
+      const outcome = await router.routeWithResult(payload);
+      delivered = outcome.delivered > 0;
+    } else {
+      await router.route(payload);
     }
-    alertDedupeUntilBySig.set(failureSignature, now + ALERT_DEDUPE_MS);
+
+    // Record dedupe window ONLY after at least one notification channel delivered
+    if (delivered) {
+      if (!alertDedupeUntilBySig.has(failureSignature)) {
+        trimMapIfNeeded(alertDedupeUntilBySig);
+      }
+      alertDedupeUntilBySig.set(failureSignature, now + ALERT_DEDUPE_MS);
+    }
   } catch (err) {
     logger.error(
       '[AI-SecOps] Failed to dispatch font threat notification',

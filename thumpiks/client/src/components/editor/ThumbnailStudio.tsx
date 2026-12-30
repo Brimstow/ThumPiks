@@ -411,15 +411,28 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       setCanUploadCustomFontTier(Boolean(data.canUpload));
       const fontsList = Array.isArray(data.fonts) ? (data.fonts as CustomFontItem[]) : [];
       const nextIds = new Set(fontsList.map((f) => f.id));
+      const removedAliases = new Set<string>();
       let removedAny = false;
       for (const prevFont of customFontsRef.current) {
         if (!nextIds.has(prevFont.id)) {
           unregisterCustomFont(prevFont.id);
+          removedAliases.add(prevFont.alias);
           removedAny = true;
         }
       }
       setKnownCustomFonts(fontsList);
       setCustomFonts(fontsList);
+      if (removedAliases.size > 0) {
+        for (const l of layersRef.current) {
+          if (l.type === 'text' && removedAliases.has(l.fontFamily)) {
+            dispatch({
+              type: 'UPDATE_LAYER',
+              layerId: l.id,
+              updates: { fontFamily: 'Anton' } as Partial<TextLayer>,
+            });
+          }
+        }
+      }
       if (removedAny && savedStylesMountedRef.current) {
         setCustomFontRenderTick((t) => t + 1);
       }
@@ -436,7 +449,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     } catch {
       // Keep custom font UI cleanly hidden on network failure
     }
-  }, [canUploadCustomFonts]);
+  }, [canUploadCustomFonts, dispatch]);
 
   useEffect(() => {
     if (!canUploadCustomFonts) return;

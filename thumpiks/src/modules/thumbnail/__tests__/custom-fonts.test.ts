@@ -31,9 +31,15 @@ import {
 } from '../font-secops-alert.service';
 
 const mockRoute = jest.fn().mockResolvedValue(undefined);
+const mockRouteWithResult = jest
+  .fn()
+  .mockResolvedValue({ enabled: true, delivered: 1, failed: 0 });
 jest.mock('../../../services/notification-router.service', () => ({
   NotificationRouter: {
-    getInstance: () => ({ route: mockRoute }),
+    getInstance: () => ({
+      route: mockRoute,
+      routeWithResult: mockRouteWithResult,
+    }),
   },
 }));
 
@@ -419,8 +425,8 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
         signal: 'svg_xxe_payload',
       });
       expect(getFontUploadCooldownSeconds('user-ultra-1')).toBeGreaterThan(800);
-      expect(mockRoute).toHaveBeenCalledTimes(1);
-      const callArg = mockRoute.mock.calls[0]![0];
+      expect(mockRouteWithResult).toHaveBeenCalledTimes(1);
+      const callArg = mockRouteWithResult.mock.calls[0]![0];
       expect(callArg.eventKey).toBe('secops.font_threat');
       expect(callArg.metadata.category).toBe('aiops-secops-font');
       expect(JSON.stringify(callArg)).not.toContain('user-ultra-1');
@@ -433,50 +439,58 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
           signal: 'malformed_binary',
         });
       }
-      expect(mockRoute).not.toHaveBeenCalled();
+      expect(mockRouteWithResult).not.toHaveBeenCalled();
       expect(getFontUploadCooldownSeconds('user-bad-bin')).toBe(0);
 
       await recordFontSecuritySignal({
         userId: 'user-bad-bin',
         signal: 'malformed_binary',
       });
-      expect(mockRoute).toHaveBeenCalledTimes(1);
-      expect(mockRoute.mock.calls[0]![0].metadata.signal).toBe(
+      expect(mockRouteWithResult).toHaveBeenCalledTimes(1);
+      expect(mockRouteWithResult.mock.calls[0]![0].metadata.signal).toBe(
         'repeated_malformed_binary'
       );
       expect(getFontUploadCooldownSeconds('user-bad-bin')).toBeGreaterThan(0);
     });
 
-    it('requires 2 worker_timeout_sigkill signals in 15 min and does not suppress alerts if route() rejects', async () => {
+    it('requires 2 worker_timeout_sigkill signals in 15 min and does not suppress alerts when all channels fail', async () => {
       await recordFontSecuritySignal({
         userId: 'user-slow-fork',
         signal: 'worker_timeout_sigkill',
       });
-      expect(mockRoute).not.toHaveBeenCalled();
+      expect(mockRouteWithResult).not.toHaveBeenCalled();
       expect(getFontUploadCooldownSeconds('user-slow-fork')).toBe(0);
 
-      // Simulate transient notification failure — dedupe must NOT be locked in
-      mockRoute.mockRejectedValueOnce(new Error('smtp down'));
+      // Simulate all channels failing silently (routeWithResult returns delivered: 0) — dedupe must NOT be locked in
+      mockRouteWithResult.mockResolvedValueOnce({
+        enabled: true,
+        delivered: 0,
+        failed: 1,
+      });
       await recordFontSecuritySignal({
         userId: 'user-slow-fork',
         signal: 'worker_timeout_sigkill',
       });
-      expect(mockRoute).toHaveBeenCalledTimes(1);
+      expect(mockRouteWithResult).toHaveBeenCalledTimes(1);
       expect(getFontUploadCooldownSeconds('user-slow-fork')).toBeGreaterThan(0);
 
-      // Subsequent alert retries because previous route() rejected
-      mockRoute.mockResolvedValueOnce(undefined);
+      // Subsequent alert retries because previous delivery had delivered === 0
+      mockRouteWithResult.mockResolvedValueOnce({
+        enabled: true,
+        delivered: 1,
+        failed: 0,
+      });
       await recordFontSecuritySignal({
         userId: 'user-slow-fork',
         signal: 'worker_timeout_sigkill',
       });
-      expect(mockRoute).toHaveBeenCalledTimes(2);
-      // Now that route() succeeded, dedupe suppresses duplicate alert
+      expect(mockRouteWithResult).toHaveBeenCalledTimes(2);
+      // Now that at least one channel succeeded, dedupe suppresses duplicate alert
       await recordFontSecuritySignal({
         userId: 'user-slow-fork',
         signal: 'worker_timeout_sigkill',
       });
-      expect(mockRoute).toHaveBeenCalledTimes(2);
+      expect(mockRouteWithResult).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -633,6 +647,29 @@ describe('Wave 3C-3: Sandboxed Custom Font Uploads', () => {
       expect(getFontSanitizerClient()).toBeInstanceOf(
         RemoteWorkerFontSanitizer
       );
+    });
+
+    it('fails closed in production when FONT_SANITIZER_URL is unset unless FONT_SANITIZER_ALLOW_LOCAL_FORK=true', () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevAllow = process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK;
+      process.env.NODE_ENV = 'production';
+      delete process.env.FONT_SANITIZER_URL;
+      delete process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK;
+      try {
+        expect(() => getFontSanitizerClient()).toThrow(
+          expect.objectContaining({
+            code: 'FONT_SANITIZER_NOT_CONFIGURED',
+            statusCode: 503,
+          })
+        );
+        process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK = 'true';
+        expect(getFontSanitizerClient()).toBeInstanceOf(LocalForkFontSanitizer);
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevAllow === undefined)
+          delete process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK;
+        else process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK = prevAllow;
+      }
     });
 
     it('rejects non-private http:// worker URL in production while allowing .railway.internal and https://', () => {

@@ -745,6 +745,16 @@ export function getFontSanitizerClient(): FontSanitizerClient {
       process.env.FONT_SANITIZER_SECRET ?? ''
     );
   }
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.FONT_SANITIZER_ALLOW_LOCAL_FORK !== 'true'
+  ) {
+    throw new CustomFontError(
+      'FONT_SANITIZER_NOT_CONFIGURED',
+      'Custom font uploads require an isolated font sanitizer worker in production.',
+      503
+    );
+  }
   return new LocalForkFontSanitizer();
 }
 
