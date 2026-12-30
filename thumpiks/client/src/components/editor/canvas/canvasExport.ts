@@ -21,6 +21,7 @@ import {
   renderCalloutShape,
   renderFrameBorderLayer,
   renderHeaderBarLayer,
+  renderSocialCardLayer,
   resolveSyncedForegroundLayer,
 } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
@@ -183,6 +184,7 @@ export async function renderSceneToSrgbCanvas(opts: {
           if (sl.scrimConfig) renderScrimLayer(ctx, sl);
           else if (sl.frameBorderConfig) renderFrameBorderLayer(ctx, sl);
           else if (sl.headerBarConfig) renderHeaderBarLayer(ctx, sl);
+          else if (sl.socialCardConfig) renderSocialCardLayer(ctx, sl);
           else if (sl.calloutStyle) renderCalloutShape(ctx, sl);
           else drawShapeFallback(ctx, sl);
           break;

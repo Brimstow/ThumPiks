@@ -179,7 +179,23 @@ export interface BackingCardConfig {
   borderColor?: string;
 }
 
-export type CalloutStyle = 'arrow-bold' | 'circle-highlight' | 'strikethrough' | 'marker-box';
+export interface SocialCardConfig {
+  author: string;
+  handle?: string;
+  quote: string;
+  theme: 'light' | 'dark';
+  badgeLabel?: string;
+  verified?: boolean;
+  accentColor?: string;
+}
+
+export type CalloutStyle =
+  | 'arrow-bold'
+  | 'arrow-curved'
+  | 'arrow-hand-drawn'
+  | 'circle-highlight'
+  | 'strikethrough'
+  | 'marker-box';
 
 export type TextWarpType = 'none' | 'arch' | 'wave' | 'bulge' | 'perspective';
 
@@ -261,10 +277,16 @@ export interface ShapeLayer extends BaseLayer {
   scrimConfig?: ScrimConfig;
   /** Optional bold YouTube callout styling */
   calloutStyle?: CalloutStyle;
+  /** Optional arrow pointing direction for curved/hand-drawn arrows */
+  calloutDirection?: 'left-to-right' | 'right-to-left';
+  /** Optional Bezier bow ratio (-0.55..0.55) for curved/hand-drawn arrows */
+  curveBend?: number;
   /** Optional outer colored frame border (evenodd rounded cutout) */
   frameBorderConfig?: FrameBorderConfig;
   /** Optional solid top header bar behind top-band headlines */
   headerBarConfig?: HeaderBarConfig;
+  /** Optional trademark-safe social quote callout card */
+  socialCardConfig?: SocialCardConfig;
 }
 
 export interface TextLayer extends BaseLayer {

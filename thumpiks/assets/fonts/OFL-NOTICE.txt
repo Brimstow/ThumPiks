@@ -17,5 +17,15 @@ thumbnail typography rasterization via @resvg/resvg-js:
 - PlayfairDisplay-Bold.ttf (Copyright Claus Eggers Sørensen, OFL-1.1)
 - PlayfairDisplay-Black.ttf (Copyright Claus Eggers Sørensen, OFL-1.1)
   Source: https://github.com/clauseggers/Playfair-Display (via Fontsource latin static TTFs)
+- BlackOpsOne-Regular.ttf (Copyright James Grieshaber / Sorkin Type, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/blackopsone
+- ChakraPetch-Bold.ttf (Copyright Cadson Demak, OFL-1.1)
+  Source: https://github.com/google/fonts/tree/main/ofl/chakrapetch
+- JetBrainsMono-ExtraBold.ttf (Copyright JetBrains s.r.o., OFL-1.1)
+  Source: https://github.com/JetBrains/JetBrainsMono/tree/master/fonts/ttf
+- PermanentMarker-Regular.ttf (Copyright Font Diner, Apache-2.0)
+  Source: https://github.com/google/fonts/tree/main/apache/permanentmarker
 
-License text: https://openfontlicense.org/open-font-license-official-text/
+License texts:
+- SIL OFL 1.1: https://openfontlicense.org/open-font-license-official-text/
+- Apache 2.0: https://www.apache.org/licenses/LICENSE-2.0

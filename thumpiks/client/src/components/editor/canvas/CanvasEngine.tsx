@@ -25,6 +25,7 @@ import {
   renderCalloutShape,
   renderFrameBorderLayer,
   renderHeaderBarLayer,
+  renderSocialCardLayer,
   resolveSyncedForegroundLayer,
 } from './cutoutCompositor';
 import { renderScrimLayer } from './scrimContrast';
@@ -520,6 +521,10 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     }
     if (layer.headerBarConfig) {
       renderHeaderBarLayer(ctx, layer);
+      return;
+    }
+    if (layer.socialCardConfig) {
+      renderSocialCardLayer(ctx, layer);
       return;
     }
     if (layer.calloutStyle) {

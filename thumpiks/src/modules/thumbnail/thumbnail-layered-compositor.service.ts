@@ -59,6 +59,10 @@ export const BUNDLED_FONT_FILES = [
   path.join(FONT_DIR, 'Bangers-Regular.ttf'),
   path.join(FONT_DIR, 'PlayfairDisplay-Bold.ttf'),
   path.join(FONT_DIR, 'PlayfairDisplay-Black.ttf'),
+  path.join(FONT_DIR, 'BlackOpsOne-Regular.ttf'),
+  path.join(FONT_DIR, 'ChakraPetch-Bold.ttf'),
+  path.join(FONT_DIR, 'JetBrainsMono-ExtraBold.ttf'),
+  path.join(FONT_DIR, 'PermanentMarker-Regular.ttf'),
 ];
 
 export type BundledFontFamily =
@@ -66,7 +70,11 @@ export type BundledFontFamily =
   | 'Bebas Neue'
   | 'Montserrat'
   | 'Bangers'
-  | 'Playfair Display';
+  | 'Playfair Display'
+  | 'Black Ops One'
+  | 'Chakra Petch'
+  | 'JetBrains Mono'
+  | 'Permanent Marker';
 
 export interface FrameBorderConfig {
   color: string;
@@ -85,6 +93,16 @@ export interface BackingCardConfig {
   opacity?: number | undefined;
   radius?: number | undefined;
   borderColor?: string | undefined;
+}
+
+export interface SocialCardConfig {
+  author: string;
+  handle?: string | undefined;
+  quote: string;
+  theme: 'light' | 'dark';
+  badgeLabel?: string | undefined;
+  verified?: boolean | undefined;
+  accentColor?: string | undefined;
 }
 
 export interface TextPresetStyle {
@@ -206,6 +224,18 @@ function resolveBundledFontPath(
   }
   if (fam.includes('bangers')) {
     return path.join(FONT_DIR, 'Bangers-Regular.ttf');
+  }
+  if (fam.includes('black ops')) {
+    return path.join(FONT_DIR, 'BlackOpsOne-Regular.ttf');
+  }
+  if (fam.includes('chakra')) {
+    return path.join(FONT_DIR, 'ChakraPetch-Bold.ttf');
+  }
+  if (fam.includes('jetbrains')) {
+    return path.join(FONT_DIR, 'JetBrainsMono-ExtraBold.ttf');
+  }
+  if (fam.includes('permanent marker')) {
+    return path.join(FONT_DIR, 'PermanentMarker-Regular.ttf');
   }
   if (fam.includes('playfair')) {
     if (fontWeight >= 800) {
@@ -955,6 +985,145 @@ export function clampRectOutOfDurationCorner(rect: BoxRect): BoxRect {
       : leftCandidate;
   }
   return clamped;
+}
+
+export function computeDefaultSocialCardRect(
+  doc: CanvasDocument,
+  width = 520,
+  height = 230
+): BoxRect {
+  const w = Math.max(240, Math.min(CANVAS_WIDTH - 32, Math.round(width)));
+  const h = Math.max(140, Math.min(CANVAS_HEIGHT - 32, Math.round(height)));
+
+  interface Obstacle {
+    rect: BoxRect;
+    weight: number;
+  }
+
+  const layers = Array.isArray(doc.layers) ? doc.layers : [];
+  let headlineRect: BoxRect | null = null;
+  const obstacles: Obstacle[] = [];
+
+  for (const raw of layers) {
+    const layer = raw as {
+      id?: string;
+      type?: string;
+      visible?: boolean;
+      transform?: Partial<BoxRect>;
+    };
+    if (layer.visible === false || !layer.transform) continue;
+    const x = Number(layer.transform.x);
+    const y = Number(layer.transform.y);
+    const lw = Number(layer.transform.width);
+    const lh = Number(layer.transform.height);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(lw) ||
+      !Number.isFinite(lh) ||
+      lw <= 0 ||
+      lh <= 0
+    ) {
+      continue;
+    }
+    const rect: BoxRect = { x, y, width: lw, height: lh };
+    if (layer.id === 'headline-text') {
+      headlineRect = rect;
+      obstacles.push({ rect, weight: 2.0 });
+    } else if (layer.id === 'sub-badge') {
+      obstacles.push({ rect, weight: 1.5 });
+    } else if (
+      layer.id === 'callout-shape' ||
+      layer.id === 'screenshot-card' ||
+      layer.id === 'brand-logo'
+    ) {
+      obstacles.push({ rect, weight: 1.5 });
+    } else if (
+      !headlineRect &&
+      layer.type === 'text' &&
+      layer.id !== 'sub-badge'
+    ) {
+      headlineRect = rect;
+      obstacles.push({ rect, weight: 2.0 });
+    }
+  }
+
+  let candidates: Array<{ x: number; y: number }>;
+  if (headlineRect) {
+    const hlCenterX = headlineRect.x + headlineRect.width / 2;
+    const hlCenterY = headlineRect.y + headlineRect.height / 2;
+    if (headlineRect.width > CANVAS_WIDTH * 0.55) {
+      if (hlCenterY < CANVAS_HEIGHT / 2) {
+        // top-band headline
+        candidates = [
+          { x: 48, y: CANVAS_HEIGHT - h - 64 },
+          { x: Math.round((CANVAS_WIDTH - w) / 2), y: CANVAS_HEIGHT - h - 64 },
+          { x: CANVAS_WIDTH - w - 48, y: Math.round((CANVAS_HEIGHT - h) / 2) },
+        ];
+      } else {
+        // bottom-band headline
+        candidates = [
+          { x: 48, y: 56 },
+          { x: Math.round((CANVAS_WIDTH - w) / 2), y: 56 },
+          { x: CANVAS_WIDTH - w - 48, y: 56 },
+        ];
+      }
+    } else if (hlCenterX < CANVAS_WIDTH / 2) {
+      // left-third headline
+      candidates = [
+        { x: CANVAS_WIDTH - w - 48, y: 64 },
+        { x: CANVAS_WIDTH - w - 48, y: Math.round((CANVAS_HEIGHT - h) / 2) },
+        { x: Math.round((CANVAS_WIDTH - w) / 2), y: 56 },
+        { x: 48, y: CANVAS_HEIGHT - h - 56 },
+      ];
+    } else {
+      // right-third headline
+      candidates = [
+        { x: 48, y: CANVAS_HEIGHT - h - 64 },
+        { x: 48, y: 64 },
+        { x: 48, y: Math.round((CANVAS_HEIGHT - h) / 2) },
+      ];
+    }
+  } else {
+    candidates = [
+      {
+        x: Math.round((CANVAS_WIDTH - w) / 2),
+        y: Math.round((CANVAS_HEIGHT - h) / 2),
+      },
+    ];
+  }
+
+  let bestRect: BoxRect | null = null;
+  let bestScore = Infinity;
+
+  candidates.forEach((cand, idx) => {
+    const clampedX = Math.max(16, Math.min(CANVAS_WIDTH - w - 16, cand.x));
+    const clampedY = Math.max(16, Math.min(CANVAS_HEIGHT - h - 16, cand.y));
+    const safe = clampRectOutOfDurationCorner({
+      x: clampedX,
+      y: clampedY,
+      width: w,
+      height: h,
+    });
+    let score = idx * 0.01;
+    for (const obs of obstacles) {
+      score += intersectionArea(safe, obs.rect) * obs.weight;
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      bestRect = safe;
+    }
+  });
+
+  return (
+    bestRect ??
+    clampRectOutOfDurationCorner({
+      x: Math.round((CANVAS_WIDTH - w) / 2),
+      y: Math.round((CANVAS_HEIGHT - h) / 2),
+      width: w,
+      height: h,
+    })
+  );
 }
 
 export function padFaceBox(face: BoxRect): BoxRect {
@@ -2442,7 +2611,11 @@ export function buildHeadlineTypographySpec(
         ? 900
         : requestedFont === 'Montserrat'
           ? 900
-          : 400;
+          : requestedFont === 'JetBrains Mono'
+            ? 800
+            : requestedFont === 'Chakra Petch'
+              ? 700
+              : 400;
   } else if (
     isExtrude3d &&
     preset.fontFamily === 'Montserrat' &&
@@ -2881,9 +3054,11 @@ export function buildLayeredCanvasDocument(
 ): CanvasDocument {
   const { bet, basePlateUrl, screenshotUrl, logoUrl } = params;
   const preset = TEXT_PRESET_STYLES[bet.textPreset] ?? TEXT_PRESET_STYLES.beast;
+  const isZeroText =
+    bet.typographyDna?.textMode === 'none' && !bet.headline.trim();
   const layout = resolveOverlayLayout({
     lane: bet.textLane,
-    hasHeadline: true,
+    hasHeadline: !isZeroText,
     hasScreenshot: Boolean(screenshotUrl),
     screenshotAspectRatio: params.screenshotAspectRatio,
     hasLogo: Boolean(logoUrl),
@@ -2893,10 +3068,13 @@ export function buildLayeredCanvasDocument(
   });
   const effectiveLane = layout.effectiveLane;
   const scrim = scrimSpecForLane({ ...bet, textLane: effectiveLane });
-  const textRect = layout.headlineRect!;
-  const align = layout.headlineAlign!;
+  const textRect = layout.headlineRect ?? textBoxForLane(effectiveLane).rect;
+  const align = layout.headlineAlign ?? textBoxForLane(effectiveLane).align;
   const farFrac = headlineFarEdgeFraction(scrim.direction, textRect);
-  if (farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR > scrim.coverage) {
+  if (
+    !isZeroText &&
+    farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR > scrim.coverage
+  ) {
     scrim.coverage = Math.min(
       MAX_SCRIM_COVERAGE,
       Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
@@ -2915,8 +3093,9 @@ export function buildLayeredCanvasDocument(
           blendScrimOverWhite(scrim.color, opacityAtEdge)
         );
   if (
+    !isZeroText &&
     edgeContrastForBestInk(headlineEdgeScrimOpacity) <
-    MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+      MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
   ) {
     scrim.coverage = Math.min(
       1.0,
@@ -2969,21 +3148,23 @@ export function buildLayeredCanvasDocument(
   } as unknown as Prisma.InputJsonObject);
   layerOrder.push('bg-plate');
 
-  // 1. Directional adaptive contrast scrim (WCAG 7:1 target)
-  layers.push({
-    ...makeBaseLayerFields('adaptive-scrim', 'Contrast Scrim', 'shape', {
-      x: 0,
-      y: 0,
-      width: CANVAS_WIDTH,
-      height: CANVAS_HEIGHT,
-    }),
-    shapeType: 'rectangle',
-    fill: scrim.color,
-    stroke: 'transparent',
-    strokeWidth: 0,
-    scrimConfig: scrim,
-  } as unknown as Prisma.InputJsonObject);
-  layerOrder.push('adaptive-scrim');
+  // 1. Directional adaptive contrast scrim (omitted in zero-text mode so spectacle stays clean)
+  if (!isZeroText) {
+    layers.push({
+      ...makeBaseLayerFields('adaptive-scrim', 'Contrast Scrim', 'shape', {
+        x: 0,
+        y: 0,
+        width: CANVAS_WIDTH,
+        height: CANVAS_HEIGHT,
+      }),
+      shapeType: 'rectangle',
+      fill: scrim.color,
+      stroke: 'transparent',
+      strokeWidth: 0,
+      scrimConfig: scrim,
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('adaptive-scrim');
+  }
 
   const effectiveTextDepth: HeadlineTextDepth =
     params.textDepthOverride ?? bet.typographyDna?.textDepth ?? 'front';
@@ -2992,7 +3173,7 @@ export function buildLayeredCanvasDocument(
   const effectiveTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
 
   // 1b. Optional solid top header bar behind top-band headlines
-  if (effectiveFrameStyle === 'header-bar') {
+  if (!isZeroText && effectiveFrameStyle === 'header-bar') {
     const barH = 224;
     const barBg = effectiveTheme === 'light' ? '#FFFFFF' : '#090D16';
     const barAccent =
@@ -3085,7 +3266,163 @@ export function buildLayeredCanvasDocument(
     }
   }
 
-  // 4. Editable YouTube headline text
+  // 3b. Optional face-safe curved / hand-drawn pointer arrow (strictly BELOW headline-text)
+  const calloutArrowChoice = bet.typographyDna?.calloutArrow ?? 'none';
+  if (
+    !isZeroText &&
+    (calloutArrowChoice === 'curved' || calloutArrowChoice === 'hand-drawn')
+  ) {
+    const arrowW = 240;
+    const arrowH = 124;
+    const gap = MIN_SIBLING_GAP;
+    let direction: 'left-to-right' | 'right-to-left' = 'left-to-right';
+    let ax = textRect.x + textRect.width + gap;
+    let ay = Math.round(textRect.y + textRect.height * 0.42 - arrowH / 2);
+
+    if (effectiveLane === 'right-third') {
+      direction = 'right-to-left';
+      ax = textRect.x - gap - arrowW;
+    } else if (effectiveLane === 'top-band') {
+      ax = Math.round(textRect.x + textRect.width * 0.56);
+      ay = textRect.y + textRect.height + gap;
+    } else if (effectiveLane === 'bottom-band') {
+      ax = Math.round(textRect.x + textRect.width * 0.56);
+      ay = textRect.y - gap - arrowH;
+    }
+
+    if (layout.screenshotRect) {
+      const targetCx =
+        layout.screenshotRect.x + layout.screenshotRect.width / 2;
+      const headCx = textRect.x + textRect.width / 2;
+      direction = targetCx >= headCx ? 'left-to-right' : 'right-to-left';
+      ax =
+        direction === 'left-to-right'
+          ? textRect.x + textRect.width + gap
+          : textRect.x - gap - arrowW;
+      ay = Math.round(
+        (textRect.y +
+          textRect.height / 2 +
+          layout.screenshotRect.y +
+          layout.screenshotRect.height / 2) /
+          2 -
+          arrowH / 2
+      );
+    }
+
+    ax = Math.max(
+      CANVAS_MARGIN,
+      Math.min(CANVAS_WIDTH - CANVAS_MARGIN - arrowW, ax)
+    );
+    ay = Math.max(
+      CANVAS_MARGIN,
+      Math.min(CANVAS_HEIGHT - CANVAS_MARGIN - arrowH, ay)
+    );
+    const clampedArrowRect = clampRectOutOfDurationCorner({
+      x: ax,
+      y: ay,
+      width: arrowW,
+      height: arrowH,
+    });
+
+    const arrowStyle =
+      calloutArrowChoice === 'hand-drawn' ? 'arrow-hand-drawn' : 'arrow-curved';
+    const paddedFaces = (params.faceBoxes ?? []).map(fb => padFaceBox(fb));
+    const curveHitsFace = (bend: number): boolean => {
+      if (paddedFaces.length === 0) return false;
+      const geo = computeCurvedArrowGeometry(
+        clampedArrowRect.width,
+        clampedArrowRect.height,
+        arrowStyle,
+        direction,
+        bend
+      );
+      for (let i = 0; i <= 24; i += 1) {
+        const t = i / 24;
+        const u = 1 - t;
+        let px: number;
+        let py: number;
+        if (geo.kind === 'quadratic') {
+          px = u * u * geo.p0.x + 2 * u * t * geo.c1.x + t * t * geo.p1.x;
+          py = u * u * geo.p0.y + 2 * u * t * geo.c1.y + t * t * geo.p1.y;
+        } else {
+          px =
+            u * u * u * geo.p0.x +
+            3 * u * u * t * geo.c1.x +
+            3 * u * t * t * geo.c2!.x +
+            t * t * t * geo.p1.x;
+          py =
+            u * u * u * geo.p0.y +
+            3 * u * u * t * geo.c1.y +
+            3 * u * t * t * geo.c2!.y +
+            t * t * t * geo.p1.y;
+        }
+        const gx = clampedArrowRect.x + px;
+        const gy = clampedArrowRect.y + py;
+        const arrowPad = Math.max(
+          10,
+          Math.ceil(geo.shaftWidth * 0.5 + geo.outlineWidth)
+        );
+        const hit = paddedFaces.some(
+          f =>
+            gx >= f.x - arrowPad &&
+            gx <= f.x + f.width + arrowPad &&
+            gy >= f.y - arrowPad &&
+            gy <= f.y + f.height + arrowPad
+        );
+        if (hit) return true;
+      }
+      // Also test arrowhead vertices (p1 tip, wing1, wing2) with stroke outline pad
+      const headPts = [geo.p1, geo.wing1, geo.wing2];
+      const headPad = Math.max(6, Math.ceil(geo.outlineWidth));
+      for (const pt of headPts) {
+        const gx = clampedArrowRect.x + pt.x;
+        const gy = clampedArrowRect.y + pt.y;
+        const hit = paddedFaces.some(
+          f =>
+            gx >= f.x - headPad &&
+            gx <= f.x + f.width + headPad &&
+            gy >= f.y - headPad &&
+            gy <= f.y + f.height + headPad
+        );
+        if (hit) return true;
+      }
+      return false;
+    };
+
+    const chosenBend = !curveHitsFace(0.36)
+      ? 0.36
+      : !curveHitsFace(-0.36)
+        ? -0.36
+        : null;
+    if (chosenBend !== null) {
+      const arrowColor =
+        calloutArrowChoice === 'hand-drawn'
+          ? HEX_COLOR_RE.test(bet.palette.accent ?? '')
+            ? bet.palette.accent
+            : '#FFD600'
+          : HEX_COLOR_RE.test(bet.palette.accent ?? '')
+            ? bet.palette.accent
+            : '#FF2E2E';
+      layers.push({
+        ...makeBaseLayerFields(
+          'callout-shape',
+          calloutArrowChoice === 'hand-drawn' ? 'Marker Arrow' : 'Curved Arrow',
+          'shape',
+          clampedArrowRect
+        ),
+        shapeType: 'arrow',
+        fill: arrowColor,
+        stroke: '#0A0A0A',
+        strokeWidth: 4,
+        calloutStyle: arrowStyle,
+        calloutDirection: direction,
+        curveBend: chosenBend,
+      } as unknown as Prisma.InputJsonObject);
+      layerOrder.push('callout-shape');
+    }
+  }
+
+  // 4. Editable YouTube headline text (omitted in zero-text mode)
   const keepMixedCase = bet.typographyDna?.caseStyle === 'mixed';
   const headline =
     (keepMixedCase ? bet.headline.trim() : bet.headline.trim().toUpperCase()) ||
@@ -3095,79 +3432,88 @@ export function buildLayeredCanvasDocument(
     headline,
     resolveHeadlineMaxChars(textRect.width, effectiveLane)
   );
-  const typo = buildHeadlineTypographySpec({
-    headline,
-    preset,
-    dna: bet.typographyDna,
-    wrappedLines,
-    textAlign: align,
-    palettePrimary: bet.palette.primary,
-    paletteAccent: bet.palette.accent,
-    scrimColor: scrim.color,
-    scrimOpacity: headlineEdgeScrimOpacity,
-    isMarkerPreset: bet.textPreset === 'marker',
-  });
-  const headlineFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
-  const headlineFontWeight =
-    typo.fontWeightOverride ??
-    (headlineFontFamily === 'Montserrat' ? 900 : 400);
-  const fontSize = computeHeadlineFontSize(
-    headline,
-    effectiveLane,
-    textRect,
-    headlineFontFamily,
-    headlineFontWeight,
-    -1
-  );
+  let fontSize = 96;
+  if (!isZeroText) {
+    const typo = buildHeadlineTypographySpec({
+      headline,
+      preset,
+      dna: bet.typographyDna,
+      wrappedLines,
+      textAlign: align,
+      palettePrimary: bet.palette.primary,
+      paletteAccent: bet.palette.accent,
+      scrimColor: scrim.color,
+      scrimOpacity: headlineEdgeScrimOpacity,
+      isMarkerPreset: bet.textPreset === 'marker',
+    });
+    const headlineFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+    const headlineFontWeight =
+      typo.fontWeightOverride ??
+      (headlineFontFamily === 'Montserrat' ? 900 : 400);
+    fontSize = computeHeadlineFontSize(
+      headline,
+      effectiveLane,
+      textRect,
+      headlineFontFamily,
+      headlineFontWeight,
+      -1
+    );
 
-  layers.push({
-    ...makeBaseLayerFields('headline-text', 'Headline Text', 'text', textRect),
-    transform: {
-      ...textRect,
-      rotation: typo.rotation,
-      scaleX: 1,
-      scaleY: 1,
-      skewX: 0,
-      skewY: 0,
-    },
-    content: headline,
-    fontFamily: headlineFontFamily,
-    fontSize,
-    fontWeight: headlineFontWeight,
-    fontStyle: typo.fontStyle,
-    textAlign: align,
-    verticalAlign: 'middle',
-    fill: typo.fill,
-    ...(typo.fillGradient ? { fillGradient: typo.fillGradient } : {}),
-    stroke: typo.stroke,
-    strokeWidth: typo.strokeWidth,
-    outerStroke: typo.strokeWidth > 0,
-    letterSpacing: -1,
-    lineHeight: headlineLineHeight,
-    textDecoration: 'none',
-    textTransform: typo.textTransform ?? (keepMixedCase ? 'none' : 'uppercase'),
-    ...(typo.backgroundColor
-      ? {
-          backgroundColor: typo.backgroundColor,
-          backgroundPadding: typo.backgroundPadding ?? 14,
-        }
-      : {}),
-    ...(typo.styleRuns.length > 0 ? { styleRuns: typo.styleRuns } : {}),
-    ...(typo.extrude3d ? { extrude3d: typo.extrude3d } : {}),
-    ...(typo.slabFit ? { slabFit: true } : {}),
-    ...(typo.accentDecoration
-      ? {
-          accentDecoration: typo.accentDecoration,
-          accentDecorationColor: typo.accentDecorationColor,
-        }
-      : {}),
-    ...(typo.backingCard ? { backingCard: typo.backingCard } : {}),
-    theme: effectiveTheme,
-    textDepth: effectiveTextDepth,
-    hardShadow: typo.hardShadow,
-    liftShadow: typo.liftShadow,
-  } as unknown as Prisma.InputJsonObject);
-  layerOrder.push('headline-text');
+    layers.push({
+      ...makeBaseLayerFields(
+        'headline-text',
+        'Headline Text',
+        'text',
+        textRect
+      ),
+      transform: {
+        ...textRect,
+        rotation: typo.rotation,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      content: headline,
+      fontFamily: headlineFontFamily,
+      fontSize,
+      fontWeight: headlineFontWeight,
+      fontStyle: typo.fontStyle,
+      textAlign: align,
+      verticalAlign: 'middle',
+      fill: typo.fill,
+      ...(typo.fillGradient ? { fillGradient: typo.fillGradient } : {}),
+      stroke: typo.stroke,
+      strokeWidth: typo.strokeWidth,
+      outerStroke: typo.strokeWidth > 0,
+      letterSpacing: -1,
+      lineHeight: headlineLineHeight,
+      textDecoration: 'none',
+      textTransform:
+        typo.textTransform ?? (keepMixedCase ? 'none' : 'uppercase'),
+      ...(typo.backgroundColor
+        ? {
+            backgroundColor: typo.backgroundColor,
+            backgroundPadding: typo.backgroundPadding ?? 14,
+          }
+        : {}),
+      ...(typo.styleRuns.length > 0 ? { styleRuns: typo.styleRuns } : {}),
+      ...(typo.extrude3d ? { extrude3d: typo.extrude3d } : {}),
+      ...(typo.slabFit ? { slabFit: true } : {}),
+      ...(typo.accentDecoration
+        ? {
+            accentDecoration: typo.accentDecoration,
+            accentDecorationColor: typo.accentDecorationColor,
+          }
+        : {}),
+      ...(typo.backingCard ? { backingCard: typo.backingCard } : {}),
+      theme: effectiveTheme,
+      textDepth: effectiveTextDepth,
+      hardShadow: typo.hardShadow,
+      liftShadow: typo.liftShadow,
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('headline-text');
+  }
 
   // 4b. Optional cached foreground subject cutout placed immediately after headline
   // so Studio CanvasEngine & server compositor sandwich headline behind subject.
@@ -3209,7 +3555,7 @@ export function buildLayeredCanvasDocument(
   }
 
   // 5. Optional compact proof/stat sub-badge directly beneath headline
-  if (bet.subBadge?.trim()) {
+  if (!isZeroText && bet.subBadge?.trim()) {
     const obstacles: BoxRect[] = [];
     if (layout.screenshotRect) obstacles.push(layout.screenshotRect);
     if (layout.logoRect) obstacles.push(layout.logoRect);
@@ -3229,6 +3575,63 @@ export function buildLayeredCanvasDocument(
       layers.push(badge.layer);
       layerOrder.push('sub-badge');
     }
+  }
+
+  // 5b. Optional trademark-safe Social Quote Callout Card (monogram + circular check, NO X/Twitter marks)
+  if (bet.socialCard?.quote?.trim()) {
+    const cardW = 520;
+    const cardH = 230;
+    const cardRect = computeDefaultSocialCardRect(
+      {
+        width: CANVAS_WIDTH,
+        height: CANVAS_HEIGHT,
+        backgroundColor: '#000000',
+        layers,
+        layerOrder,
+      } as unknown as CanvasDocument,
+      cardW,
+      cardH
+    );
+    const cardTheme = bet.socialCard.theme === 'dark' ? 'dark' : 'light';
+    layers.push({
+      ...makeBaseLayerFields(
+        'social-card',
+        'Social Quote Card',
+        'shape',
+        cardRect
+      ),
+      transform: {
+        ...cardRect,
+        rotation: -2,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      shapeType: 'rectangle',
+      fill: cardTheme === 'light' ? '#FFFFFF' : '#0F1419',
+      stroke: cardTheme === 'light' ? '#E2E8F0' : '#2F3336',
+      strokeWidth: 2,
+      cornerRadius: 20,
+      socialCardConfig: {
+        author: bet.socialCard.author.trim().slice(0, 28) || 'Creator',
+        ...(bet.socialCard.handle?.trim()
+          ? { handle: bet.socialCard.handle.trim().slice(0, 28) }
+          : {}),
+        quote: bet.socialCard.quote.trim().slice(0, 90),
+        theme: cardTheme,
+        ...(bet.socialCard.badgeLabel?.trim()
+          ? { badgeLabel: bet.socialCard.badgeLabel.trim().slice(0, 16) }
+          : {}),
+        verified: Boolean(bet.socialCard.verified),
+        accentColor:
+          bet.socialCard.accentColor &&
+          HEX_COLOR_RE.test(bet.socialCard.accentColor)
+            ? bet.socialCard.accentColor
+            : '#0EA5E9',
+      },
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('social-card');
   }
 
   // 6. Optional outer colored frame border on top of all layers
@@ -3284,10 +3687,288 @@ function finiteNumOr(
 
 const VALID_CALLOUT_STYLES = new Set([
   'arrow-bold',
+  'arrow-curved',
+  'arrow-hand-drawn',
   'circle-highlight',
   'strikethrough',
   'marker-box',
 ]);
+
+export interface CurvedArrowGeometry {
+  kind: 'quadratic' | 'cubic';
+  p0: { x: number; y: number };
+  c1: { x: number; y: number };
+  c2?: { x: number; y: number };
+  p1: { x: number; y: number };
+  shaftEnd: { x: number; y: number };
+  wing1: { x: number; y: number };
+  wing2: { x: number; y: number };
+  shaftWidth: number;
+  outlineWidth: number;
+  theta: number;
+  headStyle: 'filled-triangle' | 'open-chevron';
+}
+
+/**
+ * Pure analytical Bézier arrow geometry shared identically by server SVG
+ * (`buildLayeredOverlaySvg`) and client Canvas 2D (`renderCalloutShape`).
+ */
+export function computeCurvedArrowGeometry(
+  width: number,
+  height: number,
+  style: 'arrow-curved' | 'arrow-hand-drawn',
+  direction: 'left-to-right' | 'right-to-left' = 'left-to-right',
+  curveBend = 0.36
+): CurvedArrowGeometry {
+  const w = Math.max(40, width);
+  const h = Math.max(32, height);
+  const minDim = Math.min(w, h);
+  const bend = Math.max(
+    -0.55,
+    Math.min(0.55, Number.isFinite(curveBend) ? curveBend : 0.36)
+  );
+  const isHandDrawn = style === 'arrow-hand-drawn';
+  const shaftWidth = isHandDrawn
+    ? Math.max(12, Math.min(18, minDim * 0.11))
+    : Math.max(14, Math.min(22, minDim * 0.14));
+  const outlineWidth = Math.max(3, Math.round(shaftWidth * 0.3));
+  const pad = Math.max(12, Math.round(shaftWidth * 1.1));
+  const flipX = (x: number) => (direction === 'right-to-left' ? w - x : x);
+
+  const p0 = {
+    x: flipX(pad),
+    y: bend >= 0 ? h * 0.72 : h * 0.28,
+  };
+  const p1 = {
+    x: flipX(w - pad),
+    y: bend >= 0 ? h * 0.56 : h * 0.44,
+  };
+  const chordLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+
+  if (isHandDrawn) {
+    const c1 = {
+      x: p0.x + (p1.x - p0.x) * 0.32,
+      y: p0.y - bend * chordLen * 1.15,
+    };
+    const c2 = {
+      x: p0.x + (p1.x - p0.x) * 0.72,
+      y: p1.y - bend * chordLen * 0.55,
+    };
+    const dx = p1.x - c2.x;
+    const dy = p1.y - c2.y;
+    const theta =
+      Math.hypot(dx, dy) > 1e-4
+        ? Math.atan2(dy, dx)
+        : Math.atan2(p1.y - p0.y, p1.x - p0.x);
+    const headLen = Math.max(28, Math.min(48, minDim * 0.36));
+    const wingAngle = 0.52;
+    return {
+      kind: 'cubic',
+      p0,
+      c1,
+      c2,
+      p1,
+      shaftEnd: p1,
+      wing1: {
+        x: p1.x - headLen * Math.cos(theta - wingAngle),
+        y: p1.y - headLen * Math.sin(theta - wingAngle),
+      },
+      wing2: {
+        x: p1.x - headLen * Math.cos(theta + wingAngle),
+        y: p1.y - headLen * Math.sin(theta + wingAngle),
+      },
+      shaftWidth,
+      outlineWidth,
+      theta,
+      headStyle: 'open-chevron',
+    };
+  }
+
+  const mx = (p0.x + p1.x) / 2;
+  const my = (p0.y + p1.y) / 2;
+  const c1 = { x: mx, y: my - bend * chordLen };
+  const dx = p1.x - c1.x;
+  const dy = p1.y - c1.y;
+  const theta =
+    Math.hypot(dx, dy) > 1e-4
+      ? Math.atan2(dy, dx)
+      : Math.atan2(p1.y - p0.y, p1.x - p0.x);
+  const headLen = Math.max(30, Math.min(54, minDim * 0.42));
+  const wingAngle = 0.45;
+  const shaftEnd = {
+    x: p1.x - Math.cos(theta) * headLen * 0.55,
+    y: p1.y - Math.sin(theta) * headLen * 0.55,
+  };
+  return {
+    kind: 'quadratic',
+    p0,
+    c1,
+    p1,
+    shaftEnd,
+    wing1: {
+      x: p1.x - headLen * Math.cos(theta - wingAngle),
+      y: p1.y - headLen * Math.sin(theta - wingAngle),
+    },
+    wing2: {
+      x: p1.x - headLen * Math.cos(theta + wingAngle),
+      y: p1.y - headLen * Math.sin(theta + wingAngle),
+    },
+    shaftWidth,
+    outlineWidth,
+    theta,
+    headStyle: 'filled-triangle',
+  };
+}
+
+function buildCalloutSvgParts(doc: CanvasDocument): {
+  underHeadline: string[];
+  overHeadline: string[];
+} {
+  const underHeadline: string[] = [];
+  const overHeadline: string[] = [];
+  const calloutLayer = doc.layers.find(
+    l => (l as { id?: string }).id === 'callout-shape'
+  ) as
+    | {
+        calloutStyle?:
+          | 'arrow-bold'
+          | 'arrow-curved'
+          | 'arrow-hand-drawn'
+          | 'circle-highlight'
+          | 'strikethrough'
+          | 'marker-box';
+        calloutDirection?: 'left-to-right' | 'right-to-left';
+        curveBend?: number;
+        stroke?: string;
+        fill?: string;
+        transform?: BoxRect;
+      }
+    | undefined;
+  if (
+    !calloutLayer?.calloutStyle ||
+    !VALID_CALLOUT_STYLES.has(calloutLayer.calloutStyle) ||
+    !calloutLayer.transform
+  ) {
+    return { underHeadline, overHeadline };
+  }
+  const t = calloutLayer.transform;
+  const tx = finiteNum(t.x);
+  const ty = finiteNum(t.y);
+  const tw = finiteNum(t.width);
+  const th = finiteNum(t.height);
+  if (
+    tx === null ||
+    ty === null ||
+    tw === null ||
+    th === null ||
+    tw <= 0 ||
+    th <= 0
+  ) {
+    return { underHeadline, overHeadline };
+  }
+  const strokeCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
+    ? calloutLayer.stroke!
+    : '#0A0A0A';
+  const fillCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
+    ? calloutLayer.fill!
+    : '#EF4444';
+
+  if (
+    calloutLayer.calloutStyle === 'arrow-curved' ||
+    calloutLayer.calloutStyle === 'arrow-hand-drawn'
+  ) {
+    const dir =
+      calloutLayer.calloutDirection === 'right-to-left'
+        ? 'right-to-left'
+        : 'left-to-right';
+    const bend = finiteNumOr(calloutLayer.curveBend, 0.36, -0.55, 0.55);
+    const g = computeCurvedArrowGeometry(
+      tw,
+      th,
+      calloutLayer.calloutStyle,
+      dir,
+      bend
+    );
+    const f = (n: number) => n.toFixed(1);
+    const shadowDef =
+      `<defs><filter id="arrow-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+      `<feGaussianBlur in="SourceAlpha" stdDeviation="6" result="ab" />` +
+      `<feOffset in="ab" dx="2" dy="5" result="ao" />` +
+      `<feFlood flood-color="#000000" flood-opacity="0.58" result="ac" />` +
+      `<feComposite in="ac" in2="ao" operator="in" result="as" />` +
+      `<feMerge><feMergeNode in="as" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+      `</filter></defs>`;
+
+    if (g.kind === 'cubic' && g.c2) {
+      const shaftD = `M ${f(tx + g.p0.x)} ${f(ty + g.p0.y)} C ${f(tx + g.c1.x)} ${f(ty + g.c1.y)} ${f(tx + g.c2.x)} ${f(ty + g.c2.y)} ${f(tx + g.p1.x)} ${f(ty + g.p1.y)}`;
+      const chevD = `M ${f(tx + g.wing1.x)} ${f(ty + g.wing1.y)} L ${f(tx + g.p1.x)} ${f(ty + g.p1.y)} L ${f(tx + g.wing2.x)} ${f(ty + g.wing2.y)}`;
+      const outerW = f(g.shaftWidth + g.outlineWidth * 2);
+      const innerW = f(g.shaftWidth);
+      underHeadline.push(
+        shadowDef +
+          `<g filter="url(#arrow-shadow)" fill="none" stroke-linecap="round" stroke-linejoin="round">` +
+          `<path d="${shaftD}" stroke="${strokeCol}" stroke-width="${outerW}" />` +
+          `<path d="${chevD}" stroke="${strokeCol}" stroke-width="${outerW}" />` +
+          `<path d="${shaftD}" stroke="${fillCol}" stroke-width="${innerW}" />` +
+          `<path d="${chevD}" stroke="${fillCol}" stroke-width="${innerW}" />` +
+          `</g>`
+      );
+    } else {
+      const shaftD = `M ${f(tx + g.p0.x)} ${f(ty + g.p0.y)} Q ${f(tx + g.c1.x)} ${f(ty + g.c1.y)} ${f(tx + g.shaftEnd.x)} ${f(ty + g.shaftEnd.y)}`;
+      const headPts = `${f(tx + g.p1.x)},${f(ty + g.p1.y)} ${f(tx + g.wing1.x)},${f(ty + g.wing1.y)} ${f(tx + g.wing2.x)},${f(ty + g.wing2.y)}`;
+      const outerW = f(g.shaftWidth + g.outlineWidth * 2);
+      const innerW = f(g.shaftWidth);
+      underHeadline.push(
+        shadowDef +
+          `<g filter="url(#arrow-shadow)" stroke-linecap="round" stroke-linejoin="round">` +
+          `<path d="${shaftD}" fill="none" stroke="${strokeCol}" stroke-width="${outerW}" />` +
+          `<polygon points="${headPts}" fill="${strokeCol}" stroke="${strokeCol}" stroke-width="${f(g.outlineWidth * 2)}" />` +
+          `<path d="${shaftD}" fill="none" stroke="${fillCol}" stroke-width="${innerW}" />` +
+          `<polygon points="${headPts}" fill="${fillCol}" stroke="${fillCol}" stroke-width="1" />` +
+          `</g>`
+      );
+    }
+    return { underHeadline, overHeadline };
+  }
+
+  const legacyStroke = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
+    ? calloutLayer.stroke!
+    : '#EF4444';
+  const legacyFill = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
+    ? calloutLayer.fill!
+    : legacyStroke;
+  if (calloutLayer.calloutStyle === 'circle-highlight') {
+    const cx = tx + tw / 2;
+    const cy = ty + th / 2;
+    overHeadline.push(
+      `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="#000000" stroke-width="18" />` +
+        `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="${legacyStroke}" stroke-width="10" />`
+    );
+  } else if (calloutLayer.calloutStyle === 'strikethrough') {
+    const y1 = ty + th * 0.25;
+    const y2 = ty + th * 0.75;
+    overHeadline.push(
+      `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="22" stroke-linecap="round" />` +
+        `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="${legacyStroke}" stroke-width="12" stroke-linecap="round" />`
+    );
+  } else if (calloutLayer.calloutStyle === 'marker-box') {
+    overHeadline.push(
+      `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" rx="12" fill="${legacyFill}" fill-opacity="0.22" stroke="${legacyStroke}" stroke-width="8" />`
+    );
+  } else {
+    const x1 = tx + 12;
+    const y1 = ty + th * 0.5;
+    const x2 = tx + tw - 28;
+    const y2 = ty + th * 0.5;
+    overHeadline.push(
+      `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#000000" stroke-width="24" stroke-linecap="round" />` +
+        `<polygon points="${x2 - 22},${y2 - 34} ${tx + tw},${y2} ${x2 - 22},${y2 + 34}" fill="#000000" />` +
+        `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${legacyStroke}" stroke-width="14" stroke-linecap="round" />` +
+        `<polygon points="${x2 - 18},${y2 - 26} ${tx + tw - 6},${y2} ${x2 - 18},${y2 + 26}" fill="${legacyStroke}" />`
+    );
+  }
+  return { underHeadline, overHeadline };
+}
 
 function buildScrimSvgParts(doc: CanvasDocument): string[] {
   const scrimLayer = doc.layers.find(
@@ -4207,78 +4888,11 @@ function buildPostSubjectSvgParts(doc: CanvasDocument): string[] {
     }
   }
 
-  // Optional bold YouTube callout layer (arrow / circle / strikethrough / marker-box)
-  const calloutLayer = doc.layers.find(
-    l => (l as { id?: string }).id === 'callout-shape'
-  ) as
-    | {
-        calloutStyle?:
-          | 'arrow-bold'
-          | 'circle-highlight'
-          | 'strikethrough'
-          | 'marker-box';
-        stroke?: string;
-        fill?: string;
-        transform?: BoxRect;
-      }
-    | undefined;
-  if (
-    calloutLayer?.calloutStyle &&
-    VALID_CALLOUT_STYLES.has(calloutLayer.calloutStyle) &&
-    calloutLayer.transform
-  ) {
-    const t = calloutLayer.transform;
-    const tx = finiteNum(t.x);
-    const ty = finiteNum(t.y);
-    const tw = finiteNum(t.width);
-    const th = finiteNum(t.height);
-    if (
-      tx !== null &&
-      ty !== null &&
-      tw !== null &&
-      th !== null &&
-      tw > 0 &&
-      th > 0
-    ) {
-      const strokeCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.stroke ?? '')
-        ? calloutLayer.stroke!
-        : '#EF4444';
-      const fillCol = /^#[0-9a-fA-F]{6}$/.test(calloutLayer.fill ?? '')
-        ? calloutLayer.fill!
-        : strokeCol;
-      if (calloutLayer.calloutStyle === 'circle-highlight') {
-        const cx = tx + tw / 2;
-        const cy = ty + th / 2;
-        parts.push(
-          `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="#000000" stroke-width="18" />` +
-            `<ellipse cx="${cx}" cy="${cy}" rx="${tw / 2}" ry="${th / 2}" fill="none" stroke="${strokeCol}" stroke-width="10" />`
-        );
-      } else if (calloutLayer.calloutStyle === 'strikethrough') {
-        const y1 = ty + th * 0.25;
-        const y2 = ty + th * 0.75;
-        parts.push(
-          `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="22" stroke-linecap="round" />` +
-            `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y1}" stroke="${strokeCol}" stroke-width="12" stroke-linecap="round" />`
-        );
-      } else if (calloutLayer.calloutStyle === 'marker-box') {
-        parts.push(
-          `<rect x="${tx}" y="${ty}" width="${tw}" height="${th}" rx="12" fill="${fillCol}" fill-opacity="0.22" stroke="${strokeCol}" stroke-width="8" />`
-        );
-      } else {
-        // arrow-bold pointing toward bottom-right target inside layer bbox
-        const x1 = tx + 12;
-        const y1 = ty + th * 0.5;
-        const x2 = tx + tw - 28;
-        const y2 = ty + th * 0.5;
-        parts.push(
-          `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#000000" stroke-width="24" stroke-linecap="round" />` +
-            `<polygon points="${x2 - 22},${y2 - 34} ${tx + tw},${y2} ${x2 - 22},${y2 + 34}" fill="#000000" />` +
-            `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${strokeCol}" stroke-width="14" stroke-linecap="round" />` +
-            `<polygon points="${x2 - 18},${y2 - 26} ${tx + tw - 6},${y2} ${x2 - 18},${y2 + 26}" fill="${strokeCol}" />`
-        );
-      }
-    }
-  }
+  // Legacy bold YouTube callout layer (arrow-bold / circle / strikethrough / marker-box)
+  parts.push(...buildCalloutSvgParts(doc).overHeadline);
+
+  // Optional trademark-safe Social Quote Callout Card (monogram avatar + circular check, NO X/Twitter marks)
+  parts.push(...buildSocialCardSvgParts(doc));
 
   // Optional outer colored frame border (full-bleed square outer edge + rounded inner cutout)
   const frameLayer = doc.layers.find(
@@ -4314,8 +4928,242 @@ function buildPostSubjectSvgParts(doc: CanvasDocument): string[] {
   return parts;
 }
 
+function wrapTextToWidth(
+  text: string,
+  fontFamily: string,
+  fontWeight: number,
+  fontSize: number,
+  maxWidth: number,
+  maxLines = 3
+): string[] {
+  const measure = (s: string) =>
+    measureBundledTextWidth(s, fontFamily, fontWeight, fontSize, 0);
+  const fitEllipsis = (str: string): string => {
+    if (measure(str) <= maxWidth) return str;
+    let lo = 0;
+    let hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (measure(`${str.slice(0, mid)}…`) <= maxWidth) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo > 0 ? `${str.slice(0, lo)}…` : '…';
+  };
+  const splitLongToken = (token: string): string[] => {
+    if (measure(token) <= maxWidth) return [token];
+    const chunks: string[] = [];
+    let part = '';
+    for (const ch of token) {
+      const next = part + ch;
+      if (part && measure(next) > maxWidth) {
+        chunks.push(part);
+        part = ch;
+      } else {
+        part = next;
+      }
+    }
+    if (part) chunks.push(part);
+    return chunks;
+  };
+
+  const rawWords = text.trim().split(/\s+/).filter(Boolean);
+  if (rawWords.length === 0) return [];
+  const words: string[] = [];
+  for (const rw of rawWords) {
+    words.push(...splitLongToken(rw));
+  }
+  const lines: string[] = [];
+  let cur = words[0]!;
+  for (let i = 1; i < words.length; i += 1) {
+    const next = `${cur} ${words[i]}`;
+    if (measure(next) <= maxWidth) {
+      cur = next;
+    } else {
+      lines.push(cur);
+      if (lines.length === maxLines - 1) {
+        cur = fitEllipsis(words.slice(i).join(' '));
+        break;
+      }
+      cur = words[i]!;
+    }
+  }
+  lines.push(fitEllipsis(cur));
+  return lines.slice(0, maxLines);
+}
+
+function buildSocialCardSvgParts(doc: CanvasDocument): string[] {
+  const cardLayer = doc.layers.find(
+    l =>
+      (l as { id?: string; visible?: boolean }).id === 'social-card' &&
+      (l as { visible?: boolean }).visible !== false
+  ) as
+    | {
+        socialCardConfig?: SocialCardConfig;
+        transform?: BoxRect & { rotation?: number };
+      }
+    | undefined;
+  if (!cardLayer?.socialCardConfig || !cardLayer.transform) return [];
+  const cfg = cardLayer.socialCardConfig;
+  const tx = finiteNum(cardLayer.transform.x);
+  const ty = finiteNum(cardLayer.transform.y);
+  const tw = finiteNum(cardLayer.transform.width);
+  const th = finiteNum(cardLayer.transform.height);
+  if (
+    tx === null ||
+    ty === null ||
+    tw === null ||
+    th === null ||
+    tw < 120 ||
+    th < 80
+  ) {
+    return [];
+  }
+  const rot = finiteNumOr(cardLayer.transform.rotation, 0, -15, 15);
+  const isDark = cfg.theme === 'dark';
+  const bg = isDark ? '#0F1419' : '#FFFFFF';
+  const border = isDark ? '#2F3336' : '#E2E8F0';
+  const textCol = isDark ? '#F8FAFC' : '#111827';
+  const mutedCol = isDark ? '#94A3B8' : '#64748B';
+  const accent = HEX_COLOR_RE.test(cfg.accentColor ?? '')
+    ? cfg.accentColor!
+    : '#0EA5E9';
+  const r = Math.min(20, tw / 2, th / 2);
+  const padX = Math.max(14, Math.round(28 * Math.min(1, tw / 520)));
+  const hScale = Math.min(1, th / 230);
+  const padY = Math.max(12, Math.round(24 * hScale));
+  const author = (cfg.author || 'Creator').trim().slice(0, 28);
+  const initials =
+    author
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map(s => s[0]!.toUpperCase())
+      .join('') || 'C';
+  const handle = cfg.handle?.trim().slice(0, 28);
+  const badge = cfg.badgeLabel?.trim().slice(0, 16);
+  const quoteRaw = cfg.quote.trim().slice(0, 90);
+  let qSize = quoteRaw.length > 48 ? 30 : quoteRaw.length > 28 ? 36 : 42;
+  if (hScale < 1) {
+    qSize = Math.max(18, Math.round(qSize * hScale));
+  }
+  const avatarR = Math.max(16, Math.round(24 * hScale));
+  const quoteTop =
+    ty + padY + avatarR * 2 + Math.max(12, Math.round(24 * hScale));
+  const availH = Math.max(24, ty + th - padY - quoteTop);
+  let lineStep = Math.round(qSize * 1.18);
+  while (qSize > 18 && availH < lineStep) {
+    qSize = Math.max(18, qSize - 2);
+    lineStep = Math.round(qSize * 1.18);
+  }
+  const maxLines = Math.max(1, Math.min(3, Math.floor(availH / lineStep)));
+  const quoteLines = wrapTextToWidth(
+    quoteRaw,
+    'Montserrat',
+    900,
+    qSize,
+    Math.max(60, tw - padX * 2),
+    maxLines
+  );
+  const f = (n: number) => n.toFixed(1);
+  const cx = tx + tw / 2;
+  const cy = ty + th / 2;
+  const avatarCx = tx + padX + avatarR;
+  const avatarCy = ty + padY + avatarR;
+  const authorX = avatarCx + avatarR + 14;
+  const authorY = avatarCy - (handle ? 3 : -7);
+  const authorSize = Math.max(16, Math.round(22 * hScale));
+  const authorW = measureBundledTextWidth(
+    author,
+    'Montserrat',
+    700,
+    authorSize,
+    0
+  );
+  const checkCx = authorX + authorW + 14;
+  const checkCy = authorY - Math.round(authorSize * 0.32);
+  const badgeInk =
+    hexContrastRatio('#FFFFFF', accent) >= 3.0 ? '#FFFFFF' : '#0A0A0A';
+
+  const defs =
+    `<defs>` +
+    `<filter id="social-card-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+    `<feGaussianBlur in="SourceAlpha" stdDeviation="6" result="sb1" />` +
+    `<feOffset in="sb1" dx="0" dy="6" result="so1" />` +
+    `<feFlood flood-color="#000000" flood-opacity="0.38" result="sc1" />` +
+    `<feComposite in="sc1" in2="so1" operator="in" result="sh1" />` +
+    `<feGaussianBlur in="SourceAlpha" stdDeviation="20" result="sb2" />` +
+    `<feOffset in="sb2" dx="0" dy="18" result="so2" />` +
+    `<feFlood flood-color="#000000" flood-opacity="0.52" result="sc2" />` +
+    `<feComposite in="sc2" in2="so2" operator="in" result="sh2" />` +
+    `<feMerge><feMergeNode in="sh2" /><feMergeNode in="sh1" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+    `</filter>` +
+    `<clipPath id="social-card-clip" clipPathUnits="userSpaceOnUse">` +
+    `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" />` +
+    `</clipPath>` +
+    `</defs>`;
+
+  const contentParts: string[] = [
+    `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />`,
+    `<circle cx="${f(avatarCx)}" cy="${f(avatarCy)}" r="${avatarR}" fill="${accent}" />`,
+    `<text x="${f(avatarCx)}" y="${f(avatarCy + Math.round(avatarR * 0.3))}" text-anchor="middle" font-family="Montserrat" font-size="${Math.max(14, Math.round(20 * hScale))}" font-weight="900" fill="${badgeInk}">${escapeXml(initials)}</text>`,
+    `<text x="${f(authorX)}" y="${f(authorY)}" font-family="Montserrat" font-size="${authorSize}" font-weight="700" fill="${textCol}">${escapeXml(author)}</text>`,
+  ];
+  if (cfg.verified) {
+    contentParts.push(
+      `<circle cx="${f(checkCx)}" cy="${f(checkCy)}" r="9" fill="${accent}" />` +
+        `<polyline points="${f(checkCx - 4)},${f(checkCy)} ${f(checkCx - 1)},${f(checkCy + 3)} ${f(checkCx + 4.5)},${f(checkCy - 3)}" fill="none" stroke="${badgeInk}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`
+    );
+  }
+  if (handle) {
+    contentParts.push(
+      `<text x="${f(authorX)}" y="${f(authorY + Math.max(16, Math.round(22 * hScale)))}" font-family="Montserrat" font-size="${Math.max(12, Math.round(16 * hScale))}" font-weight="400" fill="${mutedCol}">${escapeXml(handle)}</text>`
+    );
+  }
+  if (badge) {
+    const bW = Math.max(
+      76,
+      measureBundledTextWidth(badge.toUpperCase(), 'Montserrat', 700, 14, 0.5) +
+        24
+    );
+    const bH = Math.max(22, Math.round(28 * hScale));
+    const bX = tx + tw - padX - bW;
+    const bY = ty + padY + 4;
+    contentParts.push(
+      `<rect x="${f(bX)}" y="${f(bY)}" width="${f(bW)}" height="${bH}" rx="${f(bH / 2)}" ry="${f(bH / 2)}" fill="${accent}" />` +
+        `<text x="${f(bX + bW / 2)}" y="${f(bY + bH / 2 + 5)}" text-anchor="middle" font-family="Montserrat" font-size="14" font-weight="700" fill="${badgeInk}">${escapeXml(badge.toUpperCase())}</text>`
+    );
+  }
+
+  const quoteStartY = quoteTop + Math.round(qSize * 0.85);
+  quoteLines.forEach((line, idx) => {
+    contentParts.push(
+      `<text x="${f(tx + padX)}" y="${f(quoteStartY + idx * lineStep)}" font-family="Montserrat" font-size="${qSize}" font-weight="900" fill="${textCol}">${escapeXml(line)}</text>`
+    );
+  });
+
+  const groupOpen =
+    rot !== 0 ? `<g transform="rotate(${f(rot)} ${f(cx)} ${f(cy)})">` : '<g>';
+  return [
+    defs +
+      groupOpen +
+      `<g filter="url(#social-card-shadow)">` +
+      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="${bg}" />` +
+      `</g>` +
+      `<g clip-path="url(#social-card-clip)">${contentParts.join('')}</g>` +
+      `<rect x="${f(tx)}" y="${f(ty)}" width="${f(tw)}" height="${f(th)}" rx="${f(r)}" ry="${f(r)}" fill="none" stroke="${border}" stroke-width="2" />` +
+      `</g>`,
+  ];
+}
+
 function buildForegroundSvgParts(doc: CanvasDocument): string[] {
-  return [...buildHeadlineSvgParts(doc), ...buildPostSubjectSvgParts(doc)];
+  return [
+    ...buildCalloutSvgParts(doc).underHeadline,
+    ...buildHeadlineSvgParts(doc),
+    ...buildPostSubjectSvgParts(doc),
+  ];
 }
 
 const SVG_OPEN = `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" viewBox="0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}">`;
@@ -4574,8 +5422,16 @@ export async function renderLayeredPreviewPng(
     composites.push({ input: rasterizeSvg(scrimSvg), left: 0, top: 0 });
   }
 
-  // Depth sandwich: headline + clipped subject cast shadow -> foreground subject cutout
+  // Depth sandwich: under-headline pointer arrows + headline + clipped subject cast shadow -> foreground subject cutout
   if (isBehindSubjectActive && params.foregroundSubjectBuffer) {
+    const underCallouts = buildCalloutSvgParts(params.doc).underHeadline;
+    if (underCallouts.length > 0) {
+      composites.push({
+        input: rasterizeSvg(`${SVG_OPEN}${underCallouts.join('')}</svg>`),
+        left: 0,
+        top: 0,
+      });
+    }
     const headlineSvg = buildHeadlineOnlySvg(params.doc);
     if (headlineSvg) {
       const headlineBuf = rasterizeSvg(headlineSvg);

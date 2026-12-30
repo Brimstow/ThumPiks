@@ -65,6 +65,7 @@ import {
   buildHeadlineTypographySpec,
   buildSubBadgeLayer,
   clampRectOutOfDurationCorner,
+  computeDefaultSocialCardRect,
   computeHeadlineFontSize,
   computeLogoBox,
   computeScreenshotBox,
@@ -112,12 +113,15 @@ export type DeterministicEditScope =
   | 'scrim'
   | 'logo'
   | 'screenshot'
-  | 'callout';
+  | 'callout'
+  | 'social-card';
 export type PixelEditScope = 'expression' | 'bg' | 'relight';
 export type SurgicalEditScope = DeterministicEditScope | PixelEditScope;
 
 export type CalloutStyleId =
   | 'arrow-bold'
+  | 'arrow-curved'
+  | 'arrow-hand-drawn'
   | 'circle-highlight'
   | 'strikethrough'
   | 'marker-box';
@@ -146,7 +150,13 @@ export interface SurgicalEditInput {
   frameStyle?: unknown;
   frameColor?: unknown;
   theme?: unknown;
+  textMode?: unknown;
   subBadge?: unknown;
+  quote?: unknown;
+  author?: unknown;
+  handle?: unknown;
+  badgeLabel?: unknown;
+  verified?: unknown;
   scrimOpacity?: unknown;
   scrimDirection?: unknown;
   scrimColor?: unknown;
@@ -186,7 +196,13 @@ export interface ValidatedSurgicalEdit {
   frameStyle?: GraphicFrameStyle | undefined;
   frameColor?: string | undefined;
   theme?: ThumbnailThemeMode | undefined;
+  textMode?: 'headline' | 'none' | undefined;
   subBadge?: string | undefined;
+  quote?: string | undefined;
+  author?: string | undefined;
+  handle?: string | undefined;
+  badgeLabel?: string | undefined;
+  verified?: boolean | undefined;
   scrimOpacity?: number | undefined;
   scrimDirection?: 'left' | 'right' | 'top' | 'bottom' | undefined;
   scrimColor?: string | undefined;
@@ -236,6 +252,7 @@ const SUPPORTED_LAYER_IDS = new Set<string>([
   'headline-text',
   'foreground-subject',
   'sub-badge',
+  'social-card',
   'frame-border',
 ]);
 
@@ -302,8 +319,20 @@ function buildSurgicalRequestHash(
       ? { frameColor: validated.frameColor }
       : {}),
     ...(validated.theme !== undefined ? { theme: validated.theme } : {}),
+    ...(validated.textMode !== undefined
+      ? { textMode: validated.textMode }
+      : {}),
     ...(validated.subBadge !== undefined
       ? { subBadge: validated.subBadge }
+      : {}),
+    ...(validated.quote !== undefined ? { quote: validated.quote } : {}),
+    ...(validated.author !== undefined ? { author: validated.author } : {}),
+    ...(validated.handle !== undefined ? { handle: validated.handle } : {}),
+    ...(validated.badgeLabel !== undefined
+      ? { badgeLabel: validated.badgeLabel }
+      : {}),
+    ...(validated.verified !== undefined
+      ? { verified: validated.verified }
       : {}),
     ...(validated.scrimOpacity !== undefined
       ? { scrimOpacity: validated.scrimOpacity }
@@ -396,6 +425,7 @@ const DETERMINISTIC_SCOPES = new Set<string>([
   'logo',
   'screenshot',
   'callout',
+  'social-card',
 ]);
 const PIXEL_SCOPES = new Set<string>(['expression', 'bg', 'relight']);
 const VALID_PRESETS = new Set<string>([
@@ -450,6 +480,10 @@ const VALID_FONT_CHOICES = new Map<string, HeadlineFontChoice>([
   ['montserrat', 'Montserrat'],
   ['bangers', 'Bangers'],
   ['playfair display', 'Playfair Display'],
+  ['black ops one', 'Black Ops One'],
+  ['chakra petch', 'Chakra Petch'],
+  ['jetbrains mono', 'JetBrains Mono'],
+  ['permanent marker', 'Permanent Marker'],
 ]);
 const VALID_ACCENT_DECORATIONS = new Set<string>(['none', 'brush-underline']);
 const VALID_SUB_BADGE_STYLES = new Set<string>([
@@ -466,6 +500,8 @@ const VALID_FRAME_STYLES = new Set<string>([
 const VALID_THEMES = new Set<string>(['dark', 'light']);
 const VALID_CALLOUTS = new Set<string>([
   'arrow-bold',
+  'arrow-curved',
+  'arrow-hand-drawn',
   'circle-highlight',
   'strikethrough',
   'marker-box',
@@ -696,7 +732,7 @@ export function validateSurgicalEditInput(
         return errRes(
           400,
           'INVALID_FONT_FAMILY',
-          'fontFamily must be one of: auto, Anton, Bebas Neue, Montserrat, Bangers, Playfair Display'
+          'fontFamily must be one of: auto, Anton, Bebas Neue, Montserrat, Bangers, Playfair Display, Black Ops One, Chakra Petch, JetBrains Mono, Permanent Marker'
         );
       }
       fontFamily = mapped;
@@ -774,6 +810,21 @@ export function validateSurgicalEditInput(
       subBadge = trimmedBadge;
     }
 
+    const textModeRaw =
+      raw.textMode !== undefined
+        ? String(raw.textMode).trim().toLowerCase()
+        : undefined;
+    if (
+      textModeRaw !== undefined &&
+      textModeRaw !== 'headline' &&
+      textModeRaw !== 'none'
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'textMode must be one of: headline, none'
+      );
+    }
     if (
       !remove &&
       text === undefined &&
@@ -798,6 +849,7 @@ export function validateSurgicalEditInput(
       frameStyleRaw === undefined &&
       frameColor === undefined &&
       themeRaw === undefined &&
+      textModeRaw === undefined &&
       subBadge === undefined
     ) {
       return errRes(
@@ -834,6 +886,7 @@ export function validateSurgicalEditInput(
       frameStyle: frameStyleRaw as GraphicFrameStyle | undefined,
       frameColor,
       theme: themeRaw as ThumbnailThemeMode | undefined,
+      textMode: textModeRaw as 'headline' | 'none' | undefined,
       subBadge,
     };
   }
@@ -905,7 +958,7 @@ export function validateSurgicalEditInput(
       return errRes(
         400,
         'INVALID_CALLOUT',
-        'calloutStyle must be arrow-bold, circle-highlight, strikethrough, or marker-box'
+        'calloutStyle must be arrow-bold, arrow-curved, arrow-hand-drawn, circle-highlight, strikethrough, or marker-box'
       );
     }
     const color = typeof raw.color === 'string' ? raw.color.trim() : undefined;
@@ -936,6 +989,81 @@ export function validateSurgicalEditInput(
       remove,
       calloutStyle: styleRaw as CalloutStyleId | undefined,
       color,
+      x: xCheck.value,
+      y: yCheck.value,
+      width: wCheck.value,
+      height: hCheck.value,
+    };
+  }
+
+  if (scope === 'social-card') {
+    const quote =
+      typeof raw.quote === 'string'
+        ? stripNulBytes(raw.quote).trim()
+        : undefined;
+    const author =
+      typeof raw.author === 'string'
+        ? stripNulBytes(raw.author).trim()
+        : undefined;
+    const handle =
+      typeof raw.handle === 'string'
+        ? stripNulBytes(raw.handle).trim()
+        : undefined;
+    const badgeLabel =
+      typeof raw.badgeLabel === 'string'
+        ? stripNulBytes(raw.badgeLabel).trim()
+        : undefined;
+    const themeRaw =
+      raw.theme !== undefined
+        ? String(raw.theme).trim().toLowerCase()
+        : undefined;
+    if (themeRaw !== undefined && themeRaw !== 'light' && themeRaw !== 'dark') {
+      return errRes(400, 'INVALID_EDIT', 'theme must be light or dark');
+    }
+    const accentColor =
+      typeof raw.color === 'string'
+        ? raw.color.trim()
+        : typeof raw.accentColor === 'string'
+          ? raw.accentColor.trim()
+          : undefined;
+    if (accentColor !== undefined && !HEX_COLOR_RE.test(accentColor)) {
+      return errRes(400, 'INVALID_EDIT', 'color must be a #RRGGBB hex string');
+    }
+    if (
+      !remove &&
+      !quote &&
+      !author &&
+      handle === undefined &&
+      badgeLabel === undefined &&
+      themeRaw === undefined &&
+      raw.verified === undefined &&
+      accentColor === undefined
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'social-card scope requires quote/author/options or remove: true'
+      );
+    }
+    const xCheck = parseOptionalNorm(raw.x, 'x');
+    const yCheck = parseOptionalNorm(raw.y, 'y');
+    const wCheck = parseOptionalNorm(raw.width, 'width');
+    const hCheck = parseOptionalNorm(raw.height, 'height');
+    const coordErr =
+      xCheck.error || yCheck.error || wCheck.error || hCheck.error;
+    if (coordErr) return errRes(400, 'INVALID_EDIT', coordErr);
+    return {
+      scope,
+      tier,
+      remove,
+      quote: quote ? quote.slice(0, 90) : undefined,
+      author: author ? author.slice(0, 28) : undefined,
+      handle: handle !== undefined ? handle.slice(0, 28) : undefined,
+      badgeLabel:
+        badgeLabel !== undefined ? badgeLabel.slice(0, 16) : undefined,
+      theme: themeRaw as ThumbnailThemeMode | undefined,
+      verified: typeof raw.verified === 'boolean' ? raw.verified : undefined,
+      color: accentColor,
       x: xCheck.value,
       y: yCheck.value,
       width: wCheck.value,
@@ -1573,9 +1701,14 @@ export async function performSurgicalEdit(
         0
       );
     } else if (validated.scope === 'text') {
-      if (validated.remove) {
+      if (validated.remove || validated.textMode === 'none') {
         removeLayer(doc, 'headline-text');
         removeLayer(doc, 'sub-badge');
+        if (validated.textMode === 'none') {
+          removeLayer(doc, 'adaptive-scrim');
+          removeLayer(doc, 'callout-shape');
+          removeLayer(doc, 'header-bar');
+        }
         delete manifest.headline;
         delete manifest.subBadge;
       } else {
@@ -1596,6 +1729,14 @@ export async function performSurgicalEdit(
         const rawContent = (
           validated.text ?? String(existingText?.content ?? pseudoBet.headline)
         ).trim();
+        if (rawContent.length === 0) {
+          await releaseClaim();
+          return errRes(
+            400,
+            'INVALID_EDIT',
+            'Provide non-empty text when restoring headline mode on a zero-text thumbnail'
+          );
+        }
         const content =
           effectiveCaseStyle === 'mixed'
             ? rawContent
@@ -1747,6 +1888,10 @@ export async function performSurgicalEdit(
           'Montserrat',
           'Bangers',
           'Playfair Display',
+          'Black Ops One',
+          'Chakra Petch',
+          'JetBrains Mono',
+          'Permanent Marker',
         ];
         const existingFontFamily: BundledFontFamily | undefined =
           typeof existingFontFamilyRaw === 'string' &&
@@ -1778,7 +1923,11 @@ export async function performSurgicalEdit(
               ? 900
               : nextFontFamily === 'Playfair Display'
                 ? 900
-                : 400;
+                : nextFontFamily === 'JetBrains Mono'
+                  ? 800
+                  : nextFontFamily === 'Chakra Petch'
+                    ? 700
+                    : 400;
         let nextAccentDecoration: HeadlineAccentDecoration | undefined =
           validated.accentDecoration === 'none'
             ? undefined
@@ -2505,29 +2654,216 @@ export async function performSurgicalEdit(
       if (validated.remove) {
         removeLayer(doc, 'callout-shape');
       } else if (validated.calloutStyle) {
-        const rawW = Math.round((validated.width ?? 0.18) * CANVAS_WIDTH);
-        const rawH = Math.round((validated.height ?? 0.18) * CANVAS_HEIGHT);
-        const w = Math.max(60, Math.min(CANVAS_WIDTH - 32, rawW));
-        const h = Math.max(40, Math.min(CANVAS_HEIGHT - 32, rawH));
-        const rawX = Math.round((validated.x ?? 0.42) * CANVAS_WIDTH);
-        const rawY = Math.round((validated.y ?? 0.32) * CANVAS_HEIGHT);
+        const existingCallout = doc.layers.find(
+          l => (l as { id?: string }).id === 'callout-shape'
+        ) as
+          | {
+              transform?: {
+                x: number;
+                y: number;
+                width: number;
+                height: number;
+              };
+              calloutDirection?: 'left-to-right' | 'right-to-left';
+              curveBend?: number;
+            }
+          | undefined;
+        const w =
+          validated.width !== undefined
+            ? Math.max(
+                60,
+                Math.min(
+                  CANVAS_WIDTH - 32,
+                  Math.round(validated.width * CANVAS_WIDTH)
+                )
+              )
+            : (existingCallout?.transform?.width ??
+              Math.round(0.18 * CANVAS_WIDTH));
+        const h =
+          validated.height !== undefined
+            ? Math.max(
+                40,
+                Math.min(
+                  CANVAS_HEIGHT - 32,
+                  Math.round(validated.height * CANVAS_HEIGHT)
+                )
+              )
+            : (existingCallout?.transform?.height ??
+              Math.round(0.18 * CANVAS_HEIGHT));
+        const rawX =
+          validated.x !== undefined
+            ? Math.round(validated.x * CANVAS_WIDTH)
+            : (existingCallout?.transform?.x ??
+              Math.round(0.42 * CANVAS_WIDTH));
+        const rawY =
+          validated.y !== undefined
+            ? Math.round(validated.y * CANVAS_HEIGHT)
+            : (existingCallout?.transform?.y ??
+              Math.round(0.32 * CANVAS_HEIGHT));
         const rect = clampRectOutOfDurationCorner({
           x: Math.max(16, Math.min(CANVAS_WIDTH - w - 16, rawX)),
           y: Math.max(16, Math.min(CANVAS_HEIGHT - h - 16, rawY)),
           width: w,
           height: h,
         });
-        const col = validated.color ?? '#EF4444';
+        const col =
+          validated.color ??
+          (validated.calloutStyle === 'arrow-hand-drawn'
+            ? '#FFD600'
+            : '#EF4444');
+        const isPointerArrow =
+          validated.calloutStyle === 'arrow-curved' ||
+          validated.calloutStyle === 'arrow-hand-drawn';
         upsertLayer(doc, 'callout-shape', {
           ...makeBaseLayerFields('callout-shape', 'Callout', 'shape', rect),
           shapeType:
             validated.calloutStyle === 'circle-highlight'
               ? 'ellipse'
-              : 'rectangle',
+              : validated.calloutStyle === 'arrow-bold' || isPointerArrow
+                ? 'arrow'
+                : 'rectangle',
           fill: col,
-          stroke: col,
-          strokeWidth: 8,
+          stroke: isPointerArrow ? '#0A0A0A' : col,
+          strokeWidth: isPointerArrow ? 4 : 8,
           calloutStyle: validated.calloutStyle,
+          ...(isPointerArrow
+            ? {
+                calloutDirection:
+                  existingCallout?.calloutDirection ?? 'left-to-right',
+                curveBend: existingCallout?.curveBend ?? 0.36,
+              }
+            : {}),
+        } as unknown as Prisma.InputJsonObject);
+      }
+    } else if (validated.scope === 'social-card') {
+      if (validated.remove) {
+        removeLayer(doc, 'social-card');
+      } else {
+        const existingCard = doc.layers.find(
+          l => (l as { id?: string }).id === 'social-card'
+        ) as
+          | {
+              transform?: {
+                x: number;
+                y: number;
+                width: number;
+                height: number;
+                rotation?: number;
+              };
+              socialCardConfig?: {
+                author: string;
+                handle?: string;
+                quote: string;
+                theme: 'light' | 'dark';
+                badgeLabel?: string;
+                verified?: boolean;
+                accentColor?: string;
+              };
+            }
+          | undefined;
+        const prevCfg = existingCard?.socialCardConfig;
+        const nextQuote = validated.quote ?? prevCfg?.quote ?? '';
+        if (!nextQuote.trim()) {
+          await releaseClaim();
+          return errRes(
+            400,
+            'INVALID_EDIT',
+            'social-card requires a non-empty quote when creating a new card'
+          );
+        }
+        const nextTheme: 'light' | 'dark' =
+          validated.theme ?? prevCfg?.theme ?? 'light';
+        const w =
+          validated.width !== undefined
+            ? Math.max(
+                240,
+                Math.min(820, Math.round(validated.width * CANVAS_WIDTH))
+              )
+            : (existingCard?.transform?.width ?? 520);
+        const h =
+          validated.height !== undefined
+            ? Math.max(
+                140,
+                Math.min(440, Math.round(validated.height * CANVAS_HEIGHT))
+              )
+            : (existingCard?.transform?.height ?? 230);
+        const defaultRect =
+          !existingCard &&
+          validated.x === undefined &&
+          validated.y === undefined
+            ? computeDefaultSocialCardRect(doc, w, h)
+            : null;
+        const x =
+          validated.x !== undefined
+            ? Math.max(
+                16,
+                Math.min(
+                  CANVAS_WIDTH - w - 16,
+                  Math.round(validated.x * CANVAS_WIDTH)
+                )
+              )
+            : (existingCard?.transform?.x ??
+              defaultRect?.x ??
+              Math.round((CANVAS_WIDTH - w) / 2));
+        const y =
+          validated.y !== undefined
+            ? Math.max(
+                16,
+                Math.min(
+                  CANVAS_HEIGHT - h - 16,
+                  Math.round(validated.y * CANVAS_HEIGHT)
+                )
+              )
+            : (existingCard?.transform?.y ??
+              defaultRect?.y ??
+              Math.round((CANVAS_HEIGHT - h) / 2));
+        const rect = clampRectOutOfDurationCorner({
+          x,
+          y,
+          width: w,
+          height: h,
+        });
+        upsertLayer(doc, 'social-card', {
+          ...makeBaseLayerFields(
+            'social-card',
+            'Social Quote Card',
+            'shape',
+            rect
+          ),
+          transform: {
+            ...rect,
+            rotation: existingCard?.transform?.rotation ?? -2,
+            scaleX: 1,
+            scaleY: 1,
+            skewX: 0,
+            skewY: 0,
+          },
+          shapeType: 'rectangle',
+          fill: nextTheme === 'light' ? '#FFFFFF' : '#0F1419',
+          stroke: nextTheme === 'light' ? '#E2E8F0' : '#2F3336',
+          strokeWidth: 2,
+          cornerRadius: 20,
+          socialCardConfig: {
+            author: validated.author ?? prevCfg?.author ?? 'Creator',
+            ...(validated.handle !== undefined
+              ? validated.handle
+                ? { handle: validated.handle }
+                : {}
+              : prevCfg?.handle
+                ? { handle: prevCfg.handle }
+                : {}),
+            quote: nextQuote,
+            theme: nextTheme,
+            ...(validated.badgeLabel !== undefined
+              ? validated.badgeLabel
+                ? { badgeLabel: validated.badgeLabel }
+                : {}
+              : prevCfg?.badgeLabel
+                ? { badgeLabel: prevCfg.badgeLabel }
+                : {}),
+            verified: validated.verified ?? prevCfg?.verified ?? false,
+            accentColor: validated.color ?? prevCfg?.accentColor ?? '#0EA5E9',
+          },
         } as unknown as Prisma.InputJsonObject);
       }
     }

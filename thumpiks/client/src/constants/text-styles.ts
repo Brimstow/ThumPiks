@@ -10,6 +10,7 @@ export interface ThumbnailFont {
   label: string;
   value: string;
   category: 'display' | 'sans' | 'serif' | 'handwritten';
+  defaultWeight?: number;
 }
 
 export interface TextStylePreset {
@@ -36,16 +37,19 @@ export interface TextStylePreset {
 
 export const THUMBNAIL_FONTS: ThumbnailFont[] = [
   // Display fonts (YouTube thumbnail staples)
-  { label: 'Anton', value: "'Anton', sans-serif", category: 'display' },
-  { label: 'Archivo Black', value: "'Archivo Black', sans-serif", category: 'display' },
-  { label: 'Bebas Neue', value: "'Bebas Neue', sans-serif", category: 'display' },
+  { label: 'Anton', value: "'Anton', sans-serif", category: 'display', defaultWeight: 400 },
+  { label: 'Archivo Black', value: "'Archivo Black', sans-serif", category: 'display', defaultWeight: 400 },
+  { label: 'Bebas Neue', value: "'Bebas Neue', sans-serif", category: 'display', defaultWeight: 400 },
   { label: 'Oswald', value: "'Oswald', sans-serif", category: 'display' },
   { label: 'Impact', value: 'Impact, Arial Black, sans-serif', category: 'display' },
-  { label: 'Bangers', value: "'Bangers', cursive", category: 'display' },
+  { label: 'Bangers', value: "'Bangers', cursive", category: 'display', defaultWeight: 400 },
+  { label: 'Black Ops One', value: "'Black Ops One', sans-serif", category: 'display', defaultWeight: 400 },
+  { label: 'Chakra Petch', value: "'Chakra Petch', sans-serif", category: 'display', defaultWeight: 700 },
   // Handwritten
-  { label: 'Permanent Marker', value: "'Permanent Marker', cursive", category: 'handwritten' },
+  { label: 'Permanent Marker', value: "'Permanent Marker', cursive", category: 'handwritten', defaultWeight: 400 },
   // Sans-serif
   { label: 'Montserrat', value: "'Montserrat', sans-serif", category: 'sans' },
+  { label: 'JetBrains Mono', value: "'JetBrains Mono', monospace", category: 'sans', defaultWeight: 800 },
   { label: 'Inter', value: "'Inter', sans-serif", category: 'sans' },
   { label: 'Poppins', value: "'Poppins', sans-serif", category: 'sans' },
   { label: 'Arial', value: 'Arial, Helvetica, sans-serif', category: 'sans' },

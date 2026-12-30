@@ -127,6 +127,7 @@ export interface GenerateVariantsInput {
   brandKit?: unknown;
   layered?: unknown;
   headline?: unknown;
+  noText?: unknown;
   assets?: unknown;
 }
 
@@ -139,6 +140,7 @@ export interface ValidatedVariantsInput {
   brandKit?: string | boolean;
   layered: boolean;
   headline?: string;
+  noText?: boolean;
   assets?: ValidatedVariantAssets;
 }
 
@@ -154,6 +156,7 @@ export interface GeneratedVariantSummary {
   archetype?: string;
   textLane?: string;
   headline?: string;
+  noText?: boolean;
 }
 
 export interface GenerateVariantsResponseBody {
@@ -465,6 +468,7 @@ function validateVariantInput(
     }
   }
 
+  const noText = raw.noText === true;
   return {
     prompt,
     variants: variantsRaw,
@@ -474,6 +478,7 @@ function validateVariantInput(
     ...(brandKit !== undefined ? { brandKit } : {}),
     layered,
     ...(headline !== undefined ? { headline } : {}),
+    ...(noText ? { noText: true } : {}),
     ...(assets !== undefined ? { assets } : {}),
   };
 }
@@ -1597,6 +1602,7 @@ export async function generateThumbnailVariants(
         style: validated.style,
         variants: validated.variants,
         ...(validated.headline ? { headlineOverride: validated.headline } : {}),
+        ...(validated.noText ? { noText: true } : {}),
         brandContext,
         hasFaceRefs: resolvedAssets.faceDataUris.length > 0,
         faceRefCount: resolvedAssets.faceDataUris.length,
@@ -1722,7 +1728,7 @@ export async function generateThumbnailVariants(
           ...(resolvedAssets.faceDataUris.length > 0
             ? { referenceImages: resolvedAssets.faceDataUris }
             : {}),
-          ...(validated.layered ? { textFree: true } : {}),
+          ...(validated.layered || validated.noText ? { textFree: true } : {}),
         });
 
         const targetProjectId = await getOrCreateTargetProjectId();

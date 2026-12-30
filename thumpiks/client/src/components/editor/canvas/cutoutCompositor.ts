@@ -498,6 +498,229 @@ export function renderEnhancedImageLayer(
   }
 }
 
+/** Renders a trademark-safe social quote callout card (monogram + circular check, NO X/Twitter marks). */
+export function renderSocialCardLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer
+): void {
+  const cfg = layer.socialCardConfig;
+  if (!cfg) return;
+  const { width: w, height: h } = layer.transform;
+  const isDark = cfg.theme === 'dark';
+  const bg = isDark ? '#0F1419' : '#FFFFFF';
+  const border = isDark ? '#2F3336' : '#E2E8F0';
+  const textCol = isDark ? '#F8FAFC' : '#111827';
+  const mutedCol = isDark ? '#94A3B8' : '#64748B';
+  const accent = cfg.accentColor || '#0EA5E9';
+  const radius = Math.min(20, w / 2, h / 2);
+  const padX = Math.max(14, Math.round(28 * Math.min(1, w / 520)));
+  const hScale = Math.min(1, h / 230);
+  const padY = Math.max(12, Math.round(24 * hScale));
+  const author = (cfg.author || 'Creator').trim().slice(0, 28);
+  const initials =
+    author
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0]!.toUpperCase())
+      .join('') || 'C';
+  const handle = cfg.handle?.trim().slice(0, 28);
+  const badge = cfg.badgeLabel?.trim().slice(0, 16);
+  const quoteRaw = cfg.quote.trim().slice(0, 90);
+  let qSize = quoteRaw.length > 48 ? 30 : quoteRaw.length > 28 ? 36 : 42;
+  if (hScale < 1) {
+    qSize = Math.max(18, Math.round(qSize * hScale));
+  }
+
+  // Dual shadow pass (unclipped)
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.48)';
+  ctx.shadowBlur = 32;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 16;
+  roundRectPath(ctx, 0, 0, w, h, radius);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.restore();
+
+  // Clipped interior content
+  ctx.save();
+  roundRectPath(ctx, 0, 0, w, h, radius);
+  ctx.clip();
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const avatarR = Math.max(16, Math.round(24 * hScale));
+  const avatarCx = padX + avatarR;
+  const avatarCy = padY + avatarR;
+  ctx.fillStyle = accent;
+  ctx.beginPath();
+  ctx.arc(avatarCx, avatarCy, avatarR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Exact WCAG sRGB relative luminance + contrast ratio matching server hexContrastRatio('#FFFFFF', accent) >= 3.0
+  const srgbToLinear = (channel: number): number => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const hex = accent.replace(/^#/, '');
+  const ar = parseInt(hex.slice(0, 2), 16);
+  const ag = parseInt(hex.slice(2, 4), 16);
+  const ab = parseInt(hex.slice(4, 6), 16);
+  const rVal = Number.isFinite(ar) ? ar : 14;
+  const gVal = Number.isFinite(ag) ? ag : 165;
+  const bVal = Number.isFinite(ab) ? ab : 233;
+  const relLum =
+    0.2126 * srgbToLinear(rVal) +
+    0.7152 * srgbToLinear(gVal) +
+    0.0722 * srgbToLinear(bVal);
+  const whiteContrast = 1.05 / (relLum + 0.05);
+  const badgeInk = whiteContrast >= 3.0 ? '#FFFFFF' : '#0A0A0A';
+
+  ctx.fillStyle = badgeInk;
+  ctx.font = `900 ${Math.max(14, Math.round(20 * hScale))}px "Montserrat", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(initials, avatarCx, avatarCy + 1);
+
+  const authorX = avatarCx + avatarR + 14;
+  const authorY = avatarCy - (handle ? 3 : -7);
+  const authorSize = Math.max(16, Math.round(22 * hScale));
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = `700 ${authorSize}px "Montserrat", sans-serif`;
+  ctx.fillStyle = textCol;
+  ctx.fillText(author, authorX, authorY);
+
+  if (cfg.verified) {
+    const authorW = ctx.measureText(author).width;
+    const checkCx = authorX + authorW + 14;
+    const checkCy = authorY - Math.round(authorSize * 0.32);
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(checkCx, checkCy, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = badgeInk;
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(checkCx - 4, checkCy);
+    ctx.lineTo(checkCx - 1, checkCy + 3);
+    ctx.lineTo(checkCx + 4.5, checkCy - 3);
+    ctx.stroke();
+  }
+
+  if (handle) {
+    ctx.font = `400 ${Math.max(12, Math.round(16 * hScale))}px "Montserrat", sans-serif`;
+    ctx.fillStyle = mutedCol;
+    ctx.fillText(handle, authorX, authorY + Math.max(16, Math.round(22 * hScale)));
+  }
+
+  if (badge) {
+    const up = badge.toUpperCase();
+    ctx.font = '700 14px "Montserrat", sans-serif';
+    const bW = Math.max(76, ctx.measureText(up).width + 24);
+    const bH = Math.max(22, Math.round(28 * hScale));
+    const bX = w - padX - bW;
+    const bY = padY + 4;
+    roundRectPath(ctx, bX, bY, bW, bH, bH / 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    ctx.fillStyle = badgeInk;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(up, bX + bW / 2, bY + bH / 2 + 1);
+  }
+
+  // Wrapped quote body with unbroken-word splitting & adaptive height budget
+  const quoteTop = padY + avatarR * 2 + Math.max(12, Math.round(24 * hScale));
+  const availH = Math.max(24, h - padY - quoteTop);
+  let lineStep = Math.round(qSize * 1.18);
+  while (qSize > 18 && availH < lineStep) {
+    qSize = Math.max(18, qSize - 2);
+    lineStep = Math.round(qSize * 1.18);
+  }
+  const maxLines = Math.max(1, Math.min(3, Math.floor(availH / lineStep)));
+  const maxQuoteW = Math.max(60, w - padX * 2);
+
+  ctx.font = `900 ${qSize}px "Montserrat", sans-serif`;
+  ctx.fillStyle = textCol;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+
+  const fitEllipsis = (str: string): string => {
+    if (ctx.measureText(str).width <= maxQuoteW) return str;
+    let lo = 0;
+    let hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(`${str.slice(0, mid)}…`).width <= maxQuoteW) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo > 0 ? `${str.slice(0, lo)}…` : '…';
+  };
+
+  const splitLongToken = (token: string): string[] => {
+    if (ctx.measureText(token).width <= maxQuoteW) return [token];
+    const chunks: string[] = [];
+    let part = '';
+    for (const ch of token) {
+      const next = part + ch;
+      if (part && ctx.measureText(next).width > maxQuoteW) {
+        chunks.push(part);
+        part = ch;
+      } else {
+        part = next;
+      }
+    }
+    if (part) chunks.push(part);
+    return chunks;
+  };
+
+  const rawWords = quoteRaw.split(/\s+/).filter(Boolean);
+  const tokens: string[] = [];
+  for (const rw of rawWords) {
+    tokens.push(...splitLongToken(rw));
+  }
+
+  const lines: string[] = [];
+  if (tokens.length > 0) {
+    let cur = tokens[0]!;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const next = `${cur} ${tokens[i]}`;
+      if (ctx.measureText(next).width <= maxQuoteW) {
+        cur = next;
+      } else {
+        lines.push(cur);
+        if (lines.length === maxLines - 1) {
+          cur = fitEllipsis(tokens.slice(i).join(' '));
+          break;
+        }
+        cur = tokens[i]!;
+      }
+    }
+    lines.push(fitEllipsis(cur));
+  }
+
+  const quoteStartY = quoteTop + Math.round(qSize * 0.85);
+  lines.slice(0, maxLines).forEach((line, idx) => {
+    ctx.fillText(line, padX, quoteStartY + idx * lineStep);
+  });
+  ctx.restore();
+
+  // Crisp border OUTSIDE clip
+  ctx.save();
+  roundRectPath(ctx, 0, 0, w, h, radius);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}
+
 /** Renders bold YouTube-native callout shapes (arrow, circle highlight, strikethrough, marker box). */
 export function renderCalloutShape(
   ctx: CanvasRenderingContext2D,
@@ -536,6 +759,128 @@ export function renderCalloutShape(
       ctx.lineWidth = sw;
       ctx.stroke();
       ctx.fill();
+      break;
+    }
+    case 'arrow-curved':
+    case 'arrow-hand-drawn': {
+      // Exact analytical Bézier geometry parity with server `computeCurvedArrowGeometry`
+      const isHandDrawn = layer.calloutStyle === 'arrow-hand-drawn';
+      const minDim = Math.min(Math.max(40, w), Math.max(32, h));
+      const rawBend =
+        typeof layer.curveBend === 'number' && Number.isFinite(layer.curveBend)
+          ? layer.curveBend
+          : 0.36;
+      const bend = Math.max(-0.55, Math.min(0.55, rawBend));
+      const dir = layer.calloutDirection === 'right-to-left' ? 'right-to-left' : 'left-to-right';
+      const shaftWidth = isHandDrawn
+        ? Math.max(12, Math.min(18, minDim * 0.11))
+        : Math.max(14, Math.min(22, minDim * 0.14));
+      const outlineWidth = Math.max(3, Math.round(shaftWidth * 0.3));
+      const pad = Math.max(12, Math.round(shaftWidth * 1.1));
+      const flipX = (x: number) => (dir === 'right-to-left' ? w - x : x);
+      const p0 = { x: flipX(pad), y: bend >= 0 ? h * 0.72 : h * 0.28 };
+      const p1 = { x: flipX(w - pad), y: bend >= 0 ? h * 0.56 : h * 0.44 };
+      const chordLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const outlineCol = layer.stroke || '#0A0A0A';
+
+      if (isHandDrawn) {
+        const c1 = {
+          x: p0.x + (p1.x - p0.x) * 0.32,
+          y: p0.y - bend * chordLen * 1.15,
+        };
+        const c2 = {
+          x: p0.x + (p1.x - p0.x) * 0.72,
+          y: p1.y - bend * chordLen * 0.55,
+        };
+        const dx = p1.x - c2.x;
+        const dy = p1.y - c2.y;
+        const theta =
+          Math.hypot(dx, dy) > 1e-4 ? Math.atan2(dy, dx) : Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        const headLen = Math.max(28, Math.min(48, minDim * 0.36));
+        const wingAngle = 0.52;
+        const w1 = {
+          x: p1.x - headLen * Math.cos(theta - wingAngle),
+          y: p1.y - headLen * Math.sin(theta - wingAngle),
+        };
+        const w2 = {
+          x: p1.x - headLen * Math.cos(theta + wingAngle),
+          y: p1.y - headLen * Math.sin(theta + wingAngle),
+        };
+        const drawStroke = (col: string, lw: number) => {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, p1.x, p1.y);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(w1.x, w1.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.lineTo(w2.x, w2.y);
+          ctx.stroke();
+        };
+        drawStroke(outlineCol, shaftWidth + outlineWidth * 2);
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        drawStroke(fill, shaftWidth);
+      } else {
+        const c1 = { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 - bend * chordLen };
+        const dx = p1.x - c1.x;
+        const dy = p1.y - c1.y;
+        const theta =
+          Math.hypot(dx, dy) > 1e-4 ? Math.atan2(dy, dx) : Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        const headLen = Math.max(30, Math.min(54, minDim * 0.42));
+        const wingAngle = 0.45;
+        const shaftEnd = {
+          x: p1.x - Math.cos(theta) * headLen * 0.55,
+          y: p1.y - Math.sin(theta) * headLen * 0.55,
+        };
+        const w1 = {
+          x: p1.x - headLen * Math.cos(theta - wingAngle),
+          y: p1.y - headLen * Math.sin(theta - wingAngle),
+        };
+        const w2 = {
+          x: p1.x - headLen * Math.cos(theta + wingAngle),
+          y: p1.y - headLen * Math.sin(theta + wingAngle),
+        };
+        ctx.strokeStyle = outlineCol;
+        ctx.lineWidth = shaftWidth + outlineWidth * 2;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.quadraticCurveTo(c1.x, c1.y, shaftEnd.x, shaftEnd.y);
+        ctx.stroke();
+        ctx.fillStyle = outlineCol;
+        ctx.lineWidth = outlineWidth * 2;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(w1.x, w1.y);
+        ctx.lineTo(w2.x, w2.y);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.fill();
+
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.strokeStyle = fill;
+        ctx.lineWidth = shaftWidth;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.quadraticCurveTo(c1.x, c1.y, shaftEnd.x, shaftEnd.y);
+        ctx.stroke();
+        ctx.fillStyle = fill;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(w1.x, w1.y);
+        ctx.lineTo(w2.x, w2.y);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.fill();
+      }
       break;
     }
     case 'circle-highlight': {

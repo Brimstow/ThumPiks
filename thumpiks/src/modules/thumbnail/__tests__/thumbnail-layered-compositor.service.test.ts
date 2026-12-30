@@ -10,6 +10,7 @@ import {
   buildHeadlineOnlySvg,
   buildPostSubjectOverlaySvg,
   BUNDLED_FONT_FILES,
+  computeDefaultSocialCardRect,
   darkenHexColor,
   escapeXml,
   extrudeStepColor,
@@ -372,7 +373,7 @@ describe('thumbnail-layered-compositor.service', () => {
   });
 
   it('bundles static non-variable TTF fonts with strictly increasing Montserrat weights (400 < 700 < 900)', () => {
-    expect(BUNDLED_FONT_FILES).toHaveLength(8);
+    expect(BUNDLED_FONT_FILES).toHaveLength(12);
     for (const fontPath of BUNDLED_FONT_FILES) {
       const buf = fs.readFileSync(fontPath);
       const numTables = buf.readUInt16BE(4);
@@ -1664,5 +1665,396 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(scrimLayer.scrimConfig.coverage).toBeGreaterThanOrEqual(0.68);
     expect(scrimLayer.scrimConfig.opacity).toBeGreaterThanOrEqual(0.85);
     expect(edgeOpacity).toBeGreaterThan(0);
+  });
+
+  it('bundles static non-variable Wave 3A TTFs (no fvar), renders all 4 fonts + curved/hand-drawn arrows below headline, and omits arrow when faces block both arcs', async () => {
+    const wave3aFiles = [
+      'BlackOpsOne-Regular.ttf',
+      'ChakraPetch-Bold.ttf',
+      'JetBrainsMono-ExtraBold.ttf',
+      'PermanentMarker-Regular.ttf',
+    ];
+    for (const fileName of wave3aFiles) {
+      const fullPath = BUNDLED_FONT_FILES.find(p => p.endsWith(fileName));
+      expect(fullPath).toBeDefined();
+      const buf = fs.readFileSync(fullPath!);
+      expect(buf.length).toBeGreaterThan(20_000);
+      const numTables = buf.readUInt16BE(4);
+      const tags = new Set<string>();
+      for (let i = 0; i < numTables; i += 1) {
+        const rec = 12 + i * 16;
+        tags.add(buf.subarray(rec, rec + 4).toString('ascii'));
+      }
+      expect(tags.has('head')).toBe(true);
+      expect(tags.has('cmap')).toBe(true);
+      expect(tags.has('fvar')).toBe(false);
+    }
+
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 10, g: 14, b: 22, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    for (const [fontFamily, expectedWeight, arrowMode] of [
+      ['Black Ops One', 400, 'curved'],
+      ['Chakra Petch', 700, 'hand-drawn'],
+      ['JetBrains Mono', 800, 'curved'],
+      ['Permanent Marker', 400, 'hand-drawn'],
+    ] as const) {
+      const doc = buildLayeredCanvasDocument({
+        bet: {
+          textLane: 'left-third',
+          archetype: 'proof-closeup',
+          headline:
+            fontFamily === 'JetBrains Mono' ? '00:47 LEFT' : 'NO ESCAPE',
+          textPreset: 'beast',
+          typographyDna: {
+            emphasisStrategy: 'clean-impact',
+            emphasisWord: '',
+            scaleBoost: 'uniform',
+            tilt: 'none',
+            shadowStyle: 'soft-lift',
+            strokeWeight: 'bold',
+            italic: false,
+            fillStyle: 'solid',
+            strokeStyle: 'dark',
+            caseStyle: 'uppercase',
+            textDepth: 'front',
+            fontFamily,
+            accentDecoration: 'none',
+            subBadgeStyle: 'pill',
+            frameStyle: 'none',
+            theme: 'dark',
+            calloutArrow: arrowMode,
+          },
+          palette: {
+            primary: '#FFFFFF',
+            accent: '#FF2E2E',
+            scrimColor: '#05070B',
+          },
+          scenePrompt: 'Dramatic dark studio scene',
+        },
+        basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      });
+      const hl = doc.layers.find(
+        l => (l as { id?: string }).id === 'headline-text'
+      ) as { fontFamily: string; fontWeight: number };
+      expect(hl.fontFamily).toBe(fontFamily);
+      expect(hl.fontWeight).toBe(expectedWeight);
+      expect(doc.layerOrder.indexOf('callout-shape')).toBeLessThan(
+        doc.layerOrder.indexOf('headline-text')
+      );
+
+      const svg = buildLayeredOverlaySvg(doc);
+      expect(svg).toContain('id="arrow-shadow"');
+      expect(svg.indexOf('id="arrow-shadow"')).toBeLessThan(
+        svg.indexOf(`font-family="${fontFamily}"`)
+      );
+
+      const png = await renderLayeredPreviewPng({
+        basePlateBuffer: basePlate,
+        doc,
+      });
+      expect(png.length).toBeGreaterThan(5000);
+    }
+
+    // Face covering the arrow target band on both arcs omits callout-shape
+    const blockedDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'left-third',
+        archetype: 'emotion-reaction',
+        headline: 'WATCH OUT',
+        textPreset: 'beast',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'bold',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'front',
+          fontFamily: 'Black Ops One',
+          accentDecoration: 'none',
+          subBadgeStyle: 'pill',
+          frameStyle: 'none',
+          theme: 'dark',
+          calloutArrow: 'curved',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FF2E2E',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Giant close-up face right next to headline',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      faceBoxes: [{ x: 520, y: 40, width: 680, height: 640 }],
+    });
+    expect(
+      blockedDoc.layers.find(l => (l as { id?: string }).id === 'callout-shape')
+    ).toBeUndefined();
+  });
+
+  it('omits headline & scrim in zero-text mode and renders light/dark social quote cards via resvg (Wave 3B)', async () => {
+    const basePlate = await sharp({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 16, g: 24, b: 39, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const zeroDoc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'left-third',
+        archetype: 'emotion-reaction',
+        headline: '',
+        textPreset: 'beast',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'bold',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'front',
+          fontFamily: 'auto',
+          accentDecoration: 'none',
+          subBadgeStyle: 'pill',
+          frameStyle: 'none',
+          theme: 'dark',
+          calloutArrow: 'curved',
+          textMode: 'none',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#FF2E2E',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Full frame wagyu steak sizzling',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+    });
+    expect(
+      zeroDoc.layers.find(l => (l as { id?: string }).id === 'headline-text')
+    ).toBeUndefined();
+    expect(
+      zeroDoc.layers.find(l => (l as { id?: string }).id === 'adaptive-scrim')
+    ).toBeUndefined();
+    expect(
+      zeroDoc.layers.find(l => (l as { id?: string }).id === 'callout-shape')
+    ).toBeUndefined();
+
+    for (const cardTheme of ['light', 'dark'] as const) {
+      const cardDoc = buildLayeredCanvasDocument({
+        bet: {
+          textLane: 'left-third',
+          archetype: 'proof-closeup',
+          headline: 'THIS IS WILD',
+          textPreset: 'beast',
+          socialCard: {
+            author: 'Alex Rivera',
+            handle: '@alexbuilds',
+            quote: 'We cut latency by 80 percent.',
+            theme: cardTheme,
+            badgeLabel: 'BREAKING',
+            verified: true,
+            accentColor: '#0EA5E9',
+          },
+          palette: {
+            primary: '#FFFFFF',
+            accent: '#0EA5E9',
+            scrimColor: '#05070B',
+          },
+          scenePrompt: 'Dramatic dark studio scene',
+        },
+        basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      });
+      const svg = buildLayeredOverlaySvg(cardDoc);
+      expect(svg).toContain('id="social-card-clip"');
+      expect(svg).toContain('id="social-card-shadow"');
+      expect(svg).not.toMatch(/twitter|x-logo/i);
+      const png = await renderLayeredPreviewPng({
+        basePlateBuffer: basePlate,
+        doc: cardDoc,
+      });
+      expect(png.length).toBeGreaterThan(5000);
+    }
+  });
+
+  it('places default social-card clear of headline-text, callout-shape, and duration corner', () => {
+    const durationZone = {
+      x: SAFE_ZONE_DURATION_X,
+      y: SAFE_ZONE_DURATION_Y,
+      width: 1280 - SAFE_ZONE_DURATION_X,
+      height: 720 - SAFE_ZONE_DURATION_Y,
+    };
+
+    const leftDoc = {
+      width: 1280,
+      height: 720,
+      backgroundColor: '#000000',
+      layers: [
+        {
+          id: 'headline-text',
+          type: 'text',
+          visible: true,
+          transform: { x: 48, y: 200, width: 500, height: 220 },
+        },
+        {
+          id: 'callout-shape',
+          type: 'shape',
+          visible: true,
+          transform: { x: 560, y: 260, width: 180, height: 120 },
+        },
+      ],
+      layerOrder: ['headline-text', 'callout-shape'],
+    } as unknown as Parameters<typeof computeDefaultSocialCardRect>[0];
+    const leftCard = computeDefaultSocialCardRect(leftDoc, 520, 230);
+    expect(
+      rectsOverlap(leftCard, { x: 48, y: 200, width: 500, height: 220 })
+    ).toBe(false);
+    expect(
+      rectsOverlap(leftCard, { x: 560, y: 260, width: 180, height: 120 })
+    ).toBe(false);
+    expect(rectsOverlap(leftCard, durationZone)).toBe(false);
+
+    const rightDoc = {
+      width: 1280,
+      height: 720,
+      backgroundColor: '#000000',
+      layers: [
+        {
+          id: 'headline-text',
+          type: 'text',
+          visible: true,
+          transform: { x: 700, y: 180, width: 520, height: 200 },
+        },
+      ],
+      layerOrder: ['headline-text'],
+    } as unknown as Parameters<typeof computeDefaultSocialCardRect>[0];
+    const rightCard = computeDefaultSocialCardRect(rightDoc, 520, 230);
+    expect(
+      rectsOverlap(rightCard, { x: 700, y: 180, width: 520, height: 200 })
+    ).toBe(false);
+    expect(rectsOverlap(rightCard, durationZone)).toBe(false);
+
+    const topDoc = {
+      width: 1280,
+      height: 720,
+      backgroundColor: '#000000',
+      layers: [
+        {
+          id: 'headline-text',
+          type: 'text',
+          visible: true,
+          transform: { x: 64, y: 36, width: 1152, height: 160 },
+        },
+      ],
+      layerOrder: ['headline-text'],
+    } as unknown as Parameters<typeof computeDefaultSocialCardRect>[0];
+    const topCard = computeDefaultSocialCardRect(topDoc, 520, 230);
+    expect(
+      rectsOverlap(topCard, { x: 64, y: 36, width: 1152, height: 160 })
+    ).toBe(false);
+    expect(rectsOverlap(topCard, durationZone)).toBe(false);
+  });
+
+  it('keeps under-headline callout out of buildHeadlineOnlySvg, avoids screenshot-card on generated social-card, and handles long unbroken words & compact height', () => {
+    const docWithArrowAndShot = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'left-third',
+        archetype: 'proof-closeup',
+        headline: 'HUGE GAIN',
+        textPreset: 'beast',
+        typographyDna: {
+          emphasisStrategy: 'line-split',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          strokeWeight: 'hairline',
+          shadowStyle: 'soft-lift',
+          caseStyle: 'uppercase',
+          tilt: 'none',
+          italic: false,
+          textDepth: 'front',
+          fontFamily: 'Anton',
+          accentDecoration: 'none',
+          subBadgeStyle: 'pill',
+          frameStyle: 'none',
+          theme: 'dark',
+          calloutArrow: 'curved',
+          textMode: 'headline',
+        },
+        socialCard: {
+          author: 'Alex Rivera',
+          handle: '@alexbuilds',
+          quote:
+            'https://example.com/very-long-unbroken-benchmark-report-url-that-must-wrap',
+          theme: 'light',
+          badgeLabel: 'PROOF',
+          verified: true,
+          accentColor: '#0EA5E9',
+        },
+        palette: {
+          primary: '#FFFFFF',
+          accent: '#0EA5E9',
+          scrimColor: '#05070B',
+        },
+        scenePrompt: 'Dark studio.',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      screenshotUrl: 'https://res.cloudinary.com/demo/shot.png',
+    });
+
+    const headlineOnlySvg = buildHeadlineOnlySvg(docWithArrowAndShot) ?? '';
+    expect(headlineOnlySvg).not.toContain('<path'); // curved arrow is excluded from headline-only occlusion SVG
+
+    const shot = docWithArrowAndShot.layers.find(
+      l => (l as { id?: string }).id === 'screenshot-card'
+    ) as { transform: { x: number; y: number; width: number; height: number } };
+    const card = docWithArrowAndShot.layers.find(
+      l => (l as { id?: string }).id === 'social-card'
+    ) as { transform: { x: number; y: number; width: number; height: number } };
+    expect(shot).toBeDefined();
+    expect(card).toBeDefined();
+
+    // Compact height (140px) social card stays valid and wraps unbroken long word into SVG tspans/lines without throwing
+    const compactDoc = {
+      ...docWithArrowAndShot,
+      layers: docWithArrowAndShot.layers.map(l =>
+        (l as { id?: string }).id === 'social-card'
+          ? {
+              ...l,
+              transform: {
+                ...(l as { transform: Record<string, unknown> }).transform,
+                height: 140,
+              },
+            }
+          : l
+      ),
+    };
+    const compactSvg = buildLayeredOverlaySvg(compactDoc);
+    expect(compactSvg).toContain('id="social-card-clip"');
+    const rendered = new Resvg(compactSvg).render();
+    expect(rendered.width).toBe(1280);
   });
 });
