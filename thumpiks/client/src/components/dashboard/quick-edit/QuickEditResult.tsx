@@ -33,6 +33,7 @@ import {
   isColorDark,
 } from '../../../constants/text-styles';
 import { useInlineTextEdit, INLINE_EDIT_STYLES } from '../../../hooks/useInlineTextEdit';
+import { serializePlateForMatte } from '../../editor/canvas/cutoutCompositor';
 import { ensureFontsLoaded, renderEnhancedTextLayer } from '../../editor/canvas/textRenderEngine';
 import { getSrgbContext } from '../../editor/canvas/scratchCanvasPool';
 import type { TextLayer } from '../../editor/types/editor.types';
@@ -304,7 +305,10 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     }
     setIsMattingSubject(true);
     try {
-      const res = await authPost('/api/thumbnails/depth-matte', { imageUrl: srcUrl });
+      const matteImageInput = await serializePlateForMatte(srcUrl);
+      const res = await authPost('/api/thumbnails/depth-matte', {
+        imageUrl: matteImageInput,
+      });
       if (!res.ok) {
         const body = await res.json().catch(() => ({} as { error?: string }));
         throw new Error(body.error || `Subject matting failed (${res.status})`);

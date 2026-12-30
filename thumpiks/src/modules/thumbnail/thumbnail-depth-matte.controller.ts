@@ -15,11 +15,7 @@ import { requireUser } from '../../middleware/auth.middleware';
 import type { AuthRequest } from '../../types/auth';
 import { logger } from '../../utils/logger';
 import { getPrisma } from '../../utils/prisma-factory';
-import {
-  SafeUrlError,
-  safeFetchBuffer,
-  safeFetchExternalUrl,
-} from '../../utils/safe-fetch.util';
+import { SafeUrlError, safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { getStorageService } from '../storage';
 import {
   computePlateHash,
@@ -80,7 +76,7 @@ async function readLocalUploadSafely(rawUrl: string): Promise<Buffer | null> {
 
 async function resolvePlateBufferSafe(
   src: string,
-  options: { allowLocalUpload: boolean; allowGenericSafeFetch: boolean }
+  options: { allowLocalUpload: boolean }
 ): Promise<Buffer | null> {
   if (isDataUri(src)) {
     const approxBytes = Math.ceil((src.length * 3) / 4);
@@ -110,15 +106,6 @@ async function resolvePlateBufferSafe(
       timeoutMs: FETCH_TIMEOUT_MS,
       maxRedirects: 2,
     });
-  }
-
-  if (options.allowGenericSafeFetch) {
-    const fetched = await safeFetchExternalUrl(src, {
-      maxBytes: MAX_FETCH_BYTES,
-      timeoutMs: FETCH_TIMEOUT_MS,
-      maxRedirects: 2,
-    });
-    return fetched.buffer;
   }
 
   return null;
@@ -213,7 +200,6 @@ export async function getOrCreateDepthMatteForThumbnail(
 
     const plateBuffer = await resolvePlateBufferSafe(plateSrc, {
       allowLocalUpload: isServerOwnedLocalPath,
-      allowGenericSafeFetch: false,
     });
     if (!plateBuffer || plateBuffer.length === 0) {
       return res.status(400).json({
@@ -245,6 +231,7 @@ export async function getOrCreateDepthMatteForThumbnail(
 
     const matte = await extractForegroundSubjectMatte({
       basePlateBuffer: plateBuffer,
+      cacheScope: user.id,
     });
     const dataUri = `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`;
     const foregroundSubjectUrl = await uploadCutoutBestEffort(
@@ -326,10 +313,11 @@ export async function extractDepthMatteForImage(
   }
 
   try {
-    // Stateless endpoint never reads local /uploads/ files (prevents cross-user local file reads).
+    // Stateless endpoint accepts only allowlisted CDN URLs (res.cloudinary.com)
+    // or bounded inline data URIs — never local /uploads/ files or arbitrary external URLs
+    // (prevents cross-user IDOR and zero-credit Denial-of-Wallet proxy abuse).
     const plateBuffer = await resolvePlateBufferSafe(rawUrl.trim(), {
       allowLocalUpload: false,
-      allowGenericSafeFetch: true,
     });
     if (!plateBuffer || plateBuffer.length === 0) {
       return res.status(400).json({
@@ -347,6 +335,7 @@ export async function extractDepthMatteForImage(
 
     const matte = await extractForegroundSubjectMatte({
       basePlateBuffer: plateBuffer,
+      cacheScope: user.id,
     });
 
     return res.status(200).json({

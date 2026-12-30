@@ -28,6 +28,7 @@ import {
 import {
   findBackgroundPlateLayer,
   resolveSyncedForegroundLayer,
+  serializePlateForMatte,
 } from './canvas/cutoutCompositor';
 import {
   sampleRegionPercentileRgb,
@@ -1179,7 +1180,9 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     try {
       const res = canUseSavedEndpoint
         ? await authPost(`/api/thumbnails/${encodeURIComponent(thumbnailId!)}/depth-matte`, {})
-        : await authPost('/api/thumbnails/depth-matte', { imageUrl: bgPlate!.src });
+        : await authPost('/api/thumbnails/depth-matte', {
+            imageUrl: await serializePlateForMatte(bgPlate!.src),
+          });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({} as { error?: string }));
         throw new Error(errBody.error || `Subject matting failed (${res.status})`);

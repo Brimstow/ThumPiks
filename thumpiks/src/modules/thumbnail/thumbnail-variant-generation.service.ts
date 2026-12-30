@@ -1089,6 +1089,7 @@ async function persistSingleVariant(params: {
             params.extractForegroundMatte ?? extractForegroundSubjectMatte;
           const matte = await matteFn({
             basePlateBuffer: cleanBasePlateBuffer,
+            cacheScope: params.userId,
           });
           const fgUpload = await uploadVariantIfNeeded(
             `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`,

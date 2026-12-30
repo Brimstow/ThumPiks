@@ -58,6 +58,62 @@ export function resolveSyncedForegroundLayer(
   };
 }
 
+/**
+ * Prepare a background plate source for the stateless `/api/thumbnails/depth-matte`
+ * endpoint without ever asking the server to read raw local `/uploads/` paths.
+ *
+ * - Inline `data:image/*` URIs and allowlisted `https://res.cloudinary.com/*` URLs pass through unchanged.
+ * - Same-origin `/uploads/...`, `/api/thumbnails/...`, and `blob:` sources are rasterized in the
+ *   browser to a bounded JPEG data URI (max 1280px long edge, aspect ratio preserved).
+ */
+export async function serializePlateForMatte(src: string): Promise<string> {
+  const trimmed = src.trim();
+  if (!trimmed) return trimmed;
+  if (
+    /^data:image\//i.test(trimmed) ||
+    /^https:\/\/res\.cloudinary\.com\//i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(trimmed)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        if (!natW || !natH) {
+          resolve(trimmed);
+          return;
+        }
+        const scale = Math.min(1, 1280 / Math.max(natW, natH));
+        const outW = Math.max(1, Math.round(natW * scale));
+        const outH = Math.max(1, Math.round(natH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = getSrgbContext(canvas);
+        if (!ctx) {
+          resolve(trimmed);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, outW, outH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve(dataUrl);
+      } catch {
+        resolve(trimmed);
+      }
+    };
+    img.onerror = () => resolve(trimmed);
+    img.src = trimmed;
+  });
+}
+
 function hexToRgba(hex: string, alpha01: number): string {
   const h = hex.replace(/^#/, '');
   const r = parseInt(h.substring(0, 2), 16) || 0;

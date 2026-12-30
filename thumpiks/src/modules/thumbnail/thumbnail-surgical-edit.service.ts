@@ -2591,7 +2591,10 @@ export async function performSurgicalEdit(
           try {
             const matteFn =
               deps.extractForegroundMatte ?? extractForegroundSubjectMatte;
-            const matte = await matteFn({ basePlateBuffer });
+            const matte = await matteFn({
+              basePlateBuffer,
+              cacheScope: userId,
+            });
             const fgDataUri = `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`;
             const fgUpload = await uploadImageBuffer(
               matte.cutoutBuffer,
