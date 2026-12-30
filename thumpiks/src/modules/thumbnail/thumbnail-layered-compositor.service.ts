@@ -13,6 +13,13 @@ import path from 'path';
 import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
 import type { Prisma } from '@prisma/client';
+import {
+  BUILTIN_TEXTURE_SIZE,
+  getBuiltinTexturePngBase64,
+  TEXTURE_SCALE_MAX,
+  TEXTURE_SCALE_MIN,
+  TextFillTextureSchema,
+} from './text-texture.util';
 import type {
   AssetSlot,
   GraphicFrameStyle,
@@ -4048,12 +4055,17 @@ function buildScrimSvgParts(doc: CanvasDocument): string[] {
   return parts;
 }
 
-function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
+function buildHeadlineSvgParts(
+  doc: CanvasDocument,
+  textureBase64ByLayerId?: Record<string, string>
+): string[] {
   const parts: string[] = [];
   const textLayer = doc.layers.find(
     l => (l as { id?: string }).id === 'headline-text'
   ) as
     | {
+        id?: string;
+        visible?: boolean;
         content?: string;
         fontFamily?: string;
         fontSize?: number;
@@ -4061,6 +4073,7 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
         fontStyle?: 'normal' | 'italic';
         fill?: string;
         fillGradient?: TextFillGradient;
+        fillTexture?: unknown;
         stroke?: string;
         strokeWidth?: number;
         letterSpacing?: number;
@@ -4082,7 +4095,11 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
     | undefined;
 
   // Headline text (resvg 0.34-safe word-by-word layout with styleRuns, per-run weight/italic, 3D extrusion, tight word pills, rotation, skewX italic, and lift shadow)
-  if (textLayer?.content && textLayer.transform) {
+  if (
+    textLayer?.visible !== false &&
+    textLayer?.content &&
+    textLayer.transform
+  ) {
     const t = textLayer.transform;
     const tx = finiteNum(t.x);
     const ty = finiteNum(t.y);
@@ -4419,6 +4436,40 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
         parts.push(`<defs>${gradientDefs.join('')}</defs>`);
       }
 
+      // Optional Wave 3C-2 texture-masked pattern def (inline base64 PNG, userSpaceOnUse)
+      const parsedTex = textLayer.fillTexture
+        ? TextFillTextureSchema.safeParse(textLayer.fillTexture)
+        : null;
+      const safeLayerId = (textLayer.id ?? 'headline-text').replace(
+        /[^a-zA-Z0-9_-]/g,
+        ''
+      );
+      const texBase64 =
+        parsedTex?.success && textureBase64ByLayerId
+          ? textureBase64ByLayerId[textLayer.id ?? 'headline-text']
+          : undefined;
+      const texPatternId = texBase64
+        ? `tex-${safeLayerId || 'headline'}`
+        : null;
+      if (texPatternId && texBase64 && parsedTex?.success) {
+        const texScale = finiteNumOr(
+          parsedTex.data.scale,
+          1,
+          TEXTURE_SCALE_MIN,
+          TEXTURE_SCALE_MAX
+        );
+        const tileSize = Math.max(
+          32,
+          Math.round(BUILTIN_TEXTURE_SIZE * texScale)
+        );
+        parts.push(
+          `<defs><pattern id="${texPatternId}" patternUnits="userSpaceOnUse" patternContentUnits="userSpaceOnUse" ` +
+            `x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" width="${tileSize}" height="${tileSize}">` +
+            `<image href="data:image/png;base64,${texBase64}" width="${tileSize}" height="${tileSize}" preserveAspectRatio="xMidYMid slice" />` +
+            `</pattern></defs>`
+        );
+      }
+
       // Photoshop anti-flat inner bevel (crisp top catch-light + subtle bottom inner shadow; resvg 0.34 safe)
       const useBevelSurface =
         fontSize >= 64 &&
@@ -4718,6 +4769,14 @@ function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
               `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
               `fill="${fillAttr}" stroke="none">${escapeXml(tok.word)}</text>`
           );
+          // Two-layer defense: overlay texture pattern on top of solid/gradient base ink
+          if (texPatternId) {
+            parts.push(
+              `<text x="${tok.x.toFixed(1)}" y="${baseY}"${wordSkewAttr(tok, baseY)} text-anchor="start" ` +
+                `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+                `fill="url(#${texPatternId})" stroke="none">${escapeXml(tok.word)}</text>`
+            );
+          }
         });
       });
       if (useBevelSurface) {
@@ -5269,10 +5328,13 @@ function buildSocialCardSvgParts(doc: CanvasDocument): string[] {
   return results;
 }
 
-function buildForegroundSvgParts(doc: CanvasDocument): string[] {
+function buildForegroundSvgParts(
+  doc: CanvasDocument,
+  textureBase64ByLayerId?: Record<string, string>
+): string[] {
   return [
     ...buildCalloutSvgParts(doc).underHeadline,
-    ...buildHeadlineSvgParts(doc),
+    ...buildHeadlineSvgParts(doc, textureBase64ByLayerId),
     ...buildPostSubjectSvgParts(doc),
   ];
 }
@@ -5285,8 +5347,11 @@ export function buildScrimOnlySvg(doc: CanvasDocument): string | null {
   return `${SVG_OPEN}${scrimParts.join('')}</svg>`;
 }
 
-export function buildHeadlineOnlySvg(doc: CanvasDocument): string | null {
-  const parts = buildHeadlineSvgParts(doc);
+export function buildHeadlineOnlySvg(
+  doc: CanvasDocument,
+  textureBase64ByLayerId?: Record<string, string>
+): string | null {
+  const parts = buildHeadlineSvgParts(doc, textureBase64ByLayerId);
   if (parts.length === 0) return null;
   return `${SVG_OPEN}${parts.join('')}</svg>`;
 }
@@ -5297,8 +5362,11 @@ export function buildPostSubjectOverlaySvg(doc: CanvasDocument): string | null {
   return `${SVG_OPEN}${parts.join('')}</svg>`;
 }
 
-export function buildForegroundOverlaySvg(doc: CanvasDocument): string {
-  return `${SVG_OPEN}${buildForegroundSvgParts(doc).join('')}</svg>`;
+export function buildForegroundOverlaySvg(
+  doc: CanvasDocument,
+  textureBase64ByLayerId?: Record<string, string>
+): string {
+  return `${SVG_OPEN}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
 }
 
 /**
@@ -5306,8 +5374,11 @@ export function buildForegroundOverlaySvg(doc: CanvasDocument): string {
  * directional contrast scrim + optional marker box + XML-escaped stacked
  * double-`<text>` outer stroke headline.
  */
-export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
-  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc).join('')}</svg>`;
+export function buildLayeredOverlaySvg(
+  doc: CanvasDocument,
+  textureBase64ByLayerId?: Record<string, string>
+): string {
+  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
 }
 
 async function buildRoundedCardBuffer(
@@ -5484,6 +5555,8 @@ export interface RenderLayeredPreviewParams {
   logoBuffer?: Buffer;
   foregroundSubjectBuffer?: Buffer;
   fontFiles?: string[];
+  /** Optional sanitized PNG base64 textures by layer ID (custom uploads resolved by caller with DB access) */
+  textureBase64ByLayerId?: Record<string, string>;
 }
 
 /**
@@ -5510,8 +5583,28 @@ export async function renderLayeredPreviewPng(
   const headlineMeta = params.doc.layers.find(
     l => (l as { id?: string }).id === 'headline-text'
   ) as
-    | { textDepth?: HeadlineTextDepth; theme?: ThumbnailThemeMode }
+    | {
+        id?: string;
+        textDepth?: HeadlineTextDepth;
+        theme?: ThumbnailThemeMode;
+        fillTexture?: unknown;
+      }
     | undefined;
+  const resolvedTextures: Record<string, string> = {
+    ...(params.textureBase64ByLayerId ?? {}),
+  };
+  if (headlineMeta?.fillTexture && !resolvedTextures['headline-text']) {
+    const parsedTex = TextFillTextureSchema.safeParse(headlineMeta.fillTexture);
+    if (
+      parsedTex.success &&
+      parsedTex.data.kind === 'builtin' &&
+      parsedTex.data.presetId
+    ) {
+      resolvedTextures['headline-text'] = await getBuiltinTexturePngBase64(
+        parsedTex.data.presetId
+      );
+    }
+  }
   const isLightTheme =
     headlineMeta?.theme === 'light' ||
     params.doc.canvas?.backgroundColor?.toUpperCase() === '#FFFFFF';
@@ -5543,7 +5636,7 @@ export async function renderLayeredPreviewPng(
         top: 0,
       });
     }
-    const headlineSvg = buildHeadlineOnlySvg(params.doc);
+    const headlineSvg = buildHeadlineOnlySvg(params.doc, resolvedTextures);
     if (headlineSvg) {
       const headlineBuf = rasterizeSvg(headlineSvg);
       const castShadowBuf = await buildClippedSubjectCastShadow(
@@ -5687,8 +5780,8 @@ export async function renderLayeredPreviewPng(
     }
   } else {
     const topSvg = hasCards
-      ? buildForegroundOverlaySvg(params.doc)
-      : buildLayeredOverlaySvg(params.doc);
+      ? buildForegroundOverlaySvg(params.doc, resolvedTextures)
+      : buildLayeredOverlaySvg(params.doc, resolvedTextures);
     composites.push({ input: rasterizeSvg(topSvg), left: 0, top: 0 });
   }
 

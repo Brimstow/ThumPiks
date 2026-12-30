@@ -12,6 +12,7 @@
 import type { Layer, LayerTransform, TextLayer } from '../types/editor.types';
 import { parseTextShadow } from '../../../constants/text-styles';
 import { acquireScratchCanvas, getSrgbContext, releaseScratchCanvas } from './scratchCanvasPool';
+import { createScaledTexturePattern } from './textTextureCache';
 
 export const TEXT_BOX_PAD_X = 16;
 export const TEXT_BOX_PAD_Y = 12;
@@ -1495,6 +1496,13 @@ function renderFlatTextInternal(
         ctx.fillStyle = seg.style.fill;
       }
       ctx.fillText(seg.text, x, ll.y);
+      if (layer.fillTexture) {
+        const texPat = createScaledTexturePattern(ctx, layer.fillTexture);
+        if (texPat) {
+          ctx.fillStyle = texPat;
+          ctx.fillText(seg.text, x, ll.y);
+        }
+      }
     }
   }
   // Pass 3B: Safari-safe crisp top inner bevel catch-light on giant display text (1 scratch slot)
@@ -1744,6 +1752,13 @@ function renderCurvedTextInternal(
       ctx.fillStyle = st.fill;
     }
     ctx.fillText(g.seg, 0, 0);
+    if (layer.fillTexture) {
+      const texPat = createScaledTexturePattern(ctx, layer.fillTexture);
+      if (texPat) {
+        ctx.fillStyle = texPat;
+        ctx.fillText(g.seg, 0, 0);
+      }
+    }
     ctx.restore();
   }
 

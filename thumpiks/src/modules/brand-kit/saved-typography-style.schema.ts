@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { TextFillTextureSchema } from '../thumbnail/text-texture.util';
 
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 const CUSTOM_FONT_ALIAS_RE = /^tp_u_[a-f0-9]{16}$/;
@@ -236,6 +237,7 @@ export const SavedTypographyDnaSchema = z
       .enum(['none', 'arch', 'wave', 'bulge', 'perspective'])
       .default('none'),
     warpIntensity: z.number().finite().min(0).max(100).default(50),
+    fillTexture: TextFillTextureSchema.nullable().optional(),
     theme: z.enum(['dark', 'light']).default('dark'),
   })
   .strict();

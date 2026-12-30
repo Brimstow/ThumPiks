@@ -13,6 +13,7 @@ import {
 } from './ai-brand-generator.service';
 import {
   assertSafeExternalUrl,
+  safeFetchBuffer,
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
 import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
@@ -22,6 +23,15 @@ import {
   isPaidSubscriptionActive,
 } from '../subscription/subscription.config';
 import { CreateSavedTypographyStyleSchema } from './saved-typography-style.schema';
+import { z } from 'zod';
+import {
+  BUILTIN_TEXTURE_PRESETS_META,
+  CUSTOM_TEXTURE_MAX_BYTES,
+  InvalidTextureError,
+  MAX_CUSTOM_TEXTURES_PER_USER,
+  sanitizeCustomTextTextureBuffer,
+  TextFillTextureSchema,
+} from '../thumbnail/text-texture.util';
 
 // ============================================
 // AI BRAND GENERATOR
@@ -647,7 +657,9 @@ export const updateGraphic = async (req: AuthRequest, res: Response) => {
     if (!user) return;
 
     const id = String(req.params.id);
-    const updates = req.body;
+    const updates: { name?: string; type?: string } = {};
+    if (req.body?.name !== undefined) updates.name = req.body.name;
+    if (req.body?.type !== undefined) updates.type = req.body.type;
 
     const graphic = await getBrandKitService().updateGraphic(
       id,
@@ -953,6 +965,36 @@ export const createTypographyStyle = async (
       });
     }
 
+    const fillTexture = parsed.data.typographyDna.fillTexture;
+    if (fillTexture) {
+      if (!getTypographyFeatureFlags().textureFills) {
+        return res.status(403).json({
+          code: 'FEATURE_DISABLED',
+          error: 'Texture-masked text fills are not yet enabled.',
+        });
+      }
+      if (fillTexture.kind === 'custom') {
+        if (entitlements.textureFills !== 'custom') {
+          return res.status(403).json({
+            code: 'UPGRADE_REQUIRED',
+            requiredTier: 'ultra_pro',
+            error:
+              'Upgrade to Ultra Pro to save custom uploaded text textures.',
+          });
+        }
+        const owns = await getBrandKitService().verifyUserOwnsTextTextures(
+          user.id,
+          fillTexture.assetId ? [fillTexture.assetId] : []
+        );
+        if (!owns) {
+          return res.status(400).json({
+            code: 'INVALID_STYLE',
+            error: 'Referenced custom texture asset was not found.',
+          });
+        }
+      }
+    }
+
     const style = await getBrandKitService().createTypographyStyleWithCap(
       user.id,
       parsed.data.name,
@@ -1007,6 +1049,313 @@ export const deleteTypographyStyle = async (
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Failed to delete typography style' });
+  }
+};
+
+// ============================================
+// WAVE 3C-2: TEXTURE-MASKED TEXT FILLS
+// ============================================
+
+const CreateTextTextureSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, 'Texture name is required')
+      .max(40, 'Texture name must be 40 characters or fewer'),
+    imageData: z.string().min(1, 'Texture image data is required'),
+  })
+  .strict();
+
+const AuthorizeTextureExportSchema = z
+  .object({
+    textures: z.array(TextFillTextureSchema).max(100),
+  })
+  .strict();
+
+function decodeTextureDataUri(input: string): Buffer {
+  const commaIdx = input.indexOf(',');
+  if (commaIdx <= 5 || input.slice(0, 5).toLowerCase() !== 'data:') {
+    throw new InvalidTextureError(
+      'INVALID_DATA_URI',
+      'Texture image must be a base64 data URI.'
+    );
+  }
+  const headerParts = input.slice(5, commaIdx).split(';');
+  const encoding = headerParts.pop()?.trim().toLowerCase();
+  if (encoding !== 'base64') {
+    throw new InvalidTextureError(
+      'INVALID_DATA_URI',
+      'Texture image data URI must be base64-encoded.'
+    );
+  }
+  const cleaned = input.slice(commaIdx + 1).replace(/\s+/g, '');
+  if (
+    cleaned.length === 0 ||
+    cleaned.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)
+  ) {
+    throw new InvalidTextureError(
+      'INVALID_DATA_URI',
+      'Texture image base64 payload is invalid.'
+    );
+  }
+  const estimatedBytes = Math.ceil((cleaned.length * 3) / 4);
+  if (estimatedBytes > CUSTOM_TEXTURE_MAX_BYTES + 2) {
+    throw new InvalidTextureError(
+      'TEXTURE_TOO_LARGE',
+      'Texture file must be 5 MB or smaller.',
+      413
+    );
+  }
+  return Buffer.from(cleaned, 'base64');
+}
+
+export const listTextTextures = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const flags = getTypographyFeatureFlags();
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (!flags.textureFills) {
+      return res.status(200).json({
+        enabled: false,
+        tier: entitlements.tier,
+        textureMode: entitlements.textureFills,
+        customLimit:
+          entitlements.textureFills === 'custom'
+            ? MAX_CUSTOM_TEXTURES_PER_USER
+            : 0,
+        presets: [],
+        customTextures: [],
+      });
+    }
+
+    const customTextures =
+      entitlements.textureFills === 'custom'
+        ? await getBrandKitService().listTextTextures(user.id)
+        : [];
+    return res.status(200).json({
+      enabled: true,
+      tier: entitlements.tier,
+      textureMode: entitlements.textureFills,
+      customLimit:
+        entitlements.textureFills === 'custom'
+          ? MAX_CUSTOM_TEXTURES_PER_USER
+          : 0,
+      presets: BUILTIN_TEXTURE_PRESETS_META,
+      customTextures,
+    });
+  } catch (error: unknown) {
+    logger.error(
+      'Error listing text textures',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to load text textures' });
+  }
+};
+
+export const uploadTextTexture = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().textureFills) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Texture-masked text fills are not yet enabled.',
+      });
+    }
+
+    // Enforce Ultra Pro entitlement BEFORE decoding/buffering imageData
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (entitlements.textureFills !== 'custom') {
+      return res.status(403).json({
+        code: 'UPGRADE_REQUIRED',
+        requiredTier: 'ultra_pro',
+        error: 'Upgrade to Ultra Pro to upload custom text textures.',
+      });
+    }
+
+    const parsed = CreateTextTextureSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        code: 'INVALID_TEXTURE',
+        error: parsed.error.issues[0]?.message ?? 'Invalid texture upload',
+      });
+    }
+
+    const rawBuf = decodeTextureDataUri(parsed.data.imageData);
+    const sanitizedPng = await sanitizeCustomTextTextureBuffer(rawBuf);
+    const texture = await getBrandKitService().createTextTextureWithCap(
+      user.id,
+      parsed.data.name,
+      sanitizedPng,
+      MAX_CUSTOM_TEXTURES_PER_USER
+    );
+    return res.status(201).json({ texture });
+  } catch (error: unknown) {
+    if (error instanceof InvalidTextureError) {
+      return res.status(error.statusCode).json({
+        code: error.code,
+        error: error.message,
+      });
+    }
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'TEXTURE_LIMIT_REACHED'
+    ) {
+      return res.status(403).json({
+        code: 'TEXTURE_LIMIT_REACHED',
+        error: `You reached the Ultra Pro limit of ${MAX_CUSTOM_TEXTURES_PER_USER} custom textures.`,
+      });
+    }
+    logger.error(
+      'Error uploading text texture',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to upload text texture' });
+  }
+};
+
+export const getTextTextureContent = async (
+  req: AuthRequest,
+  res: Response
+) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().textureFills) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Texture-masked text fills are not yet enabled.',
+      });
+    }
+
+    const id = String(req.params.id);
+    const record = await getBrandKitService().getTextTextureForUser(
+      id,
+      user.id
+    );
+    if (!record?.url) {
+      return res.status(404).json({ error: 'Texture not found' });
+    }
+
+    const buffer = await safeFetchBuffer(record.url, {
+      maxBytes: 2 * 1024 * 1024,
+      timeoutMs: 10_000,
+    });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    return res.status(200).send(buffer);
+  } catch (error: unknown) {
+    logger.error(
+      'Error serving text texture content',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to load texture image' });
+  }
+};
+
+export const deleteTextTexture = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().textureFills) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Texture-masked text fills are not yet enabled.',
+      });
+    }
+
+    const id = String(req.params.id);
+    await getBrandKitService().deleteTextTexture(id, user.id);
+    return res.status(200).json({ success: true });
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message === 'Texture not found') {
+      return res.status(404).json({ error: 'Texture not found' });
+    }
+    logger.error(
+      'Error deleting text texture',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to delete text texture' });
+  }
+};
+
+export const authorizeTextureExport = async (
+  req: AuthRequest,
+  res: Response
+) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().textureFills) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Texture-masked text fills are not yet enabled.',
+      });
+    }
+
+    const parsed = AuthorizeTextureExportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        code: 'INVALID_TEXTURE',
+        error: parsed.error.issues[0]?.message ?? 'Invalid texture list',
+      });
+    }
+
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    const hasBuiltin = parsed.data.textures.some(t => t.kind === 'builtin');
+    const customIds = parsed.data.textures
+      .filter(t => t.kind === 'custom' && t.assetId)
+      .map(t => t.assetId!);
+
+    if (customIds.length > 0) {
+      if (entitlements.textureFills !== 'custom') {
+        return res.status(403).json({
+          code: 'UPGRADE_REQUIRED',
+          requiredTier: 'ultra_pro',
+          error: 'Exporting custom uploaded text textures requires Ultra Pro.',
+        });
+      }
+      const ownsAll = await getBrandKitService().verifyUserOwnsTextTextures(
+        user.id,
+        customIds
+      );
+      if (!ownsAll) {
+        return res.status(403).json({
+          code: 'INVALID_TEXTURE_ASSET',
+          error: 'One or more custom texture assets are not available.',
+        });
+      }
+    }
+
+    if (hasBuiltin && entitlements.textureFills === 'preview') {
+      return res.status(403).json({
+        code: 'UPGRADE_REQUIRED',
+        requiredTier: 'pro',
+        error:
+          'Exporting texture-masked headlines requires Creator Pro. Remove textures to export free.',
+      });
+    }
+
+    return res.status(200).json({
+      authorized: true,
+      tier: entitlements.tier,
+      textureMode: entitlements.textureFills,
+    });
+  } catch (error: unknown) {
+    logger.error(
+      'Error authorizing text texture export',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to authorize export' });
   }
 };
 
