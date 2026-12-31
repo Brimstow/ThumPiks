@@ -12,6 +12,7 @@ import {
 } from './types';
 
 const SOURCE_ASSET_ID_MAX_LEN = 128;
+const PREVIEW_TOKEN_MAX_LEN = 4096;
 const SORT_ORDER_MAX = 1000;
 const CROP_ORIGIN_MAX = 0.95;
 const CROP_SIZE_MIN = 0.05;
@@ -269,6 +270,7 @@ export const YouTubePreviewRequestSchema = z
 export const YouTubeCommitRequestSchema = z
   .object({
     videoId: z.string().regex(YOUTUBE_VIDEO_ID_RE),
+    previewToken: z.string().trim().min(1).max(PREVIEW_TOKEN_MAX_LEN),
     crop: NormalizedCropRectSchema.optional(),
   })
   .strict();

@@ -562,38 +562,64 @@ describe('face-avatar Zod schemas', () => {
       ).toThrow();
     });
 
-    it('validates YouTubeCommitRequestSchema strictly accepting only videoId and optional crop', () => {
+    it('validates YouTubeCommitRequestSchema strictly accepting videoId, previewToken, and optional crop', () => {
       const parsed = YouTubeCommitRequestSchema.parse({
         videoId: 'dQw4w9WgXcQ',
+        previewToken: '  eyJ2IjoxfQ.sig123  ',
         crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
       });
       expect(parsed).toEqual({
         videoId: 'dQw4w9WgXcQ',
+        previewToken: 'eyJ2IjoxfQ.sig123',
         crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
       });
 
       expect(
-        YouTubeCommitRequestSchema.parse({ videoId: 'dQw4w9WgXcQ' })
-      ).toEqual({ videoId: 'dQw4w9WgXcQ' });
+        YouTubeCommitRequestSchema.parse({
+          videoId: 'dQw4w9WgXcQ',
+          previewToken: 'tok.sig',
+        })
+      ).toEqual({ videoId: 'dQw4w9WgXcQ', previewToken: 'tok.sig' });
 
       expect(() =>
-        YouTubeCommitRequestSchema.parse({ videoId: 'not-valid-id!' })
+        YouTubeCommitRequestSchema.parse({ videoId: 'dQw4w9WgXcQ' })
       ).toThrow();
       expect(() =>
         YouTubeCommitRequestSchema.parse({
           videoId: 'dQw4w9WgXcQ',
+          previewToken: '   ',
+        })
+      ).toThrow();
+      expect(() =>
+        YouTubeCommitRequestSchema.parse({
+          videoId: 'dQw4w9WgXcQ',
+          previewToken: 'a'.repeat(4097),
+        })
+      ).toThrow();
+      expect(() =>
+        YouTubeCommitRequestSchema.parse({
+          videoId: 'not-valid-id!',
+          previewToken: 'tok.sig',
+        })
+      ).toThrow();
+      expect(() =>
+        YouTubeCommitRequestSchema.parse({
+          videoId: 'dQw4w9WgXcQ',
+          previewToken: 'tok.sig',
           angle: 'front',
         })
       ).toThrow();
       expect(() =>
         YouTubeCommitRequestSchema.parse({
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'tok.sig',
           url: 'https://evil.com/x.jpg',
         })
       ).toThrow();
       expect(() =>
         YouTubeCommitRequestSchema.parse({
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'tok.sig',
           imageUrl: 'https://evil.com/x.jpg',
         })
       ).toThrow();

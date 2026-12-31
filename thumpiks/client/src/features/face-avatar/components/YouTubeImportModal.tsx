@@ -285,7 +285,13 @@ export const YouTubeImportModal: React.FC<YouTubeImportModalProps> = ({
 
   const handleImportSelected = async () => {
     const toImport = selectedVideoIds.slice(0, maxSelectable);
-    if (isImportingRef.current || toImport.length === 0 || maxSelectable === 0) {
+    const previewToken = preview?.previewToken;
+    if (
+      isImportingRef.current ||
+      toImport.length === 0 ||
+      maxSelectable === 0 ||
+      !previewToken
+    ) {
       return;
     }
 
@@ -319,7 +325,9 @@ export const YouTubeImportModal: React.FC<YouTubeImportModalProps> = ({
         });
 
         try {
-          const payload = crop ? { videoId, crop } : { videoId };
+          const payload = crop
+            ? { videoId, previewToken, crop }
+            : { videoId, previewToken };
           const result = await commitYouTubeVideo(targetAvatarId, payload);
           if (!isStillCurrent()) {
             break;

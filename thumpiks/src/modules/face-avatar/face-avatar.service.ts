@@ -6,7 +6,9 @@ import {
   CLOUDINARY_ALLOWED_HOSTS,
   classifyUpstreamFetchError,
   classifyUpstreamUploadError,
+  extractUpstreamHttpStatus,
   hasNonStandardRasterExtension,
+  isTimeoutError,
   isUnsupportedFormatError,
   resolveCloudinaryCloudNameFromEnv,
   type ClassifyUpstreamFetchOptions,
@@ -83,6 +85,40 @@ const MAX_BASE64_CHARS =
   BASE64_GROUP_CHARS;
 const MAX_DATA_URI_HEADER_SEARCH_LEN = 128;
 const DEFAULT_MAX_GENERATION_PHOTOS = 3;
+const DEFAULT_MAX_DELETE_ATTEMPTS = 3;
+const DELETE_RETRY_BASE_MS = 250;
+const DELETE_RETRY_BACKOFF_FACTOR = 3;
+const HTTP_BAD_REQUEST = 400;
+const HTTP_UNAUTHORIZED = 401;
+const HTTP_FORBIDDEN = 403;
+const HTTP_LOCKED = 423;
+const HTTP_TOO_MANY_REQUESTS = 429;
+const HTTP_CLIENT_CLOSED_REQUEST = 499;
+const HTTP_SERVER_ERROR_MIN = 500;
+
+const PERMANENT_DELETE_HTTP_STATUSES: ReadonlySet<number> = new Set([
+  HTTP_BAD_REQUEST,
+  HTTP_UNAUTHORIZED,
+  HTTP_FORBIDDEN,
+]);
+
+const TRANSIENT_DELETE_HTTP_STATUSES: ReadonlySet<number> = new Set([
+  HTTP_LOCKED,
+  HTTP_TOO_MANY_REQUESTS,
+  HTTP_CLIENT_CLOSED_REQUEST,
+]);
+
+const TRANSIENT_DELETE_NETWORK_CODES: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'EPIPE',
+]);
+
+const TRANSIENT_DELETE_MESSAGE_RE =
+  /\b(ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|EPIPE|423|429|499|5\d{2})\b/;
 
 const DATA_URI_PREFIX = 'data:';
 const BASE64_MARKER = ';base64,';
@@ -132,6 +168,8 @@ export interface FaceAvatarServiceDeps {
     | ((userId: string) => Promise<FaceAvatarEntitlements>)
     | undefined;
   expectedCloudName?: string | null | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
+  maxDeleteAttempts?: number | undefined;
 }
 
 export interface AttachAvatarPhotoResult {
@@ -357,6 +395,104 @@ function buildUpdatePhotoRecordData(
   };
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise(resolve => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function unwrapCloudinaryError(err: unknown): unknown {
+  if (typeof err === 'object' && err !== null && 'error' in err) {
+    const nested = (err as { error?: unknown }).error;
+    if (nested !== undefined) {
+      return nested;
+    }
+  }
+  return err;
+}
+
+function extractErrorMessage(value: unknown): string {
+  if (value instanceof Error) {
+    return value.message;
+  }
+  if (typeof value === 'object' && value !== null && 'message' in value) {
+    const msg = (value as { message?: unknown }).message;
+    if (typeof msg === 'string') {
+      return msg;
+    }
+  }
+  return typeof value === 'string' ? value : '';
+}
+
+function extractErrorCode(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const shape = value as { code?: unknown; cause?: unknown };
+  if (typeof shape.code === 'string' && shape.code.length > 0) {
+    return shape.code;
+  }
+  if (shape.cause !== undefined && shape.cause !== value) {
+    return extractErrorCode(shape.cause);
+  }
+  return null;
+}
+
+interface DeleteFailureClassification {
+  retryable: boolean;
+  reason: string;
+}
+
+function classifyDeleteHttpStatus(status: number): DeleteFailureClassification {
+  if (PERMANENT_DELETE_HTTP_STATUSES.has(status)) {
+    return { retryable: false, reason: `http_${status}` };
+  }
+  const retryable =
+    TRANSIENT_DELETE_HTTP_STATUSES.has(status) ||
+    status >= HTTP_SERVER_ERROR_MIN;
+  return { retryable, reason: `http_${status}` };
+}
+
+function classifyTransientDeleteCause(
+  inner: unknown,
+  err: unknown,
+  message: string
+): DeleteFailureClassification | null {
+  const code = extractErrorCode(inner) ?? extractErrorCode(err);
+  if (code !== null && TRANSIENT_DELETE_NETWORK_CODES.has(code)) {
+    return { retryable: true, reason: code };
+  }
+  if (isTimeoutError(inner) || isTimeoutError(err)) {
+    return { retryable: true, reason: 'timeout' };
+  }
+  const msgMatch = TRANSIENT_DELETE_MESSAGE_RE.exec(message);
+  return msgMatch?.[1] ? { retryable: true, reason: msgMatch[1] } : null;
+}
+
+function classifyDeleteThrownError(err: unknown): DeleteFailureClassification {
+  const inner = unwrapCloudinaryError(err);
+  const message = extractErrorMessage(inner) || extractErrorMessage(err);
+  if (/cloudinary not configured/i.test(message)) {
+    return { retryable: false, reason: 'cloudinary_not_configured' };
+  }
+
+  const status =
+    extractUpstreamHttpStatus(inner) ?? extractUpstreamHttpStatus(err);
+  if (status !== null) {
+    return classifyDeleteHttpStatus(status);
+  }
+
+  const transient = classifyTransientDeleteCause(inner, err, message);
+  if (transient !== null) {
+    return transient;
+  }
+
+  return {
+    retryable: false,
+    reason: inner instanceof Error ? inner.name : 'unexpected_error',
+  };
+}
+
 function parsePreserveTraits(raw: unknown): PreserveTraits {
   const parsed = PreserveTraitsSchema.safeParse(raw);
   return parsed.success ? parsed.data : {};
@@ -370,6 +506,8 @@ export class FaceAvatarService {
     userId: string
   ) => Promise<FaceAvatarEntitlements>;
   private readonly expectedCloudName: string | null;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly maxDeleteAttempts: number;
 
   constructor(deps: FaceAvatarServiceDeps = {}) {
     this.repository = deps.repository;
@@ -380,6 +518,11 @@ export class FaceAvatarService {
       deps.expectedCloudName !== undefined
         ? deps.expectedCloudName
         : resolveCloudinaryCloudNameFromEnv();
+    this.sleep = deps.sleep ?? defaultSleep;
+    this.maxDeleteAttempts = Math.max(
+      1,
+      Math.floor(deps.maxDeleteAttempts ?? DEFAULT_MAX_DELETE_ATTEMPTS)
+    );
   }
 
   private getRepository(): FaceAvatarRepository {
@@ -489,27 +632,82 @@ export class FaceAvatarService {
     }
   }
 
-  private async destroyCloudinaryAsset(
+  private async attemptCloudinaryDelete(
     publicId: string,
+    attempt: number,
     context: Record<string, string>
-  ): Promise<void> {
+  ): Promise<
+    { succeeded: true } | ({ succeeded: false } & DeleteFailureClassification)
+  > {
     try {
       const result = await this.getCloudinary().delete(publicId, {
         invalidate: true,
       });
-      if (!result?.success) {
-        logger.warn('Cloudinary destroy returned success=false', {
-          publicId,
-          ...context,
-        });
+      if (result?.success === true) {
+        return { succeeded: true };
       }
-    } catch (err) {
-      logger.warn('Cloudinary destroy threw an error', {
-        publicId,
+      logger.warn('Cloudinary destroy returned success=false', {
         ...context,
+        publicId,
+        attempt,
+        maxAttempts: this.maxDeleteAttempts,
+      });
+      return {
+        succeeded: false,
+        retryable: true,
+        reason: 'delete_returned_false',
+      };
+    } catch (err) {
+      const classified = classifyDeleteThrownError(err);
+      logger.warn('Cloudinary destroy threw an error', {
+        ...context,
+        publicId,
+        attempt,
+        maxAttempts: this.maxDeleteAttempts,
+        retryable: classified.retryable,
         error: err instanceof Error ? err.message : String(err),
       });
+      return { succeeded: false, ...classified };
     }
+  }
+
+  private async destroyCloudinaryAsset(
+    publicId: string,
+    context: Record<string, string>
+  ): Promise<void> {
+    let attempts = 0;
+    let lastReason = 'unknown';
+
+    for (let attempt = 1; attempt <= this.maxDeleteAttempts; attempt += 1) {
+      attempts = attempt;
+      const outcome = await this.attemptCloudinaryDelete(
+        publicId,
+        attempt,
+        context
+      );
+      if (outcome.succeeded) {
+        return;
+      }
+      lastReason = outcome.reason;
+      if (!outcome.retryable || attempt >= this.maxDeleteAttempts) {
+        break;
+      }
+      const delayMs =
+        DELETE_RETRY_BASE_MS * DELETE_RETRY_BACKOFF_FACTOR ** (attempt - 1);
+      await this.sleep(delayMs);
+    }
+
+    logger.error(
+      'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+      undefined,
+      {
+        ...context,
+        event: 'cloudinary_orphan_cleanup_failed',
+        publicId,
+        attempts,
+        failureReason: lastReason,
+      }
+    );
   }
 
   private async lookupOwnedSourceAsset(

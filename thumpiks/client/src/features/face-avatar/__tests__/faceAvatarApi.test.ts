@@ -173,7 +173,7 @@ describe('faceAvatarApi', () => {
     });
   });
 
-  it('previews YouTube channels with AbortSignal and commits only { videoId, crop? }', async () => {
+  it('previews YouTube channels with AbortSignal, validates previewToken, and commits { videoId, previewToken, crop? }', async () => {
     const controller = new AbortController();
     const authPostSpy = jest
       .spyOn(apiUtils, 'authPost')
@@ -182,6 +182,7 @@ describe('faceAvatarApi', () => {
           channelId: 'UC123456',
           channelTitle: 'Creator',
           channelThumbnailUrl: 'https://yt3.ggpht.com/a.jpg',
+          previewToken: 'signed-preview-token-123',
           videos: [
             {
               videoId: 'dQw4w9WgXcQ',
@@ -193,12 +194,16 @@ describe('faceAvatarApi', () => {
       )
       .mockResolvedValueOnce(
         makeJsonResponse({ photo: VALID_PHOTO, warnings: [] }, true, 201)
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ photo: VALID_PHOTO, warnings: [] }, true, 201)
       );
 
     const preview = await previewYouTubeChannel('@creator', {
       signal: controller.signal,
     });
     expect(preview.channelId).toBe('UC123456');
+    expect(preview.previewToken).toBe('signed-preview-token-123');
     expect(preview.videos).toHaveLength(1);
     expect(authPostSpy).toHaveBeenNthCalledWith(
       1,
@@ -209,6 +214,7 @@ describe('faceAvatarApi', () => {
 
     const committed = await commitYouTubeVideo('av/1', {
       videoId: 'dQw4w9WgXcQ',
+      previewToken: 'signed-preview-token-123',
       crop: { x: 0.25, y: 0.05, width: 0.5, height: 0.9 },
     });
     expect(committed.photo.id).toBe('photo-1');
@@ -217,8 +223,51 @@ describe('faceAvatarApi', () => {
       '/api/face-avatars/av%2F1/youtube-import/commit',
       {
         videoId: 'dQw4w9WgXcQ',
+        previewToken: 'signed-preview-token-123',
         crop: { x: 0.25, y: 0.05, width: 0.5, height: 0.9 },
       }
+    );
+
+    await commitYouTubeVideo('av/1', {
+      videoId: 'dQw4w9WgXcQ',
+      previewToken: 'signed-preview-token-123',
+    });
+    expect(authPostSpy).toHaveBeenNthCalledWith(
+      3,
+      '/api/face-avatars/av%2F1/youtube-import/commit',
+      {
+        videoId: 'dQw4w9WgXcQ',
+        previewToken: 'signed-preview-token-123',
+      }
+    );
+  });
+
+  it('rejects YouTube preview responses missing or with blank previewToken', async () => {
+    jest
+      .spyOn(apiUtils, 'authPost')
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          channelId: 'UC123456',
+          channelTitle: 'Creator',
+          channelThumbnailUrl: null,
+          videos: [],
+        })
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          channelId: 'UC123456',
+          channelTitle: 'Creator',
+          channelThumbnailUrl: null,
+          previewToken: '   ',
+          videos: [],
+        })
+      );
+
+    await expect(previewYouTubeChannel('@creator')).rejects.toThrow(
+      FaceAvatarApiError
+    );
+    await expect(previewYouTubeChannel('@creator')).rejects.toThrow(
+      FaceAvatarApiError
     );
   });
 
@@ -264,7 +313,10 @@ describe('faceAvatarApi', () => {
     ).rejects.toThrow(FaceAvatarApiError);
 
     await expect(
-      commitYouTubeVideo('av-1', { videoId: 'dQw4w9WgXcQ' })
+      commitYouTubeVideo('av-1', {
+        videoId: 'dQw4w9WgXcQ',
+        previewToken: 'signed-preview-token-123',
+      })
     ).rejects.toThrow(FaceAvatarApiError);
 
     await expect(previewYouTubeChannel('@test')).rejects.toThrow(

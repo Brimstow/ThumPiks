@@ -314,6 +314,7 @@ describe('FaceAvatarService', () => {
     setFaceAvatarServiceForTest(null);
     jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
     jest.spyOn(logger, 'info').mockImplementation(() => undefined);
+    jest.spyOn(logger, 'error').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
@@ -525,10 +526,11 @@ describe('FaceAvatarService', () => {
         return { success: true, publicId, provider: 'cloudinary' };
       });
 
-      const service = new FaceAvatarService({ repository, cloudinary });
+      const sleep = jest.fn().mockResolvedValue(undefined);
+      const service = new FaceAvatarService({ repository, cloudinary, sleep });
       await service.deleteAvatar('user-1', 'av-del');
 
-      expect(del).toHaveBeenCalledTimes(3);
+      expect(del).toHaveBeenCalledTimes(7);
       expect(del).toHaveBeenCalledWith('face-avatars/user-1/av-del/raw-1', {
         invalidate: true,
       });
@@ -539,12 +541,8 @@ describe('FaceAvatarService', () => {
         invalidate: true,
       });
       expect(callOrder[0]).toBe('db-delete');
-      expect(callOrder.slice(1)).toEqual([
-        'destroy:face-avatars/user-1/av-del/raw-1',
-        'destroy:face-avatars/user-1/av-del/baked-1',
-        'destroy:face-avatars/user-1/av-del/raw-2',
-      ]);
-      expect(logger.warn).toHaveBeenCalledTimes(2);
+      expect(callOrder[1]).toBe('destroy:face-avatars/user-1/av-del/raw-1');
+      expect(logger.error).toHaveBeenCalledTimes(2);
     });
 
     it('makes zero Cloudinary destroy calls when deleteAvatar DB transaction fails', async () => {
@@ -789,9 +787,11 @@ describe('FaceAvatarService', () => {
         provider: 'cloudinary',
       });
 
+      const sleep = jest.fn().mockResolvedValue(undefined);
       const service = new FaceAvatarService({
         repository,
         cloudinary,
+        sleep,
         getEntitlements: async () => FREE_ENTITLEMENTS,
       });
 
@@ -805,11 +805,21 @@ describe('FaceAvatarService', () => {
         code: 'AVATAR_PHOTO_LIMIT_REACHED',
       });
 
+      expect(del).toHaveBeenCalledTimes(3);
       expect(del).toHaveBeenCalledWith(
         'face-avatars/user-1/avatar-1/raw-orphan',
         { invalidate: true }
       );
-      expect(logger.warn).toHaveBeenCalled();
+      expect(sleep.mock.calls).toEqual([[250], [750]]);
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+        undefined,
+        expect.objectContaining({
+          event: 'cloudinary_orphan_cleanup_failed',
+          publicId: 'face-avatars/user-1/avatar-1/raw-orphan',
+          attempts: 3,
+        })
+      );
       expect(mocks.createPhoto).not.toHaveBeenCalled();
     });
 
@@ -1680,6 +1690,158 @@ describe('FaceAvatarService', () => {
           process.env.CLOUDINARY_CLOUD_NAME = prevName;
         }
       }
+    });
+  });
+
+  describe('destroyCloudinaryAsset bounded retry & orphan logging', () => {
+    it('retries transient { success: false } twice then succeeds on attempt 3 with backoff [250, 750]', async () => {
+      const { repository, mocks } = createMockRepository();
+      const { cloudinary, del } = createMockCloudinary();
+      const sleep = jest.fn().mockResolvedValue(undefined);
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({
+          id: 'av-retry-ok',
+          photos: [
+            makePhotoRecord({
+              rawPublicId: 'face-avatars/user-1/av-retry-ok/raw-1',
+            }),
+          ],
+        })
+      );
+      mocks.deleteAvatarForUser.mockResolvedValue(true);
+
+      del
+        .mockResolvedValueOnce({
+          success: false,
+          publicId: 'face-avatars/user-1/av-retry-ok/raw-1',
+          provider: 'cloudinary',
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          publicId: 'face-avatars/user-1/av-retry-ok/raw-1',
+          provider: 'cloudinary',
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          publicId: 'face-avatars/user-1/av-retry-ok/raw-1',
+          provider: 'cloudinary',
+        });
+
+      const service = new FaceAvatarService({ repository, cloudinary, sleep });
+      await service.deleteAvatar('user-1', 'av-retry-ok');
+
+      expect(del).toHaveBeenCalledTimes(3);
+      expect(sleep.mock.calls).toEqual([[250], [750]]);
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('retries transient thrown 503 and ECONNRESET errors up to 3 times and logs structured orphan error without throwing', async () => {
+      const { repository, mocks } = createMockRepository();
+      const { cloudinary, del } = createMockCloudinary();
+      const sleep = jest.fn().mockResolvedValue(undefined);
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({
+          id: 'av-retry-exhaust',
+          photos: [
+            makePhotoRecord({
+              rawPublicId: 'face-avatars/user-1/av-retry-exhaust/raw-503',
+              bakedPublicId: 'face-avatars/user-1/av-retry-exhaust/baked-net',
+            }),
+          ],
+        })
+      );
+      mocks.deleteAvatarForUser.mockResolvedValue(true);
+
+      del.mockImplementation(async (publicId: string) => {
+        if (publicId.endsWith('raw-503')) {
+          throw { error: { http_code: 503, message: 'Service Unavailable' } };
+        }
+        throw Object.assign(new Error('socket hang up'), {
+          code: 'ECONNRESET',
+        });
+      });
+
+      const service = new FaceAvatarService({ repository, cloudinary, sleep });
+      await expect(
+        service.deleteAvatar('user-1', 'av-retry-exhaust')
+      ).resolves.toBeUndefined();
+
+      expect(del).toHaveBeenCalledTimes(6);
+      expect(sleep.mock.calls).toEqual([[250], [750], [250], [750]]);
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+        undefined,
+        expect.objectContaining({
+          event: 'cloudinary_orphan_cleanup_failed',
+          publicId: 'face-avatars/user-1/av-retry-exhaust/raw-503',
+          attempts: 3,
+          reason: expect.any(String),
+        })
+      );
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+        undefined,
+        expect.objectContaining({
+          event: 'cloudinary_orphan_cleanup_failed',
+          publicId: 'face-avatars/user-1/av-retry-exhaust/baked-net',
+          attempts: 3,
+          reason: expect.any(String),
+        })
+      );
+    });
+
+    it('short-circuits permanent 401 and Cloudinary-not-configured errors after 1 attempt without sleeping', async () => {
+      const { repository, mocks } = createMockRepository();
+      const { cloudinary, del } = createMockCloudinary();
+      const sleep = jest.fn().mockResolvedValue(undefined);
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({
+          id: 'av-perm-err',
+          photos: [
+            makePhotoRecord({
+              rawPublicId: 'face-avatars/user-1/av-perm-err/raw-401',
+              bakedPublicId: 'face-avatars/user-1/av-perm-err/baked-unconf',
+            }),
+          ],
+        })
+      );
+      mocks.deleteAvatarForUser.mockResolvedValue(true);
+
+      del.mockImplementation(async (publicId: string) => {
+        if (publicId.endsWith('raw-401')) {
+          throw { error: { http_code: 401, message: 'Invalid signature' } };
+        }
+        throw new Error('Cloudinary not configured');
+      });
+
+      const service = new FaceAvatarService({ repository, cloudinary, sleep });
+      await expect(
+        service.deleteAvatar('user-1', 'av-perm-err')
+      ).resolves.toBeUndefined();
+
+      expect(del).toHaveBeenCalledTimes(2);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+        undefined,
+        expect.objectContaining({
+          event: 'cloudinary_orphan_cleanup_failed',
+          publicId: 'face-avatars/user-1/av-perm-err/raw-401',
+          attempts: 1,
+        })
+      );
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to destroy Cloudinary asset after retries; manual orphan cleanup required',
+        undefined,
+        expect.objectContaining({
+          event: 'cloudinary_orphan_cleanup_failed',
+          publicId: 'face-avatars/user-1/av-perm-err/baked-unconf',
+          attempts: 1,
+        })
+      );
     });
   });
 

@@ -12,7 +12,7 @@ export {
   type YouTubeImportModalProps,
 } from './components/YouTubeImportModal';
 export { listFaceAvatars } from './services/faceAvatarApi';
-export { EXPRESSION_LABELS } from './pure/display';
+export { EXPRESSION_LABELS, getSafeAvatarPreviewUrl } from './pure/display';
 export {
   EXPRESSION_TAGS,
   FRAMING_PRESETS,

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import sharp from 'sharp';
 import {
   classifyUpstreamFetchError,
@@ -5,6 +6,7 @@ import {
   isTimeoutError,
   type ClassifyUpstreamFetchOptions,
 } from '../../utils/cloudinary-fetch.util';
+import { isProductionLike } from '../../utils/env';
 import { logger } from '../../utils/logger';
 import {
   safeFetchBuffer,
@@ -49,6 +51,18 @@ const SECONDS_PER_DAY = HOURS_PER_DAY * SECONDS_PER_HOUR;
 const DAILY_COUNTER_TTL_SECONDS = SECONDS_PER_DAY + SECONDS_PER_HOUR;
 const USER_WINDOW_MINUTES = 10;
 const NEGATIVE_CACHE_MINUTES = 45;
+const PREVIEW_TOKEN_TTL_MINUTES = 15;
+const MILLISECONDS_PER_SECOND = 1000;
+const PREVIEW_TOKEN_VERSION = 1;
+const PREVIEW_TOKEN_PARTS_COUNT = 2;
+const PREVIEW_TOKEN_PURPOSE = 'yt_avatar_import';
+const PREVIEW_TOKEN_DOMAIN = 'yt-avatar-import-preview-v1';
+const EPHEMERAL_DEV_SIGNING_KEY_BYTES = 32;
+const EPHEMERAL_DEV_SIGNING_BUFFER = crypto.randomBytes(
+  EPHEMERAL_DEV_SIGNING_KEY_BYTES
+);
+const UNCONFIGURED_JWT_SENTINEL = ['your', 'secret', 'key'].join('-');
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 const BYTES_PER_KIB = 1024;
 const MAX_YT_THUMBNAIL_MIB = 5;
@@ -136,6 +150,10 @@ export const NEGATIVE_CACHE_TTL_SECONDS =
 export const USER_WINDOW_TTL_SECONDS = USER_WINDOW_MINUTES * SECONDS_PER_MINUTE;
 export const USER_WINDOW_LIMIT = 5;
 export const USER_DAILY_LIMIT = 15;
+export const COMMIT_USER_WINDOW_LIMIT = 15;
+export const COMMIT_USER_DAILY_LIMIT = 30;
+export const PREVIEW_TOKEN_TTL_SECONDS =
+  PREVIEW_TOKEN_TTL_MINUTES * SECONDS_PER_MINUTE;
 export const GLOBAL_DAILY_UNIT_BUDGET = 5_000;
 export const MAX_YT_THUMBNAIL_BYTES =
   MAX_YT_THUMBNAIL_MIB * BYTES_PER_KIB * BYTES_PER_KIB;
@@ -145,6 +163,7 @@ export interface YouTubeImportCacheAdapter {
   get<T>(key: string): Promise<T | null>;
   set(key: string, value: unknown, ttlSeconds?: number): Promise<void>;
   increment(key: string, ttlSeconds: number): Promise<number>;
+  isSharedStoreAvailable?(): boolean;
 }
 
 export interface YouTubeChannelVideoPreview {
@@ -154,11 +173,16 @@ export interface YouTubeChannelVideoPreview {
   publishedAt?: string | undefined;
 }
 
-export interface YouTubeChannelPreviewResult {
+interface CachedYouTubeChannelPreview {
   channelId: string;
   channelTitle: string;
   channelThumbnailUrl: string | null;
   videos: YouTubeChannelVideoPreview[];
+}
+
+export interface YouTubeChannelPreviewResult
+  extends CachedYouTubeChannelPreview {
+  previewToken: string;
 }
 
 export type YouTubeCommitInput = YouTubeCommitRequest;
@@ -178,6 +202,8 @@ export interface YouTubeImportServiceDeps {
       >
     | undefined;
   apiKey?: string | null | undefined;
+  signingSecret?: string | null | undefined;
+  requireSharedQuotaStore?: boolean | undefined;
   now?: (() => Date) | undefined;
 }
 
@@ -220,7 +246,56 @@ function createDefaultCacheAdapter(): YouTubeImportCacheAdapter {
       cache.set(key, value, ttlSeconds),
     increment: (key: string, ttlSeconds: number) =>
       cache.increment(key, ttlSeconds),
+    isSharedStoreAvailable: () => cache.isRedisReady(),
   };
+}
+
+function createInvalidPreviewTokenError(): FaceAvatarError {
+  return new FaceAvatarError(
+    'Invalid or expired YouTube preview session. Please fetch the channel thumbnails again.',
+    HTTP_FORBIDDEN,
+    'INVALID_PREVIEW_TOKEN'
+  );
+}
+
+function createUnavailableImportError(): FaceAvatarError {
+  return new FaceAvatarError(
+    'YouTube channel import is temporarily unavailable. Please upload a photo directly or try again shortly.',
+    HTTP_SERVICE_UNAVAILABLE,
+    'YOUTUBE_IMPORT_UNAVAILABLE'
+  );
+}
+
+interface PreviewTokenPayload {
+  v: number;
+  purpose: string;
+  uid: string;
+  vids: string[];
+  exp: number;
+}
+
+function isValidPreviewPayloadForCommit(
+  parsed: unknown,
+  userId: string,
+  videoId: string,
+  nowSec: number
+): boolean {
+  if (!isRecord(parsed)) {
+    return false;
+  }
+  const hasValidHeader =
+    parsed.v === PREVIEW_TOKEN_VERSION &&
+    parsed.purpose === PREVIEW_TOKEN_PURPOSE &&
+    parsed.uid === userId;
+  const hasValidExpiry =
+    typeof parsed.exp === 'number' &&
+    Number.isFinite(parsed.exp) &&
+    parsed.exp > nowSec;
+  const hasMatchingVideo =
+    Array.isArray(parsed.vids) &&
+    parsed.vids.every(entry => typeof entry === 'string') &&
+    parsed.vids.includes(videoId);
+  return hasValidHeader && hasValidExpiry && hasMatchingVideo;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -611,6 +686,8 @@ export class YouTubeImportService {
       >
     | undefined;
   private readonly apiKeyOverride: string | null | undefined;
+  private readonly signingSecretOverride: string | null | undefined;
+  private readonly requireSharedQuotaStore: boolean;
   private readonly now: () => Date;
 
   constructor(deps: YouTubeImportServiceDeps = {}) {
@@ -619,12 +696,146 @@ export class YouTubeImportService {
     this.fetchImageBuffer = deps.fetchImageBuffer ?? defaultFetchImageBuffer;
     this.avatarService = deps.avatarService;
     this.apiKeyOverride = deps.apiKey;
+    this.signingSecretOverride = deps.signingSecret;
+    this.requireSharedQuotaStore =
+      deps.requireSharedQuotaStore ?? isProductionLike();
     this.now = deps.now ?? (() => new Date());
   }
 
   private getCache(): YouTubeImportCacheAdapter {
     this.cache ??= createDefaultCacheAdapter();
     return this.cache;
+  }
+
+  private assertSharedQuotaStoreReady(operation: 'preview' | 'commit'): void {
+    const cache = this.getCache();
+    if (
+      this.requireSharedQuotaStore &&
+      cache.isSharedStoreAvailable &&
+      !cache.isSharedStoreAvailable()
+    ) {
+      logger.warn('YouTube import failed closed because Redis is unavailable', {
+        event: 'youtube_import_fail_closed_no_redis',
+        operation,
+      });
+      throw createUnavailableImportError();
+    }
+  }
+
+  private derivePreviewSigningKey(): Buffer {
+    const rawSecret =
+      this.signingSecretOverride !== undefined
+        ? this.signingSecretOverride
+        : (process.env.JWT_SECRET ?? null);
+    const trimmed = rawSecret?.trim() ?? '';
+    const isMissingOrPlaceholder =
+      trimmed.length === 0 || trimmed === UNCONFIGURED_JWT_SENTINEL;
+
+    let effectiveKeyMaterial: string | Buffer;
+    if (isMissingOrPlaceholder) {
+      if (isProductionLike()) {
+        logger.error(
+          'YouTube preview signing secret is missing in production-like environment'
+        );
+        throw createUnavailableImportError();
+      }
+      effectiveKeyMaterial = EPHEMERAL_DEV_SIGNING_BUFFER;
+    } else {
+      effectiveKeyMaterial = trimmed;
+    }
+
+    return crypto
+      .createHmac('sha256', effectiveKeyMaterial)
+      .update(PREVIEW_TOKEN_DOMAIN)
+      .digest();
+  }
+
+  private signPreviewToken(
+    userId: string,
+    videoIds: readonly string[]
+  ): string {
+    const key = this.derivePreviewSigningKey();
+    const nowSec = Math.floor(this.now().getTime() / MILLISECONDS_PER_SECOND);
+    const payload: PreviewTokenPayload = {
+      v: PREVIEW_TOKEN_VERSION,
+      purpose: PREVIEW_TOKEN_PURPOSE,
+      uid: userId,
+      vids: [...videoIds],
+      exp: nowSec + PREVIEW_TOKEN_TTL_SECONDS,
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString(
+      'base64url'
+    );
+    const sigB64 = crypto
+      .createHmac('sha256', key)
+      .update(payloadB64)
+      .digest('base64url');
+    return `${payloadB64}.${sigB64}`;
+  }
+
+  private splitSignedToken(token: string): [string, string] | null {
+    const parts = token.split('.');
+    if (parts.length !== PREVIEW_TOKEN_PARTS_COUNT) {
+      return null;
+    }
+    const [payloadB64, sigB64] = parts;
+    if (
+      !payloadB64 ||
+      !sigB64 ||
+      !BASE64URL_RE.test(payloadB64) ||
+      !BASE64URL_RE.test(sigB64)
+    ) {
+      return null;
+    }
+    return [payloadB64, sigB64];
+  }
+
+  private isValidTokenSignature(
+    key: Buffer,
+    payloadB64: string,
+    sigB64: string
+  ): boolean {
+    const expectedBuf = crypto
+      .createHmac('sha256', key)
+      .update(payloadB64)
+      .digest();
+    const actualBuf = Buffer.from(sigB64, 'base64url');
+    return (
+      actualBuf.length === expectedBuf.length &&
+      actualBuf.toString('base64url') === sigB64 &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf)
+    );
+  }
+
+  private verifyPreviewToken(
+    userId: string,
+    videoId: string,
+    token: string
+  ): void {
+    const key = this.derivePreviewSigningKey();
+    const split = this.splitSignedToken(token);
+    if (!split) {
+      throw createInvalidPreviewTokenError();
+    }
+
+    const [payloadB64, sigB64] = split;
+    if (!this.isValidTokenSignature(key, payloadB64, sigB64)) {
+      throw createInvalidPreviewTokenError();
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(
+        Buffer.from(payloadB64, 'base64url').toString('utf8')
+      );
+    } catch {
+      throw createInvalidPreviewTokenError();
+    }
+
+    const nowSec = Math.floor(this.now().getTime() / MILLISECONDS_PER_SECOND);
+    if (!isValidPreviewPayloadForCommit(parsed, userId, videoId, nowSec)) {
+      throw createInvalidPreviewTokenError();
+    }
   }
 
   private getAvatarService(): Pick<
@@ -654,6 +865,7 @@ export class YouTubeImportService {
     userId: string,
     utcDateKey: string
   ): Promise<void> {
+    this.assertSharedQuotaStoreReady('preview');
     const cache = this.getCache();
     const windowKey = `yt-import:rl:user:${userId}:10m`;
     const windowCount = await cache.increment(
@@ -676,6 +888,39 @@ export class YouTubeImportService {
     if (dailyCount > USER_DAILY_LIMIT) {
       throw new FaceAvatarError(
         'Too many YouTube channel lookups. Please wait a few minutes.',
+        HTTP_TOO_MANY_REQUESTS,
+        'YOUTUBE_IMPORT_RATE_LIMITED'
+      );
+    }
+  }
+
+  private async enforceCommitRateLimits(
+    userId: string,
+    utcDateKey: string
+  ): Promise<void> {
+    this.assertSharedQuotaStoreReady('commit');
+    const cache = this.getCache();
+    const windowKey = `yt-import:commit-rl:user:${userId}:10m`;
+    const windowCount = await cache.increment(
+      windowKey,
+      USER_WINDOW_TTL_SECONDS
+    );
+    if (windowCount > COMMIT_USER_WINDOW_LIMIT) {
+      throw new FaceAvatarError(
+        'Too many YouTube thumbnail imports. Please wait a few minutes.',
+        HTTP_TOO_MANY_REQUESTS,
+        'YOUTUBE_IMPORT_RATE_LIMITED'
+      );
+    }
+
+    const dailyKey = `yt-import:commit-rl:user:${userId}:day:${utcDateKey}`;
+    const dailyCount = await cache.increment(
+      dailyKey,
+      DAILY_COUNTER_TTL_SECONDS
+    );
+    if (dailyCount > COMMIT_USER_DAILY_LIMIT) {
+      throw new FaceAvatarError(
+        'Too many YouTube thumbnail imports. Please wait a few minutes.',
         HTTP_TOO_MANY_REQUESTS,
         'YOUTUBE_IMPORT_RATE_LIMITED'
       );
@@ -757,13 +1002,18 @@ export class YouTubeImportService {
 
   private async readCachedChannelPreview(
     lookup: ResolvedChannelLookup
-  ): Promise<YouTubeChannelPreviewResult | null> {
+  ): Promise<CachedYouTubeChannelPreview | null> {
     const cache = this.getCache();
-    const cached = await cache.get<YouTubeChannelPreviewResult>(
+    const cached = await cache.get<CachedYouTubeChannelPreview>(
       `yt-import:preview:${lookup.cacheKey}`
     );
     if (cached) {
-      return cached;
+      return {
+        channelId: cached.channelId,
+        channelTitle: cached.channelTitle,
+        channelThumbnailUrl: cached.channelThumbnailUrl,
+        videos: cached.videos,
+      };
     }
 
     const negativeHit = await cache.get<boolean>(
@@ -814,7 +1064,7 @@ export class YouTubeImportService {
     lookup: ResolvedChannelLookup,
     apiKey: string,
     utcDateKey: string
-  ): Promise<YouTubeChannelPreviewResult> {
+  ): Promise<CachedYouTubeChannelPreview> {
     const channelRes = await this.requestYouTubeApiJson(
       'channels',
       {
@@ -834,7 +1084,7 @@ export class YouTubeImportService {
       apiKey,
       utcDateKey
     );
-    const result: YouTubeChannelPreviewResult = {
+    const cachedPreview: CachedYouTubeChannelPreview = {
       channelId: details.channelId,
       channelTitle: details.channelTitle,
       channelThumbnailUrl: details.channelThumbnailUrl,
@@ -843,10 +1093,10 @@ export class YouTubeImportService {
 
     await this.getCache().set(
       `yt-import:preview:${lookup.cacheKey}`,
-      result,
+      cachedPreview,
       POSITIVE_CACHE_TTL_SECONDS
     );
-    return result;
+    return cachedPreview;
   }
 
   async previewChannelThumbnails(
@@ -859,12 +1109,15 @@ export class YouTubeImportService {
 
     await this.enforceUserRateLimits(userId, utcDateKey);
 
-    const cached = await this.readCachedChannelPreview(lookup);
-    if (cached) {
-      return cached;
-    }
+    const preview =
+      (await this.readCachedChannelPreview(lookup)) ??
+      (await this.fetchAndCacheChannelPreview(lookup, apiKey, utcDateKey));
 
-    return this.fetchAndCacheChannelPreview(lookup, apiKey, utcDateKey);
+    const previewToken = this.signPreviewToken(
+      userId,
+      preview.videos.map(video => video.videoId)
+    );
+    return { ...preview, previewToken };
   }
 
   private async fetchThumbnailCandidate(
@@ -1017,7 +1270,12 @@ export class YouTubeImportService {
       );
     }
 
-    const { videoId, crop } = parsed.data;
+    const { videoId, previewToken, crop } = parsed.data;
+    this.verifyPreviewToken(userId, videoId, previewToken);
+
+    const utcDateKey = formatUtcDateKey(this.now());
+    await this.enforceCommitRateLimits(userId, utcDateKey);
+
     const avatarService = this.getAvatarService();
     const preflight = await avatarService.preflightPhotoAttachment(
       userId,

@@ -320,6 +320,7 @@ export const previewYouTubeImport = async (
       channelTitle: preview.channelTitle,
       channelThumbnailUrl: preview.channelThumbnailUrl,
       videos: preview.videos,
+      previewToken: preview.previewToken,
     });
   } catch (err) {
     return handleFaceAvatarError(

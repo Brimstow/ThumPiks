@@ -94,6 +94,7 @@ export interface YouTubeChannelPreview {
   channelId: string;
   channelTitle: string;
   channelThumbnailUrl: string | null;
+  previewToken: string;
   videos: YouTubeVideoPreview[];
 }
 
@@ -144,6 +145,7 @@ export interface UpdateAvatarPhotoInput {
 
 export interface CommitYouTubeVideoInput {
   videoId: string;
+  previewToken: string;
   crop?: NormalizedCropRect;
 }
 

@@ -653,11 +653,12 @@ describe('YouTubeImportModal', () => {
     mockCommitYouTubeVideo.mockReset();
   });
 
-  it('previews @handle, renders i.ytimg.com thumbnails + YouTube ToS / Google Privacy links, and commits ONLY { videoId, crop? } without raw URLs', async () => {
+  it('previews @handle, renders i.ytimg.com thumbnails + YouTube ToS / Google Privacy links, and commits { videoId, previewToken, crop? } without raw URLs', async () => {
     const preview: YouTubeChannelPreview = {
       channelId: 'UC1234567890abcdef123456',
       channelTitle: 'Creator Studio',
       channelThumbnailUrl: 'https://yt3.ggpht.com/avatar.jpg',
+      previewToken: 'signed-yt-preview-token-1',
       videos: [
         {
           videoId: 'dQw4w9WgXcQ',
@@ -741,6 +742,7 @@ describe('YouTubeImportModal', () => {
     expect(calledAvatarId).toBe('avatar-1');
     expect(calledPayload).toEqual({
       videoId: 'dQw4w9WgXcQ',
+      previewToken: 'signed-yt-preview-token-1',
       crop: expect.objectContaining({
         x: expect.any(Number),
         y: expect.any(Number),
@@ -749,7 +751,11 @@ describe('YouTubeImportModal', () => {
       }),
     });
     // Must NEVER send raw URLs to commit
-    expect(Object.keys(calledPayload).sort()).toEqual(['crop', 'videoId']);
+    expect(Object.keys(calledPayload).sort()).toEqual([
+      'crop',
+      'previewToken',
+      'videoId',
+    ]);
     expect(JSON.stringify(calledPayload)).not.toContain('i.ytimg.com');
     expect(JSON.stringify(calledPayload)).not.toContain('http');
 
@@ -1204,6 +1210,7 @@ describe('Reviewer hardening: pure intake parity, stale avatarId races, YouTube 
         channelId: 'UC_B',
         channelTitle: 'Channel B Winner',
         channelThumbnailUrl: 'javascript:alert(1)',
+        previewToken: 'signed-yt-preview-token-b',
         videos: [
           {
             videoId: 'bbbbbbbbbbb',
@@ -1223,6 +1230,7 @@ describe('Reviewer hardening: pure intake parity, stale avatarId races, YouTube 
         channelId: 'UC_A',
         channelTitle: 'Channel A Stale',
         channelThumbnailUrl: null,
+        previewToken: 'signed-yt-preview-token-a',
         videos: [],
       });
     });
@@ -1236,6 +1244,7 @@ describe('Reviewer hardening: pure intake parity, stale avatarId races, YouTube 
       channelId: 'UC123',
       channelTitle: 'Creator',
       channelThumbnailUrl: null,
+      previewToken: 'signed-yt-preview-token-retry',
       videos: [
         {
           videoId: 'vid00000001',
@@ -1333,6 +1342,7 @@ describe('Reviewer hardening: pure intake parity, stale avatarId races, YouTube 
       });
       expect(mockCommitYouTubeVideo).toHaveBeenNthCalledWith(3, 'avatar-1', {
         videoId: 'vid00000002',
+        previewToken: 'signed-yt-preview-token-retry',
       });
 
       // Now test avatarId change mid-commit discards stale onImported

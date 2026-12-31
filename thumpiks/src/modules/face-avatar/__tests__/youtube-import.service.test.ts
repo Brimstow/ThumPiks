@@ -1,5 +1,6 @@
 jest.unmock('sharp');
 
+import crypto from 'crypto';
 import sharp from 'sharp';
 import type { FaceAvatarPhoto } from '@prisma/client';
 import { logger } from '../../../utils/logger';
@@ -35,9 +36,44 @@ import {
 } from '../youtube-import.service';
 
 const TEST_SECRET_API_KEY = 'AIzaSyTestSecretKey_DO_NOT_LEAK_987654321';
+const TEST_SIGNING_SECRET = 'test-jwt-signing-secret-for-yt-import-preview';
 const VALID_VIDEO_ID = 'dQw4w9WgXcQ';
+const OTHER_VIDEO_ID = 'abcDEF12345';
 const VALID_CHANNEL_ID = 'UC1234567890abcdefghijkl';
 const VALID_UPLOADS_ID = 'UU1234567890abcdefghijkl';
+const DEFAULT_TEST_NOW_MS = Date.parse('2026-06-01T12:00:00.000Z');
+
+function mintTestPreviewToken(options?: {
+  userId?: string;
+  videoIds?: string[];
+  nowMs?: number;
+  ttlSec?: number;
+  secret?: string;
+  purpose?: string;
+  version?: number;
+}): string {
+  const secret = options?.secret ?? TEST_SIGNING_SECRET;
+  const nowSec = Math.floor((options?.nowMs ?? DEFAULT_TEST_NOW_MS) / 1000);
+  const payload = {
+    v: options?.version ?? 1,
+    purpose: options?.purpose ?? 'yt_avatar_import',
+    uid: options?.userId ?? 'user-1',
+    vids: options?.videoIds ?? [VALID_VIDEO_ID],
+    exp: nowSec + (options?.ttlSec ?? 900),
+  };
+  const key = crypto
+    .createHmac('sha256', secret)
+    .update('yt-avatar-import-preview-v1')
+    .digest();
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString(
+    'base64url'
+  );
+  const sigB64 = crypto
+    .createHmac('sha256', key)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
 
 interface InMemoryCacheEntry {
   value: unknown;
@@ -53,7 +89,14 @@ class FakeClockCache implements YouTubeImportCacheAdapter {
     ttlSeconds: number | undefined;
   }> = [];
 
-  constructor(private readonly nowMs: () => number) {}
+  constructor(
+    private readonly nowMs: () => number,
+    private readonly sharedAvailable?: () => boolean
+  ) {}
+
+  isSharedStoreAvailable(): boolean {
+    return this.sharedAvailable ? this.sharedAvailable() : true;
+  }
 
   private getValidEntry(key: string): InMemoryCacheEntry | null {
     const entry = this.entries.get(key);
@@ -322,6 +365,7 @@ describe('YouTubeImportService', () => {
         cache,
         fetchJson,
         apiKey: TEST_SECRET_API_KEY,
+        signingSecret: TEST_SIGNING_SECRET,
         now: () => new Date(currentTimeMs),
       });
 
@@ -358,24 +402,34 @@ describe('YouTubeImportService', () => {
             publishedAt: '2026-05-15T12:00:00Z',
           },
         ],
+        previewToken: expect.any(String),
       });
 
       // Exact 2 units consumed in daily budget
       expect(await cache.get<number>('yt-import:budget:2026-06-01')).toBe(2);
 
-      // Positive cache stored with 24h TTL
+      // Positive cache stored with 24h TTL and MUST NOT contain previewToken
       const positiveWrite = cache.setCalls.find(
         c => c.key === 'yt-import:preview:handle:creatorstudio'
       );
       expect(positiveWrite?.ttlSeconds).toBe(POSITIVE_CACHE_TTL_SECONDS);
+      expect(positiveWrite?.value).not.toHaveProperty('previewToken');
 
-      // Advance time by 1 minute and query again -> 0 API calls & 0 extra budget units
+      // Advance time by 1 minute and query again -> 0 API calls & 0 extra budget units,
+      // and a fresh user-2 bound previewToken is minted (different from user-1's token)
       currentTimeMs += 60_000;
       const cachedResult = await service.previewChannelThumbnails(
         'user-2',
         'https://www.youtube.com/@creatorstudio/videos'
       );
-      expect(cachedResult).toEqual(result);
+      expect(cachedResult).toEqual({
+        channelId: result.channelId,
+        channelTitle: result.channelTitle,
+        channelThumbnailUrl: result.channelThumbnailUrl,
+        videos: result.videos,
+        previewToken: expect.any(String),
+      });
+      expect(cachedResult.previewToken).not.toBe(result.previewToken);
       expect(fetchJson).toHaveBeenCalledTimes(2);
       expect(await cache.get<number>('yt-import:budget:2026-06-01')).toBe(2);
     });
@@ -915,6 +969,9 @@ describe('YouTubeImportService', () => {
       const fetchImageBuffer = jest.fn();
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer,
       });
@@ -922,6 +979,7 @@ describe('YouTubeImportService', () => {
       await expect(
         service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toBeInstanceOf(FaceAvatarValidationError);
 
@@ -937,6 +995,9 @@ describe('YouTubeImportService', () => {
       const fetchImageBuffer = jest.fn();
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer,
       });
@@ -944,6 +1005,7 @@ describe('YouTubeImportService', () => {
       await expect(
         service.commitYouTubeVideoCrop('user-1', 'foreign-avatar', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toBeInstanceOf(FaceAvatarNotFoundError);
 
@@ -978,6 +1040,9 @@ describe('YouTubeImportService', () => {
       );
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: realAvatarService,
         fetchImageBuffer,
       });
@@ -986,6 +1051,7 @@ describe('YouTubeImportService', () => {
       try {
         await service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
           crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
         });
       } catch (err) {
@@ -1023,6 +1089,9 @@ describe('YouTubeImportService', () => {
       });
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer,
       });
@@ -1030,7 +1099,7 @@ describe('YouTubeImportService', () => {
       const result = await service.commitYouTubeVideoCrop(
         'user-1',
         'avatar-1',
-        { videoId: VALID_VIDEO_ID }
+        { videoId: VALID_VIDEO_ID, previewToken: mintTestPreviewToken() }
       );
 
       expect(fetchedUrls).toEqual([
@@ -1060,12 +1129,16 @@ describe('YouTubeImportService', () => {
         buffer: Buffer.alloc(0),
       }));
       const service500 = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: fetch500,
       });
       await expect(
         service500.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toMatchObject({
         statusCode: 502,
@@ -1083,12 +1156,16 @@ describe('YouTubeImportService', () => {
         throw err;
       });
       const serviceTimeout = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: fetchTimeout,
       });
       await expect(
         serviceTimeout.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toMatchObject({
         statusCode: 504,
@@ -1112,11 +1189,15 @@ describe('YouTubeImportService', () => {
       }));
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
       });
 
       await service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
         videoId: VALID_VIDEO_ID,
+        previewToken: mintTestPreviewToken(),
       });
 
       expect(safeFetchSpy).toHaveBeenCalledTimes(2);
@@ -1170,6 +1251,9 @@ describe('YouTubeImportService', () => {
       );
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer,
       });
@@ -1180,6 +1264,7 @@ describe('YouTubeImportService', () => {
         'avatar-1',
         {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
           crop: { x: 0.5, y: 0.1, width: 0.4, height: 0.8 },
         }
       );
@@ -1232,6 +1317,9 @@ describe('YouTubeImportService', () => {
         });
 
       const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer,
       });
@@ -1240,6 +1328,7 @@ describe('YouTubeImportService', () => {
       try {
         await service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
           crop: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
         });
       } catch (err) {
@@ -1262,6 +1351,9 @@ describe('YouTubeImportService', () => {
 
       // Both maxres and hq return 404 -> 404 YOUTUBE_THUMBNAIL_NOT_FOUND
       const notFoundService = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: jest.fn(async () => ({
           status: 404,
@@ -1271,6 +1363,7 @@ describe('YouTubeImportService', () => {
       await expect(
         notFoundService.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toMatchObject({
         statusCode: 404,
@@ -1279,6 +1372,9 @@ describe('YouTubeImportService', () => {
 
       // Timeout -> 504 UPSTREAM_TIMEOUT
       const timeoutService = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: jest.fn(async () => {
           const err = new Error(
@@ -1292,6 +1388,7 @@ describe('YouTubeImportService', () => {
       try {
         await timeoutService.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         });
       } catch (err) {
         caughtTimeout = err;
@@ -1304,6 +1401,9 @@ describe('YouTubeImportService', () => {
 
       // Oversize (> 5 MiB) -> 400 IMAGE_TOO_LARGE
       const oversizeService = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: jest.fn(async () => ({
           status: 200,
@@ -1313,6 +1413,7 @@ describe('YouTubeImportService', () => {
       await expect(
         oversizeService.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toMatchObject({
         statusCode: 400,
@@ -1321,6 +1422,9 @@ describe('YouTubeImportService', () => {
 
       // Non-image garbage bytes -> 400 INVALID_AVATAR_IMAGE
       const badImageService = new YouTubeImportService({
+        cache: new FakeClockCache(() => DEFAULT_TEST_NOW_MS),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(DEFAULT_TEST_NOW_MS),
         avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
         fetchImageBuffer: jest.fn(async () => ({
           status: 200,
@@ -1330,6 +1434,7 @@ describe('YouTubeImportService', () => {
       await expect(
         badImageService.commitYouTubeVideoCrop('user-1', 'avatar-1', {
           videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken(),
         })
       ).rejects.toMatchObject({
         statusCode: 400,
@@ -1366,6 +1471,7 @@ describe('YouTubeImportService', () => {
       const service = new YouTubeImportService({
         cache,
         apiKey: TEST_SECRET_API_KEY,
+        signingSecret: TEST_SIGNING_SECRET,
         now: () => new Date(currentTimeMs),
       });
 
@@ -1403,6 +1509,445 @@ describe('YouTubeImportService', () => {
         'yt-import:rl:user:user-default-fetch:10m'
       )?.expiresAtMs;
       expect(secondExpiry).toBe(firstExpiry);
+    });
+  });
+
+  describe('fail-closed Redis quota guard (Finding 45f163df)', () => {
+    it('fails closed with 503 YOUTUBE_IMPORT_UNAVAILABLE and 0 upstream calls when requireSharedQuotaStore=true and Redis is unavailable', async () => {
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation();
+      const currentTimeMs = DEFAULT_TEST_NOW_MS;
+      const unavailableCache = new FakeClockCache(
+        () => currentTimeMs,
+        () => false
+      );
+      const fetchJson = jest.fn();
+      const fetchImageBuffer = jest.fn();
+      const preflightPhotoAttachment = jest.fn();
+      const attachSanitizedBuffer = jest.fn();
+
+      const service = new YouTubeImportService({
+        cache: unavailableCache,
+        fetchJson,
+        fetchImageBuffer,
+        avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
+        apiKey: TEST_SECRET_API_KEY,
+        signingSecret: TEST_SIGNING_SECRET,
+        requireSharedQuotaStore: true,
+        now: () => new Date(currentTimeMs),
+      });
+
+      await expect(
+        service.previewChannelThumbnails('user-1', '@ProdChannel')
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        code: 'YOUTUBE_IMPORT_UNAVAILABLE',
+      });
+      expect(fetchJson).not.toHaveBeenCalled();
+
+      await expect(
+        service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({ nowMs: currentTimeMs }),
+        })
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        code: 'YOUTUBE_IMPORT_UNAVAILABLE',
+      });
+      expect(preflightPhotoAttachment).not.toHaveBeenCalled();
+      expect(fetchImageBuffer).not.toHaveBeenCalled();
+      expect(attachSanitizedBuffer).not.toHaveBeenCalled();
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          event: 'youtube_import_fail_closed_no_redis',
+        })
+      );
+    });
+
+    it('allows local counters when requireSharedQuotaStore=false and Redis is unavailable', async () => {
+      const validJpeg = await create1280x720JpegWithExif();
+      const currentTimeMs = DEFAULT_TEST_NOW_MS;
+      const localOnlyCache = new FakeClockCache(
+        () => currentTimeMs,
+        () => false
+      );
+      const photo = makePhotoStub();
+
+      const service = new YouTubeImportService({
+        cache: localOnlyCache,
+        apiKey: TEST_SECRET_API_KEY,
+        signingSecret: TEST_SIGNING_SECRET,
+        requireSharedQuotaStore: false,
+        now: () => new Date(currentTimeMs),
+        fetchJson: jest.fn(async (url: string) => {
+          if (url.includes('/channels?')) {
+            return { status: 200, body: makeChannelApiBody() };
+          }
+          return {
+            status: 200,
+            body: makePlaylistItemsApiBody([
+              { videoId: VALID_VIDEO_ID, title: 'Dev Video' },
+            ]),
+          };
+        }),
+        fetchImageBuffer: jest.fn(async () => ({
+          status: 200,
+          buffer: validJpeg,
+        })),
+        avatarService: {
+          preflightPhotoAttachment: jest.fn(async () => makePreflightStub()),
+          attachSanitizedBuffer: jest.fn(async () => ({ photo, warnings: [] })),
+        },
+      });
+
+      const preview = await service.previewChannelThumbnails(
+        'user-1',
+        '@DevChannel'
+      );
+      expect(preview.videos).toHaveLength(1);
+      expect(preview.previewToken).toBeTruthy();
+
+      const committed = await service.commitYouTubeVideoCrop(
+        'user-1',
+        'avatar-1',
+        {
+          videoId: VALID_VIDEO_ID,
+          previewToken: preview.previewToken,
+        }
+      );
+      expect(committed.photo).toEqual(photo);
+    });
+  });
+
+  describe('HMAC previewToken binding & commit rate limits (Finding d149ba4a)', () => {
+    it('supports full preview -> commit flow and mints distinct user-bound tokens on cache hits', async () => {
+      const validJpeg = await create1280x720JpegWithExif();
+      let currentTimeMs = DEFAULT_TEST_NOW_MS;
+      const cache = new FakeClockCache(() => currentTimeMs);
+      const photo = makePhotoStub();
+      const preflightPhotoAttachment = jest.fn(async () => makePreflightStub());
+      const attachSanitizedBuffer = jest.fn(async () => ({
+        photo,
+        warnings: [],
+      }));
+      const fetchJson = jest.fn(async (url: string) => {
+        if (url.includes('/channels?')) {
+          return { status: 200, body: makeChannelApiBody() };
+        }
+        return {
+          status: 200,
+          body: makePlaylistItemsApiBody([
+            { videoId: VALID_VIDEO_ID, title: 'Video 1' },
+          ]),
+        };
+      });
+      const fetchImageBuffer = jest.fn(async () => ({
+        status: 200,
+        buffer: validJpeg,
+      }));
+
+      const service = new YouTubeImportService({
+        cache,
+        fetchJson,
+        fetchImageBuffer,
+        avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
+        apiKey: TEST_SECRET_API_KEY,
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(currentTimeMs),
+      });
+
+      const previewUserA = await service.previewChannelThumbnails(
+        'user-A',
+        '@SharedChannel'
+      );
+      currentTimeMs += 5_000;
+      const previewUserB = await service.previewChannelThumbnails(
+        'user-B',
+        '@SharedChannel'
+      );
+
+      // Cache hit: only 2 API calls total, distinct per-user tokens
+      expect(fetchJson).toHaveBeenCalledTimes(2);
+      expect(previewUserA.previewToken).not.toBe(previewUserB.previewToken);
+
+      // User B cannot replay User A's token
+      await expect(
+        service.commitYouTubeVideoCrop('user-B', 'avatar-B', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: previewUserA.previewToken,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: 'INVALID_PREVIEW_TOKEN',
+      });
+      expect(preflightPhotoAttachment).not.toHaveBeenCalled();
+
+      // User B succeeds with their own fresh token from the cache hit
+      await expect(
+        service.commitYouTubeVideoCrop('user-B', 'avatar-B', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: previewUserB.previewToken,
+        })
+      ).resolves.toEqual({ photo, warnings: [] });
+      expect(attachSanitizedBuffer).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects wrong videoId, cross-user replay, expired token, tampered signature, and malformed tokens with uniform 403 INVALID_PREVIEW_TOKEN and 0 fetches', async () => {
+      const currentTimeMs = DEFAULT_TEST_NOW_MS;
+      const preflightPhotoAttachment = jest.fn();
+      const attachSanitizedBuffer = jest.fn();
+      const fetchImageBuffer = jest.fn();
+
+      const service = new YouTubeImportService({
+        cache: new FakeClockCache(() => currentTimeMs),
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(currentTimeMs),
+        avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
+        fetchImageBuffer,
+      });
+
+      const validToken = mintTestPreviewToken({
+        userId: 'user-1',
+        videoIds: [VALID_VIDEO_ID],
+        nowMs: currentTimeMs,
+      });
+      const [payloadPart, sigPart] = validToken.split('.');
+      const tamperedSig = `${sigPart!.slice(0, -1)}${sigPart!.endsWith('A') ? 'B' : 'A'}`;
+
+      const invalidCases: Array<{
+        label: string;
+        userId: string;
+        videoId: string;
+        previewToken: string;
+      }> = [
+        {
+          label: 'videoId not in previewed list',
+          userId: 'user-1',
+          videoId: OTHER_VIDEO_ID,
+          previewToken: validToken,
+        },
+        {
+          label: 'cross-user token replay',
+          userId: 'user-attacker',
+          videoId: VALID_VIDEO_ID,
+          previewToken: validToken,
+        },
+        {
+          label: 'expired token (>15 min)',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-1',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs - 16 * 60 * 1000,
+          }),
+        },
+        {
+          label: 'tampered signature',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: `${payloadPart}.${tamperedSig}`,
+        },
+        {
+          label: 'wrong signing secret',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-1',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs,
+            secret: 'completely-different-secret',
+          }),
+        },
+        {
+          label: 'wrong purpose',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-1',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs,
+            purpose: 'other_purpose',
+          }),
+        },
+        {
+          label: 'malformed token without dot',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: 'not-a-valid-token',
+        },
+        {
+          label: 'short signature length',
+          userId: 'user-1',
+          videoId: VALID_VIDEO_ID,
+          previewToken: `${payloadPart}.abc`,
+        },
+      ];
+
+      for (const testCase of invalidCases) {
+        await expect(
+          service.commitYouTubeVideoCrop(testCase.userId, 'avatar-1', {
+            videoId: testCase.videoId,
+            previewToken: testCase.previewToken,
+          })
+        ).rejects.toMatchObject({
+          statusCode: 403,
+          code: 'INVALID_PREVIEW_TOKEN',
+          message:
+            'Invalid or expired YouTube preview session. Please fetch the channel thumbnails again.',
+        });
+      }
+
+      expect(preflightPhotoAttachment).not.toHaveBeenCalled();
+      expect(fetchImageBuffer).not.toHaveBeenCalled();
+      expect(attachSanitizedBuffer).not.toHaveBeenCalled();
+    });
+
+    it('fails closed with 503 YOUTUBE_IMPORT_UNAVAILABLE when signingSecret is missing in production-like env', async () => {
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalJwtSecret = process.env.JWT_SECRET;
+      jest.spyOn(logger, 'error').mockImplementation();
+
+      try {
+        process.env.NODE_ENV = 'production';
+        delete process.env.JWT_SECRET;
+
+        const cache = new FakeClockCache(
+          () => DEFAULT_TEST_NOW_MS,
+          () => true
+        );
+        const service = new YouTubeImportService({
+          cache,
+          apiKey: TEST_SECRET_API_KEY,
+          now: () => new Date(DEFAULT_TEST_NOW_MS),
+          fetchJson: jest.fn(async (url: string) => {
+            if (url.includes('/channels?')) {
+              return { status: 200, body: makeChannelApiBody() };
+            }
+            return { status: 200, body: { items: [] } };
+          }),
+        });
+
+        await expect(
+          service.commitYouTubeVideoCrop('user-1', 'avatar-1', {
+            videoId: VALID_VIDEO_ID,
+            previewToken: 'any.token',
+          })
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: 'YOUTUBE_IMPORT_UNAVAILABLE',
+        });
+      } finally {
+        if (originalNodeEnv === undefined) {
+          delete process.env.NODE_ENV;
+        } else {
+          process.env.NODE_ENV = originalNodeEnv;
+        }
+        if (originalJwtSecret === undefined) {
+          delete process.env.JWT_SECRET;
+        } else {
+          process.env.JWT_SECRET = originalJwtSecret;
+        }
+      }
+    });
+
+    it('enforces dedicated per-user commit rate limits (15 / 10m window and 30 / UTC day -> 429 YOUTUBE_IMPORT_RATE_LIMITED)', async () => {
+      const validJpeg = await create1280x720JpegWithExif();
+      let currentTimeMs = Date.parse('2026-06-01T00:05:00.000Z');
+      const cache = new FakeClockCache(() => currentTimeMs);
+      const photo = makePhotoStub();
+
+      const preflightPhotoAttachment = jest.fn(async () => makePreflightStub());
+      const attachSanitizedBuffer = jest.fn(async () => ({
+        photo,
+        warnings: [],
+      }));
+      const fetchImageBuffer = jest.fn(async () => ({
+        status: 200,
+        buffer: validJpeg,
+      }));
+
+      const service = new YouTubeImportService({
+        cache,
+        fetchImageBuffer,
+        avatarService: { preflightPhotoAttachment, attachSanitizedBuffer },
+        signingSecret: TEST_SIGNING_SECRET,
+        now: () => new Date(currentTimeMs),
+      });
+
+      // 15 commits in first 10-minute window succeed
+      for (let i = 0; i < 15; i += 1) {
+        const token = mintTestPreviewToken({
+          userId: 'user-commit-rl',
+          videoIds: [VALID_VIDEO_ID],
+          nowMs: currentTimeMs,
+        });
+        await service.commitYouTubeVideoCrop('user-commit-rl', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: token,
+        });
+      }
+
+      // 16th commit in same 10m window blocked with 429 (0 extra fetches)
+      const callsBeforeWindowBlock = fetchImageBuffer.mock.calls.length;
+      await expect(
+        service.commitYouTubeVideoCrop('user-commit-rl', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-commit-rl',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs,
+          }),
+        })
+      ).rejects.toMatchObject({
+        statusCode: 429,
+        code: 'YOUTUBE_IMPORT_RATE_LIMITED',
+      });
+      expect(fetchImageBuffer.mock.calls.length).toBe(callsBeforeWindowBlock);
+
+      // Expire 10m window -> next 15 commits (total 30/day) succeed
+      currentTimeMs += 11 * 60 * 1000;
+      for (let i = 0; i < 15; i += 1) {
+        const token = mintTestPreviewToken({
+          userId: 'user-commit-rl',
+          videoIds: [VALID_VIDEO_ID],
+          nowMs: currentTimeMs,
+        });
+        await service.commitYouTubeVideoCrop('user-commit-rl', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: token,
+        });
+      }
+
+      // Expire 10m window again -> 31st commit on same UTC day blocked with 429
+      currentTimeMs += 11 * 60 * 1000;
+      await expect(
+        service.commitYouTubeVideoCrop('user-commit-rl', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-commit-rl',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs,
+          }),
+        })
+      ).rejects.toMatchObject({
+        statusCode: 429,
+        code: 'YOUTUBE_IMPORT_RATE_LIMITED',
+      });
+
+      // Next UTC day resets daily limit
+      currentTimeMs = Date.parse('2026-06-02T00:05:00.000Z');
+      await expect(
+        service.commitYouTubeVideoCrop('user-commit-rl', 'avatar-1', {
+          videoId: VALID_VIDEO_ID,
+          previewToken: mintTestPreviewToken({
+            userId: 'user-commit-rl',
+            videoIds: [VALID_VIDEO_ID],
+            nowMs: currentTimeMs,
+          }),
+        })
+      ).resolves.toEqual({ photo, warnings: [] });
     });
   });
 });

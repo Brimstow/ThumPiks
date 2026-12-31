@@ -1014,6 +1014,8 @@ describe('CreateThumbnail avatar wiring', () => {
 describe('QuickEdit persistence & QuickEditView avatar wiring', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockListFaceAvatars.mockReset();
+    mockAuthPost.mockReset();
     sessionStorage.clear();
     mockGetUserAssets.mockResolvedValue([]);
   });
@@ -1229,6 +1231,305 @@ describe('QuickEdit persistence & QuickEditView avatar wiring', () => {
         }),
       })
     );
+  });
+
+  it('reconciles a persisted selectedAvatar that was deleted on the server and clears chip + sessionStorage', async () => {
+    savePersistedState({
+      ...makeBasePersistedState(),
+      selectedAvatar: {
+        id: 'avatar-deleted',
+        name: 'Deleted Host',
+        previewUrl: 'https://cdn.example.com/deleted.png',
+        photoCount: 2,
+        expression: 'confident',
+      },
+    });
+    mockListFaceAvatars.mockResolvedValueOnce([
+      makeAvatar({ id: 'avatar-other', name: 'Other Host' }),
+    ]);
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+          initialEntries={[
+            {
+              pathname: '/dashboard/quick-edit',
+              state: { initialView: 'ai-generate' },
+            },
+          ]}
+        >
+          <QuickEditView />
+        </MemoryRouter>
+      </TooltipProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockListFaceAvatars).toHaveBeenCalledWith({
+        signal: expect.any(AbortSignal),
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /Remove avatar Deleted Host/i })
+      ).not.toBeInTheDocument();
+    });
+    expect(loadPersistedState().selectedAvatar).toBeNull();
+  });
+
+  it('reconciles a persisted selectedAvatar that now has 0 photos and clears chip + sessionStorage', async () => {
+    savePersistedState({
+      ...makeBasePersistedState(),
+      selectedAvatar: {
+        id: 'avatar-now-empty',
+        name: 'Emptied Host',
+        previewUrl: 'https://cdn.example.com/old.png',
+        photoCount: 1,
+        expression: 'excited',
+      },
+    });
+    mockListFaceAvatars.mockResolvedValueOnce([
+      makeAvatar({
+        id: 'avatar-now-empty',
+        name: 'Emptied Host',
+        photos: [],
+      }),
+    ]);
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+          initialEntries={[
+            {
+              pathname: '/dashboard/quick-edit',
+              state: { initialView: 'ai-generate' },
+            },
+          ]}
+        >
+          <QuickEditView />
+        </MemoryRouter>
+      </TooltipProvider>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /Remove avatar Emptied Host/i })
+      ).not.toBeInTheDocument();
+    });
+    expect(loadPersistedState().selectedAvatar).toBeNull();
+  });
+
+  it('refreshes persisted selectedAvatar name/previewUrl/photoCount while preserving expression on mount reconciliation', async () => {
+    savePersistedState({
+      ...makeBasePersistedState(),
+      selectedAvatar: {
+        id: 'avatar-renamed',
+        name: 'Old Name',
+        previewUrl: 'https://cdn.example.com/old.png',
+        photoCount: 1,
+        expression: 'skeptical',
+      },
+    });
+    mockListFaceAvatars.mockResolvedValueOnce([
+      makeAvatar({
+        id: 'avatar-renamed',
+        name: 'Updated Name',
+        photos: [
+          makePhoto({
+            id: 'p-1',
+            avatarId: 'avatar-renamed',
+            bakedUrl: 'https://cdn.example.com/fresh-preview.png',
+            isPrimary: true,
+          }),
+          makePhoto({
+            id: 'p-2',
+            avatarId: 'avatar-renamed',
+            isPrimary: false,
+            sortOrder: 1,
+          }),
+          makePhoto({
+            id: 'p-3',
+            avatarId: 'avatar-renamed',
+            isPrimary: false,
+            sortOrder: 2,
+          }),
+        ],
+      }),
+    ]);
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+          initialEntries={[
+            {
+              pathname: '/dashboard/quick-edit',
+              state: { initialView: 'ai-generate' },
+            },
+          ]}
+        >
+          <QuickEditView />
+        </MemoryRouter>
+      </TooltipProvider>
+    );
+
+    expect(await screen.findByText('Updated Name')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Avatar expression/i)).toHaveValue('skeptical');
+    expect(loadPersistedState().selectedAvatar).toEqual({
+      id: 'avatar-renamed',
+      name: 'Updated Name',
+      previewUrl: 'https://cdn.example.com/fresh-preview.png',
+      photoCount: 3,
+      expression: 'skeptical',
+    });
+  });
+
+  it('auto-clears selectedAvatar when handleAiGenerate receives 404 FACE_AVATAR_NOT_FOUND so the user is not stuck', async () => {
+    savePersistedState({
+      ...makeBasePersistedState(),
+      aiPrompt: 'Generate with stale avatar',
+      selectedAvatar: {
+        id: 'avatar-deleted-later',
+        name: 'Stale Host',
+        previewUrl: 'https://cdn.example.com/stale.png',
+        photoCount: 2,
+        expression: 'shocked',
+      },
+    });
+    // Mount check succeeds initially (avatar existed when tab opened, deleted in another tab before clicking Generate)
+    mockListFaceAvatars.mockResolvedValueOnce([
+      makeAvatar({
+        id: 'avatar-deleted-later',
+        name: 'Stale Host',
+      }),
+    ]);
+    mockAuthPost.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      json: async () => ({
+        error: 'Selected face avatar was not found.',
+        code: 'FACE_AVATAR_NOT_FOUND',
+      }),
+    } as Response);
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+          initialEntries={[
+            {
+              pathname: '/dashboard/quick-edit',
+              state: { initialView: 'ai-generate' },
+            },
+          ]}
+        >
+          <QuickEditView />
+        </MemoryRouter>
+      </TooltipProvider>
+    );
+
+    await waitFor(() => expect(mockListFaceAvatars).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('Stale Host')).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Generate Thumbnail/i })
+    );
+
+    expect(
+      await screen.findByText('Selected face avatar was not found.')
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /Remove avatar Stale Host/i })
+      ).not.toBeInTheDocument();
+    });
+    expect(loadPersistedState().selectedAvatar).toBeNull();
+  });
+
+  it('auto-clears selectedAvatar when handleAiGenerate receives AVATAR_EMPTY and does not clobber a manual selection during mount reconciliation', async () => {
+    savePersistedState({
+      ...makeBasePersistedState(),
+      aiPrompt: 'Generate after manual switch',
+      selectedAvatar: {
+        id: 'avatar-old-deleted',
+        name: 'Old Deleted',
+        previewUrl: null,
+        photoCount: 1,
+        expression: 'neutral',
+      },
+    });
+
+    let resolveMountCheck!: (avatars: FaceAvatarRecord[]) => void;
+    const newAvatar = makeAvatar({
+      id: 'avatar-fresh-choice',
+      name: 'Fresh Choice',
+    });
+
+    mockListFaceAvatars
+      .mockImplementationOnce(
+        () =>
+          new Promise<FaceAvatarRecord[]>(resolve => {
+            resolveMountCheck = resolve;
+          })
+      )
+      .mockResolvedValueOnce([newAvatar]);
+
+    mockAuthPost.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: 'This avatar has no photos yet.',
+        code: 'AVATAR_EMPTY',
+      }),
+    } as Response);
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+          initialEntries={[
+            {
+              pathname: '/dashboard/quick-edit',
+              state: { initialView: 'ai-generate' },
+            },
+          ]}
+        >
+          <QuickEditView />
+        </MemoryRouter>
+      </TooltipProvider>
+    );
+
+    // Before mount check finishes, user manually selects Fresh Choice
+    fireEvent.click(screen.getByRole('button', { name: /My Avatar/i }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Fresh Choice/i })
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Use Avatar/i }));
+    expect(screen.getByText('Fresh Choice')).toBeInTheDocument();
+
+    // Now the stale mount check resolves saying avatar-old-deleted is missing -> MUST NOT clobber Fresh Choice!
+    await act(async () => {
+      resolveMountCheck([newAvatar]);
+    });
+    expect(screen.getByText('Fresh Choice')).toBeInTheDocument();
+    expect(loadPersistedState().selectedAvatar?.id).toBe('avatar-fresh-choice');
+
+    // Now trigger generate -> server returns AVATAR_EMPTY -> error displayed & Fresh Choice auto-cleared
+    fireEvent.click(
+      screen.getByRole('button', { name: /Generate Thumbnail/i })
+    );
+
+    expect(
+      await screen.findByText('This avatar has no photos yet.')
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /Remove avatar Fresh Choice/i })
+      ).not.toBeInTheDocument();
+    });
+    expect(loadPersistedState().selectedAvatar).toBeNull();
   });
 });
 

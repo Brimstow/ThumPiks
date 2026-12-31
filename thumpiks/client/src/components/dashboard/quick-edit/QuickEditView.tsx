@@ -13,9 +13,11 @@ import {
 } from '../../../services/quickEditService';
 import { authPost, createAIToolAbortController } from '../../../utils/api';
 import type { SavedAssetSelection } from '../../../features/user-assets';
-import type {
-  AvatarSelectionSummary,
-  ExpressionTag,
+import {
+  getSafeAvatarPreviewUrl,
+  listFaceAvatars,
+  type AvatarSelectionSummary,
+  type ExpressionTag,
 } from '../../../features/face-avatar';
 import RecreateBetterModal from '../../ui/RecreateBetterModal';
 import { useSaveThumbnail } from '../../../hooks/useSaveThumbnail';
@@ -66,8 +68,61 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(
     persisted.selectedAvatar ?? null
   );
+  const selectedAvatarRef = useRef<AvatarSelectionSummary | null>(selectedAvatar);
+  selectedAvatarRef.current = selectedAvatar;
+  const avatarSelectionSeqRef = useRef(0);
   const pendingAiGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Reconcile any sessionStorage-restored selectedAvatar against the server
+  useEffect(() => {
+    const initialAvatar = persisted.selectedAvatar ?? null;
+    if (!initialAvatar) return;
+
+    const mountSeq = avatarSelectionSeqRef.current;
+    const controller = new AbortController();
+
+    listFaceAvatars({ signal: controller.signal })
+      .then(avatars => {
+        if (
+          controller.signal.aborted ||
+          avatarSelectionSeqRef.current !== mountSeq
+        ) {
+          return;
+        }
+        const match = avatars.find(avatar => avatar.id === initialAvatar.id);
+        if (!match || match.photos.length === 0) {
+          pendingAiGenKeyRef.current = null;
+          selectedAvatarRef.current = null;
+          setSelectedAvatar(null);
+          return;
+        }
+        const previewUrl = getSafeAvatarPreviewUrl(match);
+        setSelectedAvatar(prev => {
+          if (!prev || prev.id !== match.id) return prev;
+          if (
+            prev.name === match.name &&
+            prev.previewUrl === previewUrl &&
+            prev.photoCount === match.photos.length
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            name: match.name,
+            previewUrl,
+            photoCount: match.photos.length,
+          };
+        });
+      })
+      .catch(() => {
+        // Network or abort error — leave restored selection intact
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [persisted.selectedAvatar]);
 
   // Result state
   const [resultImageUrl, setResultImageUrl] = useState<string | null>(persisted.resultImageUrl ?? null);
@@ -258,6 +313,10 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
       if (next !== null && savedFaces.length >= 3) {
         return;
       }
+      if (next?.id !== selectedAvatarRef.current?.id) {
+        avatarSelectionSeqRef.current += 1;
+      }
+      selectedAvatarRef.current = next;
       setSelectedAvatar(next);
     },
     [savedFaces.length]
@@ -335,8 +394,31 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           }
         );
         if (!res.ok) {
-          const err = await res.json().catch(() => ({ error: 'Generation failed' }));
-          throw new Error(err.error || 'AI generation failed');
+          const rawErr: unknown = await res
+            .json()
+            .catch(() => ({ error: 'Generation failed' }));
+          const errObj =
+            typeof rawErr === 'object' && rawErr !== null
+              ? (rawErr as { error?: unknown; code?: unknown })
+              : {};
+          const errCode =
+            typeof errObj.code === 'string' ? errObj.code : undefined;
+          if (
+            selectedAvatar !== null &&
+            selectedAvatarRef.current?.id === selectedAvatar.id &&
+            ((res.status === 404 && errCode === 'FACE_AVATAR_NOT_FOUND') ||
+              errCode === 'AVATAR_EMPTY')
+          ) {
+            pendingAiGenKeyRef.current = null;
+            avatarSelectionSeqRef.current += 1;
+            selectedAvatarRef.current = null;
+            setSelectedAvatar(null);
+          }
+          const errMessage =
+            typeof errObj.error === 'string' && errObj.error.trim().length > 0
+              ? errObj.error
+              : 'AI generation failed';
+          throw new Error(errMessage);
         }
         const data = await res.json();
         const variantUrl = data.variants?.[0]?.imageUrl;

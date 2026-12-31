@@ -284,6 +284,7 @@ export async function previewYouTubeChannel(
     !body ||
     !isNonEmptyString(body.channelId) ||
     typeof body.channelTitle !== 'string' ||
+    !isNonEmptyString(body.previewToken) ||
     !Array.isArray(body.videos) ||
     !body.videos.every(isYouTubeVideoPreview)
   ) {
@@ -299,6 +300,7 @@ export async function previewYouTubeChannel(
       typeof body.channelThumbnailUrl === 'string'
         ? body.channelThumbnailUrl
         : null,
+    previewToken: body.previewToken,
     videos: body.videos,
   };
 }
@@ -308,8 +310,15 @@ export async function commitYouTubeVideo(
   input: CommitYouTubeVideoInput
 ): Promise<AttachAvatarPhotoResponse> {
   const payload: CommitYouTubeVideoInput = input.crop
-    ? { videoId: input.videoId, crop: input.crop }
-    : { videoId: input.videoId };
+    ? {
+        videoId: input.videoId,
+        previewToken: input.previewToken,
+        crop: input.crop,
+      }
+    : {
+        videoId: input.videoId,
+        previewToken: input.previewToken,
+      };
 
   const res = await authPost(
     `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/youtube-import/commit`,

@@ -242,6 +242,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
           publishedAt: '2026-01-01T00:00:00Z',
         },
       ],
+      previewToken: 'mockPayload.mockSignature',
     });
     mockCommitYouTubeVideoCrop.mockResolvedValue({
       photo: SAMPLE_PHOTO,
@@ -556,7 +557,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
       );
     });
 
-    it('POST /api/face-avatars/youtube-import/preview returns 200 { channelId, channelTitle, channelThumbnailUrl, videos }', async () => {
+    it('POST /api/face-avatars/youtube-import/preview returns 200 { channelId, channelTitle, channelThumbnailUrl, videos, previewToken }', async () => {
       mockJwtSession('user-jwt');
 
       const res = await request(app)
@@ -577,6 +578,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
             publishedAt: '2026-01-01T00:00:00Z',
           },
         ],
+        previewToken: 'mockPayload.mockSignature',
       });
       expect(mockPreviewChannelThumbnails).toHaveBeenCalledWith(
         'user-jwt',
@@ -592,6 +594,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
         .set('Authorization', 'Bearer valid-jwt-token')
         .send({
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'mockPayload.mockSignature',
           crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
         });
 
@@ -607,6 +610,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
         'avatar-1',
         {
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'mockPayload.mockSignature',
           crop: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
         }
       );
@@ -658,15 +662,23 @@ describe('face-avatar routes, controller & auth isolation', () => {
 
     it.each([
       {
+        desc: 'missing previewToken',
+        payload: {
+          videoId: 'dQw4w9WgXcQ',
+        },
+      },
+      {
         desc: 'raw URL as videoId',
         payload: {
           videoId: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
+          previewToken: 'mockPayload.mockSignature',
         },
       },
       {
         desc: 'extra imageUrl field',
         payload: {
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'mockPayload.mockSignature',
           imageUrl: 'http://169.254.169.254/latest/meta-data',
         },
       },
@@ -674,6 +686,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
         desc: 'extra url field',
         payload: {
           videoId: 'dQw4w9WgXcQ',
+          previewToken: 'mockPayload.mockSignature',
           url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
         },
       },
@@ -841,7 +854,10 @@ describe('face-avatar routes, controller & auth isolation', () => {
       {
         label: 'POST /:id/youtube-import/commit',
         path: '/api/face-avatars/avatar-1/youtube-import/commit',
-        payload: { videoId: 'dQw4w9WgXcQ' },
+        payload: {
+          videoId: 'dQw4w9WgXcQ',
+          previewToken: 'mockPayload.mockSignature',
+        },
         expectedStatus: 201,
       },
     ])(
