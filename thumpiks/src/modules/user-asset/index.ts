@@ -18,6 +18,7 @@ export {
   UserAssetService,
   getUserAssetService,
   buildFaceUploadWarnings,
+  FACE_UPLOAD_WARNINGS,
   UnsupportedImageFormatError,
   type UploadUserAssetInput,
   type UploadUserAssetFromUrlInput,

@@ -27,7 +27,7 @@ interface CustomPreset {
 const CreatePlusPage: React.FC = () => {
   const navigate = useNavigate();
   const [showAiPromptModal, setShowAiPromptModal] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [, setIsGenerating] = useState(false);
   const [userProjects, setUserProjects] = useState<Array<{ id: string; name: string }>>([]);
   const pendingGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -217,6 +217,8 @@ const CreatePlusPage: React.FC = () => {
         faces: options?.assets?.faces?.map(f => `${f.length}:${f.slice(-16)}`) ?? [],
         faceAssetIds: options?.assets?.faceAssetIds ?? [],
         brandPhotoIds: options?.assets?.brandPhotoIds ?? [],
+        avatarId: options?.assets?.avatarId ?? '',
+        expression: options?.assets?.expression ?? '',
         logo: options?.assets?.logo ? `${options.assets.logo.length}:${options.assets.logo.slice(-16)}` : '',
         logoAssetId: options?.assets?.logoAssetId ?? '',
         screenshot: options?.assets?.screenshot ? `${options.assets.screenshot.length}:${options.assets.screenshot.slice(-16)}` : '',

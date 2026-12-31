@@ -64,6 +64,7 @@ import VideoEditorPage from './pages/VideoEditorPage';
 import CreatePlusPage from './pages/CreatePlusPage';
 import DemoCheckout from './components/dashboard/DemoCheckout';
 import { CliAuthorizePage } from './features/api-keys';
+import { AvatarsPage } from './features/face-avatar';
 
 // Import custom styles
 import './styles/animations.css';
@@ -288,6 +289,7 @@ function App() {
                 <Route index element={<DashboardHome />} />
                 <Route path="thumbnails" element={<MyThumbnailsPage />} />
                 <Route path="uploads" element={<UploadsPage />} />
+                <Route path="avatars" element={<AvatarsPage />} />
                 <Route path="create" element={<DashboardHome />} />
                 <Route path="templates" element={<TemplatesPage />} />
                 <Route path="analytics" element={<AnalyticsPage />} />

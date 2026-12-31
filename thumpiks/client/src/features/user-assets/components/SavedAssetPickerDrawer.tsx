@@ -27,6 +27,7 @@ export interface SavedAssetPickerDrawerProps {
   selected: SavedAssetSelection[];
   onSelect: (next: SavedAssetSelection[]) => void;
   onClose: () => void;
+  onConfirm?: () => void;
 }
 
 type PickerTab = 'uploads' | 'brand_kit';
@@ -38,6 +39,7 @@ export const SavedAssetPickerDrawer: React.FC<SavedAssetPickerDrawerProps> = ({
   selected,
   onSelect,
   onClose,
+  onConfirm,
 }) => {
   const [activeTab, setActiveTab] = useState<PickerTab>('uploads');
   const [items, setItems] = useState<SavedAssetSelection[]>([]);
@@ -420,7 +422,7 @@ export const SavedAssetPickerDrawer: React.FC<SavedAssetPickerDrawerProps> = ({
           </span>
           <button
             type="button"
-            onClick={onClose}
+            onClick={onConfirm ?? onClose}
             className="px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
           >
             Done

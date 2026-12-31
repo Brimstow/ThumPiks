@@ -13,6 +13,10 @@ import {
 } from '../../../services/quickEditService';
 import { authPost, createAIToolAbortController } from '../../../utils/api';
 import type { SavedAssetSelection } from '../../../features/user-assets';
+import type {
+  AvatarSelectionSummary,
+  ExpressionTag,
+} from '../../../features/face-avatar';
 import RecreateBetterModal from '../../ui/RecreateBetterModal';
 import { useSaveThumbnail } from '../../../hooks/useSaveThumbnail';
 import { useAITextGenerator } from '../../../hooks/useAITextGenerator';
@@ -59,6 +63,9 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [selectedStyle, setSelectedStyle] = useState<string | null>(persisted.selectedStyle ?? null);
   const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>(persisted.savedFaces ?? []);
   const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(persisted.savedLogo ?? null);
+  const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(
+    persisted.selectedAvatar ?? null
+  );
   const pendingAiGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -113,6 +120,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
       selectedStyle,
       savedFaces,
       savedLogo,
+      selectedAvatar,
     });
   }, [
     view,
@@ -126,6 +134,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     selectedStyle,
     savedFaces,
     savedLogo,
+    selectedAvatar,
   ]);
 
   // ============================================
@@ -236,13 +245,32 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     setView('result');
   };
 
+  const handleSavedFacesChange = useCallback(
+    (next: SavedAssetSelection[]) => {
+      const cap = selectedAvatar ? 2 : 3;
+      setSavedFaces(next.slice(0, cap));
+    },
+    [selectedAvatar]
+  );
+
+  const handleSelectedAvatarChange = useCallback(
+    (next: AvatarSelectionSummary | null) => {
+      if (next !== null && savedFaces.length >= 3) {
+        return;
+      }
+      setSelectedAvatar(next);
+    },
+    [savedFaces.length]
+  );
+
   const handleAiGenerate = async () => {
     if (!aiPrompt.trim()) return;
     setError(null);
     setLoading(true);
     setLoadingMessage('Creating your thumbnail with AI...');
 
-    const hasSavedAssets = savedFaces.length > 0 || savedLogo !== null;
+    const hasSavedAssets =
+      savedFaces.length > 0 || savedLogo !== null || selectedAvatar !== null;
     const { controller, timeoutId } = createAIToolAbortController(
       hasSavedAssets ? 'generate-variants' : 'generate'
     );
@@ -261,16 +289,26 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           faceAssetIds?: string[];
           brandPhotoIds?: string[];
           logoAssetId?: string;
+          avatarId?: string;
+          expression?: ExpressionTag;
         } = {};
         if (faceAssetIds.length > 0) assets.faceAssetIds = faceAssetIds;
         if (brandPhotoIds.length > 0) assets.brandPhotoIds = brandPhotoIds;
         if (savedLogo) assets.logoAssetId = savedLogo.id;
+        if (selectedAvatar) {
+          assets.avatarId = selectedAvatar.id;
+          if (selectedAvatar.expression) {
+            assets.expression = selectedAvatar.expression;
+          }
+        }
 
         const sig = JSON.stringify({
           prompt: fullPrompt,
           faceAssetIds,
           brandPhotoIds,
           logoAssetId: savedLogo?.id ?? '',
+          avatarId: selectedAvatar?.id ?? '',
+          expression: selectedAvatar?.expression ?? '',
         });
         if (!pendingAiGenKeyRef.current || pendingAiGenKeyRef.current.sig !== sig) {
           const key =
@@ -498,9 +536,11 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           selectedStyle={selectedStyle}
           setSelectedStyle={setSelectedStyle}
           savedFaces={savedFaces}
-          onSavedFacesChange={setSavedFaces}
+          onSavedFacesChange={handleSavedFacesChange}
           savedLogo={savedLogo}
           onSavedLogoChange={setSavedLogo}
+          selectedAvatar={selectedAvatar}
+          onSelectedAvatarChange={handleSelectedAvatarChange}
           loading={loading}
           onGenerate={handleAiGenerate}
           onBack={() => { setView('start'); setError(null); }}

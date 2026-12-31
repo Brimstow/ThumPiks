@@ -16,6 +16,7 @@ import {
 } from './commands/auth.js';
 import { runBrandKitsList } from './commands/brand-kits.js';
 import { runAssetsList } from './commands/assets.js';
+import { runAvatarsList } from './commands/avatars.js';
 import { runGenerate } from './commands/generate.js';
 import {
   runProjectsCreate,
@@ -166,6 +167,8 @@ export async function runCli(
         return await runBrandKitsList(client, output);
       case 'assets list':
         return await runAssetsList(client, output, parsed.options);
+      case 'avatars list':
+        return await runAvatarsList(client, output);
       case 'generate':
         return await runGenerate(client, output, parsed.options);
       case 'projects list':

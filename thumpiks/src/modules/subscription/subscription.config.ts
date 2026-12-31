@@ -48,6 +48,10 @@ export interface SubscriptionPlan {
     customFontUploads: number;
     /** Wave 3C: AI Brand Lock mode */
     aiBrandLock: 'none' | 'manual' | 'auto';
+    /** Face Avatar caps — -1 means unlimited */
+    maxFaceAvatars: number;
+    maxPhotosPerAvatar: number;
+    expressionPackEnabled: boolean;
   };
   /** Provider-specific product/price IDs — never exposed in public API responses */
   stripe: {
@@ -64,36 +68,41 @@ export interface SubscriptionPlan {
 // Plan Definitions
 // =========================================================================
 
-export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
-  free: {
-    id: 'free',
-    name: 'Free',
-    description: 'Try before you subscribe',
-    monthlyPrice: 0,
-    annualPrice: 0,
-    credits: 150,
-    displayThumbnails: 5,
-    popular: false,
-    features: {
-      aiThumbnails: 150,
-      resolution: '720p',
-      watermark: true,
-      faceSwap: 3,
-      abTesting: false,
-      analytics: false,
-      support: 'Community',
-      frameExtractionsPerDay: 5,
-      frameRegeneratesPerUrl: 1,
-      watermarkFreeExports: 1,
-      queuePriority: 10,
-      savedTypographyStyles: 0,
-      textureFills: 'preview',
-      customFontUploads: 0,
-      aiBrandLock: 'none',
-    },
-    stripe: { monthlyPriceId: '', annualPriceId: '' },
-    polar: { monthlyProductId: '', annualProductId: '' },
+const FREE_PLAN: SubscriptionPlan = {
+  id: 'free',
+  name: 'Free',
+  description: 'Try before you subscribe',
+  monthlyPrice: 0,
+  annualPrice: 0,
+  credits: 150,
+  displayThumbnails: 5,
+  popular: false,
+  features: {
+    aiThumbnails: 150,
+    resolution: '720p',
+    watermark: true,
+    faceSwap: 3,
+    abTesting: false,
+    analytics: false,
+    support: 'Community',
+    frameExtractionsPerDay: 5,
+    frameRegeneratesPerUrl: 1,
+    watermarkFreeExports: 1,
+    queuePriority: 10,
+    savedTypographyStyles: 0,
+    textureFills: 'preview',
+    customFontUploads: 0,
+    aiBrandLock: 'none',
+    maxFaceAvatars: 1,
+    maxPhotosPerAvatar: 3,
+    expressionPackEnabled: false,
   },
+  stripe: { monthlyPriceId: '', annualPriceId: '' },
+  polar: { monthlyProductId: '', annualProductId: '' },
+};
+
+export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
+  free: FREE_PLAN,
   starter: {
     id: 'starter',
     name: 'Starter',
@@ -119,6 +128,9 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       textureFills: 'preview',
       customFontUploads: 0,
       aiBrandLock: 'none',
+      maxFaceAvatars: 3,
+      maxPhotosPerAvatar: 10,
+      expressionPackEnabled: true,
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_STARTER_MONTHLY || '',
@@ -156,6 +168,9 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       textureFills: 'builtin',
       customFontUploads: 0,
       aiBrandLock: 'manual',
+      maxFaceAvatars: 10,
+      maxPhotosPerAvatar: 15,
+      expressionPackEnabled: true,
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_PRO_MONTHLY || '',
@@ -194,6 +209,9 @@ export const SUBSCRIPTION_PLANS: Record<string, SubscriptionPlan> = {
       textureFills: 'custom',
       customFontUploads: 25,
       aiBrandLock: 'auto',
+      maxFaceAvatars: -1,
+      maxPhotosPerAvatar: 20,
+      expressionPackEnabled: true,
     },
     stripe: {
       monthlyPriceId: process.env.STRIPE_PRICE_ID_ULTRA_PRO_MONTHLY || '',
@@ -609,8 +627,35 @@ export function canPerformAction(
   return { allowed: true };
 }
 
+export type PlanTier = 'free' | 'starter' | 'pro' | 'ultra_pro';
+
+const PLAN_TIER_SET: ReadonlySet<string> = new Set<PlanTier>([
+  'free',
+  'starter',
+  'pro',
+  'ultra_pro',
+]);
+
+function isPlanTier(id: string): id is PlanTier {
+  return (
+    PLAN_TIER_SET.has(id) &&
+    Object.prototype.hasOwnProperty.call(SUBSCRIPTION_PLANS, id)
+  );
+}
+
+function resolveEffectivePlan(
+  planId: string | null | undefined,
+  isPaidActive: boolean
+): { tier: PlanTier; plan: SubscriptionPlan } {
+  const normalized = (planId ?? 'free').trim().toLowerCase();
+  const tier: PlanTier =
+    isPaidActive && isPlanTier(normalized) ? normalized : 'free';
+  const plan = SUBSCRIPTION_PLANS[tier] ?? FREE_PLAN;
+  return { tier, plan };
+}
+
 export interface TypographyEntitlements {
-  tier: 'free' | 'starter' | 'pro' | 'ultra_pro';
+  tier: PlanTier;
   savedTypographyStyles: number;
   textureFills: 'preview' | 'builtin' | 'custom';
   customFontUploads: number;
@@ -625,15 +670,36 @@ export function getTypographyEntitlements(
   planId: string | null | undefined,
   isPaidActive: boolean
 ): TypographyEntitlements {
-  const normalized = (planId || 'free').toLowerCase();
-  const effectiveId =
-    isPaidActive && normalized in SUBSCRIPTION_PLANS ? normalized : 'free';
-  const plan = SUBSCRIPTION_PLANS[effectiveId] ?? SUBSCRIPTION_PLANS.free!;
+  const { tier, plan } = resolveEffectivePlan(planId, isPaidActive);
   return {
-    tier: effectiveId as TypographyEntitlements['tier'],
+    tier,
     savedTypographyStyles: plan.features.savedTypographyStyles,
     textureFills: plan.features.textureFills,
     customFontUploads: plan.features.customFontUploads,
     aiBrandLock: plan.features.aiBrandLock,
+  };
+}
+
+export interface FaceAvatarEntitlements {
+  tier: PlanTier;
+  maxFaceAvatars: number;
+  maxPhotosPerAvatar: number;
+  expressionPackEnabled: boolean;
+}
+
+/**
+ * Resolves Face Avatar entitlements from a user's plan ID.
+ * Fails closed to `free` entitlements when the paid subscription is inactive or unknown.
+ */
+export function getFaceAvatarEntitlements(
+  planId: string | null | undefined,
+  isPaidActive: boolean
+): FaceAvatarEntitlements {
+  const { tier, plan } = resolveEffectivePlan(planId, isPaidActive);
+  return {
+    tier,
+    maxFaceAvatars: plan.features.maxFaceAvatars,
+    maxPhotosPerAvatar: plan.features.maxPhotosPerAvatar,
+    expressionPackEnabled: plan.features.expressionPackEnabled,
   };
 }

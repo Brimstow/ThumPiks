@@ -25,6 +25,7 @@ import {
   PenTool,
   Video,
   Star,
+  UserCircle,
 } from 'lucide-react';
 import AccountDropdown from '../account/AccountDropdown';
 import NotificationsDropdown from '../notifications/NotificationsDropdown';
@@ -162,6 +163,7 @@ const DashboardLayout: React.FC = () => {
     { id: 'vision', label: 'Vision Analysis', icon: Eye, path: '/dashboard/vision' },
     { id: 'visual-search', label: 'Vision Search', icon: SearchCode, path: '/dashboard/visual-search' },
     { id: 'ab-testing', label: 'A/B Test', icon: GitBranch, path: '/dashboard/ab-testing' },
+    { id: 'avatars', label: 'Avatars', icon: UserCircle, path: '/dashboard/avatars' },
     { id: 'brand', label: 'Brand Kit', icon: Palette, path: '/dashboard/brand' },
     { id: 'analytics', label: 'Analytics', icon: BarChart2, path: '/dashboard/analytics' },
   ];

@@ -11,6 +11,10 @@ import { CliError, redactSecrets } from '../errors.js';
 import { preflightOutputPath, writeFileAtomic } from '../fs-atomic.js';
 import type { ThumPiksHttpClient } from '../http.js';
 import type { OutputWriter } from '../output.js';
+import {
+  resolveAvatarReference,
+  type CliExpressionTag,
+} from './avatars.js';
 
 export interface GenerateOptions {
   prompt: string;
@@ -24,6 +28,8 @@ export interface GenerateOptions {
   faces?: string[];
   faceAssets?: string[];
   brandPhotos?: string[];
+  avatar?: string;
+  expression?: CliExpressionTag;
   logo?: string;
   logoAsset?: string;
   screenshot?: string;
@@ -183,6 +189,12 @@ export async function runGenerate(
   }
   if (options.inspire) {
     assets.inspire = await resolveAssetInput(options.inspire, 'inspire');
+  }
+  if (options.avatar) {
+    assets.avatarId = await resolveAvatarReference(client, options.avatar);
+    if (options.expression) {
+      assets.expression = options.expression;
+    }
   }
 
   const idempotencyKey = options.idempotencyKey?.trim() || randomUUID();

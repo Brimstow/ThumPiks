@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { FolderOpen, ImagePlus, Layers, Link2, Monitor, Sparkles, User, X } from 'lucide-react';
+import { FolderOpen, ImagePlus, Layers, Link2, Monitor, Sparkles, User, UserCircle, X } from 'lucide-react';
 import {
   extractFirstYouTubeUrl,
   isYouTubeUrl,
@@ -8,10 +8,18 @@ import {
   type PreparedImageAsset,
 } from '../utils/assetImagePrep';
 import {
+  isSafeAssetUrl,
   SavedAssetPickerDrawer,
   type SavedAssetPickerRole,
   type SavedAssetSelection,
 } from '../features/user-assets';
+import {
+  AvatarSelectorModal,
+  EXPRESSION_LABELS,
+  EXPRESSION_TAGS,
+  type AvatarSelectionSummary,
+  type ExpressionTag,
+} from '../features/face-avatar';
 import { isImeComposing } from '../utils/keyboardGuards';
 import { trapFocusKeyDown } from '../utils/focusTrap';
 
@@ -26,6 +34,8 @@ export interface CreateThumbnailLayeredOptions {
     faces?: string[];
     faceAssetIds?: string[];
     brandPhotoIds?: string[];
+    avatarId?: string;
+    expression?: ExpressionTag;
     logo?: string;
     logoAssetId?: string;
     screenshot?: string;
@@ -63,6 +73,8 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [headline, setHeadline] = useState('');
   const [faces, setFaces] = useState<PreparedImageAsset[]>([]);
   const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>([]);
+  const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(null);
+  const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
   const [logo, setLogo] = useState<PreparedImageAsset | null>(null);
   const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(null);
   const [screenshot, setScreenshot] = useState<PreparedImageAsset | null>(null);
@@ -87,13 +99,21 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const inspireInputRef = useRef<HTMLInputElement | null>(null);
   const facesCountRef = useRef(faces.length);
   const savedFacesCountRef = useRef(savedFaces.length);
+  const hasAvatarRef = useRef(selectedAvatar !== null);
   const logoSelectionSeqRef = useRef(0);
   const screenshotSelectionSeqRef = useRef(0);
 
   useEffect(() => {
     facesCountRef.current = faces.length;
+  }, [faces.length]);
+
+  useEffect(() => {
     savedFacesCountRef.current = savedFaces.length;
-  }, [faces.length, savedFaces.length]);
+  }, [savedFaces.length]);
+
+  useEffect(() => {
+    hasAvatarRef.current = selectedAvatar !== null;
+  }, [selectedAvatar]);
 
   useEffect(() => {
     previousFocusRef.current =
@@ -107,7 +127,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   }, []);
 
   const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (pickerRole !== null) return;
+    if (pickerRole !== null || isAvatarModalOpen) return;
     if (e.key === 'Tab') {
       trapFocusKeyDown(e, dialogRef.current);
       return;
@@ -136,10 +156,14 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const hasVisibleAssets =
     faces.length > 0 ||
     savedFaces.length > 0 ||
+    selectedAvatar !== null ||
     (layered &&
       Boolean(logo || savedLogo || screenshot || savedScreenshot || hasInspire));
-  const totalFaceCount = faces.length + savedFaces.length;
-  const maxSavedFaces = Math.max(0, MAX_FACES - faces.length);
+  const avatarSlots = selectedAvatar ? 1 : 0;
+  const explicitFaceCount = faces.length + savedFaces.length;
+  const totalFaceCount = explicitFaceCount + avatarSlots;
+  const maxSavedFaces = Math.max(0, MAX_FACES - avatarSlots - faces.length);
+  const isAvatarSelectDisabled = !selectedAvatar && explicitFaceCount >= MAX_FACES;
 
   const handlePromptChange = (val: string) => {
     setPrompt(val);
@@ -168,17 +192,36 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       if (role === 'face') {
         const remaining = Math.max(
           0,
-          MAX_FACES - facesCountRef.current - savedFacesCountRef.current
+          MAX_FACES -
+            (hasAvatarRef.current ? 1 : 0) -
+            facesCountRef.current -
+            savedFacesCountRef.current
         );
-        if (remaining === 0) return;
+        if (remaining === 0) {
+          setAssetError(
+            'Maximum of 3 faces (including your avatar) reached.'
+          );
+          return;
+        }
         const selected = files.slice(0, remaining);
         const prepared = await Promise.all(selected.map(f => prepareImageAsset(f, 'face')));
-        setFaces(prev => {
-          const allowed = Math.max(0, MAX_FACES - savedFacesCountRef.current);
-          const next = [...prev, ...prepared].slice(0, allowed);
-          facesCountRef.current = next.length;
-          return next;
-        });
+        const allowed = Math.max(
+          0,
+          MAX_FACES - (hasAvatarRef.current ? 1 : 0) - savedFacesCountRef.current
+        );
+        const remainingAfterPrep = Math.max(0, allowed - facesCountRef.current);
+        const accepted = prepared.slice(0, remainingAfterPrep);
+        if (accepted.length < prepared.length) {
+          setAssetError(
+            'Some face images could not be added because the maximum of 3 faces (including your avatar) was reached.'
+          );
+        }
+        if (accepted.length === 0) return;
+        facesCountRef.current = Math.min(
+          allowed,
+          facesCountRef.current + accepted.length
+        );
+        setFaces(prev => [...prev, ...accepted].slice(0, allowed));
       } else if (role === 'logo') {
         slotSeqRef = logoSelectionSeqRef;
         opSeq = ++logoSelectionSeqRef.current;
@@ -236,6 +279,12 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         .map(sf => sf.id);
       if (faceAssetIds.length > 0) assetsPayload.faceAssetIds = faceAssetIds;
       if (brandPhotoIds.length > 0) assetsPayload.brandPhotoIds = brandPhotoIds;
+      if (selectedAvatar) {
+        assetsPayload.avatarId = selectedAvatar.id;
+        if (selectedAvatar.expression) {
+          assetsPayload.expression = selectedAvatar.expression;
+        }
+      }
       if (layered) {
         if (logo) {
           assetsPayload.logo = logo.dataUri;
@@ -286,7 +335,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
 
   const handlePickerSelect = (next: SavedAssetSelection[]) => {
     if (pickerRole === 'face') {
-      const allowed = Math.max(0, MAX_FACES - facesCountRef.current);
+      const allowed = Math.max(
+        0,
+        MAX_FACES - (hasAvatarRef.current ? 1 : 0) - facesCountRef.current
+      );
       const clamped = next.slice(0, allowed);
       savedFacesCountRef.current = clamped.length;
       setSavedFaces(clamped);
@@ -305,6 +357,16 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       setSavedScreenshot(picked);
       if (picked) setScreenshot(null);
     }
+  };
+
+  const handleSelectAvatar = (next: AvatarSelectionSummary | null) => {
+    if (next !== null && facesCountRef.current + savedFacesCountRef.current >= MAX_FACES) {
+      setAssetError('Remove a face to attach an avatar (maximum 3 faces total).');
+      return;
+    }
+    setAssetError(null);
+    hasAvatarRef.current = next !== null;
+    setSelectedAvatar(next);
   };
 
   return (
@@ -414,13 +476,11 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove Face ${idx + 1}`}
-                      onClick={() =>
-                        setFaces(prev => {
-                          const next = prev.filter((_, i) => i !== idx);
-                          facesCountRef.current = next.length;
-                          return next;
-                        })
-                      }
+                      onClick={() => {
+                        const next = faces.filter((_, i) => i !== idx);
+                        facesCountRef.current = next.length;
+                        setFaces(next);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -441,21 +501,76 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove saved face ${sf.name}`}
-                      onClick={() =>
-                        setSavedFaces(prev => {
-                          const next = prev.filter(
-                            item => !(item.source === sf.source && item.id === sf.id)
-                          );
-                          savedFacesCountRef.current = next.length;
-                          return next;
-                        })
-                      }
+                      onClick={() => {
+                        const next = savedFaces.filter(
+                          item => !(item.source === sf.source && item.id === sf.id)
+                        );
+                        savedFacesCountRef.current = next.length;
+                        setSavedFaces(next);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </span>
                 ))}
+                {selectedAvatar && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    {selectedAvatar.previewUrl &&
+                    isSafeAssetUrl(selectedAvatar.previewUrl) ? (
+                      <img
+                        src={selectedAvatar.previewUrl}
+                        alt={selectedAvatar.name}
+                        className="w-5 h-5 rounded-full object-cover"
+                      />
+                    ) : (
+                      <UserCircle className="w-4 h-4 text-indigo-400" aria-hidden="true" />
+                    )}
+                    <span className="max-w-[110px] truncate font-medium">
+                      {selectedAvatar.name}
+                    </span>
+                    <select
+                      aria-label="Avatar expression"
+                      value={selectedAvatar.expression ?? ''}
+                      onChange={e => {
+                        const val = e.target.value as ExpressionTag | '';
+                        setSelectedAvatar(prev =>
+                          prev
+                            ? {
+                                ...prev,
+                                ...(val ? { expression: val } : { expression: undefined }),
+                              }
+                            : null
+                        );
+                      }}
+                      className={`text-[11px] rounded px-1 py-0.5 border ${
+                        theme === 'dark'
+                          ? 'bg-gray-800 border-gray-600 text-gray-200'
+                          : 'bg-white border-gray-300 text-gray-800'
+                      }`}
+                    >
+                      <option value="">Auto</option>
+                      {EXPRESSION_TAGS.map(tag => (
+                        <option key={tag} value={tag}>
+                          {EXPRESSION_LABELS[tag]}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      aria-label={`Remove avatar ${selectedAvatar.name}`}
+                      onClick={() => {
+                        hasAvatarRef.current = false;
+                        setSelectedAvatar(null);
+                      }}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
                 {layered && logo && (
                   <span
                     className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
@@ -628,12 +743,33 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
 
               <button
                 type="button"
-                disabled={faces.length >= MAX_FACES && savedFaces.length === 0}
+                disabled={faces.length + avatarSlots >= MAX_FACES && savedFaces.length === 0}
                 onClick={() => setPickerRole('face')}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 ${chipClass}`}
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 Saved Faces
+              </button>
+
+              <button
+                type="button"
+                disabled={isAvatarSelectDisabled}
+                title={
+                  isAvatarSelectDisabled
+                    ? 'Remove a face to attach an avatar (max 3 faces total)'
+                    : undefined
+                }
+                onClick={() => setIsAvatarModalOpen(true)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  selectedAvatar
+                    ? theme === 'dark'
+                      ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100'
+                      : 'border-indigo-500 bg-indigo-50 text-indigo-700'
+                    : chipClass
+                }`}
+              >
+                <UserCircle className="w-3.5 h-3.5" />
+                My Avatar
               </button>
 
               <button
@@ -992,6 +1128,12 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       selected={activePickerSelected}
       onSelect={handlePickerSelect}
       onClose={() => setPickerRole(null)}
+    />
+    <AvatarSelectorModal
+      isOpen={isAvatarModalOpen}
+      selectedAvatar={selectedAvatar}
+      onSelect={handleSelectAvatar}
+      onClose={() => setIsAvatarModalOpen(false)}
     />
     </>
   );

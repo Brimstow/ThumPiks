@@ -1,0 +1,986 @@
+import type { FaceAvatarPhoto, Prisma } from '@prisma/client';
+import { v4 as uuidv4 } from 'uuid';
+import { logger } from '../../utils/logger';
+import { safeFetchBuffer } from '../../utils/safe-fetch.util';
+import {
+  CLOUDINARY_ALLOWED_HOSTS,
+  classifyUpstreamFetchError,
+  classifyUpstreamUploadError,
+  hasNonStandardRasterExtension,
+  isUnsupportedFormatError,
+  resolveCloudinaryCloudNameFromEnv,
+  type ClassifyUpstreamFetchOptions,
+} from '../../utils/cloudinary-fetch.util';
+import {
+  sanitizeRasterImageBuffer,
+  type SanitizedRasterImage,
+} from '../../utils/sharp-semaphore.util';
+import {
+  getCloudinaryProvider,
+  type CloudinaryProvider,
+} from '../storage/cloudinary.provider';
+import type { StorageUploadResult } from '../storage/storage.types';
+import {
+  getFaceAvatarEntitlements,
+  isPaidSubscriptionActive,
+  type FaceAvatarEntitlements,
+} from '../subscription/subscription.config';
+import { getCurrentSubscription } from '../subscription/subscription.service';
+import {
+  AssetReferenceError,
+  assertAllowedCloudinaryUrl,
+  buildCloudinaryPngNormalizeUrl,
+  buildFaceUploadWarnings,
+} from '../user-asset';
+import {
+  recipeToPromptDirectives,
+  selectBestAvatarPhotos,
+} from './face-avatar.pure';
+import {
+  FaceAvatarRepository,
+  type CreateFaceAvatarRecordData,
+  type FaceAvatarWithPhotos,
+  type OwnedSourceAssetRecord,
+  type UpdateFaceAvatarPhotoRecordData,
+  type UpdateFaceAvatarRecordData,
+} from './face-avatar.repository';
+import {
+  PreserveTraitsSchema,
+  type AttachAvatarPhotoInput,
+  type CreateFaceAvatarInput,
+  type UpdateAvatarPhotoInput,
+  type UpdateFaceAvatarInput,
+} from './schemas';
+import {
+  FaceAvatarError,
+  FaceAvatarLimitError,
+  FaceAvatarNotFoundError,
+  FaceAvatarValidationError,
+  MAX_AVATAR_IMAGE_DATA_CHARS,
+  isValidFramingPreset,
+  type AvatarAngle,
+  type ExpressionTag,
+  type FramingPreset,
+  type PhotoSourceType,
+  type PreserveTraits,
+  type ResolvedAvatarForGeneration,
+} from './types';
+
+const BYTES_PER_KIB = 1024;
+const MAX_REMOTE_AVATAR_FETCH_MIB = 10;
+const MAX_REMOTE_AVATAR_FETCH_BYTES =
+  MAX_REMOTE_AVATAR_FETCH_MIB * BYTES_PER_KIB * BYTES_PER_KIB;
+const MAX_DIRECT_AVATAR_UPLOAD_MIB = 7;
+const MAX_DIRECT_AVATAR_UPLOAD_BYTES =
+  MAX_DIRECT_AVATAR_UPLOAD_MIB * BYTES_PER_KIB * BYTES_PER_KIB;
+const DIRECT_UPLOAD_TOO_LARGE_MESSAGE = `Image must be ${MAX_DIRECT_AVATAR_UPLOAD_MIB} MB or smaller.`;
+const ASSET_FETCH_TIMEOUT_MS = 15_000;
+const BASE64_GROUP_CHARS = 4;
+const BASE64_GROUP_BYTES = 3;
+const DOUBLE_PADDING_CHARS = 2;
+const MAX_BASE64_CHARS =
+  Math.ceil(MAX_DIRECT_AVATAR_UPLOAD_BYTES / BASE64_GROUP_BYTES) *
+  BASE64_GROUP_CHARS;
+const MAX_DATA_URI_HEADER_SEARCH_LEN = 128;
+const DEFAULT_MAX_GENERATION_PHOTOS = 3;
+
+const DATA_URI_PREFIX = 'data:';
+const BASE64_MARKER = ';base64,';
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const ALLOWED_UPLOAD_FORMATS = ['jpg', 'png', 'webp'] as const;
+
+const AVATAR_FETCH_ERROR_OPTIONS: ClassifyUpstreamFetchOptions = {
+  oversize: {
+    code: 'IMAGE_TOO_LARGE',
+    message: 'Stored avatar photo exceeds the maximum allowed file size.',
+  },
+  notFound: {
+    code: 'AVATAR_PHOTO_STORAGE_NOT_FOUND',
+    message: 'One or more avatar photos could not be found in storage.',
+  },
+  badRequest: {
+    code: 'INVALID_AVATAR_PHOTO',
+    message: 'Unable to load stored avatar photo.',
+  },
+  timeout: {
+    code: 'UPSTREAM_TIMEOUT',
+    message:
+      'Timed out loading an avatar photo from storage. Please try again.',
+  },
+  rateLimited: {
+    code: 'UPSTREAM_RATE_LIMITED',
+    message:
+      'Avatar photo storage is temporarily rate limited. Please try again shortly.',
+  },
+  storageUnavailable: {
+    code: 'UPSTREAM_STORAGE_ERROR',
+    message:
+      'Avatar photo storage is temporarily unavailable. Please try again.',
+  },
+};
+
+export type FaceAvatarCloudinaryLike = Pick<
+  CloudinaryProvider,
+  'uploadFromBuffer' | 'delete'
+>;
+
+export interface FaceAvatarServiceDeps {
+  repository?: FaceAvatarRepository | undefined;
+  cloudinary?: FaceAvatarCloudinaryLike | undefined;
+  fetchBuffer?: ((url: string) => Promise<Buffer>) | undefined;
+  getEntitlements?:
+    | ((userId: string) => Promise<FaceAvatarEntitlements>)
+    | undefined;
+  expectedCloudName?: string | null | undefined;
+}
+
+export interface AttachAvatarPhotoResult {
+  photo: FaceAvatarPhoto;
+  warnings: string[];
+}
+
+export interface DeleteAvatarPhotoResult {
+  deleted: true;
+  promotedPrimaryPhotoId: string | null;
+}
+
+export interface PhotoAttachmentPreflight {
+  avatar: FaceAvatarWithPhotos;
+  entitlements: FaceAvatarEntitlements;
+}
+
+export interface AttachSanitizedBufferInput {
+  userId: string;
+  avatarId: string;
+  sanitized: SanitizedRasterImage;
+  sourceType: PhotoSourceType;
+  sourceAssetRefId?: string | null | undefined;
+  angle?: AvatarAngle | undefined;
+  expression?: ExpressionTag | undefined;
+  isPrimary?: boolean | undefined;
+  entitlements?: FaceAvatarEntitlements | undefined;
+}
+
+function defaultFetchBuffer(url: string): Promise<Buffer> {
+  return safeFetchBuffer(url, {
+    maxBytes: MAX_REMOTE_AVATAR_FETCH_BYTES,
+    timeoutMs: ASSET_FETCH_TIMEOUT_MS,
+    maxRedirects: 0,
+    allowHttp: false,
+    allowedHosts: CLOUDINARY_ALLOWED_HOSTS,
+  });
+}
+
+async function defaultGetEntitlements(
+  userId: string
+): Promise<FaceAvatarEntitlements> {
+  const sub = await getCurrentSubscription(userId);
+  const isPaidActive = sub ? isPaidSubscriptionActive(sub) : false;
+  return getFaceAvatarEntitlements(sub?.planType, isPaidActive);
+}
+
+function extractBase64Body(rawDataUri: string): string {
+  if (rawDataUri.length > MAX_AVATAR_IMAGE_DATA_CHARS) {
+    throw new FaceAvatarValidationError(
+      DIRECT_UPLOAD_TOO_LARGE_MESSAGE,
+      'IMAGE_TOO_LARGE'
+    );
+  }
+
+  const trimmed = rawDataUri.trim();
+  const headerSlice = trimmed.slice(0, MAX_DATA_URI_HEADER_SEARCH_LEN);
+  const markerIdx = headerSlice.indexOf(BASE64_MARKER);
+  if (
+    !headerSlice.startsWith(DATA_URI_PREFIX) ||
+    markerIdx <= DATA_URI_PREFIX.length
+  ) {
+    throw new FaceAvatarValidationError(
+      'Invalid image data URI. Expected base64-encoded image data.',
+      'INVALID_IMAGE_DATA_URI'
+    );
+  }
+
+  const mimePart = headerSlice.slice(DATA_URI_PREFIX.length, markerIdx);
+  if (mimePart.includes(';') || mimePart.trim().length === 0) {
+    throw new FaceAvatarValidationError(
+      'Invalid image data URI. Expected base64-encoded image data.',
+      'INVALID_IMAGE_DATA_URI'
+    );
+  }
+
+  return trimmed.slice(markerIdx + BASE64_MARKER.length);
+}
+
+function computeBase64Padding(cleaned: string): number {
+  if (cleaned.endsWith('==')) {
+    return DOUBLE_PADDING_CHARS;
+  }
+  return cleaned.endsWith('=') ? 1 : 0;
+}
+
+export function decodeBase64DataUri(rawDataUri: string): Buffer {
+  const payloadPart = extractBase64Body(rawDataUri);
+  const cleaned = payloadPart.replace(/\s+/g, '');
+  if (cleaned.length > MAX_BASE64_CHARS) {
+    throw new FaceAvatarValidationError(
+      DIRECT_UPLOAD_TOO_LARGE_MESSAGE,
+      'IMAGE_TOO_LARGE'
+    );
+  }
+
+  if (
+    cleaned.length === 0 ||
+    cleaned.length % BASE64_GROUP_CHARS !== 0 ||
+    !BASE64_BODY_RE.test(cleaned)
+  ) {
+    throw new FaceAvatarValidationError(
+      'Invalid base64 image payload.',
+      'INVALID_IMAGE_DATA_URI'
+    );
+  }
+
+  const decodedBytes =
+    (cleaned.length / BASE64_GROUP_CHARS) * BASE64_GROUP_BYTES -
+    computeBase64Padding(cleaned);
+  if (decodedBytes <= 0 || decodedBytes > MAX_DIRECT_AVATAR_UPLOAD_BYTES) {
+    throw new FaceAvatarValidationError(
+      DIRECT_UPLOAD_TOO_LARGE_MESSAGE,
+      'IMAGE_TOO_LARGE'
+    );
+  }
+
+  return Buffer.from(cleaned, 'base64');
+}
+
+function toFaceAvatarFetchError(err: unknown): FaceAvatarError {
+  if (err instanceof FaceAvatarError) {
+    return err;
+  }
+  const classified = classifyUpstreamFetchError(
+    err,
+    AVATAR_FETCH_ERROR_OPTIONS
+  );
+  return new FaceAvatarError(
+    classified.message,
+    classified.statusCode,
+    classified.code
+  );
+}
+
+function toFaceAvatarUploadError(err: unknown): FaceAvatarError {
+  if (err instanceof FaceAvatarError) {
+    return err;
+  }
+  const classified = classifyUpstreamUploadError(err);
+  return new FaceAvatarError(
+    classified.message,
+    classified.statusCode,
+    classified.code
+  );
+}
+
+function assertPhotoCapNotReached(
+  currentCount: number,
+  entitlements: FaceAvatarEntitlements
+): void {
+  if (
+    entitlements.maxPhotosPerAvatar !== -1 &&
+    currentCount >= entitlements.maxPhotosPerAvatar
+  ) {
+    throw new FaceAvatarLimitError(
+      `This avatar already has the maximum of ${entitlements.maxPhotosPerAvatar} photo(s) for your ${entitlements.tier} plan.`,
+      'AVATAR_PHOTO_LIMIT_REACHED'
+    );
+  }
+}
+
+function collectAvatarPublicIds(photos: readonly FaceAvatarPhoto[]): string[] {
+  const publicIds = new Set<string>();
+  for (const photo of photos) {
+    const rawId = photo.rawPublicId.trim();
+    if (rawId.length > 0) {
+      publicIds.add(rawId);
+    }
+    const bakedId = photo.bakedPublicId?.trim();
+    if (bakedId && bakedId.length > 0) {
+      publicIds.add(bakedId);
+    }
+  }
+  return Array.from(publicIds);
+}
+
+function computeNextSortOrder(photos: readonly FaceAvatarPhoto[]): number {
+  if (photos.length === 0) {
+    return 0;
+  }
+  let maxOrder = 0;
+  for (const photo of photos) {
+    if (photo.sortOrder > maxOrder) {
+      maxOrder = photo.sortOrder;
+    }
+  }
+  return maxOrder + 1;
+}
+
+function buildUpdateAvatarRecordData(
+  input: UpdateFaceAvatarInput
+): UpdateFaceAvatarRecordData {
+  return {
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.isDefault !== undefined ? { isDefault: input.isDefault } : {}),
+    ...(input.framingPreset !== undefined
+      ? { framingPreset: input.framingPreset }
+      : {}),
+    ...(input.preserveTraitsJson !== undefined
+      ? {
+          preserveTraitsJson:
+            input.preserveTraitsJson as unknown as Prisma.InputJsonValue,
+        }
+      : {}),
+    ...(input.bakedRecipeJson !== undefined
+      ? {
+          bakedRecipeJson:
+            input.bakedRecipeJson as unknown as Prisma.InputJsonValue,
+        }
+      : {}),
+  };
+}
+
+function buildUpdatePhotoRecordData(
+  input: UpdateAvatarPhotoInput
+): UpdateFaceAvatarPhotoRecordData {
+  return {
+    ...(input.angle !== undefined ? { angle: input.angle } : {}),
+    ...(input.expression !== undefined ? { expression: input.expression } : {}),
+    ...(input.isPrimary !== undefined ? { isPrimary: input.isPrimary } : {}),
+    ...(input.sortOrder !== undefined ? { sortOrder: input.sortOrder } : {}),
+  };
+}
+
+function parsePreserveTraits(raw: unknown): PreserveTraits {
+  const parsed = PreserveTraitsSchema.safeParse(raw);
+  return parsed.success ? parsed.data : {};
+}
+
+export class FaceAvatarService {
+  private repository: FaceAvatarRepository | undefined;
+  private readonly cloudinary: FaceAvatarCloudinaryLike | undefined;
+  private readonly fetchBuffer: (url: string) => Promise<Buffer>;
+  private readonly getEntitlements: (
+    userId: string
+  ) => Promise<FaceAvatarEntitlements>;
+  private readonly expectedCloudName: string | null;
+
+  constructor(deps: FaceAvatarServiceDeps = {}) {
+    this.repository = deps.repository;
+    this.cloudinary = deps.cloudinary;
+    this.fetchBuffer = deps.fetchBuffer ?? defaultFetchBuffer;
+    this.getEntitlements = deps.getEntitlements ?? defaultGetEntitlements;
+    this.expectedCloudName =
+      deps.expectedCloudName !== undefined
+        ? deps.expectedCloudName
+        : resolveCloudinaryCloudNameFromEnv();
+  }
+
+  private getRepository(): FaceAvatarRepository {
+    this.repository ??= new FaceAvatarRepository();
+    return this.repository;
+  }
+
+  private getCloudinary(): FaceAvatarCloudinaryLike {
+    return this.cloudinary ?? getCloudinaryProvider();
+  }
+
+  private validateCloudinarySourceUrl(rawUrl: string): string {
+    try {
+      return assertAllowedCloudinaryUrl(rawUrl, this.expectedCloudName);
+    } catch (err) {
+      if (err instanceof AssetReferenceError) {
+        throw new FaceAvatarValidationError(
+          'Invalid stored photo URL.',
+          'INVALID_SOURCE_URL'
+        );
+      }
+      throw err;
+    }
+  }
+
+  private resolveValidatedNormalizeUrl(validatedUrl: string): string | null {
+    const candidate = buildCloudinaryPngNormalizeUrl(validatedUrl);
+    if (!candidate || candidate === validatedUrl) {
+      return null;
+    }
+    return this.validateCloudinarySourceUrl(candidate);
+  }
+
+  private async sanitizeOrThrow(
+    buffer: Buffer,
+    context: Record<string, string>
+  ): Promise<SanitizedRasterImage> {
+    try {
+      return await sanitizeRasterImageBuffer(buffer);
+    } catch (err) {
+      logger.warn('Face avatar image sanitization failed', {
+        ...context,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new FaceAvatarValidationError(
+        'Invalid or unsupported image file. Please provide a valid JPG, PNG, or WebP image.',
+        'INVALID_AVATAR_IMAGE'
+      );
+    }
+  }
+
+  private async fetchRemoteBufferOrThrow(
+    url: string,
+    context: Record<string, string>
+  ): Promise<Buffer> {
+    try {
+      const buffer = await this.fetchBuffer(url);
+      if (buffer.length > MAX_REMOTE_AVATAR_FETCH_BYTES) {
+        throw new FaceAvatarValidationError(
+          `Image file exceeds the ${MAX_REMOTE_AVATAR_FETCH_MIB} MiB limit.`,
+          'IMAGE_TOO_LARGE'
+        );
+      }
+      return buffer;
+    } catch (err) {
+      logger.warn('Failed to fetch face avatar source image', {
+        ...context,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw toFaceAvatarFetchError(err);
+    }
+  }
+
+  private async fetchAndSanitizeCloudinaryUrl(
+    validatedUrl: string,
+    context: Record<string, string>
+  ): Promise<SanitizedRasterImage> {
+    const normalizedUrl = this.resolveValidatedNormalizeUrl(validatedUrl);
+    const shouldPreNormalize =
+      hasNonStandardRasterExtension(validatedUrl) && normalizedUrl !== null;
+
+    const firstUrl = shouldPreNormalize ? normalizedUrl : validatedUrl;
+    const rawBuffer = await this.fetchRemoteBufferOrThrow(firstUrl, context);
+
+    try {
+      return await sanitizeRasterImageBuffer(rawBuffer);
+    } catch (err) {
+      if (
+        !shouldPreNormalize &&
+        normalizedUrl !== null &&
+        isUnsupportedFormatError(err)
+      ) {
+        const retryBuffer = await this.fetchRemoteBufferOrThrow(
+          normalizedUrl,
+          context
+        );
+        return this.sanitizeOrThrow(retryBuffer, context);
+      }
+      logger.warn('Face avatar source image sanitization failed', {
+        ...context,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new FaceAvatarValidationError(
+        'Invalid or unsupported image file. Please provide a valid JPG, PNG, or WebP image.',
+        'INVALID_AVATAR_IMAGE'
+      );
+    }
+  }
+
+  private async destroyCloudinaryAsset(
+    publicId: string,
+    context: Record<string, string>
+  ): Promise<void> {
+    try {
+      const result = await this.getCloudinary().delete(publicId, {
+        invalidate: true,
+      });
+      if (!result?.success) {
+        logger.warn('Cloudinary destroy returned success=false', {
+          publicId,
+          ...context,
+        });
+      }
+    } catch (err) {
+      logger.warn('Cloudinary destroy threw an error', {
+        publicId,
+        ...context,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async lookupOwnedSourceAsset(
+    userId: string,
+    sourceType: 'user_asset' | 'brand_photo',
+    sourceAssetId: string
+  ): Promise<OwnedSourceAssetRecord> {
+    const repo = this.getRepository();
+    const record =
+      sourceType === 'user_asset'
+        ? await repo.findOwnedUserAsset(sourceAssetId, userId)
+        : await repo.findOwnedBrandPhoto(sourceAssetId, userId);
+
+    if (!record) {
+      throw new FaceAvatarNotFoundError('Source photo not found');
+    }
+    return record;
+  }
+
+  async listAvatars(userId: string): Promise<FaceAvatarWithPhotos[]> {
+    return this.getRepository().listByUser(userId);
+  }
+
+  async getAvatarById(
+    userId: string,
+    avatarId: string
+  ): Promise<FaceAvatarWithPhotos> {
+    const avatar = await this.getRepository().findByIdForUser(avatarId, userId);
+    if (!avatar) {
+      throw new FaceAvatarNotFoundError();
+    }
+    return avatar;
+  }
+
+  async createAvatar(
+    userId: string,
+    input: CreateFaceAvatarInput
+  ): Promise<FaceAvatarWithPhotos> {
+    const entitlements = await this.getEntitlements(userId);
+    const repo = this.getRepository();
+
+    return repo.withUserLock(userId, async tx => {
+      const existingCount = await repo.countByUser(userId, tx);
+      if (
+        entitlements.maxFaceAvatars !== -1 &&
+        existingCount >= entitlements.maxFaceAvatars
+      ) {
+        throw new FaceAvatarLimitError(
+          `Your ${entitlements.tier} plan allows up to ${entitlements.maxFaceAvatars} face avatar(s). Upgrade to create more.`,
+          'AVATAR_LIMIT_REACHED'
+        );
+      }
+
+      const isDefault = existingCount === 0 || input.isDefault === true;
+      if (isDefault && existingCount > 0) {
+        await repo.clearDefaultForUser(userId, undefined, tx);
+      }
+
+      const createData: CreateFaceAvatarRecordData = {
+        userId,
+        name: input.name,
+        isDefault,
+        ...(input.framingPreset !== undefined
+          ? { framingPreset: input.framingPreset }
+          : {}),
+        ...(input.preserveTraitsJson !== undefined
+          ? {
+              preserveTraitsJson:
+                input.preserveTraitsJson as unknown as Prisma.InputJsonValue,
+            }
+          : {}),
+      };
+
+      return repo.createAvatar(createData, tx);
+    });
+  }
+
+  async updateAvatar(
+    userId: string,
+    avatarId: string,
+    input: UpdateFaceAvatarInput
+  ): Promise<FaceAvatarWithPhotos> {
+    const repo = this.getRepository();
+
+    return repo.withUserLock(userId, async tx => {
+      const existing = await repo.findByIdForUser(avatarId, userId, tx);
+      if (!existing) {
+        throw new FaceAvatarNotFoundError();
+      }
+
+      if (input.isDefault === true) {
+        await repo.clearDefaultForUser(userId, avatarId, tx);
+      }
+
+      const updated = await repo.updateAvatarForUser(
+        avatarId,
+        userId,
+        buildUpdateAvatarRecordData(input),
+        tx
+      );
+      if (!updated) {
+        throw new FaceAvatarNotFoundError();
+      }
+      return updated;
+    });
+  }
+
+  async deleteAvatar(userId: string, avatarId: string): Promise<void> {
+    const repo = this.getRepository();
+    const publicIds = await repo.withUserLock(userId, async tx => {
+      const avatar = await repo.findByIdForUser(avatarId, userId, tx);
+      if (!avatar) {
+        throw new FaceAvatarNotFoundError();
+      }
+      const ids = collectAvatarPublicIds(avatar.photos);
+      const deleted = await repo.deleteAvatarForUser(avatarId, userId, tx);
+      if (!deleted) {
+        throw new FaceAvatarNotFoundError();
+      }
+      return ids;
+    });
+
+    for (const publicId of publicIds) {
+      await this.destroyCloudinaryAsset(publicId, {
+        avatarId,
+        userId,
+        reason: 'delete_avatar',
+      });
+    }
+  }
+
+  async preflightPhotoAttachment(
+    userId: string,
+    avatarId: string
+  ): Promise<PhotoAttachmentPreflight> {
+    const entitlements = await this.getEntitlements(userId);
+    const avatar = await this.getAvatarById(userId, avatarId);
+    assertPhotoCapNotReached(avatar.photos.length, entitlements);
+    return { avatar, entitlements };
+  }
+
+  async attachPhoto(
+    userId: string,
+    avatarId: string,
+    input: AttachAvatarPhotoInput
+  ): Promise<AttachAvatarPhotoResult> {
+    const { avatar, entitlements } = await this.preflightPhotoAttachment(
+      userId,
+      avatarId
+    );
+
+    let sanitized: SanitizedRasterImage;
+    let sourceAssetRefId: string | null = null;
+
+    if (
+      input.sourceType === 'upload' ||
+      input.sourceType === 'clipboard' ||
+      input.sourceType === 'webcam'
+    ) {
+      const rawBuffer = decodeBase64DataUri(input.imageData);
+      sanitized = await this.sanitizeOrThrow(rawBuffer, { userId, avatarId });
+    } else {
+      const source = await this.lookupOwnedSourceAsset(
+        userId,
+        input.sourceType,
+        input.sourceAssetId
+      );
+      const validatedUrl = this.validateCloudinarySourceUrl(source.url);
+      sanitized = await this.fetchAndSanitizeCloudinaryUrl(validatedUrl, {
+        userId,
+        avatarId,
+        sourceAssetId: source.id,
+      });
+      sourceAssetRefId = source.id;
+    }
+
+    return this.uploadAndPersistSanitizedBuffer(avatar, entitlements, {
+      userId,
+      avatarId: avatar.id,
+      sanitized,
+      sourceType: input.sourceType,
+      sourceAssetRefId,
+      angle: input.angle,
+      expression: input.expression,
+      isPrimary: input.isPrimary,
+      entitlements,
+    });
+  }
+
+  private async persistUploadedPhotoLocked(
+    ownedAvatarId: string,
+    input: AttachSanitizedBufferInput,
+    entitlements: FaceAvatarEntitlements,
+    uploadResult: {
+      secureUrl: string;
+      publicId: string;
+      qualityScore?: number | undefined;
+    }
+  ): Promise<FaceAvatarPhoto> {
+    const repo = this.getRepository();
+    return repo.withUserLock(input.userId, async tx => {
+      const owned = await repo.findByIdForUser(ownedAvatarId, input.userId, tx);
+      if (!owned) {
+        throw new FaceAvatarNotFoundError();
+      }
+
+      const currentCount = await repo.countPhotosByAvatar(owned.id, tx);
+      assertPhotoCapNotReached(currentCount, entitlements);
+
+      const isPrimary = currentCount === 0 || input.isPrimary === true;
+      if (isPrimary && currentCount > 0) {
+        await repo.clearPrimaryPhoto(owned.id, undefined, tx);
+      }
+
+      return repo.createPhoto(
+        {
+          avatarId: owned.id,
+          sourceType: input.sourceType,
+          sourceAssetRefId: input.sourceAssetRefId ?? null,
+          rawUrl: uploadResult.secureUrl,
+          rawPublicId: uploadResult.publicId,
+          angle: input.angle ?? 'front',
+          expression: input.expression ?? 'neutral',
+          qualityScore: uploadResult.qualityScore ?? null,
+          isPrimary,
+          sortOrder: computeNextSortOrder(owned.photos),
+        },
+        tx
+      );
+    });
+  }
+
+  private async uploadBufferOrThrow(
+    userId: string,
+    ownedAvatarId: string,
+    buffer: Buffer
+  ): Promise<StorageUploadResult> {
+    try {
+      return await this.getCloudinary().uploadFromBuffer(buffer, {
+        folder: `face-avatars/${userId}/${ownedAvatarId}`,
+        publicId: `raw-${uuidv4()}`,
+        allowedFormats: [...ALLOWED_UPLOAD_FORMATS],
+        faces: true,
+        qualityAnalysis: true,
+      });
+    } catch (err) {
+      logger.warn('Cloudinary upload failed for face avatar photo', {
+        avatarId: ownedAvatarId,
+        userId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw toFaceAvatarUploadError(err);
+    }
+  }
+
+  private async uploadAndPersistSanitizedBuffer(
+    owned: FaceAvatarWithPhotos,
+    entitlements: FaceAvatarEntitlements,
+    input: AttachSanitizedBufferInput
+  ): Promise<AttachAvatarPhotoResult> {
+    const uploadResult = await this.uploadBufferOrThrow(
+      input.userId,
+      owned.id,
+      input.sanitized.buffer
+    );
+
+    let photo: FaceAvatarPhoto;
+    try {
+      photo = await this.persistUploadedPhotoLocked(
+        owned.id,
+        input,
+        entitlements,
+        uploadResult
+      );
+    } catch (err) {
+      await this.destroyCloudinaryAsset(uploadResult.publicId, {
+        avatarId: owned.id,
+        userId: input.userId,
+        reason: 'orphan_rollback',
+      });
+      throw err;
+    }
+
+    const warnings = buildFaceUploadWarnings({
+      type: 'face',
+      faces: uploadResult.faces,
+      qualityScore: uploadResult.qualityScore,
+    });
+    return { photo, warnings };
+  }
+
+  async attachSanitizedBuffer(
+    input: AttachSanitizedBufferInput
+  ): Promise<AttachAvatarPhotoResult> {
+    const entitlements =
+      input.entitlements ?? (await this.getEntitlements(input.userId));
+    const owned = await this.getAvatarById(input.userId, input.avatarId);
+    assertPhotoCapNotReached(owned.photos.length, entitlements);
+
+    return this.uploadAndPersistSanitizedBuffer(owned, entitlements, input);
+  }
+
+  async updatePhoto(
+    userId: string,
+    avatarId: string,
+    photoId: string,
+    input: UpdateAvatarPhotoInput
+  ): Promise<FaceAvatarPhoto> {
+    const repo = this.getRepository();
+
+    return repo.withUserLock(userId, async tx => {
+      const existing = await repo.findPhotoTripleBound(
+        photoId,
+        avatarId,
+        userId,
+        tx
+      );
+      if (!existing) {
+        throw new FaceAvatarNotFoundError('Face avatar photo not found');
+      }
+
+      if (input.isPrimary === true) {
+        await repo.clearPrimaryPhoto(avatarId, photoId, tx);
+      }
+
+      const updated = await repo.updatePhoto(
+        photoId,
+        avatarId,
+        buildUpdatePhotoRecordData(input),
+        tx
+      );
+      if (!updated) {
+        throw new FaceAvatarNotFoundError('Face avatar photo not found');
+      }
+      return updated;
+    });
+  }
+
+  private async promoteNextPrimaryPhoto(
+    repo: FaceAvatarRepository,
+    avatarId: string,
+    tx: Prisma.TransactionClient
+  ): Promise<string | null> {
+    const nextPrimary = await repo.findNextPrimaryPhoto(avatarId, tx);
+    if (!nextPrimary) {
+      return null;
+    }
+    await repo.updatePhoto(nextPrimary.id, avatarId, { isPrimary: true }, tx);
+    return nextPrimary.id;
+  }
+
+  async deletePhoto(
+    userId: string,
+    avatarId: string,
+    photoId: string
+  ): Promise<DeleteAvatarPhotoResult> {
+    const repo = this.getRepository();
+    const { publicIds, promotedPrimaryPhotoId } = await repo.withUserLock(
+      userId,
+      async tx => {
+        const lockedPhoto = await repo.findPhotoTripleBound(
+          photoId,
+          avatarId,
+          userId,
+          tx
+        );
+        if (!lockedPhoto) {
+          throw new FaceAvatarNotFoundError('Face avatar photo not found');
+        }
+
+        const ids = collectAvatarPublicIds([lockedPhoto]);
+        const deleted = await repo.deletePhoto(photoId, avatarId, tx);
+        if (!deleted) {
+          throw new FaceAvatarNotFoundError('Face avatar photo not found');
+        }
+
+        const promotedId = lockedPhoto.isPrimary
+          ? await this.promoteNextPrimaryPhoto(repo, avatarId, tx)
+          : null;
+        return { publicIds: ids, promotedPrimaryPhotoId: promotedId };
+      }
+    );
+
+    for (const publicId of publicIds) {
+      await this.destroyCloudinaryAsset(publicId, {
+        avatarId,
+        photoId,
+        userId,
+        reason: 'delete_photo',
+      });
+    }
+
+    return { deleted: true, promotedPrimaryPhotoId };
+  }
+
+  private async fetchPhotosAsDataUris(
+    userId: string,
+    avatarId: string,
+    entries: ReadonlyArray<{ photoId: string; url: string }>
+  ): Promise<string[]> {
+    const faceDataUris: string[] = [];
+    for (const entry of entries) {
+      const context = { userId, avatarId, photoId: entry.photoId };
+      const rawBuffer = await this.fetchRemoteBufferOrThrow(entry.url, context);
+      const sanitized = await this.sanitizeOrThrow(rawBuffer, context);
+      faceDataUris.push(
+        `data:${sanitized.mimeType};base64,${sanitized.buffer.toString('base64')}`
+      );
+    }
+    return faceDataUris;
+  }
+
+  async resolveAvatarForGeneration(
+    userId: string,
+    avatarId: string,
+    expression?: ExpressionTag,
+    maxPhotos = DEFAULT_MAX_GENERATION_PHOTOS
+  ): Promise<ResolvedAvatarForGeneration> {
+    const avatar = await this.getAvatarById(userId, avatarId);
+    if (avatar.photos.length === 0) {
+      throw new FaceAvatarValidationError(
+        'Selected face avatar has no photos. Add at least one photo first.',
+        'AVATAR_EMPTY'
+      );
+    }
+
+    const selected = selectBestAvatarPhotos(
+      avatar.photos,
+      expression,
+      maxPhotos
+    );
+    if (selected.length === 0) {
+      throw new FaceAvatarValidationError(
+        'Selected face avatar has no valid photos.',
+        'AVATAR_EMPTY'
+      );
+    }
+
+    const validatedEntries = selected.map(photo => ({
+      photoId: photo.id,
+      url: this.validateCloudinarySourceUrl(photo.url),
+    }));
+    const faceDataUris = await this.fetchPhotosAsDataUris(
+      userId,
+      avatarId,
+      validatedEntries
+    );
+
+    const framingPreset: FramingPreset = isValidFramingPreset(
+      avatar.framingPreset
+    )
+      ? avatar.framingPreset
+      : '85mm_portrait';
+    const promptDirectives = recipeToPromptDirectives(
+      framingPreset,
+      parsePreserveTraits(avatar.preserveTraitsJson)
+    );
+
+    return { avatarId: avatar.id, faceDataUris, promptDirectives };
+  }
+}
+
+let instance: FaceAvatarService | null = null;
+
+export function getFaceAvatarService(): FaceAvatarService {
+  instance ??= new FaceAvatarService();
+  return instance;
+}
+
+export function setFaceAvatarServiceForTest(
+  service: FaceAvatarService | null
+): void {
+  instance = service;
+}
