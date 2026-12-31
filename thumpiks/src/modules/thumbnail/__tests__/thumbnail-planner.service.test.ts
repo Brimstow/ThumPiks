@@ -416,4 +416,88 @@ describe('thumbnail-planner.service', () => {
     expect(byLane['top-band']!.y).toBeGreaterThan(0.5);
     expect(byLane['bottom-band']!.y).toBeLessThan(0.1);
   });
+
+  it('describes explicit bright-fill and dark-scrim palette roles in schema/system prompt and bans abstract code bars/glowing icons for screenshots', async () => {
+    let capturedBody: {
+      messages?: Array<{ role: string; content: string }>;
+      response_format?: {
+        json_schema?: {
+          schema?: {
+            properties?: {
+              bets?: {
+                items?: {
+                  properties?: {
+                    palette?: {
+                      properties?: Record<string, { description?: string }>;
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    } | null = null;
+
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'left-third',
+                      archetype: 'emotion-reaction',
+                      headline: 'NOT SO FAST',
+                      textPreset: 'beast',
+                      palette: {
+                        primary: '#FACC15',
+                        accent: '#EF4444',
+                        scrimColor: '#090B10',
+                      },
+                      scenePrompt:
+                        'Dark clean studio background with negative space left. No text, no watermark.',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Developer reacts to AI diff',
+      style: 'bold',
+      variants: 1,
+      hasScreenshot: true,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    const paletteProps =
+      capturedBody!.response_format?.json_schema?.schema?.properties?.bets
+        ?.items?.properties?.palette?.properties;
+    expect(paletteProps?.primary?.description).toMatch(/bright/i);
+    expect(paletteProps?.primary?.description).toMatch(/never dark/i);
+    expect(paletteProps?.accent?.description).toBeTruthy();
+    expect(paletteProps?.scrimColor?.description).toMatch(/dark/i);
+    expect(paletteProps?.scrimColor?.description).toMatch(/0\.06/);
+
+    const systemContent =
+      capturedBody!.messages?.find(m => m.role === 'system')?.content ?? '';
+    expect(systemContent).toMatch(/palette\.primary MUST be a BRIGHT/i);
+    expect(systemContent).toMatch(/palette\.scrimColor MUST be a very dark/i);
+    expect(systemContent).toMatch(/abstract code-bar diagrams/i);
+    expect(systemContent).toMatch(/glowing AI\/atom\/neural icons/i);
+
+    const scene = res.bets[0]!.scenePrompt;
+    expect(scene).toMatch(/abstract code bars/i);
+    expect(scene).toMatch(/glowing AI\/atom icons/i);
+  });
 });

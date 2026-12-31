@@ -625,7 +625,7 @@ function applyIdentityAndTextFreeContract(
 
   if (hasScreenshot) {
     parts.push(
-      'Do NOT draw any computer monitor, laptop screen, code window, fake dashboard, or UI panel in the background behind the composited card.'
+      'Do NOT draw any computer monitor, laptop screen, code window, fake dashboard, abstract code bars, floating syntax diagrams, glowing AI/atom icons, or UI panel in the background behind the composited card.'
     );
   }
 
@@ -800,9 +800,21 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
             palette: {
               type: 'object',
               properties: {
-                primary: { type: 'string' },
-                accent: { type: 'string' },
-                scrimColor: { type: 'string' },
+                primary: {
+                  type: 'string',
+                  description:
+                    'Bright high-contrast headline text fill color (#RRGGBB) rendered over the dark scrim (e.g. #FACC15, #FFFFFF, #38BDF8, #A3E635). Must be bright/light with >= 7:1 contrast on dark backgrounds — NEVER dark, black, charcoal, or navy.',
+                },
+                accent: {
+                  type: 'string',
+                  description:
+                    'Secondary high-contrast highlight or badge accent color (#RRGGBB).',
+                },
+                scrimColor: {
+                  type: 'string',
+                  description:
+                    'Very dark shadow scrim color (#RRGGBB) placed behind headline text (e.g. #090B10, #0F172A, #120B18). Must be very dark (luminance <= 0.06) — NEVER light, white, or pastel.',
+                },
               },
               required: ['primary', 'accent', 'scrimColor'],
               additionalProperties: false,
@@ -836,8 +848,8 @@ function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
     '3. Keep the bottom-right corner free of important subjects/text (YouTube duration stamp covers it).',
     '4. Each scenePrompt describes ONLY the clean text-free background/subject plate with explicit uncluttered negative space in its assigned textLane.',
     `5. End every scenePrompt with: "${TEXT_FREE_DIRECTIVE}"`,
-    '6. Anti-cliché banlist: NO generic sci-fi space/hologram monitors, NO floating question marks, NO glowing blue AI brains, NO sterile corporate SaaS icon-card slides.',
-    '7. Commit each bet to a crisp 2-3 color hex palette (#RRGGBB).',
+    '6. Anti-cliché banlist: NO generic sci-fi space/hologram monitors, NO floating question marks, NO glowing blue AI brains, NO glowing AI/atom/neural icons, NO floating abstract code-bar diagrams, NO sterile corporate SaaS icon-card slides.',
+    '7. Commit each bet to a crisp 2-3 color hex palette (#RRGGBB): palette.primary MUST be a BRIGHT, high-contrast headline text fill color (e.g. #FACC15, #FFFFFF, #38BDF8, #A3E635) — NEVER dark/black/charcoal; palette.accent is the secondary punch accent; palette.scrimColor MUST be a very dark shadow tint (e.g. #090B10, #0F172A).',
   ];
 
   if (params.headlineOverride?.trim()) {
@@ -847,7 +859,7 @@ function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
   }
   if (params.hasScreenshot) {
     lines.push(
-      'Note: A real crisp screenshot card will be composited deterministically on top later — do NOT ask the image model to draw UI text or screenshots.'
+      'Note: A real crisp screenshot card will be composited deterministically on top later — do NOT ask the image model to draw UI text, screenshots, abstract code bars, floating syntax diagrams, or glowing icons in the reserved negative space behind the card.'
     );
   }
   if (params.hasLogo) {
