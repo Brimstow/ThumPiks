@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter } from 'react-router-dom';
 import { Provider as TooltipProvider } from '@radix-ui/react-tooltip';
@@ -819,6 +819,168 @@ describe('CreateThumbnail saved asset integration', () => {
     expect(submittedOptions.assets.screenshotAssetId).toBeUndefined();
     expect(submittedOptions.assets.inspire).toBeUndefined();
   });
+
+  it('caps combined faces at 3 when saved faces are selected while a local face file is still preparing', async () => {
+    const onCreate = jest.fn().mockResolvedValue(undefined);
+
+    let resolveSlowFace1!: (asset: assetImagePrep.PreparedImageAsset) => void;
+    let resolveSlowFace2!: (asset: assetImagePrep.PreparedImageAsset) => void;
+    mockPrepareImageAsset
+      .mockImplementationOnce(
+        () =>
+          new Promise<assetImagePrep.PreparedImageAsset>(resolve => {
+            resolveSlowFace1 = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<assetImagePrep.PreparedImageAsset>(resolve => {
+            resolveSlowFace2 = resolve;
+          })
+      );
+
+    render(
+      <CreateThumbnail
+        onClose={jest.fn()}
+        onCreate={onCreate}
+        projects={[{ id: 'proj-1', name: 'Main Project' }]}
+      />
+    );
+
+    // Start preparing 2 local face files (promises remain pending)
+    const faceInput = screen.getByLabelText('Upload face reference images');
+    fireEvent.change(faceInput, {
+      target: {
+        files: [
+          new File(['f1'], 'slow-1.png', { type: 'image/png' }),
+          new File(['f2'], 'slow-2.png', { type: 'image/png' }),
+        ],
+      },
+    });
+
+    // While local faces are still preparing, pick 2 saved faces
+    fireEvent.click(screen.getByRole('button', { name: /Saved Faces/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Host Smile/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Host Shocked/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Done/i }));
+
+    // Now resolve the 2 slower local face preparations
+    await act(async () => {
+      resolveSlowFace1({
+        dataUri: 'data:image/png;base64,SLOW_FACE_1',
+        name: 'slow-1.png',
+        mimeType: 'image/png',
+        byteSize: 200,
+      });
+      resolveSlowFace2({
+        dataUri: 'data:image/png;base64,SLOW_FACE_2',
+        name: 'slow-2.png',
+        mimeType: 'image/png',
+        byteSize: 200,
+      });
+    });
+
+    // Only 1 local face may be kept so total faces (local + saved) never exceeds 3
+    await screen.findByText('Face 1');
+    expect(screen.queryByText('Face 2')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Face \(3\/3\)/i })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/Thumbnail Prompt/i), {
+      target: { value: 'Concurrent face cap check' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Generate 3 Bets/i }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    const submittedAssets = onCreate.mock.calls[0][3].assets;
+    expect(submittedAssets.faces).toHaveLength(1);
+    expect(submittedAssets.faceAssetIds).toEqual(['ua-face-1', 'ua-face-2']);
+  });
+
+  it('keeps newer saved logo and screenshot when slower local overlay preparation resolves afterwards', async () => {
+    const onCreate = jest.fn().mockResolvedValue(undefined);
+
+    let resolveSlowLogo!: (asset: assetImagePrep.PreparedImageAsset) => void;
+    let resolveSlowScreenshot!: (asset: assetImagePrep.PreparedImageAsset) => void;
+    mockPrepareImageAsset
+      .mockImplementationOnce(
+        () =>
+          new Promise<assetImagePrep.PreparedImageAsset>(resolve => {
+            resolveSlowLogo = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<assetImagePrep.PreparedImageAsset>(resolve => {
+            resolveSlowScreenshot = resolve;
+          })
+      );
+
+    render(
+      <CreateThumbnail
+        onClose={jest.fn()}
+        onCreate={onCreate}
+        projects={[{ id: 'proj-1', name: 'Main Project' }]}
+      />
+    );
+
+    // Kick off slow local logo & screenshot prep
+    const logoInput = screen.getByLabelText('Upload brand logo');
+    fireEvent.change(logoInput, {
+      target: { files: [new File(['logo'], 'slow-logo.png', { type: 'image/png' })] },
+    });
+
+    const screenshotInput = screen.getByLabelText('Upload UI screenshot');
+    fireEvent.change(screenshotInput, {
+      target: { files: [new File(['screen'], 'slow-screen.png', { type: 'image/png' })] },
+    });
+
+    // Select newer saved logo and saved screenshot before local prep resolves
+    fireEvent.click(screen.getByRole('button', { name: /Saved Logo/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Channel Mark/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Done/i }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Saved Screenshot/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Analytics Dashboard/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Done/i }));
+
+    // Now resolve the stale local preparations
+    await act(async () => {
+      resolveSlowLogo({
+        dataUri: 'data:image/png;base64,STALE_LOCAL_LOGO',
+        name: 'slow-logo.png',
+        mimeType: 'image/png',
+        byteSize: 200,
+      });
+      resolveSlowScreenshot({
+        dataUri: 'data:image/png;base64,STALE_LOCAL_SCREENSHOT',
+        name: 'slow-screen.png',
+        mimeType: 'image/png',
+        byteSize: 200,
+      });
+    });
+
+    // Newer saved logo and saved screenshot must remain active; stale local chips must NOT appear
+    expect(screen.queryByRole('button', { name: 'Remove Logo' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Remove Screenshot' })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Remove saved logo Channel Mark/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Remove saved screenshot Analytics Dashboard/i })
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Thumbnail Prompt/i), {
+      target: { value: 'Stale local overlay race test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Generate 3 Bets/i }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    const submittedAssets = onCreate.mock.calls[0][3].assets;
+    expect(submittedAssets).toEqual({
+      logoAssetId: 'ua-logo-1',
+      screenshotAssetId: 'ua-bg-1',
+    });
+  });
 });
 
 describe('QuickEditAiGenerate & QuickEditView saved asset wiring', () => {
@@ -902,6 +1064,7 @@ describe('QuickEditAiGenerate & QuickEditView saved asset wiring', () => {
         variants: 1,
         tier: 'standard',
         layered: true,
+        persist: false,
         assets: {
           faceAssetIds: ['ua-face-1'],
           brandPhotoIds: ['bp-head-1'],

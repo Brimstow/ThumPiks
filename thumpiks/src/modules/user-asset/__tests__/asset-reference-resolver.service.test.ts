@@ -2,11 +2,13 @@ jest.unmock('sharp');
 
 import sharp from 'sharp';
 import { logger } from '../../../utils/logger';
+import { SafeUrlError } from '../../../utils/safe-fetch.util';
 import {
   AssetReferenceError,
   AssetReferenceResolver,
   MAX_COMBINED_FACE_REFS,
   assertAllowedCloudinaryUrl,
+  buildCloudinaryPngNormalizeUrl,
   getAssetReferenceResolver,
   validateSavedAssetIds,
   type AssetReferencePrismaLike,
@@ -498,7 +500,7 @@ describe('asset-reference-resolver.service', () => {
       expect(logger.warn).toHaveBeenCalled();
     });
 
-    it('wraps fetch network errors into 400 AssetReferenceError without leaking raw socket details', async () => {
+    it('wraps fetch network errors into 502 UPSTREAM_STORAGE_ERROR without leaking raw socket details', async () => {
       const { prisma, userAssetFindMany } = createMockPrisma();
       const fetchBuffer = jest
         .fn()
@@ -530,10 +532,256 @@ describe('asset-reference-resolver.service', () => {
 
       expect(caught).toBeInstanceOf(AssetReferenceError);
       const refErr = caught as AssetReferenceError;
-      expect(refErr.statusCode).toBe(400);
-      expect(refErr.code).toBe('INVALID_ASSETS');
+      expect(refErr.statusCode).toBe(502);
+      expect(refErr.code).toBe('UPSTREAM_STORAGE_ERROR');
       expect(refErr.message).not.toMatch(/ECONNRESET|10\.0\.0\.5|socket/i);
       expect(logger.warn).toHaveBeenCalled();
+    });
+
+    it.each<[string, Error, number, string]>([
+      [
+        'AbortError timeout',
+        Object.assign(new Error('The operation was aborted'), {
+          name: 'AbortError',
+        }),
+        504,
+        'UPSTREAM_TIMEOUT',
+      ],
+      [
+        'TimeoutError timeout',
+        Object.assign(new Error('The operation timed out'), {
+          name: 'TimeoutError',
+        }),
+        504,
+        'UPSTREAM_TIMEOUT',
+      ],
+      [
+        'ETIMEDOUT socket error',
+        Object.assign(new Error('connect ETIMEDOUT 1.2.3.4:443'), {
+          code: 'ETIMEDOUT',
+        }),
+        504,
+        'UPSTREAM_TIMEOUT',
+      ],
+      [
+        'ECONNABORTED socket error',
+        Object.assign(new Error('socket aborted'), { code: 'ECONNABORTED' }),
+        504,
+        'UPSTREAM_TIMEOUT',
+      ],
+      [
+        'safeFetch timeout message',
+        new Error('Request timed out after 10000ms'),
+        504,
+        'UPSTREAM_TIMEOUT',
+      ],
+      [
+        'upstream HTTP 429 rate limit',
+        new Error('Failed to fetch URL (429)'),
+        503,
+        'UPSTREAM_RATE_LIMITED',
+      ],
+      [
+        'upstream HTTP 404 missing in storage',
+        new Error('Failed to fetch URL (404)'),
+        404,
+        'ASSET_NOT_FOUND',
+      ],
+      [
+        'upstream HTTP 503 storage error',
+        new Error('Failed to fetch URL (503)'),
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+      ],
+      [
+        'upstream HTTP 500 storage error',
+        new Error('Failed to fetch URL (500)'),
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+      ],
+      [
+        'ECONNREFUSED network error',
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), {
+          code: 'ECONNREFUSED',
+        }),
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+      ],
+      [
+        'ENOTFOUND DNS error',
+        Object.assign(new Error('getaddrinfo ENOTFOUND res.cloudinary.com'), {
+          code: 'ENOTFOUND',
+        }),
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+      ],
+      [
+        'TypeError fetch failed',
+        new TypeError('fetch failed'),
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+      ],
+      [
+        'oversize SafeUrlError (>10 MiB)',
+        new SafeUrlError(
+          'Response exceeds maximum allowed size (10485760 bytes)'
+        ),
+        400,
+        'INVALID_ASSETS',
+      ],
+    ])(
+      'maps %s to expected RFC 9110 status without leaking internals',
+      async (_label, fetchError, expectedStatus, expectedCode) => {
+        const { prisma, userAssetFindMany } = createMockPrisma();
+        const fetchBuffer = jest.fn().mockRejectedValue(fetchError);
+
+        userAssetFindMany.mockResolvedValue([
+          {
+            id: 'asset-err',
+            url: 'https://res.cloudinary.com/demo/image/upload/v1/item.jpg',
+          },
+        ]);
+
+        const resolver = new AssetReferenceResolver({
+          prisma,
+          fetchBuffer,
+          cloudinaryCloudName: 'demo',
+        });
+
+        let caught: unknown;
+        try {
+          await resolver.resolveSavedAssets('user-1', {
+            faceAssetIds: ['asset-err'],
+          });
+        } catch (err) {
+          caught = err;
+        }
+
+        expect(caught).toBeInstanceOf(AssetReferenceError);
+        const refErr = caught as AssetReferenceError;
+        expect(refErr.statusCode).toBe(expectedStatus);
+        expect(refErr.code).toBe(expectedCode);
+        expect(refErr.message).not.toMatch(/127\.0\.0\.1|1\.2\.3\.4|ENOTFOUND/);
+      }
+    );
+
+    it.each(['gif', 'avif', 'ico'])(
+      'normalizes legacy unsigned Cloudinary .%s asset via pg_1,f_png/ and sanitizes the resulting PNG',
+      async ext => {
+        const { prisma, userAssetFindMany } = createMockPrisma();
+        const normalizedPng = await createPng(
+          { r: 45, g: 140, b: 220 },
+          48,
+          48
+        );
+        const originalUrl = `https://res.cloudinary.com/demo/image/upload/v1/legacy.${ext}`;
+        const expectedNormalizedUrl = `https://res.cloudinary.com/demo/image/upload/pg_1,f_png/v1/legacy.${ext}`;
+
+        userAssetFindMany.mockResolvedValue([
+          { id: `asset-${ext}`, url: originalUrl },
+        ]);
+        const fetchBuffer = jest.fn(async (url: string) => {
+          if (url === expectedNormalizedUrl) {
+            return normalizedPng;
+          }
+          throw new Error(`Unexpected un-normalized fetch: ${url}`);
+        });
+
+        const resolver = new AssetReferenceResolver({
+          prisma,
+          fetchBuffer,
+          cloudinaryCloudName: 'demo',
+        });
+
+        const resolved = await resolver.resolveSavedAssets('user-1', {
+          faceAssetIds: [`asset-${ext}`],
+        });
+
+        expect(fetchBuffer).toHaveBeenCalledTimes(1);
+        expect(fetchBuffer).toHaveBeenCalledWith(expectedNormalizedUrl);
+        expect(resolved.faceDataUris).toHaveLength(1);
+        const decoded = await decodeDataUriMeta(resolved.faceDataUris[0]!);
+        expect(decoded.mimeType).toBe('image/png');
+        expect(decoded.metadata.width).toBe(48);
+        expect(decoded.metadata.height).toBe(48);
+      }
+    );
+
+    it('retries once via pg_1,f_png/ when an unsigned Cloudinary URL without legacy extension serves GIF bytes', async () => {
+      const { prisma, userAssetFindMany } = createMockPrisma();
+      const gifBytes = Buffer.from(
+        'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;',
+        'binary'
+      );
+      const normalizedPng = await createPng({ r: 10, g: 200, b: 100 }, 40, 40);
+      const originalUrl =
+        'https://res.cloudinary.com/demo/image/upload/v1/legacy-no-ext';
+      const normalizedUrl =
+        'https://res.cloudinary.com/demo/image/upload/pg_1,f_png/v1/legacy-no-ext';
+
+      userAssetFindMany.mockResolvedValue([
+        { id: 'asset-legacy', url: originalUrl },
+      ]);
+      const fetchBuffer = jest.fn(async (url: string) => {
+        if (url === originalUrl) return gifBytes;
+        if (url === normalizedUrl) return normalizedPng;
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const resolver = new AssetReferenceResolver({
+        prisma,
+        fetchBuffer,
+        cloudinaryCloudName: 'demo',
+      });
+
+      const resolved = await resolver.resolveSavedAssets('user-1', {
+        faceAssetIds: ['asset-legacy'],
+      });
+
+      expect(fetchBuffer).toHaveBeenCalledTimes(2);
+      expect(fetchBuffer).toHaveBeenNthCalledWith(1, originalUrl);
+      expect(fetchBuffer).toHaveBeenNthCalledWith(2, normalizedUrl);
+      const decoded = await decodeDataUriMeta(resolved.faceDataUris[0]!);
+      expect(decoded.mimeType).toBe('image/png');
+    });
+
+    it('never splices pg_1,f_png/ into a signed Cloudinary URL (s--...--/) and fails with 400 INVALID_ASSETS on unsupported bytes', async () => {
+      const { prisma, userAssetFindMany } = createMockPrisma();
+      const gifBytes = Buffer.from(
+        'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;',
+        'binary'
+      );
+      const signedUrl =
+        'https://res.cloudinary.com/demo/image/upload/s--AbC123_-/v1/anim.gif'.replace(
+          '_-/',
+          '_--/'
+        );
+
+      userAssetFindMany.mockResolvedValue([
+        { id: 'asset-signed', url: signedUrl },
+      ]);
+      const fetchBuffer = jest.fn().mockResolvedValue(gifBytes);
+
+      const resolver = new AssetReferenceResolver({
+        prisma,
+        fetchBuffer,
+        cloudinaryCloudName: 'demo',
+      });
+
+      let caught: unknown;
+      try {
+        await resolver.resolveSavedAssets('user-1', {
+          faceAssetIds: ['asset-signed'],
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(fetchBuffer).toHaveBeenCalledTimes(1);
+      expect(fetchBuffer).toHaveBeenCalledWith(signedUrl);
+      expect(caught).toBeInstanceOf(AssetReferenceError);
+      expect((caught as AssetReferenceError).statusCode).toBe(400);
+      expect((caught as AssetReferenceError).code).toBe('INVALID_ASSETS');
     });
 
     it('resolves owned faceAssetIds, brandPhotoIds, logoAssetId, and screenshotAssetId sequentially into EXIF-stripped data URIs in exact order', async () => {
@@ -867,6 +1115,84 @@ describe('asset-reference-resolver.service', () => {
     });
   });
 
+  describe('buildCloudinaryPngNormalizeUrl', () => {
+    it('inserts pg_1,f_png/ after /image/upload/ for unsigned Cloudinary URLs', () => {
+      expect(
+        buildCloudinaryPngNormalizeUrl(
+          'https://res.cloudinary.com/demo/image/upload/v1/anim.gif'
+        )
+      ).toBe(
+        'https://res.cloudinary.com/demo/image/upload/pg_1,f_png/v1/anim.gif'
+      );
+      expect(
+        buildCloudinaryPngNormalizeUrl(
+          'https://res.cloudinary.com/demo/image/upload/c_fill,w_200/v1/a.avif'
+        )
+      ).toBe(
+        'https://res.cloudinary.com/demo/image/upload/pg_1,f_png/c_fill,w_200/v1/a.avif'
+      );
+    });
+
+    it('does not duplicate pg_1,f_png/ if already present', () => {
+      const alreadyNormalized =
+        'https://res.cloudinary.com/demo/image/upload/pg_1,f_png/v1/anim.gif';
+      expect(buildCloudinaryPngNormalizeUrl(alreadyNormalized)).toBe(
+        alreadyNormalized
+      );
+    });
+
+    it('returns null for signed Cloudinary delivery URLs (s--...--/)', () => {
+      expect(
+        buildCloudinaryPngNormalizeUrl(
+          'https://res.cloudinary.com/demo/image/upload/s--aB12_cD3--/v1/anim.gif'
+        )
+      ).toBeNull();
+    });
+
+    it('returns null for non-Cloudinary or non-/image/upload/ URLs', () => {
+      expect(
+        buildCloudinaryPngNormalizeUrl(
+          'https://example.com/demo/image/upload/a.gif'
+        )
+      ).toBeNull();
+      expect(
+        buildCloudinaryPngNormalizeUrl(
+          'https://res.cloudinary.com/demo/image/fetch/https://example.com/a.gif'
+        )
+      ).toBeNull();
+      expect(buildCloudinaryPngNormalizeUrl('not-a-url')).toBeNull();
+    });
+
+    it.each([
+      [
+        'percent-encoded dot-dot traversal',
+        'https://res.cloudinary.com/demo/image/upload/v1/%2e%2e/secret.gif',
+      ],
+      [
+        'raw dot-dot traversal',
+        'https://res.cloudinary.com/demo/image/upload/v1/../secret.gif',
+      ],
+      [
+        'percent-encoded backslash (%5c)',
+        'https://res.cloudinary.com/demo/image/upload/v1/a%5cb.gif',
+      ],
+      [
+        'raw backslash',
+        'https://res.cloudinary.com/demo/image/upload/v1/a\\b.gif',
+      ],
+      [
+        'ASCII tab control character',
+        'https://res.cloudinary.com/demo/image/upload/v1/.\t./secret.gif',
+      ],
+      [
+        'ASCII NUL control character',
+        'https://res.cloudinary.com/demo/image/upload/v1/bad\u0000.gif',
+      ],
+    ])('returns null independently for %s', (_label, dangerousUrl) => {
+      expect(buildCloudinaryPngNormalizeUrl(dangerousUrl)).toBeNull();
+    });
+  });
+
   describe('module exports and factory', () => {
     it('returns a lazy singleton from getAssetReferenceResolver', () => {
       const first = getAssetReferenceResolver();
@@ -886,6 +1212,9 @@ describe('asset-reference-resolver.service', () => {
       expect(userAssetModule.validateSavedAssetIds).toBe(validateSavedAssetIds);
       expect(userAssetModule.assertAllowedCloudinaryUrl).toBe(
         assertAllowedCloudinaryUrl
+      );
+      expect(userAssetModule.buildCloudinaryPngNormalizeUrl).toBe(
+        buildCloudinaryPngNormalizeUrl
       );
       expect(userAssetModule.MAX_COMBINED_FACE_REFS).toBe(
         MAX_COMBINED_FACE_REFS

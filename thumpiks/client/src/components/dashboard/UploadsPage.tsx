@@ -166,6 +166,12 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function isAbortError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof Error && err.name === 'AbortError') return true;
+  return false;
+}
+
 let uploadsCacheGeneration = 0;
 let uploadsAssetsCache: UserAsset[] | null = null;
 let uploadsAssetsPromise: Promise<UserAsset[]> | null = null;
@@ -180,14 +186,20 @@ export function invalidateUploadsCache(): void {
   uploadsStoragePromise = null;
 }
 
-async function fetchDefaultUploadsAssetsWithCache(): Promise<UserAsset[]> {
+async function fetchDefaultUploadsAssetsWithCache(
+  options?: { signal?: AbortSignal }
+): Promise<UserAsset[]> {
   if (uploadsAssetsCache) {
     return uploadsAssetsCache;
   }
 
   if (!uploadsAssetsPromise) {
     const generation = uploadsCacheGeneration;
-    uploadsAssetsPromise = getUserAssets(undefined)
+    const promise = (
+      options?.signal
+        ? getUserAssets(undefined, { signal: options.signal })
+        : getUserAssets(undefined)
+    )
       .then((data) => {
         if (generation === uploadsCacheGeneration) {
           uploadsAssetsCache = data;
@@ -200,19 +212,37 @@ async function fetchDefaultUploadsAssetsWithCache(): Promise<UserAsset[]> {
         }
         throw err;
       });
+    uploadsAssetsPromise = promise;
+    if (options?.signal) {
+      options.signal.addEventListener(
+        'abort',
+        () => {
+          if (generation === uploadsCacheGeneration && uploadsAssetsPromise === promise) {
+            uploadsAssetsPromise = null;
+          }
+        },
+        { once: true }
+      );
+    }
   }
 
   return uploadsAssetsPromise;
 }
 
-async function fetchUploadsStorageWithCache(): Promise<{ usage: { totalBytes: number; count: number }; counts: Record<string, number> }> {
+async function fetchUploadsStorageWithCache(
+  options?: { signal?: AbortSignal }
+): Promise<{ usage: { totalBytes: number; count: number }; counts: Record<string, number> }> {
   if (uploadsStorageCache) {
     return uploadsStorageCache;
   }
 
   if (!uploadsStoragePromise) {
     const generation = uploadsCacheGeneration;
-    uploadsStoragePromise = getStorageUsage()
+    const promise = (
+      options?.signal
+        ? getStorageUsage({ signal: options.signal })
+        : getStorageUsage()
+    )
       .then((data) => {
         if (generation === uploadsCacheGeneration) {
           uploadsStorageCache = data;
@@ -225,6 +255,18 @@ async function fetchUploadsStorageWithCache(): Promise<{ usage: { totalBytes: nu
         }
         throw err;
       });
+    uploadsStoragePromise = promise;
+    if (options?.signal) {
+      options.signal.addEventListener(
+        'abort',
+        () => {
+          if (generation === uploadsCacheGeneration && uploadsStoragePromise === promise) {
+            uploadsStoragePromise = null;
+          }
+        },
+        { once: true }
+      );
+    }
   }
 
   return uploadsStoragePromise;
@@ -304,15 +346,47 @@ const UploadsPage: React.FC = () => {
   // Preview
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
 
+  // Request sequence & abort guards (prevent stale responses overwriting newer state)
+  const assetsFetchSeqRef = useRef(0);
+  const usageFetchSeqRef = useRef(0);
+  const assetsAbortRef = useRef<AbortController | null>(null);
+  const usageAbortRef = useRef<AbortController | null>(null);
+
+  const cancelInFlightAssetsFetch = useCallback(() => {
+    assetsFetchSeqRef.current += 1;
+    assetsAbortRef.current?.abort();
+    assetsAbortRef.current = null;
+  }, []);
+
+  const cancelInFlightUsageFetch = useCallback(() => {
+    usageFetchSeqRef.current += 1;
+    usageAbortRef.current?.abort();
+    usageAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelInFlightAssetsFetch();
+      cancelInFlightUsageFetch();
+    };
+  }, [cancelInFlightAssetsFetch, cancelInFlightUsageFetch]);
+
   // ─────────────────────────────────────────────────────────────────
   // DATA FETCHING
   // ─────────────────────────────────────────────────────────────────
 
   const fetchAssets = useCallback(async () => {
+    const seq = ++assetsFetchSeqRef.current;
+    assetsAbortRef.current?.abort();
+    const controller = new AbortController();
+    assetsAbortRef.current = controller;
+
     try {
       const isDefaultFilter = typeFilter === 'all';
       if (isDefaultFilter && uploadsAssetsCache) {
+        if (controller.signal.aborted || seq !== assetsFetchSeqRef.current) return;
         setAssets(uploadsAssetsCache);
+        setError(null);
         setLoading(false);
         return;
       }
@@ -320,30 +394,54 @@ const UploadsPage: React.FC = () => {
       setLoading(true);
       setError(null);
       const data = isDefaultFilter
-        ? await fetchDefaultUploadsAssetsWithCache()
-        : await getUserAssets(typeFilter);
+        ? await fetchDefaultUploadsAssetsWithCache({ signal: controller.signal })
+        : await getUserAssets(typeFilter, { signal: controller.signal });
 
+      if (controller.signal.aborted || seq !== assetsFetchSeqRef.current) return;
       setAssets(data);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        seq !== assetsFetchSeqRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       console.error('Error fetching assets:', err);
       setError(err instanceof Error ? err.message : 'Failed to load uploads');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === assetsFetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [typeFilter]);
 
   const fetchStorageUsage = useCallback(async () => {
+    const seq = ++usageFetchSeqRef.current;
+    usageAbortRef.current?.abort();
+    const controller = new AbortController();
+    usageAbortRef.current = controller;
+
     try {
       if (uploadsStorageCache) {
+        if (controller.signal.aborted || seq !== usageFetchSeqRef.current) return;
         setStorageUsage(uploadsStorageCache.usage);
         setTypeCounts(uploadsStorageCache.counts);
         return;
       }
 
-      const data = await fetchUploadsStorageWithCache();
+      const data = await fetchUploadsStorageWithCache({ signal: controller.signal });
+      if (controller.signal.aborted || seq !== usageFetchSeqRef.current) return;
       setStorageUsage(data.usage);
       setTypeCounts(data.counts);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        seq !== usageFetchSeqRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       console.error('Error fetching storage usage:', err);
     }
   }, []);
@@ -410,6 +508,8 @@ const UploadsPage: React.FC = () => {
         imageData: normalizedImageData,
         name: file.name,
       });
+      cancelInFlightAssetsFetch();
+      cancelInFlightUsageFetch();
       setUploadWarnings(warnings);
       invalidateUploadsCache();
       await Promise.all([fetchAssets(), fetchStorageUsage()]);
@@ -420,7 +520,13 @@ const UploadsPage: React.FC = () => {
       isUploadingRef.current = false;
       setIsUploading(false);
     }
-  }, [uploadType, fetchAssets, fetchStorageUsage]);
+  }, [
+    uploadType,
+    fetchAssets,
+    fetchStorageUsage,
+    cancelInFlightAssetsFetch,
+    cancelInFlightUsageFetch,
+  ]);
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -453,8 +559,10 @@ const UploadsPage: React.FC = () => {
     try {
       setIsDeleting(true);
       await deleteAsset(id);
+      cancelInFlightAssetsFetch();
       invalidateUploadsCache();
       setAssets((prev) => prev.filter((a) => a.id !== id));
+      setLoading(false);
       setDeleteConfirmId(null);
       await fetchStorageUsage();
     } catch (err) {
@@ -463,7 +571,7 @@ const UploadsPage: React.FC = () => {
     } finally {
       setIsDeleting(false);
     }
-  }, [fetchStorageUsage]);
+  }, [fetchStorageUsage, cancelInFlightAssetsFetch]);
 
   // ─────────────────────────────────────────────────────────────────
   // SEARCH FILTER
@@ -488,17 +596,19 @@ const UploadsPage: React.FC = () => {
   const handleRecategorizeAsset = useCallback(async (assetId: string, newType: AssetType) => {
     try {
       await recategorizeAsset(assetId, newType);
+      cancelInFlightAssetsFetch();
       invalidateUploadsCache();
       // Update local state
       setAssets((prev) =>
         prev.map((a) => (a.id === assetId ? { ...a, type: newType } : a))
       );
+      setLoading(false);
       // Refresh storage counts
       fetchStorageUsage();
     } catch (err) {
       console.error('Recategorize failed:', err);
     }
-  }, [fetchStorageUsage]);
+  }, [fetchStorageUsage, cancelInFlightAssetsFetch]);
 
   // ─────────────────────────────────────────────────────────────────
   // RENDER

@@ -86,12 +86,15 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
       }
 
       // Upload from URL (e.g., frame extraction result)
-      asset = await getUserAssetService().uploadAssetFromUrl({
-        userId: user.id,
-        type,
-        url: safeImageUrl,
-        name: name || undefined,
-      });
+      const uploaded =
+        await getUserAssetService().uploadAssetFromUrlWithWarnings({
+          userId: user.id,
+          type,
+          url: safeImageUrl,
+          name: name || undefined,
+        });
+      asset = uploaded.asset;
+      warnings = uploaded.warnings;
     } else if (imageData) {
       // Upload from base64 data
       if (typeof imageData !== 'string') {
@@ -138,7 +141,10 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
 
     return res.status(201).json({ asset, warnings });
   } catch (error) {
-    if (error instanceof UnsupportedImageFormatError) {
+    if (
+      error instanceof UnsupportedImageFormatError ||
+      error instanceof SafeUrlError
+    ) {
       return res.status(400).json({ error: error.message });
     }
     logger.error(

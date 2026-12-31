@@ -91,11 +91,15 @@ export async function deleteAsset(id: string): Promise<void> {
   if (!res.ok) throw new Error('Failed to delete asset');
 }
 
-export async function getStorageUsage(): Promise<{
+export async function getStorageUsage(options?: {
+  signal?: AbortSignal;
+}): Promise<{
   usage: { totalBytes: number; count: number };
   counts: Record<string, number>;
 }> {
-  const res = await authGet('/api/user-assets/usage');
+  const res = options?.signal
+    ? await authGet('/api/user-assets/usage', { signal: options.signal })
+    : await authGet('/api/user-assets/usage');
   if (!res.ok) throw new Error('Failed to fetch storage usage');
   return res.json();
 }

@@ -1,12 +1,20 @@
 import { getPrisma } from '../../utils/prisma-factory';
-import { safeFetchBuffer } from '../../utils/safe-fetch.util';
+import { safeFetchBuffer, SafeUrlError } from '../../utils/safe-fetch.util';
 import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
 import { logger } from '../../utils/logger';
 
 export const MAX_COMBINED_FACE_REFS = 3;
 
+const HTTP_STATUS_MIN = 100;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_NOT_FOUND = 404;
+const HTTP_TOO_MANY_REQUESTS = 429;
+const HTTP_SERVER_ERROR_MIN = 500;
+const HTTP_BAD_GATEWAY = 502;
+const HTTP_SERVICE_UNAVAILABLE = 503;
+const HTTP_GATEWAY_TIMEOUT = 504;
+const HTTP_STATUS_MAX = 599;
+const MAX_ERROR_CAUSE_DEPTH = 2;
 const MAX_ASSET_FETCH_BYTES = 10_485_760; // 10 MiB
 const ASSET_FETCH_TIMEOUT_MS = 10_000;
 const MIN_SAVED_OVERLAY_DIM = 16;
@@ -16,6 +24,22 @@ const ASCII_PRINTABLE_MIN = 0x20;
 const ASCII_DEL = 0x7f;
 const ALLOWED_CLOUDINARY_HOST = 'res.cloudinary.com';
 const CLOUDINARY_IMAGE_UPLOAD_PATH_RE = /^\/[^/]+\/image\/upload\//;
+const CLOUDINARY_UPLOAD_SPLIT_RE = /^(\/[^/]+\/image\/upload\/)(.+)$/;
+const CLOUDINARY_SIGNED_DELIVERY_RE = /^s--[^/]+--\//;
+const CLOUDINARY_PNG_NORMALIZE_TRANSFORM = 'pg_1,f_png';
+const STANDARD_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+]);
+const TIMEOUT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ETIMEDOUT',
+  'ECONNABORTED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
 const CLOUDINARY_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
   ALLOWED_CLOUDINARY_HOST,
 ]);
@@ -294,6 +318,258 @@ export function assertAllowedCloudinaryUrl(
   return parsed.toString();
 }
 
+function parseSafeCloudinaryUploadUrl(
+  rawUrl: string
+): { parsed: URL; prefix: string; rest: string } | null {
+  if (typeof rawUrl !== 'string' || hasDisallowedRawUrlChars(rawUrl)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (!isAllowedCloudinaryOrigin(parsed)) {
+    return null;
+  }
+
+  if (
+    hasPathTraversal(extractRawPathname(rawUrl)) ||
+    hasPathTraversal(parsed.pathname)
+  ) {
+    return null;
+  }
+
+  const match = CLOUDINARY_UPLOAD_SPLIT_RE.exec(parsed.pathname);
+  if (!match) {
+    return null;
+  }
+
+  const [, prefix, rest] = match;
+  if (!prefix || !rest) {
+    return null;
+  }
+
+  return { parsed, prefix, rest };
+}
+
+/**
+ * Pure Functional Core helper: build a Cloudinary `pg_1,f_png/` delivery URL
+ * for unsigned `/image/upload/` assets so legacy formats (GIF, AVIF, ICO) are
+ * converted server-side to a first-frame PNG before local Sharp sanitization.
+ * Returns `null` for signed URLs (`s--...--/`) to avoid breaking signatures,
+ * and for non-Cloudinary, non-upload, or traversal/control-char URLs.
+ */
+export function buildCloudinaryPngNormalizeUrl(
+  validatedUrl: string
+): string | null {
+  const parts = parseSafeCloudinaryUploadUrl(validatedUrl);
+  if (!parts) {
+    return null;
+  }
+
+  const { parsed, prefix, rest } = parts;
+  if (CLOUDINARY_SIGNED_DELIVERY_RE.test(rest)) {
+    return null;
+  }
+
+  if (rest.startsWith(`${CLOUDINARY_PNG_NORMALIZE_TRANSFORM}/`)) {
+    return parsed.toString();
+  }
+
+  parsed.pathname = `${prefix}${CLOUDINARY_PNG_NORMALIZE_TRANSFORM}/${rest}`;
+  return parsed.toString();
+}
+
+function hasNonStandardRasterExtension(validatedUrl: string): boolean {
+  try {
+    const { pathname } = new URL(validatedUrl);
+    const lastSegment = pathname.split('/').pop() ?? '';
+    const extMatch = /\.([a-z0-9]+)$/i.exec(lastSegment);
+    if (!extMatch?.[1]) {
+      return false;
+    }
+    return !STANDARD_RASTER_EXTENSIONS.has(extMatch[1].toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isUnsupportedFormatError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  return (
+    err.name === 'UnsupportedImageFormatError' ||
+    /^Unsupported image format\b/i.test(err.message)
+  );
+}
+
+interface ErrorLikeShape {
+  name?: unknown;
+  message?: unknown;
+  code?: unknown;
+  status?: unknown;
+  statusCode?: unknown;
+  cause?: unknown;
+}
+
+const TIMEOUT_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'AbortError',
+  'TimeoutError',
+]);
+
+function matchesTimeoutFields(shape: ErrorLikeShape): boolean {
+  if (typeof shape.name === 'string' && TIMEOUT_ERROR_NAMES.has(shape.name)) {
+    return true;
+  }
+  if (typeof shape.code === 'string' && TIMEOUT_ERROR_CODES.has(shape.code)) {
+    return true;
+  }
+  return (
+    typeof shape.message === 'string' &&
+    /\b(?:timed?\s*out|timeout)\b/i.test(shape.message)
+  );
+}
+
+function isTimeoutError(err: unknown, depth = 0): boolean {
+  if (!err || typeof err !== 'object' || depth > MAX_ERROR_CAUSE_DEPTH) {
+    return false;
+  }
+  const shape = err as ErrorLikeShape;
+  if (matchesTimeoutFields(shape)) {
+    return true;
+  }
+  return shape.cause !== undefined && isTimeoutError(shape.cause, depth + 1);
+}
+
+function isValidHttpStatus(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= HTTP_STATUS_MIN &&
+    value <= HTTP_STATUS_MAX
+  );
+}
+
+function extractUpstreamHttpStatus(err: unknown): number | null {
+  if (!err || typeof err !== 'object' || err instanceof SafeUrlError) {
+    return null;
+  }
+  const shape = err as ErrorLikeShape;
+  if (isValidHttpStatus(shape.status)) {
+    return shape.status;
+  }
+  if (isValidHttpStatus(shape.statusCode)) {
+    return shape.statusCode;
+  }
+  if (typeof shape.message === 'string') {
+    const match =
+      /\b(?:failed to fetch url|http|status(?:\s+code)?)\s*[:(]?\s*([1-5]\d{2})\b/i.exec(
+        shape.message
+      );
+    if (match?.[1]) {
+      return Number(match[1]);
+    }
+  }
+  return null;
+}
+
+function classifySafeUrlFetchError(err: SafeUrlError): AssetReferenceError {
+  if (/exceeds maximum allowed size/i.test(err.message)) {
+    return new AssetReferenceError(
+      'One or more saved reference assets exceed the maximum allowed file size.',
+      HTTP_BAD_REQUEST,
+      'INVALID_ASSETS'
+    );
+  }
+  if (/unable to resolve|unable to reach/i.test(err.message)) {
+    return new AssetReferenceError(
+      'Asset storage is temporarily unavailable. Please try again.',
+      HTTP_BAD_GATEWAY,
+      'UPSTREAM_STORAGE_ERROR'
+    );
+  }
+  return new AssetReferenceError(
+    'Unable to load one or more saved reference assets.',
+    HTTP_BAD_REQUEST,
+    'INVALID_ASSETS'
+  );
+}
+
+function classifyUpstreamHttpStatus(
+  upstreamStatus: number
+): AssetReferenceError {
+  if (upstreamStatus === HTTP_TOO_MANY_REQUESTS) {
+    return new AssetReferenceError(
+      'Asset storage is temporarily rate limited. Please try again shortly.',
+      HTTP_SERVICE_UNAVAILABLE,
+      'UPSTREAM_RATE_LIMITED'
+    );
+  }
+  if (upstreamStatus === HTTP_NOT_FOUND) {
+    return new AssetReferenceError(
+      'One or more saved reference assets could not be found in storage.',
+      HTTP_NOT_FOUND,
+      'ASSET_NOT_FOUND'
+    );
+  }
+  if (
+    upstreamStatus >= HTTP_BAD_REQUEST &&
+    upstreamStatus < HTTP_SERVER_ERROR_MIN
+  ) {
+    return new AssetReferenceError(
+      'Unable to load one or more saved reference assets.',
+      HTTP_BAD_REQUEST,
+      'INVALID_ASSETS'
+    );
+  }
+  return new AssetReferenceError(
+    'Asset storage is temporarily unavailable. Please try again.',
+    HTTP_BAD_GATEWAY,
+    'UPSTREAM_STORAGE_ERROR'
+  );
+}
+
+function classifyAssetFetchError(err: unknown): AssetReferenceError {
+  if (err instanceof AssetReferenceError) {
+    return err;
+  }
+  if (isTimeoutError(err)) {
+    return new AssetReferenceError(
+      'Timed out loading a saved reference asset. Please try again.',
+      HTTP_GATEWAY_TIMEOUT,
+      'UPSTREAM_TIMEOUT'
+    );
+  }
+  if (err instanceof SafeUrlError) {
+    return classifySafeUrlFetchError(err);
+  }
+
+  const message = err instanceof Error ? err.message : String(err);
+  if (/exceeds maximum allowed size|payload too large/i.test(message)) {
+    return new AssetReferenceError(
+      'One or more saved reference assets exceed the maximum allowed file size.',
+      HTTP_BAD_REQUEST,
+      'INVALID_ASSETS'
+    );
+  }
+
+  const upstreamStatus = extractUpstreamHttpStatus(err);
+  if (upstreamStatus !== null) {
+    return classifyUpstreamHttpStatus(upstreamStatus);
+  }
+
+  return new AssetReferenceError(
+    'Asset storage is temporarily unavailable. Please try again.',
+    HTTP_BAD_GATEWAY,
+    'UPSTREAM_STORAGE_ERROR'
+  );
+}
+
 function assertMinimumOverlayDimensions(
   asset: ResolvedSavedRasterAsset,
   role: 'logo' | 'screenshot'
@@ -455,6 +731,81 @@ export class AssetReferenceResolver {
     return validated;
   }
 
+  private async fetchBufferOrThrow(
+    assetId: string,
+    url: string
+  ): Promise<Buffer> {
+    try {
+      return await this.fetchBuffer(url);
+    } catch (err) {
+      logger.warn('Failed to fetch saved reference asset', {
+        assetId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw classifyAssetFetchError(err);
+    }
+  }
+
+  private resolveValidatedNormalizeUrl(validatedUrl: string): string | null {
+    const candidate = buildCloudinaryPngNormalizeUrl(validatedUrl);
+    if (!candidate || candidate === validatedUrl) {
+      return null;
+    }
+    return assertAllowedCloudinaryUrl(candidate, this.cloudinaryCloudName);
+  }
+
+  private async sanitizeOrThrow(
+    assetId: string,
+    buffer: Buffer,
+    logContext: string
+  ) {
+    try {
+      return await sanitizeRasterImageBuffer(buffer);
+    } catch (err) {
+      logger.warn(logContext, {
+        assetId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new AssetReferenceError(
+        'One or more saved reference assets are invalid or use an unsupported image format.'
+      );
+    }
+  }
+
+  private async sanitizeWithNormalizedRetry(
+    assetId: string,
+    rawBuffer: Buffer,
+    normalizedUrl: string | null,
+    alreadyNormalized: boolean
+  ) {
+    try {
+      return await sanitizeRasterImageBuffer(rawBuffer);
+    } catch (err) {
+      if (
+        !alreadyNormalized &&
+        normalizedUrl !== null &&
+        isUnsupportedFormatError(err)
+      ) {
+        const normalizedBuffer = await this.fetchBufferOrThrow(
+          assetId,
+          normalizedUrl
+        );
+        return this.sanitizeOrThrow(
+          assetId,
+          normalizedBuffer,
+          'Failed to sanitize normalized saved reference asset'
+        );
+      }
+      logger.warn('Failed to sanitize saved reference asset', {
+        assetId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new AssetReferenceError(
+        'One or more saved reference assets are invalid or use an unsupported image format.'
+      );
+    }
+  }
+
   private async fetchAndSanitize(
     assetId: string,
     validatedUrl: string,
@@ -465,40 +816,29 @@ export class AssetReferenceResolver {
       return cached;
     }
 
-    let rawBuffer: Buffer;
-    try {
-      rawBuffer = await this.fetchBuffer(validatedUrl);
-    } catch (err) {
-      logger.warn('Failed to fetch saved reference asset', {
-        assetId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      throw new AssetReferenceError(
-        'Unable to load one or more saved reference assets.'
-      );
-    }
+    const normalizedUrl = this.resolveValidatedNormalizeUrl(validatedUrl);
+    const preferNormalizedFirst =
+      normalizedUrl !== null && hasNonStandardRasterExtension(validatedUrl);
 
-    try {
-      const sanitized = await sanitizeRasterImageBuffer(rawBuffer);
-      const dataUri = `data:${sanitized.mimeType};base64,${sanitized.buffer.toString('base64')}`;
-      const resolvedAsset: ResolvedSavedRasterAsset = {
-        buffer: sanitized.buffer,
-        dataUri,
-        mimeType: sanitized.mimeType,
-        width: sanitized.width,
-        height: sanitized.height,
-      };
-      cache.set(validatedUrl, resolvedAsset);
-      return resolvedAsset;
-    } catch (err) {
-      logger.warn('Failed to sanitize saved reference asset', {
-        assetId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      throw new AssetReferenceError(
-        'One or more saved reference assets are invalid or use an unsupported image format.'
-      );
-    }
+    const initialUrl = preferNormalizedFirst ? normalizedUrl : validatedUrl;
+    const rawBuffer = await this.fetchBufferOrThrow(assetId, initialUrl);
+    const sanitized = await this.sanitizeWithNormalizedRetry(
+      assetId,
+      rawBuffer,
+      normalizedUrl,
+      preferNormalizedFirst
+    );
+
+    const dataUri = `data:${sanitized.mimeType};base64,${sanitized.buffer.toString('base64')}`;
+    const resolvedAsset: ResolvedSavedRasterAsset = {
+      buffer: sanitized.buffer,
+      dataUri,
+      mimeType: sanitized.mimeType,
+      width: sanitized.width,
+      height: sanitized.height,
+    };
+    cache.set(validatedUrl, resolvedAsset);
+    return resolvedAsset;
   }
 
   async resolveSavedAssets(

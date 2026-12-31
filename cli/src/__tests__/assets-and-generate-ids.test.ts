@@ -637,6 +637,97 @@ describe('runAssetsList command', () => {
     assert.equal(parsed.error.code, 'INSUFFICIENT_SCOPE');
     assert.equal(parsed.error.statusCode, 403);
   });
+
+  it('escapes 8-bit C1 control characters (U+0080..U+009F) in --json stdout while preserving lossless JSON', async () => {
+    const c1Name = 'evil\u009b2J\u009d0;title\u009cname';
+    let stdout = '';
+    const client = new ThumPiksHttpClient({
+      apiOrigin: 'https://api.example.com',
+      token: syntheticToken('test', 'i'),
+      fetchImpl: async () =>
+        makeJsonResponse({
+          assets: [
+            {
+              id: 'asset-c1',
+              type: 'face',
+              name: c1Name,
+            },
+          ],
+        }),
+    });
+    const output = createOutputWriter({
+      jsonMode: true,
+      quiet: false,
+      stdout: chunk => {
+        stdout += chunk;
+      },
+      stderr: () => {},
+    });
+
+    const code = await runAssetsList(client, output, {});
+    assert.equal(code, EXIT_CODES.OK);
+    assert.equal(/[\u0080-\u009f]/.test(stdout), false);
+    assert.ok(stdout.includes('\\u009b'));
+    assert.ok(stdout.includes('\\u009d'));
+    assert.ok(stdout.includes('\\u009c'));
+
+    const parsed = JSON.parse(stdout) as {
+      ok: boolean;
+      data: { assets: Array<{ name: string }> };
+    };
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.data.assets[0]?.name, c1Name);
+  });
+
+  it('escapes C1 control characters across OutputWriter emitSuccess fallback and emitError JSON mode', () => {
+    let fallbackStdout = '';
+    const fallbackWriter = createOutputWriter({
+      jsonMode: false,
+      quiet: false,
+      stdout: chunk => {
+        fallbackStdout += chunk;
+      },
+      stderr: () => {},
+    });
+    const fallbackPayload = { label: '\u0080start\u009b31m\u009fend' };
+    fallbackWriter.emitSuccess('assets list', fallbackPayload);
+    assert.equal(/[\u0080-\u009f]/.test(fallbackStdout), false);
+    assert.ok(fallbackStdout.includes('\\u0080'));
+    assert.ok(fallbackStdout.includes('\\u009b'));
+    assert.ok(fallbackStdout.includes('\\u009f'));
+    assert.deepEqual(JSON.parse(fallbackStdout), fallbackPayload);
+
+    let errorStdout = '';
+    const errorWriter = createOutputWriter({
+      jsonMode: true,
+      quiet: false,
+      stdout: chunk => {
+        errorStdout += chunk;
+      },
+      stderr: () => {},
+    });
+    const c1ErrMsg = 'bad\u009b2Jmsg';
+    const c1Detail = 'det\u009d0;x\u009cail';
+    errorWriter.emitError(
+      'assets list',
+      new CliError(c1ErrMsg, {
+        code: 'INVALID_RESPONSE',
+        exitCode: EXIT_CODES.ERROR,
+        details: { raw: c1Detail },
+      })
+    );
+    assert.equal(/[\u0080-\u009f]/.test(errorStdout), false);
+    assert.ok(errorStdout.includes('\\u009b'));
+    assert.ok(errorStdout.includes('\\u009d'));
+    assert.ok(errorStdout.includes('\\u009c'));
+    const parsedErr = JSON.parse(errorStdout) as {
+      ok: boolean;
+      error: { message: string; details: { raw: string } };
+    };
+    assert.equal(parsedErr.ok, false);
+    assert.equal(parsedErr.error.message, c1ErrMsg);
+    assert.equal(parsedErr.error.details.raw, c1Detail);
+  });
 });
 
 describe('runGenerate with saved-asset ID flags', () => {

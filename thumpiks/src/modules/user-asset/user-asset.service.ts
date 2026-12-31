@@ -8,10 +8,13 @@ import type {
   StorageUploadResult,
 } from '../storage/storage.types';
 import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
+import { safeFetchBuffer, SafeUrlError } from '../../utils/safe-fetch.util';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
 
 const defaultPrisma = getPrisma();
+const MAX_URL_FACE_FETCH_BYTES = 10_485_760; // 10 MiB
+const URL_FACE_FETCH_TIMEOUT_MS = 15_000;
 
 export type UserAssetType = 'face' | 'background' | 'logo' | 'other';
 
@@ -21,6 +24,22 @@ export interface UploadUserAssetInput {
   buffer: Buffer;
   name?: string | undefined;
   mimeType?: string | undefined;
+}
+
+export interface UploadUserAssetFromUrlInput {
+  userId: string;
+  type: UserAssetType;
+  url: string;
+  name?: string | undefined;
+}
+
+export type FetchUrlBufferFn = (url: string) => Promise<Buffer>;
+
+function defaultFetchUrlBuffer(url: string): Promise<Buffer> {
+  return safeFetchBuffer(url, {
+    maxBytes: MAX_URL_FACE_FETCH_BYTES,
+    timeoutMs: URL_FACE_FETCH_TIMEOUT_MS,
+  });
 }
 
 export interface CloudinaryProviderLike {
@@ -98,17 +117,46 @@ export function buildFaceUploadWarnings(
 export class UserAssetService {
   private prisma: PrismaClient;
   private cloudinaryProvider: CloudinaryProviderLike | undefined;
+  private fetchUrlBuffer: FetchUrlBufferFn;
 
   constructor(
     prisma?: PrismaClient,
-    cloudinaryProvider?: CloudinaryProviderLike
+    cloudinaryProvider?: CloudinaryProviderLike,
+    fetchUrlBuffer?: FetchUrlBufferFn
   ) {
     this.prisma = prisma || defaultPrisma;
     this.cloudinaryProvider = cloudinaryProvider;
+    this.fetchUrlBuffer = fetchUrlBuffer ?? defaultFetchUrlBuffer;
   }
 
   private getCloudinary(): CloudinaryProviderLike {
     return this.cloudinaryProvider ?? getCloudinaryProvider();
+  }
+
+  private async cleanupOrphanedAsset(publicId: string): Promise<void> {
+    try {
+      const deleteResult = await this.getCloudinary().delete(publicId);
+      if (!deleteResult?.success) {
+        logger.warn(
+          'Failed to clean up orphaned Cloudinary asset after DB create failure',
+          {
+            publicId,
+            reason: 'delete returned success=false',
+          }
+        );
+      }
+    } catch (cleanupError) {
+      logger.warn(
+        'Failed to clean up orphaned Cloudinary asset after DB create failure',
+        {
+          publicId,
+          error:
+            cleanupError instanceof Error
+              ? cleanupError.message
+              : String(cleanupError),
+        }
+      );
+    }
   }
 
   private async persistUploadedAsset(
@@ -136,20 +184,7 @@ export class UserAssetService {
         },
       });
     } catch (dbError) {
-      try {
-        await this.getCloudinary().delete(result.publicId);
-      } catch (cleanupError) {
-        logger.warn(
-          'Failed to clean up orphaned Cloudinary asset after DB create failure',
-          {
-            publicId: result.publicId,
-            error:
-              cleanupError instanceof Error
-                ? cleanupError.message
-                : String(cleanupError),
-          }
-        );
-      }
+      await this.cleanupOrphanedAsset(result.publicId);
       throw dbError;
     }
   }
@@ -220,20 +255,53 @@ export class UserAssetService {
     return { asset, warnings };
   }
 
-  async uploadAssetFromUrl(data: {
-    userId: string;
-    type: UserAssetType;
-    url: string;
-    name?: string | undefined;
-  }) {
+  private async fetchFaceUrlBuffer(url: string): Promise<Buffer> {
+    let rawBuffer: Buffer;
+    try {
+      rawBuffer = await this.fetchUrlBuffer(url);
+    } catch (err) {
+      if (
+        err instanceof SafeUrlError &&
+        /exceeds maximum allowed size/i.test(err.message)
+      ) {
+        throw new UnsupportedImageFormatError(
+          'File size must be less than 10MB'
+        );
+      }
+      if (
+        err instanceof SafeUrlError ||
+        err instanceof UnsupportedImageFormatError
+      ) {
+        throw err;
+      }
+      logger.warn('Failed to fetch face image from URL', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new Error('Failed to fetch face image from URL');
+    }
+
+    if (rawBuffer.length > MAX_URL_FACE_FETCH_BYTES) {
+      throw new UnsupportedImageFormatError('File size must be less than 10MB');
+    }
+    return rawBuffer;
+  }
+
+  async uploadAssetFromUrlWithWarnings(data: UploadUserAssetFromUrlInput) {
+    if (data.type === 'face') {
+      const rawBuffer = await this.fetchFaceUrlBuffer(data.url);
+      return this.uploadAssetWithWarnings({
+        userId: data.userId,
+        type: 'face',
+        buffer: rawBuffer,
+        name: data.name,
+      });
+    }
+
     const cloudinary = this.getCloudinary();
 
     const uploadOptions: StorageUploadOptions = {
       folder: `user-assets/${data.userId}/${data.type}s`,
       tags: [data.type, data.userId],
-      ...(data.type === 'face'
-        ? { allowedFormats: [...FACE_ALLOWED_FORMATS] }
-        : {}),
     };
     const result = await cloudinary.uploadFromUrl(data.url, uploadOptions);
 
@@ -244,6 +312,11 @@ export class UserAssetService {
       type: data.type,
       userId: data.userId,
     });
+    return { asset, warnings: [] as string[] };
+  }
+
+  async uploadAssetFromUrl(data: UploadUserAssetFromUrlInput) {
+    const { asset } = await this.uploadAssetFromUrlWithWarnings(data);
     return asset;
   }
 

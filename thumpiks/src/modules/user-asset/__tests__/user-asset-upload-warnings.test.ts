@@ -22,6 +22,7 @@ import {
 import { uploadAsset as uploadAssetController } from '../user-asset.controller';
 import * as safeFetchUtil from '../../../utils/safe-fetch.util';
 import { validateBase64ImageUpload } from '../../../utils/image-validation.util';
+import { logger } from '../../../utils/logger';
 
 interface MockResponse {
   statusCode: number;
@@ -389,6 +390,47 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     );
   });
 
+  it('logs a warning and rethrows original DB error when Cloudinary orphan cleanup returns { success: false } without throwing', async () => {
+    const warnSpy = jest
+      .spyOn(logger, 'warn')
+      .mockImplementation(() => undefined);
+    try {
+      uploadFromBufferMock.mockResolvedValue(
+        createMockUploadResult({
+          publicId: 'user-assets/user-1/logos/orphan-789',
+        })
+      );
+      deleteMock.mockResolvedValueOnce({
+        success: false,
+        publicId: 'user-assets/user-1/logos/orphan-789',
+        provider: 'cloudinary',
+      });
+      createMock.mockRejectedValueOnce(new Error('DB write failed'));
+
+      await expect(
+        service.uploadAssetWithWarnings({
+          userId: 'user-1',
+          type: 'logo',
+          buffer: Buffer.from('logo'),
+          mimeType: 'image/png',
+        })
+      ).rejects.toThrow('DB write failed');
+
+      expect(deleteMock).toHaveBeenCalledWith(
+        'user-assets/user-1/logos/orphan-789'
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Failed to clean up orphaned Cloudinary asset after DB create failure',
+        {
+          publicId: 'user-assets/user-1/logos/orphan-789',
+          reason: 'delete returned success=false',
+        }
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('rethrows original DB error even if best-effort Cloudinary orphan cleanup fails', async () => {
     uploadFromBufferMock.mockResolvedValue(
       createMockUploadResult({
@@ -462,32 +504,98 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     });
   });
 
-  it('uploadAssetFromUrl passes allowedFormats for face assets and omits it for non-face assets', async () => {
-    uploadFromUrlMock.mockResolvedValue(createMockUploadResult());
+  it('uploadAssetFromUrlWithWarnings sanitizes EXIF and runs face/quality analysis for URL-sourced face assets and passes non-face URLs directly', async () => {
+    const jpegWithExif = await sharp({
+      create: {
+        width: 120,
+        height: 120,
+        channels: 3,
+        background: { r: 190, g: 140, b: 110 },
+      },
+    })
+      .jpeg({ quality: 90 })
+      .withExif({
+        IFD0: {
+          Make: 'UrlCamera',
+          ImageDescription: 'GPS 34.0522 N, 118.2437 W',
+        },
+      })
+      .toBuffer();
 
-    await service.uploadAssetFromUrl({
+    expect((await sharp(jpegWithExif).metadata()).exif).toBeDefined();
+
+    const fetchUrlBufferMock = jest.fn<Promise<Buffer>, [string]>(
+      async () => jpegWithExif
+    );
+    const serviceWithFetcher = new UserAssetService(
+      mockPrisma,
+      mockCloudinary,
+      fetchUrlBufferMock
+    );
+
+    uploadFromBufferMock.mockResolvedValue(
+      createMockUploadResult({
+        faces: [],
+        qualityScore: 0.2,
+      })
+    );
+
+    const faceUploaded =
+      await serviceWithFetcher.uploadAssetFromUrlWithWarnings({
+        userId: 'user-1',
+        type: 'face',
+        url: 'https://example.com/headshot.jpg',
+        name: 'remote-headshot.jpg',
+      });
+
+    expect(fetchUrlBufferMock).toHaveBeenCalledWith(
+      'https://example.com/headshot.jpg'
+    );
+    expect(uploadFromUrlMock).not.toHaveBeenCalled();
+    expect(uploadFromBufferMock).toHaveBeenCalledTimes(1);
+    const [uploadedBuffer, uploadOptions] = uploadFromBufferMock.mock.calls[0]!;
+    const postMeta = await sharp(uploadedBuffer).metadata();
+    expect(postMeta.exif).toBeUndefined();
+    expect(uploadOptions).toEqual({
+      folder: 'user-assets/user-1/faces',
+      tags: ['face', 'user-1'],
+      faces: true,
+      qualityAnalysis: true,
+      allowedFormats: ['jpg', 'png', 'webp'],
+    });
+    expect(faceUploaded.asset.type).toBe('face');
+    expect(faceUploaded.warnings).toEqual([
+      'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
+      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+    ]);
+
+    // Backwards-compatible uploadAssetFromUrl delegates and returns the asset
+    uploadFromBufferMock.mockClear();
+    const delegatedAsset = await serviceWithFetcher.uploadAssetFromUrl({
       userId: 'user-1',
       type: 'face',
       url: 'https://example.com/headshot.jpg',
     });
+    expect(delegatedAsset.type).toBe('face');
+    expect(uploadFromBufferMock).toHaveBeenCalledTimes(1);
 
-    expect(uploadFromUrlMock).toHaveBeenCalledWith(
-      'https://example.com/headshot.jpg',
-      {
-        folder: 'user-assets/user-1/faces',
-        tags: ['face', 'user-1'],
-        allowedFormats: ['jpg', 'png', 'webp'],
-      }
+    // Non-face URL assets bypass face fetcher and pass through to uploadFromUrl
+    fetchUrlBufferMock.mockClear();
+    uploadFromBufferMock.mockClear();
+    uploadFromUrlMock.mockResolvedValue(
+      createMockUploadResult({
+        publicId: 'user-assets/user-1/backgrounds/bg-1',
+      })
     );
 
-    uploadFromUrlMock.mockClear();
-
-    await service.uploadAssetFromUrl({
+    const bgUploaded = await serviceWithFetcher.uploadAssetFromUrlWithWarnings({
       userId: 'user-1',
       type: 'background',
       url: 'https://example.com/bg.jpg',
     });
 
+    expect(fetchUrlBufferMock).not.toHaveBeenCalled();
+    expect(uploadFromBufferMock).not.toHaveBeenCalled();
     expect(uploadFromUrlMock).toHaveBeenCalledWith(
       'https://example.com/bg.jpg',
       {
@@ -495,6 +603,56 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
         tags: ['background', 'user-1'],
       }
     );
+    expect(bgUploaded.warnings).toEqual([]);
+  });
+
+  it('uploadAssetFromUrlWithWarnings rejects oversized or unsupported URL-sourced face images with UnsupportedImageFormatError', async () => {
+    const oversizeFetcher = jest
+      .fn<Promise<Buffer>, [string]>()
+      .mockRejectedValueOnce(
+        new safeFetchUtil.SafeUrlError(
+          'Response exceeds maximum allowed size (10485760 bytes)'
+        )
+      );
+    const serviceOversize = new UserAssetService(
+      mockPrisma,
+      mockCloudinary,
+      oversizeFetcher
+    );
+
+    await expect(
+      serviceOversize.uploadAssetFromUrlWithWarnings({
+        userId: 'user-1',
+        type: 'face',
+        url: 'https://example.com/huge.jpg',
+      })
+    ).rejects.toThrow(UnsupportedImageFormatError);
+
+    const heicBytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypheic', 'ascii'),
+      Buffer.from([0x00, 0x00, 0x00, 0x00]),
+    ]);
+    const heicFetcher = jest
+      .fn<Promise<Buffer>, [string]>()
+      .mockResolvedValueOnce(heicBytes);
+    const serviceHeic = new UserAssetService(
+      mockPrisma,
+      mockCloudinary,
+      heicFetcher
+    );
+
+    await expect(
+      serviceHeic.uploadAssetFromUrlWithWarnings({
+        userId: 'user-1',
+        type: 'face',
+        url: 'https://example.com/photo.heic',
+      })
+    ).rejects.toThrow(UnsupportedImageFormatError);
+
+    expect(uploadFromBufferMock).not.toHaveBeenCalled();
+    expect(uploadFromUrlMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
   });
 });
 
@@ -706,7 +864,7 @@ describe('uploadAsset controller (POST /api/user-assets)', () => {
     expect(uploadWithWarningsSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('returns 201 with { asset, warnings: [] } for imageUrl uploads', async () => {
+  it('returns 201 with { asset, warnings: [] } for non-face imageUrl uploads', async () => {
     const fakeAsset = {
       id: 'asset-2',
       userId: 'user-1',
@@ -717,9 +875,12 @@ describe('uploadAsset controller (POST /api/user-assets)', () => {
     jest
       .spyOn(safeFetchUtil, 'assertSafeExternalUrl')
       .mockResolvedValue(new URL('https://example.com/bg.jpg'));
-    const uploadFromUrlSpy = jest.fn().mockResolvedValue(fakeAsset);
+    const uploadFromUrlWithWarningsSpy = jest.fn().mockResolvedValue({
+      asset: fakeAsset,
+      warnings: [],
+    });
     jest.spyOn(userAssetServiceModule, 'getUserAssetService').mockReturnValue({
-      uploadAssetFromUrl: uploadFromUrlSpy,
+      uploadAssetFromUrlWithWarnings: uploadFromUrlWithWarningsSpy,
     } as unknown as UserAssetService);
 
     const req = {
@@ -735,6 +896,56 @@ describe('uploadAsset controller (POST /api/user-assets)', () => {
 
     expect(res.statusCode).toBe(201);
     expect(res.body).toEqual({ asset: fakeAsset, warnings: [] });
+    expect(uploadFromUrlWithWarningsSpy).toHaveBeenCalledWith({
+      userId: 'user-1',
+      type: 'background',
+      url: 'https://example.com/bg.jpg',
+      name: undefined,
+    });
+  });
+
+  it('returns 201 with { asset, warnings } for URL-sourced face uploads', async () => {
+    const fakeAsset = {
+      id: 'asset-3',
+      userId: 'user-1',
+      type: 'face',
+      url: 'https://res.cloudinary.com/test/remote-face.jpg',
+    };
+    const fakeWarnings = [
+      'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
+    ];
+
+    jest
+      .spyOn(safeFetchUtil, 'assertSafeExternalUrl')
+      .mockResolvedValue(new URL('https://example.com/remote-face.jpg'));
+    const uploadFromUrlWithWarningsSpy = jest.fn().mockResolvedValue({
+      asset: fakeAsset,
+      warnings: fakeWarnings,
+    });
+    jest.spyOn(userAssetServiceModule, 'getUserAssetService').mockReturnValue({
+      uploadAssetFromUrlWithWarnings: uploadFromUrlWithWarningsSpy,
+    } as unknown as UserAssetService);
+
+    const req = {
+      user: { id: 'user-1' },
+      body: {
+        type: 'face',
+        name: 'remote-face.jpg',
+        imageUrl: 'https://example.com/remote-face.jpg',
+      },
+    } as unknown as AuthRequest;
+    const res = createMockResponse();
+
+    await uploadAssetController(req, res as unknown as Response);
+
+    expect(res.statusCode).toBe(201);
+    expect(res.body).toEqual({ asset: fakeAsset, warnings: fakeWarnings });
+    expect(uploadFromUrlWithWarningsSpy).toHaveBeenCalledWith({
+      userId: 'user-1',
+      type: 'face',
+      url: 'https://example.com/remote-face.jpg',
+      name: 'remote-face.jpg',
+    });
   });
 
   it('returns 400 (not 500) when sanitizeRasterImageBuffer rejects unsupported format (e.g. GIF as face)', async () => {

@@ -85,6 +85,15 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const screenshotInputRef = useRef<HTMLInputElement | null>(null);
   const inspireInputRef = useRef<HTMLInputElement | null>(null);
+  const facesCountRef = useRef(faces.length);
+  const savedFacesCountRef = useRef(savedFaces.length);
+  const logoSelectionSeqRef = useRef(0);
+  const screenshotSelectionSeqRef = useRef(0);
+
+  useEffect(() => {
+    facesCountRef.current = faces.length;
+    savedFacesCountRef.current = savedFaces.length;
+  }, [faces.length, savedFaces.length]);
 
   useEffect(() => {
     previousFocusRef.current =
@@ -153,21 +162,35 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     if (files.length === 0) return;
 
     setAssetError(null);
+    let slotSeqRef: React.MutableRefObject<number> | null = null;
+    let opSeq = 0;
     try {
       if (role === 'face') {
-        const remaining = Math.max(0, MAX_FACES - faces.length - savedFaces.length);
+        const remaining = Math.max(
+          0,
+          MAX_FACES - facesCountRef.current - savedFacesCountRef.current
+        );
         if (remaining === 0) return;
         const selected = files.slice(0, remaining);
         const prepared = await Promise.all(selected.map(f => prepareImageAsset(f, 'face')));
-        setFaces(prev =>
-          [...prev, ...prepared].slice(0, Math.max(0, MAX_FACES - savedFaces.length))
-        );
+        setFaces(prev => {
+          const allowed = Math.max(0, MAX_FACES - savedFacesCountRef.current);
+          const next = [...prev, ...prepared].slice(0, allowed);
+          facesCountRef.current = next.length;
+          return next;
+        });
       } else if (role === 'logo') {
+        slotSeqRef = logoSelectionSeqRef;
+        opSeq = ++logoSelectionSeqRef.current;
         const prepared = await prepareImageAsset(files[0], 'logo');
+        if (opSeq !== logoSelectionSeqRef.current) return;
         setLogo(prepared);
         setSavedLogo(null);
       } else if (role === 'screenshot') {
+        slotSeqRef = screenshotSelectionSeqRef;
+        opSeq = ++screenshotSelectionSeqRef.current;
         const prepared = await prepareImageAsset(files[0], 'screenshot');
+        if (opSeq !== screenshotSelectionSeqRef.current) return;
         setScreenshot(prepared);
         setSavedScreenshot(null);
       } else {
@@ -178,6 +201,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         setShowInspirePopover(false);
       }
     } catch (err) {
+      if (slotSeqRef && opSeq !== slotSeqRef.current) return;
       setAssetError(err instanceof Error ? err.message : 'Could not load image asset.');
     }
   };
@@ -262,16 +286,21 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
 
   const handlePickerSelect = (next: SavedAssetSelection[]) => {
     if (pickerRole === 'face') {
-      setSavedFaces(next.slice(0, maxSavedFaces));
+      const allowed = Math.max(0, MAX_FACES - facesCountRef.current);
+      const clamped = next.slice(0, allowed);
+      savedFacesCountRef.current = clamped.length;
+      setSavedFaces(clamped);
       return;
     }
     if (pickerRole === 'logo') {
+      logoSelectionSeqRef.current += 1;
       const picked = next[0] ?? null;
       setSavedLogo(picked);
       if (picked) setLogo(null);
       return;
     }
     if (pickerRole === 'screenshot') {
+      screenshotSelectionSeqRef.current += 1;
       const picked = next[0] ?? null;
       setSavedScreenshot(picked);
       if (picked) setScreenshot(null);
@@ -385,7 +414,13 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove Face ${idx + 1}`}
-                      onClick={() => setFaces(prev => prev.filter((_, i) => i !== idx))}
+                      onClick={() =>
+                        setFaces(prev => {
+                          const next = prev.filter((_, i) => i !== idx);
+                          facesCountRef.current = next.length;
+                          return next;
+                        })
+                      }
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -407,11 +442,13 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                       type="button"
                       aria-label={`Remove saved face ${sf.name}`}
                       onClick={() =>
-                        setSavedFaces(prev =>
-                          prev.filter(
+                        setSavedFaces(prev => {
+                          const next = prev.filter(
                             item => !(item.source === sf.source && item.id === sf.id)
-                          )
-                        )
+                          );
+                          savedFacesCountRef.current = next.length;
+                          return next;
+                        })
                       }
                       className="hover:text-red-400"
                     >
@@ -432,7 +469,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label="Remove Logo"
-                      onClick={() => setLogo(null)}
+                      onClick={() => {
+                        logoSelectionSeqRef.current += 1;
+                        setLogo(null);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -452,7 +492,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove saved logo ${savedLogo.name}`}
-                      onClick={() => setSavedLogo(null)}
+                      onClick={() => {
+                        logoSelectionSeqRef.current += 1;
+                        setSavedLogo(null);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -472,7 +515,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label="Remove Screenshot"
-                      onClick={() => setScreenshot(null)}
+                      onClick={() => {
+                        screenshotSelectionSeqRef.current += 1;
+                        setScreenshot(null);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -492,7 +538,10 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove saved screenshot ${savedScreenshot.name}`}
-                      onClick={() => setSavedScreenshot(null)}
+                      onClick={() => {
+                        screenshotSelectionSeqRef.current += 1;
+                        setSavedScreenshot(null);
+                      }}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />

@@ -4,6 +4,7 @@ export {
   getAssetReferenceResolver,
   validateSavedAssetIds,
   assertAllowedCloudinaryUrl,
+  buildCloudinaryPngNormalizeUrl,
   MAX_COMBINED_FACE_REFS,
   type SavedAssetIdsInput,
   type ResolvedSavedRasterAsset,
@@ -19,4 +20,6 @@ export {
   buildFaceUploadWarnings,
   UnsupportedImageFormatError,
   type UploadUserAssetInput,
+  type UploadUserAssetFromUrlInput,
+  type FetchUrlBufferFn,
 } from './user-asset.service';

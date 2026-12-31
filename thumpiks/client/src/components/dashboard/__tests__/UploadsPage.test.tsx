@@ -151,6 +151,8 @@ function renderUploadsPage() {
 describe('UploadsPage', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockGetUserAssets.mockReset();
+    mockGetStorageUsage.mockReset();
     invalidateUploadsCache();
     sessionStorage.clear();
     mockGetUserAssets.mockResolvedValue([]);
@@ -557,6 +559,97 @@ describe('UploadsPage', () => {
     expect(clickSpy).not.toHaveBeenCalled();
 
     clickSpy.mockRestore();
+  });
+
+  it('ignores an older slower GET /api/user-assets response that resolves after a newer filter switch', async () => {
+    let resolveSlowInitial!: (assets: UserAsset[]) => void;
+    const signals: Array<AbortSignal | undefined> = [];
+
+    const staleAsset: UserAsset = {
+      ...SAMPLE_ASSET,
+      id: 'stale-asset',
+      name: 'stale-old.jpg',
+    };
+    const freshAsset: UserAsset = {
+      ...SAMPLE_ASSET,
+      id: 'fresh-asset',
+      name: 'fresh-face.jpg',
+    };
+
+    mockGetUserAssets
+      .mockImplementationOnce((_type?: unknown, opts?: unknown) => {
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        signals.push(signal);
+        return new Promise<UserAsset[]>((resolve) => {
+          resolveSlowInitial = resolve;
+        });
+      })
+      .mockImplementationOnce((_type?: unknown, opts?: unknown) => {
+        const signal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+        signals.push(signal);
+        return Promise.resolve([freshAsset]);
+      });
+
+    renderUploadsPage();
+    await waitFor(() => expect(mockGetUserAssets).toHaveBeenCalledTimes(1));
+    expect(signals[0]).toBeDefined();
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Switch filter tab before the initial slow request resolves
+    fireEvent.click(screen.getByRole('button', { name: /Faces \(/i }));
+
+    // Initial in-flight request must be aborted and newer fresh data must render
+    await waitFor(() => expect(signals[0]?.aborted).toBe(true));
+    expect(await screen.findByText('fresh-face.jpg')).toBeInTheDocument();
+
+    // Now resolve the older slower fetch -> must NOT overwrite the newer assets list
+    resolveSlowInitial([staleAsset]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByText('fresh-face.jpg')).toBeInTheDocument();
+    expect(screen.queryByText('stale-old.jpg')).not.toBeInTheDocument();
+  });
+
+  it('ignores an older slower GET /api/user-assets response that resolves after an upload mutation', async () => {
+    let resolveSlowInitial!: (assets: UserAsset[]) => void;
+    const signals: Array<AbortSignal | undefined> = [];
+    const staleAsset: UserAsset = { ...SAMPLE_ASSET, id: 'stale-1', name: 'stale-pre-upload.jpg' };
+    const uploadedAsset: UserAsset = { ...SAMPLE_ASSET, id: 'uploaded-1', name: 'just-uploaded.jpg' };
+
+    mockGetUserAssets
+      .mockImplementationOnce((_type?: unknown, opts?: unknown) => {
+        signals.push((opts as { signal?: AbortSignal } | undefined)?.signal);
+        return new Promise<UserAsset[]>((resolve) => {
+          resolveSlowInitial = resolve;
+        });
+      })
+      .mockResolvedValueOnce([uploadedAsset]);
+
+    mockUploadAssetWithWarnings.mockResolvedValueOnce({
+      asset: uploadedAsset,
+      warnings: [],
+    });
+
+    const { container } = renderUploadsPage();
+    await waitFor(() => expect(mockGetUserAssets).toHaveBeenCalledTimes(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Upload a file while initial GET /api/user-assets is still in-flight
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const validJpeg = createFileWithBytes(VALID_JPEG_BYTES, 'just-uploaded.jpg', 'image/jpeg');
+    fireEvent.change(input, { target: { files: [validJpeg] } });
+
+    expect(await screen.findByText('just-uploaded.jpg')).toBeInTheDocument();
+    expect(signals[0]?.aborted).toBe(true);
+
+    // Older slower GET resolves afterwards -> must NOT overwrite the post-upload asset list
+    resolveSlowInitial([staleAsset]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByText('just-uploaded.jpg')).toBeInTheDocument();
+    expect(screen.queryByText('stale-pre-upload.jpg')).not.toBeInTheDocument();
   });
 });
 

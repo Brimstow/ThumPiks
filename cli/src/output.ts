@@ -32,6 +32,14 @@ export interface OutputWriter {
   warn(message: string): void;
 }
 
+export function stringifySafeJson(value: unknown): string {
+  const raw: string | undefined = JSON.stringify(value, null, 2);
+  return (raw ?? 'null').replace(
+    /[\u0080-\u009f]/g,
+    ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
+
 export function createOutputWriter(opts: {
   jsonMode: boolean;
   quiet: boolean;
@@ -78,14 +86,14 @@ export function createOutputWriter(opts: {
           data,
           ...(warnings.length > 0 ? { warnings } : {}),
         };
-        writeStdout(JSON.stringify(envelope, null, 2) + '\n');
+        writeStdout(stringifySafeJson(envelope) + '\n');
         return;
       }
 
       if (options.humanText !== undefined) {
         writeStdout(options.humanText + '\n');
       } else {
-        writeStdout(JSON.stringify(data, null, 2) + '\n');
+        writeStdout(stringifySafeJson(data) + '\n');
       }
     },
     emitError(command: string, error: CliError) {
@@ -107,7 +115,7 @@ export function createOutputWriter(opts: {
             ...(error.details !== undefined ? { details: error.details } : {}),
           },
         };
-        writeStdout(JSON.stringify(envelope, null, 2) + '\n');
+        writeStdout(stringifySafeJson(envelope) + '\n');
         return;
       }
 

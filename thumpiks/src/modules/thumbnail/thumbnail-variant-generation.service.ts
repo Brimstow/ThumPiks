@@ -142,6 +142,7 @@ export interface GenerateVariantsInput {
   projectId?: unknown;
   brandKit?: unknown;
   layered?: unknown;
+  persist?: unknown;
   headline?: unknown;
   noText?: unknown;
   assets?: unknown;
@@ -155,6 +156,7 @@ export interface ValidatedVariantsInput {
   projectId?: string;
   brandKit?: string | boolean;
   layered: boolean;
+  persist: boolean;
   headline?: string;
   noText?: boolean;
   assets?: ValidatedVariantAssets;
@@ -163,11 +165,12 @@ export interface ValidatedVariantsInput {
 export interface GeneratedVariantSummary {
   id: string;
   title: string;
-  projectId: string;
+  projectId: string | null;
   imageUrl: string;
   exportUrl: string;
   studioPath: string;
   studioUrl: string;
+  variationNumber?: number;
   layered?: boolean;
   archetype?: string;
   textLane?: string;
@@ -179,7 +182,7 @@ export interface GenerateVariantsResponseBody {
   status?: 'completed' | 'partial';
   error?: string;
   code?: string;
-  projectId?: string;
+  projectId?: string | null;
   projectUrl?: string;
   brandKitApplied?: boolean;
   plannerFallback?: boolean;
@@ -655,6 +658,15 @@ function validateVariantInput(
   }
   const layered = raw.layered === true;
 
+  if (raw.persist !== undefined && typeof raw.persist !== 'boolean') {
+    return errorResult(
+      HTTP_BAD_REQUEST,
+      'INVALID_INPUT',
+      'persist must be a boolean'
+    );
+  }
+  const persist = raw.persist !== false;
+
   let headline: string | undefined;
   if (raw.headline !== undefined) {
     if (typeof raw.headline !== 'string') {
@@ -688,6 +700,7 @@ function validateVariantInput(
     ...(projectId !== undefined ? { projectId } : {}),
     ...(brandKit !== undefined ? { brandKit } : {}),
     layered,
+    persist,
     ...(headline !== undefined ? { headline } : {}),
     ...(noText ? { noText: true } : {}),
     ...(assets !== undefined ? { assets } : {}),
@@ -820,17 +833,23 @@ function buildAssetFingerprint(
   }
   return {
     faces: assets.faces.map(sha256Short),
-    faceAssetIds: assets.faceAssetIds ?? [],
-    brandPhotoIds: assets.brandPhotoIds ?? [],
+    ...(assets.faceAssetIds?.length
+      ? { faceAssetIds: assets.faceAssetIds }
+      : {}),
+    ...(assets.brandPhotoIds?.length
+      ? { brandPhotoIds: assets.brandPhotoIds }
+      : {}),
     logo: assets.logo ? sha256Short(assets.logo) : null,
-    logoAssetId: assets.logoAssetId ?? null,
+    ...(assets.logoAssetId ? { logoAssetId: assets.logoAssetId } : {}),
     screenshot: assets.screenshot ? sha256Short(assets.screenshot) : null,
-    screenshotAssetId: assets.screenshotAssetId ?? null,
+    ...(assets.screenshotAssetId
+      ? { screenshotAssetId: assets.screenshotAssetId }
+      : {}),
     inspire: assets.inspire ? sha256Short(assets.inspire) : null,
   };
 }
 
-function buildPayloadFingerprint(input: ValidatedVariantsInput): string {
+export function buildPayloadFingerprint(input: ValidatedVariantsInput): string {
   const assetHashes = buildAssetFingerprint(input.assets);
 
   return crypto
@@ -845,6 +864,7 @@ function buildPayloadFingerprint(input: ValidatedVariantsInput): string {
         brandKit: input.brandKit ?? null,
         layered: Boolean(input.layered),
         headline: input.headline ?? null,
+        ...(input.persist === false ? { persist: false } : {}),
         assets: assetHashes,
       })
     )
@@ -1255,7 +1275,8 @@ export function checkScreenshotLegibilityWarning(
 
 async function persistSingleVariant(params: {
   userId: string;
-  projectId: string;
+  projectId: string | null;
+  persist?: boolean;
   title: string;
   prompt: string;
   style: string;
@@ -1278,6 +1299,7 @@ async function persistSingleVariant(params: {
   extractForegroundMatte?: typeof extractForegroundSubjectMatte;
 }): Promise<GeneratedVariantSummary> {
   const prisma = getPrisma();
+  const shouldPersist = params.persist !== false;
 
   const cleanupIds: Array<string | undefined> = [];
   let basePlateUrl: string | undefined;
@@ -1345,28 +1367,33 @@ async function persistSingleVariant(params: {
           })()
         : Promise.resolve([]);
 
-      const uploadPlateTask = (async () => {
-        const plateWm = await watermarkImageUrls(
-          params.userId,
-          [plateWmInput],
-          {
-            skipCleanOriginalUpload: true,
-          }
-        );
-        const wmFlag = Boolean(plateWm.watermarked);
-        const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
-        cleanupIds.push(plateWm.displayPublicIds?.[0]);
+      const uploadPlateTask = shouldPersist
+        ? (async () => {
+            const plateWm = await watermarkImageUrls(
+              params.userId,
+              [plateWmInput],
+              {
+                skipCleanOriginalUpload: true,
+              }
+            );
+            const wmFlag = Boolean(plateWm.watermarked);
+            const plateCandidate = plateWm.displayUrls[0] ?? plateWmInput;
+            cleanupIds.push(plateWm.displayPublicIds?.[0]);
 
-        const plateUpload = await uploadVariantIfNeeded(
-          plateCandidate,
-          `plate-${uuidv4()}`,
-          {
-            preserveInlineFallback: wmFlag && isDataUri(plateCandidate),
-          }
-        );
-        cleanupIds.push(plateUpload.publicId);
-        return { plateUpload, wmFlag };
-      })();
+            const plateUpload = await uploadVariantIfNeeded(
+              plateCandidate,
+              `plate-${uuidv4()}`,
+              {
+                preserveInlineFallback: wmFlag && isDataUri(plateCandidate),
+              }
+            );
+            cleanupIds.push(plateUpload.publicId);
+            return { plateUpload, wmFlag };
+          })()
+        : Promise.resolve({
+            plateUpload: { imageUrl: 'ephemeral://plate' },
+            wmFlag: false,
+          });
 
       const [{ plateUpload, wmFlag }, facesResult] = await Promise.all([
         uploadPlateTask,
@@ -1389,10 +1416,12 @@ async function persistSingleVariant(params: {
             basePlateBuffer: cleanBasePlateBuffer,
             cacheScope: params.userId,
           });
-          const fgUpload = await uploadVariantIfNeeded(
-            `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`,
-            `fg-matte-${uuidv4()}`
-          );
+          const fgUpload = shouldPersist
+            ? await uploadVariantIfNeeded(
+                `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`,
+                `fg-matte-${uuidv4()}`
+              )
+            : { imageUrl: 'ephemeral://fg-matte', publicId: undefined };
           cleanupIds.push(fgUpload.publicId);
           // Only persist non-inline URLs into Postgres JSONB (never bloat DB rows during storage outages).
           if (!isDataUri(fgUpload.imageUrl)) {
@@ -1548,9 +1577,11 @@ async function persistSingleVariant(params: {
       }
     }
 
-    const wmResult = await watermarkImageUrls(params.userId, [
-      previewSourceUrl,
-    ]);
+    const wmResult = shouldPersist
+      ? await watermarkImageUrls(params.userId, [previewSourceUrl])
+      : await watermarkImageUrls(params.userId, [previewSourceUrl], {
+          skipCleanOriginalUpload: true,
+        });
     const displayCandidate = wmResult.displayUrls[0] ?? previewSourceUrl;
     const originalCandidate = wmResult.originalUrls[0];
     const wmDisplayPublicId = wmResult.displayPublicIds?.[0] || undefined;
@@ -1569,6 +1600,38 @@ async function persistSingleVariant(params: {
     );
     const displayPublicId = uploaded.publicId ?? wmDisplayPublicId;
     cleanupIds.push(uploaded.publicId, displayPublicId);
+
+    const variantMetadata =
+      params.layered && params.bet
+        ? {
+            layered: true,
+            archetype: params.bet.archetype,
+            textLane: resolvedTextLane ?? params.bet.textLane,
+            headline: params.bet.headline,
+            ...(params.bet.typographyDna?.textMode === 'none'
+              ? { noText: true }
+              : {}),
+          }
+        : params.noText
+          ? { noText: true }
+          : {};
+
+    if (!shouldPersist) {
+      const ephemeralImageUrl = isDataUri(uploaded.imageUrl)
+        ? uploaded.imageUrl
+        : normalizeThumbnailImageUrl('', uploaded.imageUrl, undefined, 0);
+      return {
+        id: '',
+        title: params.title,
+        projectId: null,
+        imageUrl: ephemeralImageUrl,
+        exportUrl: '',
+        studioPath: '',
+        studioUrl: '',
+        variationNumber: params.variationNumber,
+        ...variantMetadata,
+      };
+    }
 
     const id = uuidv4();
     const displayImageUrl = isDataUri(uploaded.imageUrl)
@@ -1626,7 +1689,7 @@ async function persistSingleVariant(params: {
         imageUrl: uploaded.imageUrl,
         displayImageUrl,
         prompt: params.prompt,
-        projectId: params.projectId,
+        projectId: params.projectId!,
         userId: params.userId,
         parameters: parametersPayload as unknown as Prisma.InputJsonValue,
         ...(displayPublicId ? { storagePublicId: displayPublicId } : {}),
@@ -1671,19 +1734,7 @@ async function persistSingleVariant(params: {
       exportUrl: `/api/thumbnails/${encodeURIComponent(saved.id)}/export`,
       studioPath: buildStudioPath(saved.id),
       studioUrl: buildStudioUrl(saved.id),
-      ...(params.layered && params.bet
-        ? {
-            layered: true,
-            archetype: params.bet.archetype,
-            textLane: resolvedTextLane ?? params.bet.textLane,
-            headline: params.bet.headline,
-            ...(params.bet.typographyDna?.textMode === 'none'
-              ? { noText: true }
-              : {}),
-          }
-        : params.noText
-          ? { noText: true }
-          : {}),
+      ...variantMetadata,
     };
   } catch (persistErr) {
     await deleteStorageAssetsBestEffort(cleanupIds);
@@ -1792,19 +1843,21 @@ export async function generateThumbnailVariants(
 
   try {
     // 3. Ownership check for explicit projectId / lookup existing default (never create early)
-    const projectLookup = await resolveExistingProjectId(
-      userId,
-      validated.projectId
-    );
-    if (!projectLookup.found) {
-      await releaseClaim();
-      return errorResult(
-        404,
-        'PROJECT_NOT_FOUND',
-        'Project not found or access denied'
+    if (validated.persist) {
+      const projectLookup = await resolveExistingProjectId(
+        userId,
+        validated.projectId
       );
+      if (!projectLookup.found) {
+        await releaseClaim();
+        return errorResult(
+          404,
+          'PROJECT_NOT_FOUND',
+          'Project not found or access denied'
+        );
+      }
+      projectId = projectLookup.projectId;
     }
-    projectId = projectLookup.projectId;
 
     // 3b. Validate & normalize typed reference assets BEFORE deducting credits
     if (validated.assets) {
@@ -1930,16 +1983,20 @@ export async function generateThumbnailVariants(
       plannerModel = planResult.plannerModel;
 
       if (resolvedAssets.logo) {
-        uploadedLogo = await uploadVariantIfNeeded(
-          resolvedAssets.logo.dataUri,
-          `logo-${uuidv4()}`
-        );
+        uploadedLogo = validated.persist
+          ? await uploadVariantIfNeeded(
+              resolvedAssets.logo.dataUri,
+              `logo-${uuidv4()}`
+            )
+          : { imageUrl: 'ephemeral://logo' };
       }
       if (resolvedAssets.screenshot) {
-        uploadedScreenshot = await uploadVariantIfNeeded(
-          resolvedAssets.screenshot.dataUri,
-          `shot-${uuidv4()}`
-        );
+        uploadedScreenshot = validated.persist
+          ? await uploadVariantIfNeeded(
+              resolvedAssets.screenshot.dataUri,
+              `shot-${uuidv4()}`
+            )
+          : { imageUrl: 'ephemeral://screenshot' };
       }
     } catch (prepError) {
       await deleteStorageAssetsBestEffort([
@@ -2041,10 +2098,13 @@ export async function generateThumbnailVariants(
           ...(validated.layered || validated.noText ? { textFree: true } : {}),
         });
 
-        const targetProjectId = await getOrCreateTargetProjectId();
+        const targetProjectId = validated.persist
+          ? await getOrCreateTargetProjectId()
+          : null;
         return persistSingleVariant({
           userId,
           projectId: targetProjectId,
+          persist: validated.persist,
           title:
             validated.layered && bet?.headline
               ? buildLayeredVariantTitle(bet.headline, bet.archetype)
@@ -2161,7 +2221,9 @@ export async function generateThumbnailVariants(
   } else {
     const expectedRefund = failed * unitCost;
     const refundReason = `${failed} of ${validated.variants} variant generations failed`;
-    const resolvedProjectId = projectId ?? variants[0]?.projectId ?? '';
+    const resolvedProjectId = validated.persist
+      ? (projectId ?? variants[0]?.projectId ?? '')
+      : null;
     const buildSuccessResult = (opts: {
       creditsCharged: number;
       creditsRefunded: number;
@@ -2172,7 +2234,9 @@ export async function generateThumbnailVariants(
       body: {
         status: failed > 0 ? 'partial' : 'completed',
         projectId: resolvedProjectId,
-        projectUrl: buildProjectUrl(resolvedProjectId),
+        ...(validated.persist && resolvedProjectId !== null
+          ? { projectUrl: buildProjectUrl(resolvedProjectId) }
+          : {}),
         brandKitApplied,
         ...(validated.layered && plannerFallback !== undefined
           ? {

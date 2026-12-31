@@ -96,9 +96,11 @@ jest.mock('../../storage', () => ({
   })),
 }));
 
+import crypto from 'crypto';
 import sharp from 'sharp';
 import * as youtubeInspireUtil from '../youtube-inspire.util';
 import {
+  buildPayloadFingerprint,
   generateThumbnailVariants,
   InMemoryVariantIdempotencyStore,
   type GenerateVariantsInput,
@@ -958,5 +960,471 @@ describe('thumbnail-variant-generation.service (saved asset IDs)', () => {
         sanitizeSpy.mockRestore();
       }
     });
+  });
+
+  describe('opt-in persist flag (Finding #3-backend)', () => {
+    it.each<[string, unknown]>([
+      ['string "false"', 'false'],
+      ['number 0', 0],
+      ['null', null],
+    ])(
+      'rejects non-boolean persist (%s) with 400 INVALID_INPUT and zero credits deducted',
+      async (_label, badPersist) => {
+        const result = await generateThumbnailVariants(
+          'user-1',
+          {
+            prompt: 'Non-boolean persist test',
+            persist: badPersist,
+          },
+          {
+            generateVariant: mockGenerateSingle,
+            unitCost: 2,
+          }
+        );
+
+        expect(result.statusCode).toBe(400);
+        expect(result.body.code).toBe('INVALID_INPUT');
+        expect(mockGetProject).not.toHaveBeenCalled();
+        expect(mockCreateProject).not.toHaveBeenCalled();
+        expect(mockDeductCreditsWithReceipt).not.toHaveBeenCalled();
+        expect(mockCreateThumbnail).not.toHaveBeenCalled();
+      }
+    );
+
+    it('skips project lookup/creation, prisma.thumbnail.create, and cache bump when persist is false in flat mode', async () => {
+      const result = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Ephemeral avatar preview',
+          variants: 1,
+          tier: 'standard',
+          layered: false,
+          persist: false,
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          unitCost: 2,
+        }
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.body.projectId).toBeNull();
+      expect(result.body.projectUrl).toBeUndefined();
+      expect(result.body.variants).toHaveLength(1);
+      expect(result.body.variants[0]).toEqual(
+        expect.objectContaining({
+          id: '',
+          projectId: null,
+          imageUrl:
+            'https://res.cloudinary.com/demo/image/upload/v1/generated.png',
+          variationNumber: 1,
+        })
+      );
+      expect(mockGetProject).not.toHaveBeenCalled();
+      expect(mockCreateProject).not.toHaveBeenCalled();
+      expect(mockCreateThumbnail).not.toHaveBeenCalled();
+      expect(mockBumpUserProjectCacheVersion).not.toHaveBeenCalled();
+      expect(mockWatermarkImageUrls).toHaveBeenCalledWith(
+        'user-1',
+        ['https://res.cloudinary.com/demo/image/upload/v1/generated.png'],
+        { skipCleanOriginalUpload: true }
+      );
+    });
+
+    it('runs layered compositing and returns usable imageUrl without DB writes when persist is false in layered mode', async () => {
+      const planBets = jest.fn(async () => ({
+        plannerFallback: false,
+        plannerModel: 'openai/gpt-4.1-mini',
+        bets: [
+          {
+            textLane: 'left-third' as const,
+            archetype: 'emotion-reaction' as const,
+            headline: 'EPHEMERAL',
+            textPreset: 'beast' as const,
+            palette: {
+              primary: '#FACC15',
+              accent: '#EF4444',
+              scrimColor: '#090B10',
+            },
+            scenePrompt: 'Portrait right side. No text, no watermark.',
+          },
+        ],
+      }));
+      const renderPreview = jest.fn(async () => pngPlate.buffer);
+      mockGenerateSingle.mockResolvedValueOnce(pngPlate.dataUri);
+
+      const result = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Ephemeral layered preview',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          persist: false,
+          assets: {
+            logo: pngLogo.dataUri,
+          },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          planBets,
+          renderPreview,
+          detectFaces: jest.fn(async () => []),
+          unitCost: 2,
+        }
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.body.projectId).toBeNull();
+      expect(result.body.projectUrl).toBeUndefined();
+      expect(result.body.variants).toHaveLength(1);
+      expect(result.body.variants[0]).toEqual(
+        expect.objectContaining({
+          id: '',
+          projectId: null,
+          imageUrl: 'https://res.cloudinary.com/demo/image/upload/v1/thumb.png',
+          layered: true,
+          archetype: 'emotion-reaction',
+          headline: 'EPHEMERAL',
+          variationNumber: 1,
+        })
+      );
+      expect(renderPreview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          logoBuffer: expect.any(Buffer),
+        })
+      );
+      expect(mockGetProject).not.toHaveBeenCalled();
+      expect(mockCreateProject).not.toHaveBeenCalled();
+      expect(mockCreateThumbnail).not.toHaveBeenCalled();
+      expect(mockBumpUserProjectCacheVersion).not.toHaveBeenCalled();
+    });
+
+    it('performs zero intermediate plate/logo/shot/fg-matte Cloudinary uploads when persist is false in layered mode with saved logo, screenshot, and foreground matte', async () => {
+      // Create a 1280x720 RGBA PNG with a small opaque subject strip on the right edge (not occluding left-third headline)
+      const subjectCutoutPng = await sharp({
+        create: {
+          width: 128,
+          height: 72,
+          channels: 4,
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        },
+      })
+        .composite([
+          {
+            input: await sharp({
+              create: {
+                width: 24,
+                height: 48,
+                channels: 4,
+                background: { r: 220, g: 180, b: 140, alpha: 1 },
+              },
+            })
+              .png()
+              .toBuffer(),
+            left: 100,
+            top: 20,
+          },
+        ])
+        .png()
+        .toBuffer();
+
+      const resolveSavedAssets = jest.fn<
+        Promise<ResolvedSavedAssets>,
+        [string, SavedAssetIdsInput]
+      >(async () => ({
+        faceDataUris: [pngFaceB.dataUri],
+        logoDataUri: pngLogo.dataUri,
+        screenshotDataUri: pngScreenshot.dataUri,
+        logo: {
+          buffer: pngLogo.buffer,
+          dataUri: pngLogo.dataUri,
+          mimeType: 'image/png',
+          width: 96,
+          height: 48,
+        },
+        screenshot: {
+          buffer: pngScreenshot.buffer,
+          dataUri: pngScreenshot.dataUri,
+          mimeType: 'image/png',
+          width: 160,
+          height: 100,
+        },
+      }));
+
+      const planBets = jest.fn(async () => ({
+        plannerFallback: false,
+        plannerModel: 'openai/gpt-4.1-mini',
+        bets: [
+          {
+            textLane: 'left-third' as const,
+            archetype: 'emotion-reaction' as const,
+            headline: 'NO ORPHANS',
+            textPreset: 'beast' as const,
+            palette: {
+              primary: '#FACC15',
+              accent: '#EF4444',
+              scrimColor: '#090B10',
+            },
+            typographyDna: {
+              emphasisStrategy: 'accent-word-color' as const,
+              emphasisWord: 'ORPHANS',
+              scaleBoost: 'uniform' as const,
+              tilt: 'none' as const,
+              shadowStyle: 'hard-sticker' as const,
+              strokeWeight: 'bold' as const,
+              italic: false,
+              textDepth: 'behind-subject' as const,
+            },
+            scenePrompt: 'Portrait right side. No text, no watermark.',
+          },
+        ],
+      }));
+      const extractForegroundMatte = jest.fn(async () => ({
+        cutoutBuffer: subjectCutoutPng,
+        plateHash: 'plate-hash-ephemeral',
+        model: 'fal-ai/birefnet/v2',
+        cached: false,
+      }));
+      const renderPreview = jest.fn(async () => pngPlate.buffer);
+      mockGenerateSingle.mockResolvedValueOnce(pngPlate.dataUri);
+
+      const result = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Ephemeral layered preview with saved overlays and matte',
+          variants: 1,
+          tier: 'standard',
+          layered: true,
+          persist: false,
+          assets: {
+            faceAssetIds: ['face-saved-1'],
+            logoAssetId: 'logo-saved-1',
+            screenshotAssetId: 'shot-saved-1',
+          },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          resolveSavedAssets,
+          planBets,
+          renderPreview,
+          detectFaces: jest.fn(async () => []),
+          extractForegroundMatte,
+          unitCost: 2,
+        }
+      );
+
+      expect(result.statusCode).toBe(200);
+      expect(result.body.projectId).toBeNull();
+      expect(result.body.variants).toHaveLength(1);
+      expect(result.body.variants[0]?.imageUrl).toBe(
+        'https://res.cloudinary.com/demo/image/upload/v1/thumb.png'
+      );
+
+      // Only the single final preview variant-* upload should hit Cloudinary — zero plate/logo/shot/fg-matte uploads!
+      const uploadedPublicIds = mockStorageUpload.mock.calls.map(
+        call => (call[1] as { publicId?: string } | undefined)?.publicId ?? ''
+      );
+      expect(uploadedPublicIds).toHaveLength(1);
+      expect(uploadedPublicIds[0]).toMatch(/^variant-/);
+      expect(
+        uploadedPublicIds.some(pid =>
+          /^(?:plate|logo|shot|fg-matte)-/.test(pid)
+        )
+      ).toBe(false);
+
+      // Preview renderer still receives logo, screenshot, and foreground matte buffers cleanly
+      expect(renderPreview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          logoBuffer: pngLogo.buffer,
+          screenshotBuffer: pngScreenshot.buffer,
+          foregroundSubjectBuffer: subjectCutoutPng,
+        })
+      );
+      expect(mockCreateThumbnail).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('pre-PR1A idempotency fingerprint compatibility (Finding #4)', () => {
+    it('matches the exact pre-PR1A SHA-256 digest for inline-only payloads and replays pre-deploy idempotency records', async () => {
+      const sha256Hex = (value: string) =>
+        crypto.createHash('sha256').update(value).digest('hex');
+
+      const expectedPrePr1aDigest = sha256Hex(
+        JSON.stringify({
+          prompt: 'Pre-deploy inline face thumbnail',
+          variants: 1,
+          tier: 'standard',
+          style: 'bold',
+          projectId: 'proj-1',
+          brandKit: null,
+          layered: false,
+          headline: null,
+          assets: {
+            faces: [sha256Hex(pngFaceA.dataUri)],
+            logo: null,
+            screenshot: null,
+            inspire: null,
+          },
+        })
+      );
+
+      // Direct unit check on buildPayloadFingerprint
+      const computed = buildPayloadFingerprint({
+        prompt: 'Pre-deploy inline face thumbnail',
+        variants: 1,
+        tier: 'standard',
+        style: 'bold',
+        projectId: 'proj-1',
+        layered: false,
+        persist: true,
+        assets: {
+          faces: [pngFaceA.dataUri],
+        },
+      });
+      expect(computed).toBe(expectedPrePr1aDigest);
+
+      // End-to-end idempotency store lookup seeded with pre-deploy digest
+      const store = new InMemoryVariantIdempotencyStore();
+      const scope = {
+        userId: 'user-1',
+        route: 'POST:/api/thumbnails/generate-variants',
+        idempotencyKey: 'idem-pre-pr1a-compat',
+      };
+      const claim = await store.claim(scope, expectedPrePr1aDigest);
+      expect(claim.status).toBe('claimed');
+      if (claim.status === 'claimed') {
+        await store.complete(scope, claim.lockToken, {
+          statusCode: 200,
+          body: {
+            status: 'completed',
+            projectId: 'proj-1',
+            variants: [],
+          },
+        });
+      }
+
+      const replayed = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Pre-deploy inline face thumbnail',
+          variants: 1,
+          tier: 'standard',
+          style: 'bold',
+          projectId: 'proj-1',
+          layered: false,
+          assets: {
+            faces: [pngFaceA.dataUri],
+          },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          idempotencyKey: 'idem-pre-pr1a-compat',
+          idempotencyStore: store,
+          unitCost: 2,
+        }
+      );
+
+      expect(replayed.statusCode).toBe(200);
+      expect(replayed.replayed).toBe(true);
+      expect(mockGenerateSingle).not.toHaveBeenCalled();
+
+      // persist: false produces a distinct fingerprint so it must NOT replay a persist: true record
+      const persistMismatch = await generateThumbnailVariants(
+        'user-1',
+        {
+          prompt: 'Pre-deploy inline face thumbnail',
+          variants: 1,
+          tier: 'standard',
+          style: 'bold',
+          projectId: 'proj-1',
+          layered: false,
+          persist: false,
+          assets: {
+            faces: [pngFaceA.dataUri],
+          },
+        },
+        {
+          generateVariant: mockGenerateSingle,
+          idempotencyKey: 'idem-pre-pr1a-compat',
+          idempotencyStore: store,
+          unitCost: 2,
+        }
+      );
+
+      expect(persistMismatch.statusCode).toBe(422);
+      expect(persistMismatch.body.code).toBe('IDEMPOTENCY_PAYLOAD_MISMATCH');
+    });
+  });
+
+  describe('RFC 9110 upstream asset error propagation (Finding #8)', () => {
+    it.each<[number, string, string]>([
+      [
+        504,
+        'UPSTREAM_TIMEOUT',
+        'Timed out loading a saved reference asset. Please try again.',
+      ],
+      [
+        503,
+        'UPSTREAM_RATE_LIMITED',
+        'Asset storage is temporarily rate limited. Please try again shortly.',
+      ],
+      [
+        502,
+        'UPSTREAM_STORAGE_ERROR',
+        'Asset storage is temporarily unavailable. Please try again.',
+      ],
+    ])(
+      'preserves %d %s from AssetReferenceResolver with 0 credits charged and releases idempotency claim',
+      async (statusCode, code, message) => {
+        const store = new InMemoryVariantIdempotencyStore();
+        const resolveSavedAssets = jest
+          .fn<Promise<ResolvedSavedAssets>, [string, SavedAssetIdsInput]>()
+          .mockRejectedValueOnce(
+            new AssetReferenceError(message, statusCode, code)
+          )
+          .mockResolvedValueOnce({ faceDataUris: [pngFaceB.dataUri] });
+
+        const failed = await generateThumbnailVariants(
+          'user-1',
+          {
+            prompt: 'Upstream error propagation test',
+            variants: 1,
+            tier: 'standard',
+            assets: { faceAssetIds: ['face-1'] },
+          },
+          {
+            generateVariant: mockGenerateSingle,
+            resolveSavedAssets,
+            idempotencyKey: `idem-upstream-${statusCode}`,
+            idempotencyStore: store,
+            unitCost: 2,
+          }
+        );
+
+        expect(failed.statusCode).toBe(statusCode);
+        expect(failed.body.code).toBe(code);
+        expect(failed.body.error).toBe(message);
+        expect(mockDeductCreditsWithReceipt).not.toHaveBeenCalled();
+
+        const retried = await generateThumbnailVariants(
+          'user-1',
+          {
+            prompt: 'Upstream error propagation test',
+            variants: 1,
+            tier: 'standard',
+            assets: { faceAssetIds: ['face-1'] },
+          },
+          {
+            generateVariant: mockGenerateSingle,
+            resolveSavedAssets,
+            idempotencyKey: `idem-upstream-${statusCode}`,
+            idempotencyStore: store,
+            unitCost: 2,
+          }
+        );
+        expect(retried.statusCode).toBe(200);
+      }
+    );
   });
 });

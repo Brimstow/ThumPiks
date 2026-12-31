@@ -57,8 +57,8 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [urlInput, setUrlInput] = useState(persisted.urlInput || '');
   const [aiPrompt, setAiPrompt] = useState(persisted.aiPrompt || '');
   const [selectedStyle, setSelectedStyle] = useState<string | null>(persisted.selectedStyle ?? null);
-  const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>([]);
-  const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(null);
+  const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>(persisted.savedFaces ?? []);
+  const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(persisted.savedLogo ?? null);
   const pendingAiGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -87,7 +87,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const aiText = useAITextGenerator();
 
   // Save thumbnail
-  const { triggerSave, SaveModal, isSaving: _isSaving } = useSaveThumbnail();
+  const { triggerSave, SaveModal } = useSaveThumbnail();
 
   // Frame state cleanup
   const clearFrameState = useCallback(() => {
@@ -102,10 +102,31 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   // Persist state on changes
   useEffect(() => {
     savePersistedState({
-      view, urlInput, videoTitle, selectedFrameIdx,
-      resultImageUrl, originalImageUrl, videoFrames, aiPrompt, selectedStyle,
+      view,
+      urlInput,
+      videoTitle,
+      selectedFrameIdx,
+      resultImageUrl,
+      originalImageUrl,
+      videoFrames,
+      aiPrompt,
+      selectedStyle,
+      savedFaces,
+      savedLogo,
     });
-  }, [view, urlInput, videoTitle, selectedFrameIdx, resultImageUrl, originalImageUrl, videoFrames, aiPrompt, selectedStyle]);
+  }, [
+    view,
+    urlInput,
+    videoTitle,
+    selectedFrameIdx,
+    resultImageUrl,
+    originalImageUrl,
+    videoFrames,
+    aiPrompt,
+    selectedStyle,
+    savedFaces,
+    savedLogo,
+  ]);
 
   // ============================================
   // HANDLERS
@@ -267,6 +288,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
             variants: 1,
             tier: 'standard',
             layered: true,
+            persist: false,
             assets,
           },
           {
