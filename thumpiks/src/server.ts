@@ -424,10 +424,12 @@ const corsOptions = {
     'Authorization',
     'X-Requested-With',
     'X-Request-Id',
+    'Idempotency-Key',
   ],
   exposedHeaders: [
     'X-API-Version',
     'X-Request-Id',
+    'Idempotent-Replayed',
     'RateLimit-Limit',
     'RateLimit-Remaining',
     'RateLimit-Reset',

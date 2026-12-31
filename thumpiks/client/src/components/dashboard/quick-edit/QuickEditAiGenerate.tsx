@@ -1,13 +1,23 @@
-import React from 'react';
-import { ArrowLeft, Sparkles, X, Loader2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowLeft, ImagePlus, Loader2, Sparkles, User, X } from 'lucide-react';
 import Tooltip from '../../ui/Tooltip';
+import {
+  SavedAssetPickerDrawer,
+  type SavedAssetSelection,
+} from '../../../features/user-assets';
 import { STYLE_PRESETS } from './constants';
 
-interface QuickEditAiGenerateProps {
+const MAX_SAVED_FACES = 3;
+
+export interface QuickEditAiGenerateProps {
   aiPrompt: string;
   setAiPrompt: (prompt: string) => void;
   selectedStyle: string | null;
   setSelectedStyle: (style: string | null) => void;
+  savedFaces?: SavedAssetSelection[];
+  onSavedFacesChange?: (next: SavedAssetSelection[]) => void;
+  savedLogo?: SavedAssetSelection | null;
+  onSavedLogoChange?: (next: SavedAssetSelection | null) => void;
   loading: boolean;
   onGenerate: () => void;
   onBack: () => void;
@@ -18,101 +28,227 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   setAiPrompt,
   selectedStyle,
   setSelectedStyle,
+  savedFaces,
+  onSavedFacesChange,
+  savedLogo,
+  onSavedLogoChange,
   loading,
   onGenerate,
   onBack,
-}) => (
-  <div className="max-w-2xl mx-auto px-4 py-8">
-    <button
-      onClick={onBack}
-      className="flex items-center gap-2 text-gray-400 hover:text-white mb-6 transition-colors"
-    >
-      <ArrowLeft className="w-4 h-4" />
-      Back
-    </button>
+}) => {
+  const [internalFaces, setInternalFaces] = useState<SavedAssetSelection[]>([]);
+  const [internalLogo, setInternalLogo] = useState<SavedAssetSelection | null>(null);
+  const [pickerRole, setPickerRole] = useState<'face' | 'logo' | null>(null);
 
-    <h2 className="text-2xl font-bold text-white mb-2">Generate with AI</h2>
-    <p className="text-gray-400 mb-6">
-      Tap a style to load a sample prompt — or write your own below.
-    </p>
+  const activeFaces = onSavedFacesChange ? (savedFaces ?? []) : internalFaces;
+  const activeLogo = onSavedLogoChange ? (savedLogo ?? null) : internalLogo;
 
-    <div className="relative">
-      <textarea
-        value={aiPrompt}
-        onChange={e => setAiPrompt(e.target.value)}
-        placeholder="e.g. A person reacting with shock, neon background, bold text saying 'NO WAY'"
-        rows={3}
-        className="w-full px-4 py-3 pr-9 rounded-xl bg-gray-800 border border-gray-700
-                   text-white placeholder-gray-500 focus:outline-none focus:border-amber-500
-                   transition-colors resize-none"
-        autoFocus
-      />
-      {aiPrompt && (
-        <Tooltip content="Clear prompt">
-        <button
-          type="button"
-          onClick={() => {
-            setAiPrompt('');
-            setSelectedStyle(null);
-          }}
-          className="absolute top-2.5 right-2.5 text-gray-500 hover:text-white transition-colors"
-          aria-label="Clear prompt"
-        >
-          <X className="w-4 h-4" />
-        </button>
-        </Tooltip>
-      )}
-    </div>
+  const updateFaces = (next: SavedAssetSelection[]) => {
+    const capped = next.slice(0, MAX_SAVED_FACES);
+    if (onSavedFacesChange) {
+      onSavedFacesChange(capped);
+    } else {
+      setInternalFaces(capped);
+    }
+  };
 
-    {/* Style Presets */}
-    <div className="mt-4">
-      <p className="text-sm text-gray-500 mb-3">Style (optional)</p>
-      <div className="flex flex-wrap gap-2">
-        {STYLE_PRESETS.map(style => (
-          <button
-            key={style.id}
-            onClick={() => {
-              if (selectedStyle === style.id) {
-                setSelectedStyle(null);
+  const updateLogo = (next: SavedAssetSelection | null) => {
+    if (onSavedLogoChange) {
+      onSavedLogoChange(next);
+    } else {
+      setInternalLogo(next);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto px-4 py-8">
+      <button
+        type="button"
+        onClick={onBack}
+        className="flex items-center gap-2 text-gray-400 hover:text-white mb-6 transition-colors"
+      >
+        <ArrowLeft className="w-4 h-4" />
+        Back
+      </button>
+
+      <h2 className="text-2xl font-bold text-white mb-2">Generate with AI</h2>
+      <p className="text-gray-400 mb-6">
+        Tap a style to load a sample prompt — or write your own below.
+      </p>
+
+      <div className="relative">
+        <textarea
+          value={aiPrompt}
+          onChange={e => setAiPrompt(e.target.value)}
+          placeholder="e.g. A person reacting with shock, neon background, bold text saying 'NO WAY'"
+          rows={3}
+          className="w-full px-4 py-3 pr-9 rounded-xl bg-gray-800 border border-gray-700
+                     text-white placeholder-gray-500 focus:outline-none focus:border-amber-500
+                     transition-colors resize-none"
+        />
+        {aiPrompt && (
+          <Tooltip content="Clear prompt">
+            <button
+              type="button"
+              onClick={() => {
                 setAiPrompt('');
-              } else {
-                setSelectedStyle(style.id);
-                setAiPrompt(style.samplePrompt);
-              }
-            }}
-            className={`px-4 py-2 rounded-full text-sm font-medium transition-all
-              ${
-                selectedStyle === style.id
-                  ? 'bg-amber-500/20 border-amber-500 text-amber-300 border'
-                  : 'bg-gray-800 border border-gray-700 text-gray-400 hover:border-gray-600'
-              }`}
-          >
-            {style.emoji} {style.label}
-          </button>
-        ))}
+                setSelectedStyle(null);
+              }}
+              className="absolute top-2.5 right-2.5 text-gray-500 hover:text-white transition-colors"
+              aria-label="Clear prompt"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </Tooltip>
+        )}
       </div>
-    </div>
 
-    <button
-      onClick={onGenerate}
-      disabled={loading || !aiPrompt.trim()}
-      className="mt-6 w-full px-6 py-3 rounded-xl bg-amber-600 hover:bg-amber-500
-                 text-white font-medium disabled:opacity-50 disabled:cursor-not-allowed
-                 transition-colors flex items-center justify-center gap-2"
-    >
-      {loading ? (
-        <>
-          <Loader2 className="w-4 h-4 animate-spin" />
-          Generating...
-        </>
-      ) : (
-        <>
-          <Sparkles className="w-4 h-4" />
-          Generate Thumbnail
-        </>
-      )}
-    </button>
-  </div>
-);
+      {/* Saved Assets (optional) */}
+      <div className="mt-4">
+        <p className="text-sm text-gray-400 mb-2">Saved assets (optional)</p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setPickerRole('face')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:border-amber-500/70 transition-colors"
+          >
+            <User className="w-3.5 h-3.5" aria-hidden="true" />
+            Saved Face ({activeFaces.length}/{MAX_SAVED_FACES})
+          </button>
+          <button
+            type="button"
+            onClick={() => setPickerRole('logo')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:border-amber-500/70 transition-colors"
+          >
+            <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+            Saved Logo
+          </button>
+        </div>
+
+        {(activeFaces.length > 0 || activeLogo) && (
+          <div className="mt-2.5 flex flex-wrap gap-2" aria-label="Selected saved assets">
+            {activeFaces.map(face => (
+              <span
+                key={`${face.source}:${face.id}`}
+                className="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs bg-gray-800 border border-gray-600 text-gray-100"
+              >
+                <img
+                  src={face.url}
+                  alt={face.name}
+                  className="w-5 h-5 rounded-full object-cover"
+                />
+                <span className="max-w-[120px] truncate">{face.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove saved face ${face.name}`}
+                  onClick={() =>
+                    updateFaces(
+                      activeFaces.filter(
+                        item => !(item.source === face.source && item.id === face.id)
+                      )
+                    )
+                  }
+                  className="text-gray-400 hover:text-red-400 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            ))}
+            {activeLogo && (
+              <span className="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs bg-gray-800 border border-gray-600 text-gray-100">
+                <img
+                  src={activeLogo.url}
+                  alt={activeLogo.name}
+                  className="w-5 h-5 rounded object-contain bg-gray-900/40"
+                />
+                <span className="max-w-[120px] truncate">{activeLogo.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove saved logo ${activeLogo.name}`}
+                  onClick={() => updateLogo(null)}
+                  className="text-gray-400 hover:text-red-400 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Style Presets */}
+      <div className="mt-4">
+        <p className="text-sm text-gray-500 mb-3">Style (optional)</p>
+        <div className="flex flex-wrap gap-2">
+          {STYLE_PRESETS.map(style => (
+            <button
+              key={style.id}
+              type="button"
+              onClick={() => {
+                if (selectedStyle === style.id) {
+                  setSelectedStyle(null);
+                  setAiPrompt('');
+                } else {
+                  setSelectedStyle(style.id);
+                  setAiPrompt(style.samplePrompt);
+                }
+              }}
+              className={`px-4 py-2 rounded-full text-sm font-medium transition-all
+                ${
+                  selectedStyle === style.id
+                    ? 'bg-amber-500/20 border-amber-500 text-amber-300 border'
+                    : 'bg-gray-800 border border-gray-700 text-gray-400 hover:border-gray-600'
+                }`}
+            >
+              {style.emoji} {style.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={onGenerate}
+        disabled={loading || !aiPrompt.trim()}
+        className="mt-6 w-full px-6 py-3 rounded-xl bg-amber-600 hover:bg-amber-500
+                   text-white font-medium disabled:opacity-50 disabled:cursor-not-allowed
+                   transition-colors flex items-center justify-center gap-2"
+      >
+        {loading ? (
+          <>
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Generating...
+          </>
+        ) : (
+          <>
+            <Sparkles className="w-4 h-4" />
+            Generate Thumbnail
+          </>
+        )}
+      </button>
+
+      <SavedAssetPickerDrawer
+        isOpen={pickerRole !== null}
+        role={pickerRole ?? 'face'}
+        maxSelect={pickerRole === 'face' ? MAX_SAVED_FACES : 1}
+        selected={
+          pickerRole === 'face'
+            ? activeFaces
+            : activeLogo
+              ? [activeLogo]
+              : []
+        }
+        onSelect={next => {
+          if (pickerRole === 'face') {
+            updateFaces(next);
+          } else if (pickerRole === 'logo') {
+            updateLogo(next[0] ?? null);
+          }
+        }}
+        onClose={() => setPickerRole(null)}
+      />
+    </div>
+  );
+};
 
 export default QuickEditAiGenerate;

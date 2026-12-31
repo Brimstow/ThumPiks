@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { ImagePlus, Layers, Link2, Monitor, Sparkles, User, X } from 'lucide-react';
+import { FolderOpen, ImagePlus, Layers, Link2, Monitor, Sparkles, User, X } from 'lucide-react';
 import {
   extractFirstYouTubeUrl,
   isYouTubeUrl,
@@ -7,6 +7,11 @@ import {
   type ClientAssetRole,
   type PreparedImageAsset,
 } from '../utils/assetImagePrep';
+import {
+  SavedAssetPickerDrawer,
+  type SavedAssetPickerRole,
+  type SavedAssetSelection,
+} from '../features/user-assets';
 import { isImeComposing } from '../utils/keyboardGuards';
 import { trapFocusKeyDown } from '../utils/focusTrap';
 
@@ -19,8 +24,12 @@ export interface CreateThumbnailLayeredOptions {
   headline?: string;
   assets?: {
     faces?: string[];
+    faceAssetIds?: string[];
+    brandPhotoIds?: string[];
     logo?: string;
+    logoAssetId?: string;
     screenshot?: string;
+    screenshotAssetId?: string;
     inspire?: string;
   };
 }
@@ -53,8 +62,12 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [tier, setTier] = useState<GenerationTierChoice>('standard');
   const [headline, setHeadline] = useState('');
   const [faces, setFaces] = useState<PreparedImageAsset[]>([]);
+  const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>([]);
   const [logo, setLogo] = useState<PreparedImageAsset | null>(null);
+  const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(null);
   const [screenshot, setScreenshot] = useState<PreparedImageAsset | null>(null);
+  const [savedScreenshot, setSavedScreenshot] = useState<SavedAssetSelection | null>(null);
+  const [pickerRole, setPickerRole] = useState<SavedAssetPickerRole | null>(null);
   const [inspireImage, setInspireImage] = useState<PreparedImageAsset | null>(null);
   const [inspireUrl, setInspireUrl] = useState('');
   const [draftInspireUrl, setDraftInspireUrl] = useState('');
@@ -85,6 +98,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   }, []);
 
   const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (pickerRole !== null) return;
     if (e.key === 'Tab') {
       trapFocusKeyDown(e, dialogRef.current);
       return;
@@ -110,11 +124,18 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const theme = isDark ? 'dark' : 'light';
 
   const hasInspire = Boolean(inspireImage || inspireUrl.trim());
+  const hasVisibleAssets =
+    faces.length > 0 ||
+    savedFaces.length > 0 ||
+    (layered &&
+      Boolean(logo || savedLogo || screenshot || savedScreenshot || hasInspire));
+  const totalFaceCount = faces.length + savedFaces.length;
+  const maxSavedFaces = Math.max(0, MAX_FACES - faces.length);
 
   const handlePromptChange = (val: string) => {
     setPrompt(val);
-    // Auto-extract pasted YouTube link into the Inspire chip when empty
-    if (!hasInspire) {
+    // Auto-extract pasted YouTube link into the Inspire chip when empty in Editable Layers mode
+    if (layered && !hasInspire) {
       const yt = extractFirstYouTubeUrl(val);
       if (yt) {
         setInspireUrl(yt);
@@ -134,16 +155,21 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     setAssetError(null);
     try {
       if (role === 'face') {
-        const remaining = MAX_FACES - faces.length;
+        const remaining = Math.max(0, MAX_FACES - faces.length - savedFaces.length);
+        if (remaining === 0) return;
         const selected = files.slice(0, remaining);
         const prepared = await Promise.all(selected.map(f => prepareImageAsset(f, 'face')));
-        setFaces(prev => [...prev, ...prepared].slice(0, MAX_FACES));
+        setFaces(prev =>
+          [...prev, ...prepared].slice(0, Math.max(0, MAX_FACES - savedFaces.length))
+        );
       } else if (role === 'logo') {
         const prepared = await prepareImageAsset(files[0], 'logo');
         setLogo(prepared);
+        setSavedLogo(null);
       } else if (role === 'screenshot') {
         const prepared = await prepareImageAsset(files[0], 'screenshot');
         setScreenshot(prepared);
+        setSavedScreenshot(null);
       } else {
         const prepared = await prepareImageAsset(files[0], 'inspire');
         setInspireImage(prepared);
@@ -178,11 +204,29 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     try {
       const assetsPayload: CreateThumbnailLayeredOptions['assets'] = {};
       if (faces.length > 0) assetsPayload.faces = faces.map(f => f.dataUri);
-      if (logo) assetsPayload.logo = logo.dataUri;
-      if (screenshot) assetsPayload.screenshot = screenshot.dataUri;
-      if (inspireImage) assetsPayload.inspire = inspireImage.dataUri;
-      else if (inspireUrl.trim() && isYouTubeUrl(inspireUrl.trim())) {
-        assetsPayload.inspire = inspireUrl.trim();
+      const faceAssetIds = savedFaces
+        .filter(sf => sf.source === 'user_asset')
+        .map(sf => sf.id);
+      const brandPhotoIds = savedFaces
+        .filter(sf => sf.source === 'brand_photo')
+        .map(sf => sf.id);
+      if (faceAssetIds.length > 0) assetsPayload.faceAssetIds = faceAssetIds;
+      if (brandPhotoIds.length > 0) assetsPayload.brandPhotoIds = brandPhotoIds;
+      if (layered) {
+        if (logo) {
+          assetsPayload.logo = logo.dataUri;
+        } else if (savedLogo) {
+          assetsPayload.logoAssetId = savedLogo.id;
+        }
+        if (screenshot) {
+          assetsPayload.screenshot = screenshot.dataUri;
+        } else if (savedScreenshot) {
+          assetsPayload.screenshotAssetId = savedScreenshot.id;
+        }
+        if (inspireImage) assetsPayload.inspire = inspireImage.dataUri;
+        else if (inspireUrl.trim() && isYouTubeUrl(inspireUrl.trim())) {
+          assetsPayload.inspire = inspireUrl.trim();
+        }
       }
 
       await onCreate(prompt, style, projectId, {
@@ -205,7 +249,37 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       ? 'border-gray-600 bg-gray-700/80 text-gray-200 hover:bg-gray-600'
       : 'border-gray-300 bg-gray-100 text-gray-800 hover:bg-gray-200';
 
+  const activePickerSelected: SavedAssetSelection[] =
+    pickerRole === 'face'
+      ? savedFaces
+      : pickerRole === 'logo'
+        ? savedLogo
+          ? [savedLogo]
+          : []
+        : savedScreenshot
+          ? [savedScreenshot]
+          : [];
+
+  const handlePickerSelect = (next: SavedAssetSelection[]) => {
+    if (pickerRole === 'face') {
+      setSavedFaces(next.slice(0, maxSavedFaces));
+      return;
+    }
+    if (pickerRole === 'logo') {
+      const picked = next[0] ?? null;
+      setSavedLogo(picked);
+      if (picked) setLogo(null);
+      return;
+    }
+    if (pickerRole === 'screenshot') {
+      const picked = next[0] ?? null;
+      setSavedScreenshot(picked);
+      if (picked) setScreenshot(null);
+    }
+  };
+
   return (
+    <>
     <div
       className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4"
       role="presentation"
@@ -295,7 +369,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
             </div>
 
             {/* Active Attachment Chips */}
-            {(faces.length > 0 || logo || screenshot || hasInspire) && (
+            {hasVisibleAssets && (
               <div className="flex flex-wrap gap-2" aria-label="Attached assets">
                 {faces.map((f, idx) => (
                   <span
@@ -318,7 +392,34 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     </button>
                   </span>
                 ))}
-                {logo && (
+                {savedFaces.map(sf => (
+                  <span
+                    key={`${sf.source}:${sf.id}`}
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={sf.url}
+                      alt={sf.name}
+                      className="w-5 h-5 rounded-full object-cover"
+                    />
+                    <span className="max-w-[110px] truncate">{sf.name}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove saved face ${sf.name}`}
+                      onClick={() =>
+                        setSavedFaces(prev =>
+                          prev.filter(
+                            item => !(item.source === sf.source && item.id === sf.id)
+                          )
+                        )
+                      }
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))}
+                {layered && logo && (
                   <span
                     className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
                   >
@@ -338,7 +439,27 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     </button>
                   </span>
                 )}
-                {screenshot && (
+                {layered && savedLogo && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={savedLogo.url}
+                      alt={savedLogo.name}
+                      className="w-5 h-5 rounded object-contain bg-gray-900/20"
+                    />
+                    <span className="max-w-[110px] truncate">{savedLogo.name}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove saved logo ${savedLogo.name}`}
+                      onClick={() => setSavedLogo(null)}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
+                {layered && screenshot && (
                   <span
                     className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
                   >
@@ -358,7 +479,27 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     </button>
                   </span>
                 )}
-                {hasInspire && (
+                {layered && savedScreenshot && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
+                  >
+                    <img
+                      src={savedScreenshot.url}
+                      alt={savedScreenshot.name}
+                      className="w-5 h-5 rounded object-cover"
+                    />
+                    <span className="max-w-[110px] truncate">{savedScreenshot.name}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove saved screenshot ${savedScreenshot.name}`}
+                      onClick={() => setSavedScreenshot(null)}
+                      className="hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                )}
+                {layered && hasInspire && (
                   <span
                     className={`inline-flex items-center gap-1.5 pl-2 pr-2 py-1 rounded-full text-xs border ${chipClass}`}
                   >
@@ -428,18 +569,34 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
 
               <button
                 type="button"
-                disabled={faces.length >= MAX_FACES}
+                disabled={totalFaceCount >= MAX_FACES}
                 onClick={() => faceInputRef.current?.click()}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 ${chipClass}`}
               >
                 <User className="w-3.5 h-3.5" />
-                Face ({faces.length}/{MAX_FACES})
+                Face ({totalFaceCount}/{MAX_FACES})
               </button>
 
               <button
                 type="button"
+                disabled={faces.length >= MAX_FACES && savedFaces.length === 0}
+                onClick={() => setPickerRole('face')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 ${chipClass}`}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Saved Faces
+              </button>
+
+              <button
+                type="button"
+                disabled={!layered}
+                title={
+                  layered
+                    ? undefined
+                    : 'Switch to Editable Layers to attach a logo'
+                }
                 onClick={() => logoInputRef.current?.click()}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${chipClass}`}
               >
                 <ImagePlus className="w-3.5 h-3.5" />
                 Logo
@@ -447,17 +604,59 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
 
               <button
                 type="button"
+                disabled={!layered}
+                title={
+                  layered
+                    ? undefined
+                    : 'Switch to Editable Layers to attach a saved logo'
+                }
+                onClick={() => setPickerRole('logo')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${chipClass}`}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Saved Logo
+              </button>
+
+              <button
+                type="button"
+                disabled={!layered}
+                title={
+                  layered
+                    ? undefined
+                    : 'Switch to Editable Layers to attach a screenshot'
+                }
                 onClick={() => screenshotInputRef.current?.click()}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${chipClass}`}
               >
                 <Monitor className="w-3.5 h-3.5" />
                 Screenshot
               </button>
 
               <button
+                type="button"
+                disabled={!layered}
+                title={
+                  layered
+                    ? undefined
+                    : 'Switch to Editable Layers to attach a saved screenshot'
+                }
+                onClick={() => setPickerRole('screenshot')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${chipClass}`}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Saved Screenshot
+              </button>
+
+              <button
                 ref={inspireBtnRef}
                 type="button"
-                aria-expanded={showInspirePopover}
+                disabled={!layered}
+                title={
+                  layered
+                    ? undefined
+                    : 'Switch to Editable Layers to attach an inspiration reference'
+                }
+                aria-expanded={layered && showInspirePopover}
                 onClick={() =>
                   setShowInspirePopover(prev => {
                     const next = !prev;
@@ -467,7 +666,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     return next;
                   })
                 }
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${chipClass}`}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${chipClass}`}
               >
                 <Link2 className="w-3.5 h-3.5" />
                 Inspire
@@ -477,7 +676,16 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 type="button"
                 role="switch"
                 aria-checked={layered}
-                onClick={() => setLayered(prev => !prev)}
+                onClick={() =>
+                  setLayered(prev => {
+                    const next = !prev;
+                    if (!next) {
+                      setShowInspirePopover(false);
+                      setPickerRole(curr => (curr === 'face' ? curr : null));
+                    }
+                    return next;
+                  })
+                }
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors ${
                   layered
                     ? theme === 'dark'
@@ -491,8 +699,18 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
               </button>
             </div>
 
+            {!layered && (
+              <p
+                className={`text-xs ${
+                  theme === 'dark' ? 'text-gray-300' : 'text-gray-600'
+                }`}
+              >
+                Logo, Screenshot, and Inspire are available in Editable Layers mode.
+              </p>
+            )}
+
             {/* Inline Inspire Popover */}
-            {showInspirePopover && (
+            {layered && showInspirePopover && (
               <div
                 className={`p-3 rounded-lg border space-y-2 ${
                   theme === 'dark'
@@ -718,6 +936,15 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         </form>
       </div>
     </div>
+    <SavedAssetPickerDrawer
+      isOpen={pickerRole !== null}
+      role={pickerRole ?? 'face'}
+      maxSelect={pickerRole === 'face' ? maxSavedFaces : 1}
+      selected={activePickerSelected}
+      onSelect={handlePickerSelect}
+      onClose={() => setPickerRole(null)}
+    />
+    </>
   );
 };
 

@@ -1,82 +1,249 @@
 import { PrismaClient } from '@prisma/client';
 import { getPrisma } from '../../utils/prisma-factory';
 import { getCloudinaryProvider } from '../storage/cloudinary.provider';
+import type {
+  StorageDeleteOptions,
+  StorageDeleteResult,
+  StorageUploadOptions,
+  StorageUploadResult,
+} from '../storage/storage.types';
+import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
 
 const defaultPrisma = getPrisma();
 
-export class UserAssetService {
-  private prisma: PrismaClient;
+export type UserAssetType = 'face' | 'background' | 'logo' | 'other';
 
-  constructor(prisma?: PrismaClient) {
-    this.prisma = prisma || defaultPrisma;
+export interface UploadUserAssetInput {
+  userId: string;
+  type: UserAssetType;
+  buffer: Buffer;
+  name?: string | undefined;
+  mimeType?: string | undefined;
+}
+
+export interface CloudinaryProviderLike {
+  uploadFromBuffer(
+    buffer: Buffer,
+    options?: StorageUploadOptions
+  ): Promise<StorageUploadResult>;
+  uploadFromUrl(
+    url: string,
+    options?: StorageUploadOptions
+  ): Promise<StorageUploadResult>;
+  delete(
+    publicId: string,
+    options?: StorageDeleteOptions
+  ): Promise<StorageDeleteResult>;
+}
+
+export interface FaceUploadWarningInput {
+  type: string;
+  faces?: number[][] | undefined;
+  qualityScore?: number | undefined;
+}
+
+export const FACE_UPLOAD_WARNINGS = {
+  NO_FACE:
+    'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
+  MULTIPLE_FACES:
+    'Multiple faces were detected. Crop to a single clear face for best likeness.',
+  BLURRY:
+    'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+} as const;
+
+const MIN_SHARP_FOCUS_SCORE = 0.45;
+const FACE_ALLOWED_FORMATS = ['jpg', 'png', 'webp'];
+
+export class UnsupportedImageFormatError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsupportedImageFormatError';
+  }
+}
+
+/**
+ * Pure Functional Core helper: derive non-blocking quality/likeness warnings
+ * from Cloudinary face detection and focus analysis results.
+ */
+export function buildFaceUploadWarnings(
+  input: FaceUploadWarningInput
+): string[] {
+  if (input.type !== 'face') {
+    return [];
   }
 
-  async uploadAsset(data: {
-    userId: string;
-    type: 'face' | 'background' | 'logo' | 'other';
-    buffer: Buffer;
-    name?: string;
-    mimeType?: string;
-  }) {
-    const cloudinary = getCloudinaryProvider();
+  const warnings: string[] = [];
 
-    const folder = `user-assets/${data.userId}/${data.type}s`;
-    const result = await cloudinary.uploadFromBuffer(data.buffer, {
-      folder,
-      tags: [data.type, data.userId],
-    });
+  if (Array.isArray(input.faces)) {
+    if (input.faces.length === 0) {
+      warnings.push(FACE_UPLOAD_WARNINGS.NO_FACE);
+    } else if (input.faces.length > 1) {
+      warnings.push(FACE_UPLOAD_WARNINGS.MULTIPLE_FACES);
+    }
+  }
 
-    const asset = await this.prisma.userAsset.create({
-      data: {
-        id: uuidv4(),
-        userId: data.userId,
-        type: data.type,
-        url: result.secureUrl,
-        publicId: result.publicId,
-        name: data.name || null,
-        sizeBytes: result.bytes,
-        mimeType: data.mimeType || result.format,
-        width: result.width,
-        height: result.height,
-      },
-    });
+  if (
+    typeof input.qualityScore === 'number' &&
+    Number.isFinite(input.qualityScore) &&
+    input.qualityScore < MIN_SHARP_FOCUS_SCORE
+  ) {
+    warnings.push(FACE_UPLOAD_WARNINGS.BLURRY);
+  }
 
-    logger.info('User asset uploaded', { assetId: asset.id, type: data.type, userId: data.userId });
+  return warnings;
+}
+
+export class UserAssetService {
+  private prisma: PrismaClient;
+  private cloudinaryProvider: CloudinaryProviderLike | undefined;
+
+  constructor(
+    prisma?: PrismaClient,
+    cloudinaryProvider?: CloudinaryProviderLike
+  ) {
+    this.prisma = prisma || defaultPrisma;
+    this.cloudinaryProvider = cloudinaryProvider;
+  }
+
+  private getCloudinary(): CloudinaryProviderLike {
+    return this.cloudinaryProvider ?? getCloudinaryProvider();
+  }
+
+  private async persistUploadedAsset(
+    data: {
+      userId: string;
+      type: UserAssetType;
+      name?: string | undefined;
+      mimeType?: string | undefined;
+    },
+    result: StorageUploadResult
+  ) {
+    try {
+      return await this.prisma.userAsset.create({
+        data: {
+          id: uuidv4(),
+          userId: data.userId,
+          type: data.type,
+          url: result.secureUrl,
+          publicId: result.publicId,
+          name: data.name ? data.name : null,
+          sizeBytes: result.bytes,
+          mimeType: data.mimeType ? data.mimeType : result.format,
+          width: result.width,
+          height: result.height,
+        },
+      });
+    } catch (dbError) {
+      try {
+        await this.getCloudinary().delete(result.publicId);
+      } catch (cleanupError) {
+        logger.warn(
+          'Failed to clean up orphaned Cloudinary asset after DB create failure',
+          {
+            publicId: result.publicId,
+            error:
+              cleanupError instanceof Error
+                ? cleanupError.message
+                : String(cleanupError),
+          }
+        );
+      }
+      throw dbError;
+    }
+  }
+
+  private async sanitizeFaceBuffer(buffer: Buffer) {
+    try {
+      return await sanitizeRasterImageBuffer(buffer);
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        /^Unsupported image format\b/i.test(err.message)
+      ) {
+        throw new UnsupportedImageFormatError(err.message);
+      }
+      logger.warn('Face image sanitization failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new UnsupportedImageFormatError(
+        'Invalid or corrupted image file. Please upload a valid JPG, PNG, or WebP image.'
+      );
+    }
+  }
+
+  async uploadAsset(data: UploadUserAssetInput) {
+    const { asset } = await this.uploadAssetWithWarnings(data);
     return asset;
+  }
+
+  async uploadAssetWithWarnings(data: UploadUserAssetInput) {
+    const cloudinary = this.getCloudinary();
+    const uploadOptions: StorageUploadOptions = {
+      folder: `user-assets/${data.userId}/${data.type}s`,
+      tags: [data.type, data.userId],
+    };
+
+    let uploadBuffer = data.buffer;
+    let effectiveMimeType = data.mimeType;
+
+    if (data.type === 'face') {
+      const sanitized = await this.sanitizeFaceBuffer(data.buffer);
+      uploadBuffer = sanitized.buffer;
+      effectiveMimeType = sanitized.mimeType;
+      uploadOptions.faces = true;
+      uploadOptions.qualityAnalysis = true;
+      uploadOptions.allowedFormats = [...FACE_ALLOWED_FORMATS];
+    }
+
+    const result = await cloudinary.uploadFromBuffer(
+      uploadBuffer,
+      uploadOptions
+    );
+    const asset = await this.persistUploadedAsset(
+      { ...data, mimeType: effectiveMimeType },
+      result
+    );
+    const warnings = buildFaceUploadWarnings({
+      type: data.type,
+      faces: result.faces,
+      qualityScore: result.qualityScore,
+    });
+
+    logger.info('User asset uploaded', {
+      assetId: asset.id,
+      type: data.type,
+      userId: data.userId,
+      warningCount: warnings.length,
+    });
+    return { asset, warnings };
   }
 
   async uploadAssetFromUrl(data: {
     userId: string;
-    type: 'face' | 'background' | 'logo' | 'other';
+    type: UserAssetType;
     url: string;
-    name?: string;
+    name?: string | undefined;
   }) {
-    const cloudinary = getCloudinaryProvider();
+    const cloudinary = this.getCloudinary();
 
-    const folder = `user-assets/${data.userId}/${data.type}s`;
-    const result = await cloudinary.uploadFromUrl(data.url, {
-      folder,
+    const uploadOptions: StorageUploadOptions = {
+      folder: `user-assets/${data.userId}/${data.type}s`,
       tags: [data.type, data.userId],
-    });
+      ...(data.type === 'face'
+        ? { allowedFormats: [...FACE_ALLOWED_FORMATS] }
+        : {}),
+    };
+    const result = await cloudinary.uploadFromUrl(data.url, uploadOptions);
 
-    const asset = await this.prisma.userAsset.create({
-      data: {
-        id: uuidv4(),
-        userId: data.userId,
-        type: data.type,
-        url: result.secureUrl,
-        publicId: result.publicId,
-        name: data.name || null,
-        sizeBytes: result.bytes,
-        mimeType: result.format,
-        width: result.width,
-        height: result.height,
-      },
-    });
+    const asset = await this.persistUploadedAsset(data, result);
 
-    logger.info('User asset uploaded from URL', { assetId: asset.id, type: data.type, userId: data.userId });
+    logger.info('User asset uploaded from URL', {
+      assetId: asset.id,
+      type: data.type,
+      userId: data.userId,
+    });
     return asset;
   }
 
@@ -109,11 +276,13 @@ export class UserAssetService {
 
     // Delete from Cloudinary
     try {
-      const cloudinary = getCloudinaryProvider();
+      const cloudinary = this.getCloudinary();
       await cloudinary.delete(asset.publicId);
       logger.info('Cloudinary asset deleted', { publicId: asset.publicId });
     } catch (err) {
-      logger.warn('Cloudinary delete failed (asset may already be removed)', { error: String(err) });
+      logger.warn('Cloudinary delete failed (asset may already be removed)', {
+        error: String(err),
+      });
     }
 
     // Delete from DB

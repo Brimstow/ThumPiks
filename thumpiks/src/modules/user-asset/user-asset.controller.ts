@@ -1,7 +1,10 @@
 import { Response } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
-import { getUserAssetService } from './user-asset.service';
+import {
+  getUserAssetService,
+  UnsupportedImageFormatError,
+} from './user-asset.service';
 import { logger } from '../../utils/logger';
 import {
   assertSafeExternalUrl,
@@ -9,15 +12,41 @@ import {
 } from '../../utils/safe-fetch.util';
 import { validateBase64ImageUpload } from '../../utils/image-validation.util';
 
+export const VALID_USER_ASSET_TYPES = [
+  'face',
+  'background',
+  'logo',
+  'other',
+] as const;
+
+export type ValidUserAssetType = (typeof VALID_USER_ASSET_TYPES)[number];
+
+function isValidUserAssetType(value: unknown): value is ValidUserAssetType {
+  return (
+    typeof value === 'string' &&
+    (VALID_USER_ASSET_TYPES as readonly string[]).includes(value)
+  );
+}
+
 export const getAssets = async (req: AuthRequest, res: Response) => {
   try {
     const user = requireUser(req, res);
     if (!user) return;
 
     const { type } = req.query;
+    let validatedType: ValidUserAssetType | undefined;
+    if (type !== undefined) {
+      if (!isValidUserAssetType(type)) {
+        return res.status(400).json({
+          error: `Invalid type. Must be one of: ${VALID_USER_ASSET_TYPES.join(', ')}`,
+        });
+      }
+      validatedType = type;
+    }
+
     const assets = await getUserAssetService().getAssetsByUser(
       user.id,
-      type ? String(type) : undefined
+      validatedType
     );
 
     return res.status(200).json({ assets });
@@ -37,14 +66,14 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
 
     const { type, name, imageData, imageUrl } = req.body;
 
-    const validTypes = ['face', 'background', 'logo', 'other'];
-    if (!validTypes.includes(type)) {
+    if (!isValidUserAssetType(type)) {
       return res.status(400).json({
-        error: `Invalid type. Must be one of: ${validTypes.join(', ')}`,
+        error: `Invalid type. Must be one of: ${VALID_USER_ASSET_TYPES.join(', ')}`,
       });
     }
 
     let asset;
+    let warnings: string[] = [];
 
     if (imageUrl) {
       let safeImageUrl: string;
@@ -65,6 +94,11 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
       });
     } else if (imageData) {
       // Upload from base64 data
+      if (typeof imageData !== 'string') {
+        return res.status(400).json({
+          error: 'Invalid imageData format. Expected base64 data URI.',
+        });
+      }
       const matches = imageData.match(/^data:([^;]+);base64,(.+)$/);
       if (!matches) {
         return res.status(400).json({
@@ -72,8 +106,8 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
         });
       }
 
-      const declaredMime = matches[1];
-      const buffer = Buffer.from(matches[2], 'base64');
+      const declaredMime = matches[1] ?? '';
+      const buffer = Buffer.from(matches[2] ?? '', 'base64');
 
       // 10MB limit
       if (buffer.length > 10 * 1024 * 1024) {
@@ -87,21 +121,26 @@ export const uploadAsset = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ error: validation.error });
       }
 
-      asset = await getUserAssetService().uploadAsset({
+      const uploaded = await getUserAssetService().uploadAssetWithWarnings({
         userId: user.id,
         type,
         buffer,
         name: name || undefined,
         mimeType: validation.mimeType,
       });
+      asset = uploaded.asset;
+      warnings = uploaded.warnings;
     } else {
       return res
         .status(400)
         .json({ error: 'Either imageData (base64) or imageUrl is required' });
     }
 
-    return res.status(201).json({ asset });
+    return res.status(201).json({ asset, warnings });
   } catch (error) {
+    if (error instanceof UnsupportedImageFormatError) {
+      return res.status(400).json({ error: error.message });
+    }
     logger.error(
       'Error uploading user asset',
       error instanceof Error ? error : new Error(String(error))
@@ -149,10 +188,9 @@ export const recategorizeAsset = async (req: AuthRequest, res: Response) => {
     }
 
     const { type } = req.body;
-    const validTypes = ['face', 'background', 'logo', 'other'];
-    if (!type || !validTypes.includes(type)) {
+    if (!isValidUserAssetType(type)) {
       return res.status(400).json({
-        error: `Invalid type. Must be one of: ${validTypes.join(', ')}`,
+        error: `Invalid type. Must be one of: ${VALID_USER_ASSET_TYPES.join(', ')}`,
       });
     }
 

@@ -8,6 +8,10 @@ import {
   type ThumbnailStyle,
 } from './constants.js';
 import { CliError } from './errors.js';
+import {
+  VALID_ASSET_TYPES,
+  type CliAssetType,
+} from './commands/assets.js';
 
 export interface GlobalFlags {
   json: boolean;
@@ -44,6 +48,12 @@ export type ParsedCommand =
     }
   | {
       kind: 'command';
+      command: 'assets list';
+      global: GlobalFlags;
+      options: { type?: CliAssetType };
+    }
+  | {
+      kind: 'command';
       command: 'generate';
       global: GlobalFlags;
       options: {
@@ -56,8 +66,12 @@ export type ParsedCommand =
         outDir?: string;
         idempotencyKey?: string;
         faces?: string[];
+        faceAssets?: string[];
+        brandPhotos?: string[];
         logo?: string;
+        logoAsset?: string;
         screenshot?: string;
+        screenshotAsset?: string;
         inspire?: string;
         headline?: string;
         noText?: boolean;
@@ -158,16 +172,22 @@ Commands:
   auth status                            Show active auth source, user, and scopes
   auth logout [--force]                  Revoke current CLI key and clear local creds
   brand-kits list                        List your brand kit settings
+  assets list [--type face|background|logo|other]
+                                         List saved user assets (optionally filtered by type)
   generate --prompt <text> [options]     Generate 1..4 thumbnail variants (layered by default)
     --prompt <text>                      1..1000 character concept or video brief
     --variants <1-4>                     Number of variants (default: 1)
     --tier <flash|standard|pro>          Model quality tier (default: standard)
     --style <style>                      Optional preset (${VALID_STYLES.join(', ')})
     --headline <text>                    Optional headline override (max 80 chars)
-  --no-text                            Zero-text full-frame mode (omits headline & scrim)
-    --face <path>                        Subject face reference (repeatable, max 3)
+    --no-text                            Zero-text full-frame mode (omits headline & scrim)
+    --face <path>                        Subject face reference (repeatable, max 3 combined)
+    --face-asset <id>                    Saved face asset ID (repeatable, max 3 combined)
+    --brand-photo <id>                   Saved brand photo asset ID (repeatable, max 3 combined)
     --logo <path>                        Crisp brand logo PNG/JPG/WebP/SVG (max 5 MiB)
+    --logo-asset <id>                    Saved logo asset ID (mutually exclusive with --logo)
     --screenshot <path>                  Crisp UI screenshot PNG/JPG/WebP (max 5 MiB)
+    --screenshot-asset <id>              Saved screenshot asset ID (mutually exclusive with --screenshot)
     --inspire <yt-url|path>              Inspiration YouTube URL or image (planner only)
     --flat                               Opt out of layered mode (direct raw render)
     --project-id <id>                    Target project ID
@@ -236,6 +256,93 @@ function getStringFlag(
   if (!Object.hasOwn(values, key)) return undefined;
   const val = values[key];
   return typeof val === 'string' ? val : undefined;
+}
+
+function getStringArrayFlag(
+  values: Record<string, unknown>,
+  key: string
+): string[] | undefined {
+  if (!Object.hasOwn(values, key)) return undefined;
+  const val = values[key];
+  if (!Array.isArray(val)) return undefined;
+  return val.filter((item): item is string => typeof item === 'string');
+}
+
+const MAX_ASSET_ID_LENGTH = 128;
+const MAX_RAW_ASSET_ID_ARRAY_LEN = 20;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+function normalizeAssetId(raw: string, flagName: string): string {
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new CliError(
+      `\`${flagName}\` asset ID must not contain control characters.`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliError(`\`${flagName}\` requires a non-empty asset ID.`, {
+      code: 'INVALID_ASSETS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  if (trimmed.length > MAX_ASSET_ID_LENGTH) {
+    throw new CliError(
+      `\`${flagName}\` asset ID must be at most ${MAX_ASSET_ID_LENGTH} characters.`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  if (trimmed.startsWith('-')) {
+    throw new CliError(
+      `\`${flagName}\` asset ID cannot start with "-" (got "${trimmed}").`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  if (/\s/.test(trimmed)) {
+    throw new CliError(
+      `\`${flagName}\` asset ID must not contain whitespace.`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  return trimmed;
+}
+
+function normalizeAssetIdList(
+  rawValues: string[] | undefined,
+  flagName: string
+): string[] {
+  if (!rawValues || rawValues.length === 0) return [];
+  if (rawValues.length > MAX_RAW_ASSET_ID_ARRAY_LEN) {
+    throw new CliError(
+      `Too many \`${flagName}\` flags provided (max ${MAX_RAW_ASSET_ID_ARRAY_LEN} raw entries).`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (const raw of rawValues) {
+    const id = normalizeAssetId(raw, flagName);
+    if (!seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+  return deduped;
 }
 
 function getBoolFlag(
@@ -688,6 +795,44 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     };
   }
 
+  if (primary === 'assets') {
+    if (secondary !== 'list') {
+      throw new CliError(
+        `Unknown assets subcommand: "${secondary ?? ''}". Expected list.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {
+      type: { type: 'string' },
+    } as const);
+    if (sub.positionals.length > 0) {
+      throw new CliError(
+        `Unexpected argument for \`assets list\`: "${sub.positionals[0]}"`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    const rawType = getStringFlag(sub.values, 'type');
+    let assetType: CliAssetType | undefined;
+    if (rawType !== undefined) {
+      const normalized = rawType.trim().toLowerCase();
+      if (!(VALID_ASSET_TYPES as readonly string[]).includes(normalized)) {
+        throw new CliError(
+          `Invalid --type "${rawType}". Expected one of: ${VALID_ASSET_TYPES.join(', ')}.`,
+          { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      assetType = normalized as CliAssetType;
+    }
+    return {
+      kind: 'command',
+      command: 'assets list',
+      global,
+      options: {
+        ...(assetType ? { type: assetType } : {}),
+      },
+    };
+  }
+
   if (primary === 'generate') {
     const rawSubArgs = dropLeadingPositionals(restAfterGlobal, 1);
     const { brandKit, remaining: afterBrand } = extractBrandKitFlag(rawSubArgs);
@@ -700,8 +845,12 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       'project-id': { type: 'string' },
       out: { type: 'string' },
       'idempotency-key': { type: 'string' },
+      'face-asset': { type: 'string', multiple: true },
+      'brand-photo': { type: 'string', multiple: true },
       logo: { type: 'string' },
+      'logo-asset': { type: 'string' },
       screenshot: { type: 'string' },
+      'screenshot-asset': { type: 'string' },
       inspire: { type: 'string' },
       headline: { type: 'string' },
       'no-text': { type: 'boolean' },
@@ -752,11 +901,63 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       });
     }
 
-    const logo = getStringFlag(sub.values, 'logo')?.trim();
-    const screenshot = getStringFlag(sub.values, 'screenshot')?.trim();
+    const faceAssets = normalizeAssetIdList(
+      getStringArrayFlag(sub.values, 'face-asset'),
+      '--face-asset'
+    );
+    const brandPhotos = normalizeAssetIdList(
+      getStringArrayFlag(sub.values, 'brand-photo'),
+      '--brand-photo'
+    );
+    const totalFaceRefs = faces.length + faceAssets.length + brandPhotos.length;
+    if (totalFaceRefs > 3) {
+      throw new CliError(
+        `At most 3 total face references are allowed across --face, --face-asset, and --brand-photo (got ${totalFaceRefs}).`,
+        {
+          code: 'INVALID_ASSETS',
+          exitCode: EXIT_CODES.USAGE,
+        }
+      );
+    }
+
+    const rawLogo = getStringFlag(sub.values, 'logo');
+    const logo = rawLogo?.trim();
+    const rawLogoAsset = getStringFlag(sub.values, 'logo-asset');
+    const logoAsset =
+      rawLogoAsset !== undefined
+        ? normalizeAssetId(rawLogoAsset, '--logo-asset')
+        : undefined;
+
+    const rawScreenshot = getStringFlag(sub.values, 'screenshot');
+    const screenshot = rawScreenshot?.trim();
+    const rawScreenshotAsset = getStringFlag(sub.values, 'screenshot-asset');
+    const screenshotAsset =
+      rawScreenshotAsset !== undefined
+        ? normalizeAssetId(rawScreenshotAsset, '--screenshot-asset')
+        : undefined;
+
     const inspire = getStringFlag(sub.values, 'inspire')?.trim();
     const flat = getBoolFlag(sub.values, 'flat');
     const noText = getBoolFlag(sub.values, 'no-text');
+
+    if (rawLogo !== undefined && logoAsset) {
+      throw new CliError(
+        'Cannot combine `--logo` and `--logo-asset`. Choose either a local file path or a saved asset ID.',
+        { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    if (rawScreenshot !== undefined && screenshotAsset) {
+      throw new CliError(
+        'Cannot combine `--screenshot` and `--screenshot-asset`. Choose either a local file path or a saved asset ID.',
+        { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    if (flat && (logoAsset || screenshotAsset)) {
+      throw new CliError(
+        'Cannot combine `--flat` with `--logo-asset` or `--screenshot-asset`. Saved overlay assets require layered mode.',
+        { code: 'INVALID_ASSETS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
 
     return {
       kind: 'command',
@@ -778,8 +979,12 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
           ? { idempotencyKey: getStringFlag(sub.values, 'idempotency-key') }
           : {}),
         ...(faces.length > 0 ? { faces } : {}),
+        ...(faceAssets.length > 0 ? { faceAssets } : {}),
+        ...(brandPhotos.length > 0 ? { brandPhotos } : {}),
         ...(logo ? { logo } : {}),
+        ...(logoAsset ? { logoAsset } : {}),
         ...(screenshot ? { screenshot } : {}),
+        ...(screenshotAsset ? { screenshotAsset } : {}),
         ...(inspire ? { inspire } : {}),
         ...(headline ? { headline } : {}),
         ...(noText ? { noText: true } : {}),

@@ -18,27 +18,72 @@ export interface UserAsset {
   createdAt: string;
 }
 
-export async function getUserAssets(type?: string): Promise<UserAsset[]> {
-  const query = type ? `?type=${type}` : '';
-  const res = await authGet(`/api/user-assets${query}`);
+export async function getUserAssets(
+  type?: string,
+  options?: { signal?: AbortSignal }
+): Promise<UserAsset[]> {
+  const query = type ? `?type=${encodeURIComponent(type)}` : '';
+  const res = options?.signal
+    ? await authGet(`/api/user-assets${query}`, { signal: options.signal })
+    : await authGet(`/api/user-assets${query}`);
   if (!res.ok) throw new Error('Failed to fetch assets');
-  const data = await res.json();
-  return data.assets;
+  const data: unknown = await res.json().catch(() => {
+    throw new Error('Failed to load saved assets. Please try again.');
+  });
+  if (
+    typeof data !== 'object' ||
+    data === null ||
+    !('assets' in data) ||
+    !Array.isArray((data as { assets?: unknown }).assets)
+  ) {
+    throw new Error('Failed to load saved assets. Please try again.');
+  }
+  return (data as { assets: UserAsset[] }).assets;
 }
 
-export async function uploadAsset(payload: {
+export interface UploadAssetPayload {
   type: 'face' | 'background' | 'logo' | 'other';
   imageData?: string;
   imageUrl?: string;
   name?: string;
-}): Promise<UserAsset> {
+}
+
+export interface UploadAssetWithWarningsResult {
+  asset: UserAsset;
+  warnings: string[];
+}
+
+export async function uploadAssetWithWarnings(
+  payload: UploadAssetPayload
+): Promise<UploadAssetWithWarningsResult> {
   const res = await authPost('/api/user-assets', payload);
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: 'Upload failed' }));
-    throw new Error(err.error || 'Upload failed');
+    const err: unknown = await res.json().catch(() => null);
+    const message =
+      typeof err === 'object' &&
+      err !== null &&
+      'error' in err &&
+      typeof err.error === 'string' &&
+      err.error.trim().length > 0
+        ? err.error
+        : 'Upload failed';
+    throw new Error(message);
   }
-  const data = await res.json();
-  return data.asset;
+  const data: { asset: UserAsset; warnings?: unknown } = await res.json();
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.filter(
+        (w): w is string => typeof w === 'string' && w.trim().length > 0
+      )
+    : [];
+  return {
+    asset: data.asset,
+    warnings,
+  };
+}
+
+export async function uploadAsset(payload: UploadAssetPayload): Promise<UserAsset> {
+  const result = await uploadAssetWithWarnings(payload);
+  return result.asset;
 }
 
 export async function deleteAsset(id: string): Promise<void> {

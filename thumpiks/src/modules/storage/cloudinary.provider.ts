@@ -9,6 +9,51 @@ import {
 } from './storage.types';
 import { logger } from '../../utils/logger';
 
+const FACE_BOX_TUPLE_LENGTH = 4;
+
+function parseCloudinaryFaces(rawFaces: unknown): number[][] | undefined {
+  if (!Array.isArray(rawFaces)) {
+    return undefined;
+  }
+
+  const faces: number[][] = [];
+  for (const entry of rawFaces) {
+    if (
+      Array.isArray(entry) &&
+      entry.length === FACE_BOX_TUPLE_LENGTH &&
+      entry.every(
+        (coord): coord is number =>
+          typeof coord === 'number' && Number.isFinite(coord)
+      )
+    ) {
+      const [x, y, width, height] = entry as [number, number, number, number];
+      faces.push([x, y, width, height]);
+    }
+  }
+  if (rawFaces.length > 0 && faces.length === 0) {
+    return undefined;
+  }
+  return faces;
+}
+
+function parseCloudinaryQualityScore(
+  rawQualityAnalysis: unknown
+): number | undefined {
+  if (
+    !rawQualityAnalysis ||
+    typeof rawQualityAnalysis !== 'object' ||
+    Array.isArray(rawQualityAnalysis)
+  ) {
+    return undefined;
+  }
+
+  const focus = (rawQualityAnalysis as Record<string, unknown>).focus;
+  if (typeof focus === 'number' && Number.isFinite(focus)) {
+    return focus;
+  }
+  return undefined;
+}
+
 /**
  * Cloudinary Storage Provider
  *
@@ -141,8 +186,8 @@ export class CloudinaryProvider implements StorageProvider {
     try {
       const res = await cloudinary.uploader.destroy(publicId, {
         resource_type: options?.resourceType ?? 'image',
-        ...(options?.deliveryType ? { type: options.deliveryType } : {}),
-        invalidate: true,
+        type: options?.deliveryType ?? 'upload',
+        invalidate: options?.invalidate ?? true,
       });
       const ok = !res || res.result === 'ok' || res.result === 'not found';
       return {
@@ -248,45 +293,40 @@ export class CloudinaryProvider implements StorageProvider {
     options: StorageUploadOptions
   ): Record<string, unknown> {
     const uploadOptions: Record<string, unknown> = {
-      resource_type: options.resourceType || 'image',
+      resource_type: options.resourceType ?? 'image',
       unique_filename: true,
       overwrite: false,
+      invalidate: true,
     };
 
-    if (options.deliveryType) {
-      uploadOptions.type = options.deliveryType;
-    }
-
-    if (options.folder) {
-      uploadOptions.folder = options.folder;
-    }
-
-    if (options.publicId) {
-      uploadOptions.public_id = options.publicId;
-    }
-
-    if (options.tags?.length) {
-      uploadOptions.tags = options.tags;
-    }
-
+    if (options.deliveryType) uploadOptions.type = options.deliveryType;
+    if (options.folder) uploadOptions.folder = options.folder;
+    if (options.publicId) uploadOptions.public_id = options.publicId;
+    if (options.tags?.length) uploadOptions.tags = options.tags;
     if (options.allowedFormats?.length) {
       uploadOptions.allowed_formats = options.allowedFormats;
     }
+    if (options.metadata) uploadOptions.context = options.metadata;
 
-    if (options.metadata) {
-      uploadOptions.context = options.metadata;
+    this.applyAnalysisAndTransformOptions(uploadOptions, options);
+
+    return uploadOptions;
+  }
+
+  private applyAnalysisAndTransformOptions(
+    uploadOptions: Record<string, unknown>,
+    options: StorageUploadOptions
+  ): void {
+    if (options.faces) {
+      uploadOptions.faces = true;
     }
-
-    // Apply eager transformations if specified
+    if (options.qualityAnalysis) {
+      uploadOptions.quality_analysis = true;
+    }
     if (options.transformation) {
       uploadOptions.eager = [this.buildTransformation(options.transformation)];
       uploadOptions.eager_async = true;
     }
-
-    // Set invalidate for CDN cache when replacing
-    uploadOptions.invalidate = true;
-
-    return uploadOptions;
   }
 
   private buildTransformation(t: ImageTransformation): Record<string, unknown> {
@@ -319,6 +359,17 @@ export class CloudinaryProvider implements StorageProvider {
 
     if (expiresIn) {
       uploadResult.expiresAt = new Date(Date.now() + expiresIn * 1000);
+    }
+
+    const raw = result as unknown as Record<string, unknown>;
+    const faces = parseCloudinaryFaces(raw.faces);
+    if (faces !== undefined) {
+      uploadResult.faces = faces;
+    }
+
+    const qualityScore = parseCloudinaryQualityScore(raw.quality_analysis);
+    if (qualityScore !== undefined) {
+      uploadResult.qualityScore = qualityScore;
     }
 
     return uploadResult;

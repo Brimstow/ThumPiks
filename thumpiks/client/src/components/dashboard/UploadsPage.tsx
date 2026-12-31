@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Upload, Search, RefreshCw, Loader2, AlertCircle, Trash2, X, Image } from 'lucide-react';
+import { Upload, Search, RefreshCw, Loader2, AlertCircle, AlertTriangle, Trash2, X, Image } from 'lucide-react';
 import { DragDropProvider } from '@dnd-kit/react';
 import { useDraggable, useDroppable } from '@dnd-kit/react';
 import type { DndEvent } from '../../features/drag-drop/types';
-import { getUserAssets, uploadAsset, deleteAsset, getStorageUsage, recategorizeAsset, UserAsset } from '../../services/quickEditService';
+import { getUserAssets, uploadAssetWithWarnings, deleteAsset, getStorageUsage, recategorizeAsset, UserAsset } from '../../services/quickEditService';
 import { formatRelativeTime, formatFileSize } from '../../lib/formatters';
 import ImagePreviewModal from '../ui/ImagePreviewModal';
 import AssetContextMenu, { AssetType } from '../ui/AssetContextMenu';
@@ -38,11 +38,147 @@ const ASSET_TYPE_BADGE: Record<string, { label: string; className: string }> = {
 };
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+const ACCEPTED_IMAGE_MIMES_ATTR = 'image/jpeg,image/png,image/webp';
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const BLOCKED_IMAGE_EXTENSIONS_RE = /\.(heic|heif|avif|svg)$/i;
+const UNSUPPORTED_IMAGE_MESSAGE = 'Please upload a JPG, PNG, or WebP image.';
 
+function isAllowedUploadFileMeta(file: File): boolean {
+  if (BLOCKED_IMAGE_EXTENSIONS_RE.test(file.name)) {
+    return false;
+  }
+  const normalizedMime = file.type.trim().toLowerCase();
+  return ALLOWED_IMAGE_MIMES.has(normalizedMime);
+}
+
+function detectAllowedImageMagicMime(
+  bytes: Uint8Array
+): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  // JPEG: FF D8 FF
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return 'image/jpeg';
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+
+  // WebP: RIFF????WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  return null;
+}
+
+async function readFileHeaderBytes(file: File): Promise<Uint8Array | null> {
+  if (typeof file.slice === 'function') {
+    const slice = file.slice(0, 64);
+    if (typeof slice.arrayBuffer === 'function') {
+      return new Uint8Array(await slice.arrayBuffer());
+    }
+  }
+  if (typeof file.arrayBuffer === 'function') {
+    return new Uint8Array(await file.arrayBuffer()).subarray(0, 64);
+  }
+  return null;
+}
+
+function decodeDataUrlHeaderBytes(
+  dataUrl: string,
+  maxBytes = 64
+): Uint8Array | null {
+  const commaIndex = dataUrl.indexOf(',');
+  if (commaIndex === -1) {
+    return null;
+  }
+  const base64 = dataUrl.slice(commaIndex + 1).trim();
+  if (!base64) {
+    return null;
+  }
+  const charCount = Math.min(base64.length, Math.ceil(maxBytes / 3) * 4);
+  const usableLen = charCount - (charCount % 4);
+  if (usableLen === 0) {
+    return null;
+  }
+  try {
+    const binary = atob(base64.slice(0, usableLen));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDataUrlMime(
+  dataUrl: string,
+  detectedMime: 'image/jpeg' | 'image/png' | 'image/webp'
+): string {
+  const commaIndex = dataUrl.indexOf(',');
+  if (commaIndex === -1) {
+    return dataUrl;
+  }
+  return `data:${detectedMime};base64,${dataUrl.slice(commaIndex + 1)}`;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to read file'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.onabort = () => reject(new Error('File read aborted'));
+    reader.readAsDataURL(file);
+  });
+}
+
+let uploadsCacheGeneration = 0;
 let uploadsAssetsCache: UserAsset[] | null = null;
 let uploadsAssetsPromise: Promise<UserAsset[]> | null = null;
 let uploadsStorageCache: { usage: { totalBytes: number; count: number }; counts: Record<string, number> } | null = null;
 let uploadsStoragePromise: Promise<{ usage: { totalBytes: number; count: number }; counts: Record<string, number> }> | null = null;
+
+export function invalidateUploadsCache(): void {
+  uploadsCacheGeneration += 1;
+  uploadsAssetsCache = null;
+  uploadsAssetsPromise = null;
+  uploadsStorageCache = null;
+  uploadsStoragePromise = null;
+}
 
 async function fetchDefaultUploadsAssetsWithCache(): Promise<UserAsset[]> {
   if (uploadsAssetsCache) {
@@ -50,13 +186,18 @@ async function fetchDefaultUploadsAssetsWithCache(): Promise<UserAsset[]> {
   }
 
   if (!uploadsAssetsPromise) {
+    const generation = uploadsCacheGeneration;
     uploadsAssetsPromise = getUserAssets(undefined)
       .then((data) => {
-        uploadsAssetsCache = data;
+        if (generation === uploadsCacheGeneration) {
+          uploadsAssetsCache = data;
+        }
         return data;
       })
       .catch((err) => {
-        uploadsAssetsPromise = null;
+        if (generation === uploadsCacheGeneration) {
+          uploadsAssetsPromise = null;
+        }
         throw err;
       });
   }
@@ -70,13 +211,18 @@ async function fetchUploadsStorageWithCache(): Promise<{ usage: { totalBytes: nu
   }
 
   if (!uploadsStoragePromise) {
+    const generation = uploadsCacheGeneration;
     uploadsStoragePromise = getStorageUsage()
       .then((data) => {
-        uploadsStorageCache = data;
+        if (generation === uploadsCacheGeneration) {
+          uploadsStorageCache = data;
+        }
         return data;
       })
       .catch((err) => {
-        uploadsStoragePromise = null;
+        if (generation === uploadsCacheGeneration) {
+          uploadsStoragePromise = null;
+        }
         throw err;
       });
   }
@@ -145,7 +291,9 @@ const UploadsPage: React.FC = () => {
 
   // Upload
   const [isUploading, setIsUploading] = useState(false);
+  const isUploadingRef = useRef(false);
   const [uploadType, setUploadType] = useState<UploadAssetType>('face');
+  const [uploadWarnings, setUploadWarnings] = useState<string[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -213,46 +361,63 @@ const UploadsPage: React.FC = () => {
   // ─────────────────────────────────────────────────────────────────
 
   const handleFileUpload = useCallback(async (file: File) => {
+    if (isUploadingRef.current) {
+      return;
+    }
+
+    setUploadWarnings([]);
+
     if (file.size > MAX_FILE_SIZE) {
       setError(`File too large. Maximum size is ${formatFileSize(MAX_FILE_SIZE)}.`);
       return;
     }
 
-    if (!file.type.startsWith('image/')) {
-      setError('Only image files are supported.');
+    if (!isAllowedUploadFileMeta(file)) {
+      setError(UNSUPPORTED_IMAGE_MESSAGE);
       return;
     }
 
-    try {
-      setIsUploading(true);
-      setError(null);
+    isUploadingRef.current = true;
+    setIsUploading(true);
+    setError(null);
 
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const base64 = reader.result as string;
-          await uploadAsset({
-            type: uploadType,
-            imageData: base64,
-            name: file.name,
-          });
-          await fetchAssets();
-          await fetchStorageUsage();
-        } catch (err) {
-          console.error('Upload failed:', err);
-          setError(err instanceof Error ? err.message : 'Upload failed');
-        } finally {
-          setIsUploading(false);
+    try {
+      const headerBytes = await readFileHeaderBytes(file);
+      let detectedMime: 'image/jpeg' | 'image/png' | 'image/webp' | null = null;
+      if (headerBytes !== null) {
+        detectedMime = detectAllowedImageMagicMime(headerBytes);
+        if (!detectedMime) {
+          setError(UNSUPPORTED_IMAGE_MESSAGE);
+          return;
         }
-      };
-      reader.onerror = () => {
-        setError('Failed to read file');
-        setIsUploading(false);
-      };
-      reader.readAsDataURL(file);
+      }
+
+      const base64 = await readFileAsDataUrl(file);
+      if (detectedMime === null) {
+        const decodedBytes = decodeDataUrlHeaderBytes(base64);
+        detectedMime = decodedBytes
+          ? detectAllowedImageMagicMime(decodedBytes)
+          : null;
+        if (!detectedMime) {
+          setError(UNSUPPORTED_IMAGE_MESSAGE);
+          return;
+        }
+      }
+
+      const normalizedImageData = normalizeDataUrlMime(base64, detectedMime);
+      const { warnings } = await uploadAssetWithWarnings({
+        type: uploadType,
+        imageData: normalizedImageData,
+        name: file.name,
+      });
+      setUploadWarnings(warnings);
+      invalidateUploadsCache();
+      await Promise.all([fetchAssets(), fetchStorageUsage()]);
     } catch (err) {
-      console.error('Upload error:', err);
+      console.error('Upload failed:', err);
       setError(err instanceof Error ? err.message : 'Upload failed');
+    } finally {
+      isUploadingRef.current = false;
       setIsUploading(false);
     }
   }, [uploadType, fetchAssets, fetchStorageUsage]);
@@ -288,6 +453,7 @@ const UploadsPage: React.FC = () => {
     try {
       setIsDeleting(true);
       await deleteAsset(id);
+      invalidateUploadsCache();
       setAssets((prev) => prev.filter((a) => a.id !== id));
       setDeleteConfirmId(null);
       await fetchStorageUsage();
@@ -314,6 +480,7 @@ const UploadsPage: React.FC = () => {
     : assets;
 
   const handleRefresh = useCallback(() => {
+    invalidateUploadsCache();
     fetchAssets();
     fetchStorageUsage();
   }, [fetchAssets, fetchStorageUsage]);
@@ -321,6 +488,7 @@ const UploadsPage: React.FC = () => {
   const handleRecategorizeAsset = useCallback(async (assetId: string, newType: AssetType) => {
     try {
       await recategorizeAsset(assetId, newType);
+      invalidateUploadsCache();
       // Update local state
       setAssets((prev) =>
         prev.map((a) => (a.id === assetId ? { ...a, type: newType } : a))
@@ -358,7 +526,7 @@ const UploadsPage: React.FC = () => {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept={ACCEPTED_IMAGE_MIMES_ATTR}
         onChange={handleFileInputChange}
         className="hidden"
       />
@@ -371,14 +539,14 @@ const UploadsPage: React.FC = () => {
             Manage your uploaded faces, images, and brand assets. Drag and drop files to upload.
           </p>
         </div>
-        <div className="flex items-center gap-3">
-          <div className="relative hidden sm:block">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative flex-1 sm:flex-initial">
             <input
               type="text"
               placeholder="Search uploads..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="bg-[#0B1121] border border-slate-800 text-slate-300 text-sm rounded-lg block w-64 pl-10 p-2.5 placeholder-slate-500 focus:ring-blue-500 focus:border-blue-500 focus:outline-none"
+              className="bg-[#0B1121] border border-slate-800 text-slate-300 text-sm rounded-lg block w-full sm:w-64 pl-10 p-2.5 placeholder-slate-500 focus:ring-blue-500 focus:border-blue-500 focus:outline-none"
             />
             <div className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none text-slate-500">
               <Search className="w-4 h-4" />
@@ -388,6 +556,7 @@ const UploadsPage: React.FC = () => {
           <button
             onClick={handleRefresh}
             disabled={loading}
+            aria-label="Refresh uploads"
             className="p-2.5 rounded-lg border border-slate-800 hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -435,36 +604,44 @@ const UploadsPage: React.FC = () => {
         onDrop={handleDrop}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
-        onClick={() => !isUploading && fileInputRef.current?.click()}
-        className={`relative border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all ${
+        className={`relative border-2 border-dashed rounded-xl p-8 text-center transition-all ${
           dragActive
             ? 'border-blue-500 bg-blue-500/10'
             : 'border-slate-700 hover:border-slate-600 hover:bg-slate-900/30'
-        } ${isUploading ? 'pointer-events-none opacity-60' : ''}`}
+        } ${isUploading ? 'opacity-60' : ''}`}
       >
-        {isUploading ? (
-          <div className="flex flex-col items-center gap-3">
-            <Loader2 className="w-10 h-10 text-blue-500 animate-spin" />
-            <p className="text-sm text-slate-300">Uploading...</p>
-          </div>
-        ) : (
-          <div className="flex flex-col items-center gap-3">
-            <Upload className="w-10 h-10 text-slate-500" />
-            <div>
-              <p className="text-sm text-slate-300">
-                {dragActive ? 'Drop file to upload' : 'Drag and drop files here, or click to browse'}
-              </p>
-              <p className="text-xs text-slate-500 mt-1">Images up to 10MB</p>
-            </div>
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={() => !isUploading && fileInputRef.current?.click()}
+          disabled={isUploading}
+          className="w-full flex flex-col items-center gap-3 cursor-pointer disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-lg"
+        >
+          {isUploading ? (
+            <>
+              <Loader2 className="w-10 h-10 text-blue-500 animate-spin" />
+              <p className="text-sm text-slate-300">Uploading...</p>
+            </>
+          ) : (
+            <>
+              <Upload className="w-10 h-10 text-slate-500" />
+              <div>
+                <p className="text-sm text-slate-300">
+                  {dragActive ? 'Drop file to upload' : 'Drag and drop files here, or click to browse'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">JPG, PNG, or WebP up to 10MB</p>
+              </div>
+            </>
+          )}
+        </button>
 
         {/* Upload type selector */}
-        <div className="flex items-center justify-center gap-2 mt-4" onClick={(e) => e.stopPropagation()}>
+        <div role="group" aria-label="Upload category" className="flex items-center justify-center gap-2 mt-4">
           <span className="text-xs text-slate-500">Upload as:</span>
           {UPLOAD_TYPE_OPTIONS.map((opt) => (
             <button
               key={opt.value}
+              type="button"
+              aria-pressed={uploadType === opt.value}
               onClick={() => setUploadType(opt.value)}
               className={`text-xs px-3 py-1 rounded-full font-medium transition-colors ${
                 uploadType === opt.value
@@ -501,6 +678,35 @@ const UploadsPage: React.FC = () => {
           );
         })}
       </div>
+
+      {/* Non-blocking Upload Warnings */}
+      {uploadWarnings.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-start gap-3 p-4 bg-amber-500/10 border border-amber-500/40 rounded-xl"
+        >
+          <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+          <div className="flex-1 space-y-1">
+            <p className="text-sm font-medium text-amber-200">
+              Uploaded with recommendations
+            </p>
+            <ul className="list-disc list-inside space-y-0.5 text-sm text-amber-300/90">
+              {uploadWarnings.map((warning, index) => (
+                <li key={`${index}-${warning}`}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUploadWarnings([])}
+            aria-label="Dismiss upload warnings"
+            className="text-amber-400 hover:text-amber-200 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Error State */}
       {error && (
@@ -550,8 +756,10 @@ const UploadsPage: React.FC = () => {
           </p>
           {!searchQuery && (
             <button
+              type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 text-sm font-semibold transition-all shadow-lg shadow-blue-500/20"
+              disabled={isUploading}
+              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 text-sm font-semibold transition-all shadow-lg shadow-blue-500/20 disabled:opacity-50"
             >
               <Upload className="w-4 h-4" />
               Upload Your First File
@@ -582,7 +790,15 @@ const UploadsPage: React.FC = () => {
 
                 {/* Image */}
                 <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setPreviewIndex(filteredAssets.indexOf(asset))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setPreviewIndex(filteredAssets.indexOf(asset));
+                    }
+                  }}
                   className="aspect-square bg-slate-900 rounded-xl border border-slate-800/80 overflow-hidden relative mb-3 shadow-lg transition-all duration-300 group-hover:border-slate-600 group-hover:shadow-xl cursor-pointer"
                 >
                   <img

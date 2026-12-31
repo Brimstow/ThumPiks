@@ -94,6 +94,14 @@ import {
   type BoxRect,
 } from './thumbnail-layered-compositor.service';
 import { stripNulBytes } from './types';
+import {
+  AssetReferenceError,
+  getAssetReferenceResolver,
+  MAX_COMBINED_FACE_REFS,
+  validateSavedAssetIds,
+  type ResolvedSavedAssets,
+  type SavedAssetIdsInput,
+} from '../user-asset';
 
 export interface BrandPromptContext {
   channelName?: string | null;
@@ -106,15 +114,23 @@ export interface BrandPromptContext {
 
 export interface GenerateVariantAssetsInput {
   faces?: unknown;
+  faceAssetIds?: unknown;
+  brandPhotoIds?: unknown;
   logo?: unknown;
+  logoAssetId?: unknown;
   screenshot?: unknown;
+  screenshotAssetId?: unknown;
   inspire?: unknown;
 }
 
 export interface ValidatedVariantAssets {
   faces: string[];
+  faceAssetIds?: string[];
+  brandPhotoIds?: string[];
   logo?: string;
+  logoAssetId?: string;
   screenshot?: string;
+  screenshotAssetId?: string;
   inspire?: string;
 }
 
@@ -222,6 +238,10 @@ export interface GenerateVariantsDeps {
   detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
   extractForegroundMatte?: typeof extractForegroundSubjectMatte;
   fetchYouTubeInspire?: typeof fetchYouTubeInspireImage;
+  resolveSavedAssets?: (
+    userId: string,
+    input: SavedAssetIdsInput
+  ) => Promise<ResolvedSavedAssets>;
   unitCost?: number;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
@@ -317,10 +337,259 @@ function errorResult(
 }
 
 const MAX_HEADLINE_LENGTH = 80;
-const MAX_FACE_REFS = 3;
+const MAX_RAW_ASSET_ID_ARRAY_LEN = 20;
+const MAX_ASSET_ID_LENGTH = 128;
+const HTTP_BAD_REQUEST = 400;
+
+function invalidAssetsError(
+  message: string,
+  code = 'INVALID_ASSETS'
+): GenerateVariantsResult {
+  return errorResult(HTTP_BAD_REQUEST, code, message);
+}
+
+function isErrorResult(value: unknown): value is GenerateVariantsResult {
+  return typeof value === 'object' && value !== null && 'statusCode' in value;
+}
 
 function sha256Short(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function parseAssetIdArray(
+  raw: unknown,
+  fieldName: string
+): string[] | undefined | GenerateVariantsResult {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    return invalidAssetsError(
+      `${fieldName} must be an array of non-empty strings`
+    );
+  }
+  if (raw.length > MAX_RAW_ASSET_ID_ARRAY_LEN) {
+    return invalidAssetsError(
+      `${fieldName} may contain at most ${MAX_RAW_ASSET_ID_ARRAY_LEN} entries`
+    );
+  }
+  const ids: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') {
+      return invalidAssetsError(
+        `Each ${fieldName} entry must be a non-empty string`
+      );
+    }
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_ASSET_ID_LENGTH) {
+      return invalidAssetsError(
+        `Each ${fieldName} entry must be between 1 and ${MAX_ASSET_ID_LENGTH} characters`
+      );
+    }
+    ids.push(trimmed);
+  }
+  return ids;
+}
+
+function parseOptionalAssetId(
+  raw: unknown,
+  fieldName: string
+): string | undefined | GenerateVariantsResult {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== 'string') {
+    return invalidAssetsError(`${fieldName} must be a non-empty string`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_ASSET_ID_LENGTH) {
+    return invalidAssetsError(
+      `${fieldName} must be between 1 and ${MAX_ASSET_ID_LENGTH} characters`
+    );
+  }
+  return trimmed;
+}
+
+function parseInlineFaces(
+  rawFaces: unknown
+): string[] | GenerateVariantsResult {
+  if (rawFaces === undefined) {
+    return [];
+  }
+  if (!Array.isArray(rawFaces)) {
+    return invalidAssetsError(
+      'assets.faces must be an array of image data URIs'
+    );
+  }
+  if (rawFaces.length > MAX_COMBINED_FACE_REFS) {
+    return invalidAssetsError(
+      `At most ${MAX_COMBINED_FACE_REFS} face reference images are allowed`
+    );
+  }
+  const faces: string[] = [];
+  for (const entry of rawFaces) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      return invalidAssetsError(
+        'Each assets.faces entry must be a non-empty string'
+      );
+    }
+    faces.push(entry.trim());
+  }
+  return faces;
+}
+
+function trimOptionalString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+interface ParsedSavedAssetRefs {
+  faceAssetIds?: string[];
+  brandPhotoIds?: string[];
+  logoAssetId?: string;
+  screenshotAssetId?: string;
+}
+
+function parseSavedAssetRefs(
+  input: GenerateVariantAssetsInput
+): ParsedSavedAssetRefs | GenerateVariantsResult {
+  const faceAssetIds = parseAssetIdArray(
+    input.faceAssetIds,
+    'assets.faceAssetIds'
+  );
+  if (isErrorResult(faceAssetIds)) return faceAssetIds;
+
+  const brandPhotoIds = parseAssetIdArray(
+    input.brandPhotoIds,
+    'assets.brandPhotoIds'
+  );
+  if (isErrorResult(brandPhotoIds)) return brandPhotoIds;
+
+  const logoAssetId = parseOptionalAssetId(
+    input.logoAssetId,
+    'assets.logoAssetId'
+  );
+  if (isErrorResult(logoAssetId)) return logoAssetId;
+
+  const screenshotAssetId = parseOptionalAssetId(
+    input.screenshotAssetId,
+    'assets.screenshotAssetId'
+  );
+  if (isErrorResult(screenshotAssetId)) return screenshotAssetId;
+
+  return {
+    ...(faceAssetIds !== undefined ? { faceAssetIds } : {}),
+    ...(brandPhotoIds !== undefined ? { brandPhotoIds } : {}),
+    ...(logoAssetId !== undefined ? { logoAssetId } : {}),
+    ...(screenshotAssetId !== undefined ? { screenshotAssetId } : {}),
+  };
+}
+
+function assembleValidatedAssets(params: {
+  faces: string[];
+  faceAssetIds: string[];
+  brandPhotoIds: string[];
+  logo?: string;
+  logoAssetId?: string;
+  screenshot?: string;
+  screenshotAssetId?: string;
+  inspire?: string;
+}): ValidatedVariantAssets {
+  return {
+    faces: params.faces,
+    ...(params.faceAssetIds.length > 0
+      ? { faceAssetIds: params.faceAssetIds }
+      : {}),
+    ...(params.brandPhotoIds.length > 0
+      ? { brandPhotoIds: params.brandPhotoIds }
+      : {}),
+    ...(params.logo ? { logo: params.logo } : {}),
+    ...(params.logoAssetId ? { logoAssetId: params.logoAssetId } : {}),
+    ...(params.screenshot ? { screenshot: params.screenshot } : {}),
+    ...(params.screenshotAssetId
+      ? { screenshotAssetId: params.screenshotAssetId }
+      : {}),
+    ...(params.inspire ? { inspire: params.inspire } : {}),
+  };
+}
+
+function validateVariantAssets(
+  rawAssets: unknown,
+  layered: boolean
+): ValidatedVariantAssets | undefined | GenerateVariantsResult {
+  if (rawAssets === undefined || rawAssets === null) {
+    return undefined;
+  }
+  if (typeof rawAssets !== 'object' || Array.isArray(rawAssets)) {
+    return invalidAssetsError('assets must be an object');
+  }
+  const input = rawAssets as GenerateVariantAssetsInput;
+  const faces = parseInlineFaces(input.faces);
+  if (isErrorResult(faces)) return faces;
+
+  const savedRefs = parseSavedAssetRefs(input);
+  if (isErrorResult(savedRefs)) return savedRefs;
+
+  const logo = trimOptionalString(input.logo);
+  const screenshot = trimOptionalString(input.screenshot);
+  const inspire = trimOptionalString(input.inspire);
+
+  if (logo && savedRefs.logoAssetId) {
+    return invalidAssetsError(
+      'Cannot specify both assets.logo and assets.logoAssetId'
+    );
+  }
+  if (screenshot && savedRefs.screenshotAssetId) {
+    return invalidAssetsError(
+      'Cannot specify both assets.screenshot and assets.screenshotAssetId'
+    );
+  }
+
+  const savedCheck = validateSavedAssetIds({
+    inlineFaceCount: faces.length,
+    ...savedRefs,
+  });
+  if (!savedCheck.ok) {
+    return invalidAssetsError(savedCheck.error, savedCheck.code);
+  }
+
+  const hasLayeredOnlyAsset = Boolean(
+    logo ??
+      savedCheck.logoAssetId ??
+      screenshot ??
+      savedCheck.screenshotAssetId ??
+      inspire
+  );
+  if (!layered && hasLayeredOnlyAsset) {
+    return invalidAssetsError(
+      'logo, screenshot, and inspire assets require layered: true; only face references are supported in flat mode'
+    );
+  }
+
+  const hasAnyAsset =
+    faces.length > 0 ||
+    savedCheck.faceAssetIds.length > 0 ||
+    savedCheck.brandPhotoIds.length > 0 ||
+    hasLayeredOnlyAsset;
+  if (!hasAnyAsset) {
+    return undefined;
+  }
+
+  return assembleValidatedAssets({
+    faces,
+    faceAssetIds: savedCheck.faceAssetIds,
+    brandPhotoIds: savedCheck.brandPhotoIds,
+    ...(logo ? { logo } : {}),
+    ...(savedCheck.logoAssetId ? { logoAssetId: savedCheck.logoAssetId } : {}),
+    ...(screenshot ? { screenshot } : {}),
+    ...(savedCheck.screenshotAssetId
+      ? { screenshotAssetId: savedCheck.screenshotAssetId }
+      : {}),
+    ...(inspire ? { inspire } : {}),
+  });
 }
 
 function validateVariantInput(
@@ -404,69 +673,11 @@ function validateVariantInput(
     }
   }
 
-  let assets: ValidatedVariantAssets | undefined;
-  if (raw.assets !== undefined && raw.assets !== null) {
-    if (typeof raw.assets !== 'object' || Array.isArray(raw.assets)) {
-      return errorResult(400, 'INVALID_ASSETS', 'assets must be an object');
-    }
-    const a = raw.assets as GenerateVariantAssetsInput;
-    const faces: string[] = [];
-    if (a.faces !== undefined) {
-      if (!Array.isArray(a.faces)) {
-        return errorResult(
-          400,
-          'INVALID_ASSETS',
-          'assets.faces must be an array of image data URIs'
-        );
-      }
-      if (a.faces.length > MAX_FACE_REFS) {
-        return errorResult(
-          400,
-          'INVALID_ASSETS',
-          `At most ${MAX_FACE_REFS} face reference images are allowed`
-        );
-      }
-      for (const f of a.faces) {
-        if (typeof f !== 'string' || f.trim().length === 0) {
-          return errorResult(
-            400,
-            'INVALID_ASSETS',
-            'Each assets.faces entry must be a non-empty string'
-          );
-        }
-        faces.push(f.trim());
-      }
-    }
-
-    const logo =
-      typeof a.logo === 'string' && a.logo.trim().length > 0
-        ? a.logo.trim()
-        : undefined;
-    const screenshot =
-      typeof a.screenshot === 'string' && a.screenshot.trim().length > 0
-        ? a.screenshot.trim()
-        : undefined;
-    const inspire =
-      typeof a.inspire === 'string' && a.inspire.trim().length > 0
-        ? a.inspire.trim()
-        : undefined;
-
-    if (faces.length > 0 || logo || screenshot || inspire) {
-      if (!layered && (logo || screenshot || inspire)) {
-        return errorResult(
-          400,
-          'INVALID_ASSETS',
-          'logo, screenshot, and inspire assets require layered: true; only face references are supported in flat mode'
-        );
-      }
-      assets = {
-        faces,
-        ...(logo ? { logo } : {}),
-        ...(screenshot ? { screenshot } : {}),
-        ...(inspire ? { inspire } : {}),
-      };
-    }
+  const assetsResult = validateVariantAssets(raw.assets, layered);
+  if (assetsResult && 'statusCode' in assetsResult) {
+    return assetsResult;
   }
+  const assets = assetsResult;
 
   const noText = raw.noText === true;
   return {
@@ -601,19 +812,26 @@ async function defaultGenerateSingleVariant(params: {
   return first;
 }
 
+function buildAssetFingerprint(
+  assets: ValidatedVariantAssets | undefined
+): Record<string, unknown> | null {
+  if (!assets) {
+    return null;
+  }
+  return {
+    faces: assets.faces.map(sha256Short),
+    faceAssetIds: assets.faceAssetIds ?? [],
+    brandPhotoIds: assets.brandPhotoIds ?? [],
+    logo: assets.logo ? sha256Short(assets.logo) : null,
+    logoAssetId: assets.logoAssetId ?? null,
+    screenshot: assets.screenshot ? sha256Short(assets.screenshot) : null,
+    screenshotAssetId: assets.screenshotAssetId ?? null,
+    inspire: assets.inspire ? sha256Short(assets.inspire) : null,
+  };
+}
+
 function buildPayloadFingerprint(input: ValidatedVariantsInput): string {
-  const assetHashes = input.assets
-    ? {
-        faces: input.assets.faces.map(sha256Short),
-        logo: input.assets.logo ? sha256Short(input.assets.logo) : null,
-        screenshot: input.assets.screenshot
-          ? sha256Short(input.assets.screenshot)
-          : null,
-        inspire: input.assets.inspire
-          ? sha256Short(input.assets.inspire)
-          : null,
-      }
-    : null;
+  const assetHashes = buildAssetFingerprint(input.assets);
 
   return crypto
     .createHash('sha256')
@@ -898,7 +1116,76 @@ interface ResolvedBatchAssets {
   inspireVideoId?: string;
 }
 
+function buildSavedAssetIdsInput(
+  assets: ValidatedVariantAssets
+): SavedAssetIdsInput | null {
+  const hasFaces = (assets.faceAssetIds?.length ?? 0) > 0;
+  const hasBrandPhotos = (assets.brandPhotoIds?.length ?? 0) > 0;
+  const hasLogo = Boolean(assets.logoAssetId);
+  const hasScreenshot = Boolean(assets.screenshotAssetId);
+
+  if (!hasFaces && !hasBrandPhotos && !hasLogo && !hasScreenshot) {
+    return null;
+  }
+
+  return {
+    ...(hasFaces ? { faceAssetIds: assets.faceAssetIds } : {}),
+    ...(hasBrandPhotos ? { brandPhotoIds: assets.brandPhotoIds } : {}),
+    ...(assets.logoAssetId ? { logoAssetId: assets.logoAssetId } : {}),
+    ...(assets.screenshotAssetId
+      ? { screenshotAssetId: assets.screenshotAssetId }
+      : {}),
+  };
+}
+
+async function applySavedAssets(
+  userId: string,
+  savedInput: SavedAssetIdsInput,
+  deps: GenerateVariantsDeps,
+  out: ResolvedBatchAssets
+): Promise<void> {
+  const resolveSaved =
+    deps.resolveSavedAssets ??
+    ((uid: string, req: SavedAssetIdsInput) =>
+      getAssetReferenceResolver().resolveSavedAssets(uid, req));
+  const resolvedSaved = await resolveSaved(userId, savedInput);
+  for (const faceUri of resolvedSaved.faceDataUris) {
+    out.faceDataUris.push(faceUri);
+  }
+  if (resolvedSaved.logo) {
+    out.logo = {
+      buffer: resolvedSaved.logo.buffer,
+      dataUri: resolvedSaved.logo.dataUri,
+      mimeType: resolvedSaved.logo.mimeType,
+      width: resolvedSaved.logo.width,
+      height: resolvedSaved.logo.height,
+      wasRasterizedSvg: false,
+    };
+  } else if (resolvedSaved.logoDataUri) {
+    out.logo = await sanitizeAndRasterizeUploadedAsset(
+      resolvedSaved.logoDataUri,
+      'logo'
+    );
+  }
+  if (resolvedSaved.screenshot) {
+    out.screenshot = {
+      buffer: resolvedSaved.screenshot.buffer,
+      dataUri: resolvedSaved.screenshot.dataUri,
+      mimeType: resolvedSaved.screenshot.mimeType,
+      width: resolvedSaved.screenshot.width,
+      height: resolvedSaved.screenshot.height,
+      wasRasterizedSvg: false,
+    };
+  } else if (resolvedSaved.screenshotDataUri) {
+    out.screenshot = await sanitizeAndRasterizeUploadedAsset(
+      resolvedSaved.screenshotDataUri,
+      'screenshot'
+    );
+  }
+}
+
 async function resolveTypedAssets(
+  userId: string,
   assets: ValidatedVariantAssets | undefined,
   deps: GenerateVariantsDeps
 ): Promise<ResolvedBatchAssets> {
@@ -908,6 +1195,11 @@ async function resolveTypedAssets(
   for (const faceRaw of assets.faces) {
     const normalized = await sanitizeAndRasterizeUploadedAsset(faceRaw, 'face');
     out.faceDataUris.push(normalized.dataUri);
+  }
+
+  const savedInput = buildSavedAssetIdsInput(assets);
+  if (savedInput) {
+    await applySavedAssets(userId, savedInput, deps, out);
   }
 
   if (assets.logo) {
@@ -1517,16 +1809,25 @@ export async function generateThumbnailVariants(
     // 3b. Validate & normalize typed reference assets BEFORE deducting credits
     if (validated.assets) {
       try {
-        resolvedAssets = await resolveTypedAssets(validated.assets, deps);
+        resolvedAssets = await resolveTypedAssets(
+          userId,
+          validated.assets,
+          deps
+        );
       } catch (assetErr) {
-        await releaseClaim();
-        const code =
-          assetErr instanceof AssetValidationError
-            ? assetErr.code
-            : 'INVALID_ASSETS';
-        const message =
-          assetErr instanceof Error ? assetErr.message : String(assetErr);
-        return errorResult(400, code, message);
+        if (assetErr instanceof AssetReferenceError) {
+          await releaseClaim();
+          return errorResult(
+            assetErr.statusCode,
+            assetErr.code,
+            assetErr.message
+          );
+        }
+        if (assetErr instanceof AssetValidationError) {
+          await releaseClaim();
+          return errorResult(HTTP_BAD_REQUEST, assetErr.code, assetErr.message);
+        }
+        throw assetErr;
       }
     }
 

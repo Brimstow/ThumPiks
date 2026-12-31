@@ -23,6 +23,10 @@ export interface StorageUploadOptions {
   tags?: string[];
   /** Explicit allowlist of Cloudinary resource formats */
   allowedFormats?: string[];
+  /** Run built-in face detection on upload */
+  faces?: boolean;
+  /** Run built-in image quality analysis on upload */
+  qualityAnalysis?: boolean;
   /** Additional metadata */
   metadata?: Record<string, string>;
 }
@@ -59,6 +63,10 @@ export interface StorageUploadResult {
   createdAt: Date;
   /** Expiration timestamp if temporary */
   expiresAt?: Date;
+  /** Detected face bounding boxes [x, y, width, height] when face detection ran */
+  faces?: number[][];
+  /** Focus quality score (0..1) when quality analysis ran */
+  qualityScore?: number;
   /** Original response from provider */
   rawResponse?: unknown;
 }
@@ -68,6 +76,8 @@ export interface StorageDeleteOptions {
   resourceType?: 'image' | 'video' | 'raw';
   /** Delivery type: upload (public), authenticated, or private */
   deliveryType?: 'upload' | 'authenticated' | 'private';
+  /** Invalidate CDN cache on delete (defaults to true) */
+  invalidate?: boolean;
 }
 
 export interface StorageDeleteResult {

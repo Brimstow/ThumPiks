@@ -17,6 +17,17 @@ jest.mock('../../storage/cloudinary.provider', () => ({
 // Mock uuid
 jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid-1234') }));
 
+// Mock sharp-semaphore util so fake test buffers don't hit setup.ts's stubbed sharp mock
+jest.mock('../../../utils/sharp-semaphore.util', () => ({
+  sanitizeRasterImageBuffer: jest.fn(async (buf: Buffer) => ({
+    buffer: buf,
+    format: 'jpeg',
+    mimeType: 'image/jpeg',
+    width: 400,
+    height: 400,
+  })),
+}));
+
 import { UserAssetService, getUserAssetService } from '../user-asset.service';
 
 // Build a stable prisma mock and inject it via constructor
@@ -72,8 +83,13 @@ describe('UserAssetService', () => {
     mockPrisma.userAsset.findMany.mockResolvedValue([mockAsset]);
     mockPrisma.userAsset.findUnique.mockResolvedValue(mockAsset);
     mockPrisma.userAsset.delete.mockResolvedValue(mockAsset);
-    mockPrisma.userAsset.aggregate.mockResolvedValue({ _sum: { sizeBytes: 204800 }, _count: 1 });
-    mockPrisma.userAsset.groupBy.mockResolvedValue([{ type: 'face', _count: 2 }]);
+    mockPrisma.userAsset.aggregate.mockResolvedValue({
+      _sum: { sizeBytes: 204800 },
+      _count: 1,
+    });
+    mockPrisma.userAsset.groupBy.mockResolvedValue([
+      { type: 'face', _count: 2 },
+    ]);
   });
 
   describe('uploadAsset', () => {
@@ -123,7 +139,11 @@ describe('UserAssetService', () => {
     it('handles all asset types with correct folder', async () => {
       for (const type of ['face', 'background', 'logo', 'other'] as const) {
         mockCloudinary.uploadFromBuffer.mockClear();
-        await service.uploadAsset({ userId: 'user-abc', type, buffer: Buffer.from('img') });
+        await service.uploadAsset({
+          userId: 'user-abc',
+          type,
+          buffer: Buffer.from('img'),
+        });
         expect(mockCloudinary.uploadFromBuffer).toHaveBeenCalledWith(
           expect.any(Buffer),
           expect.objectContaining({ folder: `user-assets/user-abc/${type}s` })
@@ -183,18 +203,27 @@ describe('UserAssetService', () => {
       const result = await service.deleteAsset('mock-uuid-1234', 'user-abc');
 
       expect(mockCloudinary.delete).toHaveBeenCalledWith(mockAsset.publicId);
-      expect(mockPrisma.userAsset.delete).toHaveBeenCalledWith({ where: { id: 'mock-uuid-1234' } });
+      expect(mockPrisma.userAsset.delete).toHaveBeenCalledWith({
+        where: { id: 'mock-uuid-1234' },
+      });
       expect(result).toEqual({ success: true });
     });
 
     it('throws when asset not found', async () => {
       mockPrisma.userAsset.findUnique.mockResolvedValue(null);
-      await expect(service.deleteAsset('bad-id', 'user-abc')).rejects.toThrow('Asset not found');
+      await expect(service.deleteAsset('bad-id', 'user-abc')).rejects.toThrow(
+        'Asset not found'
+      );
     });
 
     it('throws when user does not own asset', async () => {
-      mockPrisma.userAsset.findUnique.mockResolvedValue({ ...mockAsset, userId: 'other-user' });
-      await expect(service.deleteAsset('mock-uuid-1234', 'user-abc')).rejects.toThrow('Forbidden');
+      mockPrisma.userAsset.findUnique.mockResolvedValue({
+        ...mockAsset,
+        userId: 'other-user',
+      });
+      await expect(
+        service.deleteAsset('mock-uuid-1234', 'user-abc')
+      ).rejects.toThrow('Forbidden');
     });
 
     it('continues with DB delete even if cloudinary delete fails', async () => {
@@ -212,7 +241,10 @@ describe('UserAssetService', () => {
     });
 
     it('returns 0 bytes when user has no assets', async () => {
-      mockPrisma.userAsset.aggregate.mockResolvedValue({ _sum: { sizeBytes: null }, _count: 0 });
+      mockPrisma.userAsset.aggregate.mockResolvedValue({
+        _sum: { sizeBytes: null },
+        _count: 0,
+      });
       const result = await service.getStorageUsage('user-abc');
       expect(result).toEqual({ totalBytes: 0, count: 0 });
     });
