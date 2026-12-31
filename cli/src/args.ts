@@ -179,6 +179,8 @@ Commands:
   export <thumbnailId> --out <file.png> [--width N] [--height N]
   edit <thumbnailId> --scope <text|scrim|logo|screenshot|callout|expression|bg|relight> [options]
     --text <text> | --preset <beast|fire|neon|clean|marker> | --lane <left-third|right-third|top-band|bottom-band>
+    --accent-word <word> | --accent-color <#RRGGBB> | --pill-color <#RRGGBB> | --tilt <-15..15> | --italic | --lift-shadow
+    --stroke-weight <none|hairline|thin|bold|heavy> | --fill-style <solid|gold-gradient|fire-gradient|ice-gradient> | --emphasis <accent-word-color|accent-word-pill|scale-hierarchy|line-split|weight-hierarchy|multi-line-rhythm|clean-impact> | --shadow-style <hard-sticker|soft-lift|dual|extrude-3d> | --stroke-style <dark|white-sticker> | --case-style <uppercase|mixed> | --text-depth <front|behind-subject> | --font-family <auto|Anton|Bebas Neue|Montserrat|Bangers|Playfair Display> | --accent-decoration <none|brush-underline> | --sub-badge-style <pill|jagged-brush|editorial-card> | --frame-style <none|outer-border|header-bar|editorial-card> | --frame-color <#RRGGBB> | --theme <dark|light> | --sub-badge <text>
     --scrim-opacity <0-1> | --scrim-direction <left|right|top|bottom> | --scrim-color <#RRGGBB>
     --asset <path> | --remove | --callout-style <arrow-bold|circle-highlight|strikethrough|marker-box>
     --prompt <text> | --tier <flash|standard|pro> | --out <file.png> [--idempotency-key <key>]
@@ -918,6 +920,26 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       text: { type: 'string' },
       preset: { type: 'string' },
       lane: { type: 'string' },
+      'accent-word': { type: 'string' },
+      'accent-color': { type: 'string' },
+      'pill-color': { type: 'string' },
+      tilt: { type: 'string' },
+      italic: { type: 'boolean' },
+      'lift-shadow': { type: 'boolean' },
+      'stroke-weight': { type: 'string' },
+      'fill-style': { type: 'string' },
+      emphasis: { type: 'string' },
+      'shadow-style': { type: 'string' },
+      'stroke-style': { type: 'string' },
+      'case-style': { type: 'string' },
+      'text-depth': { type: 'string' },
+      'font-family': { type: 'string' },
+      'accent-decoration': { type: 'string' },
+      'sub-badge-style': { type: 'string' },
+      'frame-style': { type: 'string' },
+      'frame-color': { type: 'string' },
+      theme: { type: 'string' },
+      'sub-badge': { type: 'string' },
       'scrim-opacity': { type: 'string' },
       'scrim-direction': { type: 'string' },
       'scrim-color': { type: 'string' },
@@ -971,6 +993,78 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       );
     }
 
+    const rawTilt = getStringFlag(sub.values, 'tilt');
+    let tilt: number | undefined;
+    if (rawTilt !== undefined) {
+      const n = Number(rawTilt);
+      if (!Number.isFinite(n) || n < -15 || n > 15) {
+        throw new CliError('--tilt must be a number between -15 and 15.', {
+          code: 'INVALID_ARGUMENTS',
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      tilt = n;
+    }
+
+    const rawTextDepth = getStringFlag(sub.values, 'text-depth')?.trim().toLowerCase();
+    if (
+      rawTextDepth !== undefined &&
+      rawTextDepth !== 'front' &&
+      rawTextDepth !== 'behind-subject'
+    ) {
+      throw new CliError(
+        `Invalid --text-depth "${rawTextDepth}". Expected "front" or "behind-subject".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const rawAccentDec = getStringFlag(sub.values, 'accent-decoration')?.trim().toLowerCase();
+    if (
+      rawAccentDec !== undefined &&
+      rawAccentDec !== 'none' &&
+      rawAccentDec !== 'brush-underline'
+    ) {
+      throw new CliError(
+        `Invalid --accent-decoration "${rawAccentDec}". Expected "none" or "brush-underline".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const rawBadgeStyle = getStringFlag(sub.values, 'sub-badge-style')?.trim().toLowerCase();
+    if (
+      rawBadgeStyle !== undefined &&
+      rawBadgeStyle !== 'pill' &&
+      rawBadgeStyle !== 'jagged-brush' &&
+      rawBadgeStyle !== 'editorial-card'
+    ) {
+      throw new CliError(
+        `Invalid --sub-badge-style "${rawBadgeStyle}". Expected "pill", "jagged-brush", or "editorial-card".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const rawFrameStyle = getStringFlag(sub.values, 'frame-style')?.trim().toLowerCase();
+    if (
+      rawFrameStyle !== undefined &&
+      rawFrameStyle !== 'none' &&
+      rawFrameStyle !== 'outer-border' &&
+      rawFrameStyle !== 'header-bar' &&
+      rawFrameStyle !== 'editorial-card'
+    ) {
+      throw new CliError(
+        `Invalid --frame-style "${rawFrameStyle}". Expected "none", "outer-border", "header-bar", or "editorial-card".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const rawTheme = getStringFlag(sub.values, 'theme')?.trim().toLowerCase();
+    if (rawTheme !== undefined && rawTheme !== 'dark' && rawTheme !== 'light') {
+      throw new CliError(
+        `Invalid --theme "${rawTheme}". Expected "dark" or "light".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
     const scrimOpacity = parseUnit('scrim-opacity');
     const x = parseUnit('x');
     const y = parseUnit('y');
@@ -995,6 +1089,50 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(getStringFlag(sub.values, 'text') ? { text: getStringFlag(sub.values, 'text') } : {}),
         ...(getStringFlag(sub.values, 'preset') ? { preset: getStringFlag(sub.values, 'preset') } : {}),
         ...(getStringFlag(sub.values, 'lane') ? { lane: getStringFlag(sub.values, 'lane') } : {}),
+        ...(getStringFlag(sub.values, 'accent-word')
+          ? { accentWord: getStringFlag(sub.values, 'accent-word') }
+          : {}),
+        ...(getStringFlag(sub.values, 'accent-color')
+          ? { accentColor: getStringFlag(sub.values, 'accent-color') }
+          : {}),
+        ...(getStringFlag(sub.values, 'pill-color')
+          ? { pillColor: getStringFlag(sub.values, 'pill-color') }
+          : {}),
+        ...(tilt !== undefined ? { tilt } : {}),
+        ...(getBoolFlag(sub.values, 'italic') ? { italic: true } : {}),
+        ...(getBoolFlag(sub.values, 'lift-shadow') ? { liftShadow: true } : {}),
+        ...(getStringFlag(sub.values, 'stroke-weight')
+          ? { strokeWeight: getStringFlag(sub.values, 'stroke-weight') }
+          : {}),
+        ...(getStringFlag(sub.values, 'fill-style')
+          ? { fillStyle: getStringFlag(sub.values, 'fill-style') }
+          : {}),
+        ...(getStringFlag(sub.values, 'emphasis')
+          ? { emphasisStrategy: getStringFlag(sub.values, 'emphasis') }
+          : {}),
+        ...(getStringFlag(sub.values, 'shadow-style')
+          ? { shadowStyle: getStringFlag(sub.values, 'shadow-style') }
+          : {}),
+        ...(getStringFlag(sub.values, 'stroke-style')
+          ? { strokeStyle: getStringFlag(sub.values, 'stroke-style') }
+          : {}),
+        ...(getStringFlag(sub.values, 'case-style')
+          ? { caseStyle: getStringFlag(sub.values, 'case-style') }
+          : {}),
+        ...(rawTextDepth !== undefined ? { textDepth: rawTextDepth } : {}),
+        ...(getStringFlag(sub.values, 'font-family')
+          ? { fontFamily: getStringFlag(sub.values, 'font-family') }
+          : {}),
+        ...(rawAccentDec !== undefined ? { accentDecoration: rawAccentDec } : {}),
+        ...(rawBadgeStyle !== undefined ? { subBadgeStyle: rawBadgeStyle } : {}),
+        ...(rawFrameStyle !== undefined ? { frameStyle: rawFrameStyle } : {}),
+        ...(getStringFlag(sub.values, 'frame-color')
+          ? { frameColor: getStringFlag(sub.values, 'frame-color') }
+          : {}),
+        ...(rawTheme !== undefined ? { theme: rawTheme } : {}),
+        ...(getStringFlag(sub.values, 'sub-badge') !== undefined
+          ? { subBadge: getStringFlag(sub.values, 'sub-badge') }
+          : {}),
         ...(scrimOpacity !== undefined ? { scrimOpacity } : {}),
         ...(getStringFlag(sub.values, 'scrim-direction')
           ? { scrimDirection: getStringFlag(sub.values, 'scrim-direction') }

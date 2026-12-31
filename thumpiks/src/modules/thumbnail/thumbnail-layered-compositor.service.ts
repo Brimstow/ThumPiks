@@ -8,17 +8,28 @@
  * containers without OS `fontconfig` dependencies.
  */
 
+import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
 import type { Prisma } from '@prisma/client';
 import type {
   AssetSlot,
+  GraphicFrameStyle,
+  HeadlineAccentDecoration,
+  HeadlineFillStyle,
+  HeadlineFontChoice,
+  HeadlineTextDepth,
+  HeadlineTilt,
   PlannedBet,
+  SubBadgeStyle,
   TextLane,
   TextPresetId,
+  ThumbnailThemeMode,
+  TypographyDna,
 } from './thumbnail-planner.service';
 import type { CanvasDocument } from './types';
+import { logger } from '../../utils/logger';
 
 if (typeof sharp.cache === 'function') {
   sharp.cache(false);
@@ -45,15 +56,336 @@ export const BUNDLED_FONT_FILES = [
   path.join(FONT_DIR, 'Montserrat-Regular.ttf'),
   path.join(FONT_DIR, 'Montserrat-Bold.ttf'),
   path.join(FONT_DIR, 'Montserrat-Black.ttf'),
+  path.join(FONT_DIR, 'Bangers-Regular.ttf'),
+  path.join(FONT_DIR, 'PlayfairDisplay-Bold.ttf'),
+  path.join(FONT_DIR, 'PlayfairDisplay-Black.ttf'),
 ];
 
-interface TextPresetStyle {
-  fontFamily: 'Anton' | 'Bebas Neue' | 'Montserrat';
+export type BundledFontFamily =
+  | 'Anton'
+  | 'Bebas Neue'
+  | 'Montserrat'
+  | 'Bangers'
+  | 'Playfair Display';
+
+export interface FrameBorderConfig {
+  color: string;
+  thickness: number;
+  radius: number;
+}
+
+export interface HeaderBarConfig {
+  color: string;
+  height: number;
+  accentLineColor?: string | undefined;
+}
+
+export interface BackingCardConfig {
+  color: string;
+  opacity?: number | undefined;
+  radius?: number | undefined;
+  borderColor?: string | undefined;
+}
+
+export interface TextPresetStyle {
+  fontFamily: BundledFontFamily;
   fill: string;
   stroke: string;
   strokeWidth: number;
   highlightBg?: string;
   hardShadow: { offsetX: number; offsetY: number; color: string };
+}
+
+export interface TextFillGradient {
+  top: string;
+  bottom: string;
+}
+
+export interface TextExtrude3d {
+  depth: number;
+  dx: number;
+  dy: number;
+  color?: string | undefined;
+}
+
+export function darkenHexColor(hex: string, factor = 0.42): string {
+  const trimmed = hex.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) return '#1F2937';
+  const f = Math.max(0, Math.min(1, factor));
+  if (hexRelativeLuminance(trimmed) > 0.9) {
+    const v = Math.max(0, Math.min(255, Math.round(55 + f * 190)))
+      .toString(16)
+      .padStart(2, '0');
+    return `#${v}${v}${v}`;
+  }
+  const toHex = (v: number): string =>
+    Math.max(0, Math.min(255, Math.round(v)))
+      .toString(16)
+      .padStart(2, '0');
+  const r = parseInt(trimmed.slice(1, 3), 16);
+  const g = parseInt(trimmed.slice(3, 5), 16);
+  const b = parseInt(trimmed.slice(5, 7), 16);
+  // Warm yellows/golds decay G & B faster so shadows turn rich golden-bronze instead of olive mud
+  if (r > 180 && g > 140 && b < 110) {
+    return `#${toHex(r * f)}${toHex(g * f ** 1.38)}${toHex(b * f ** 1.85)}`;
+  }
+  return `#${toHex(r * f)}${toHex(g * f ** 1.12)}${toHex(b * f ** 1.12)}`;
+}
+
+export function extrudeStepColor(
+  baseHex: string,
+  step: number,
+  depth: number,
+  overrideColor?: string
+): string {
+  const t = depth <= 1 ? 1 : (step - 1) / (depth - 1);
+  if (overrideColor && HEX_COLOR_RE.test(overrideColor.trim())) {
+    return darkenHexColor(overrideColor.trim(), 1 - t * 0.45);
+  }
+  return darkenHexColor(baseHex, 0.54 - t * 0.36);
+}
+
+export function subtleSurfaceGradient(hex: string): TextFillGradient | null {
+  const trimmed = hex.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) return null;
+  const lum = hexRelativeLuminance(trimmed);
+  if (Number.isNaN(lum) || lum < 0.12) return null;
+  if (lum > 0.9) return { top: '#FFFFFF', bottom: '#E2E8F0' };
+  const lift = (v: number): string =>
+    Math.max(0, Math.min(255, Math.round(v + (255 - v) * 0.16)))
+      .toString(16)
+      .padStart(2, '0');
+  const r = parseInt(trimmed.slice(1, 3), 16);
+  const g = parseInt(trimmed.slice(3, 5), 16);
+  const b = parseInt(trimmed.slice(5, 7), 16);
+  return {
+    top: `#${lift(r)}${lift(g)}${lift(b)}`,
+    bottom: darkenHexColor(trimmed, 0.85),
+  };
+}
+
+export const FILL_GRADIENT_PRESETS: Record<
+  Exclude<HeadlineFillStyle, 'solid'>,
+  TextFillGradient
+> = {
+  'gold-gradient': { top: '#FFF380', bottom: '#F59E0B' },
+  'fire-gradient': { top: '#FF6B4A', bottom: '#DC2626' },
+  'ice-gradient': { top: '#E0F2FE', bottom: '#38BDF8' },
+};
+
+export interface TextStyleRunSpec {
+  start: number;
+  end: number;
+  fill?: string | undefined;
+  fillGradient?: TextFillGradient | undefined;
+  strokeColor?: string | undefined;
+  highlightBg?: string | undefined;
+  highlightPadX?: number | undefined;
+  highlightPadY?: number | undefined;
+  highlightRadius?: number | undefined;
+  fontWeight?: number | undefined;
+  fontStyle?: 'normal' | 'italic' | undefined;
+  fontScale?: number | undefined;
+}
+
+interface ParsedTtfMetrics {
+  unitsPerEm: number;
+  advanceWidths: number[];
+  cmap: Map<number, number>;
+}
+
+const ttfMetricsCache = new Map<string, ParsedTtfMetrics | null>();
+
+function resolveBundledFontPath(
+  fontFamily: string,
+  fontWeight: number
+): string {
+  const fam = fontFamily.toLowerCase();
+  if (fam.includes('bebas')) {
+    return path.join(FONT_DIR, 'BebasNeue-Regular.ttf');
+  }
+  if (fam.includes('bangers')) {
+    return path.join(FONT_DIR, 'Bangers-Regular.ttf');
+  }
+  if (fam.includes('playfair')) {
+    if (fontWeight >= 800) {
+      return path.join(FONT_DIR, 'PlayfairDisplay-Black.ttf');
+    }
+    return path.join(FONT_DIR, 'PlayfairDisplay-Bold.ttf');
+  }
+  if (fam.includes('montserrat')) {
+    if (fontWeight >= 800) return path.join(FONT_DIR, 'Montserrat-Black.ttf');
+    if (fontWeight >= 600) return path.join(FONT_DIR, 'Montserrat-Bold.ttf');
+    return path.join(FONT_DIR, 'Montserrat-Regular.ttf');
+  }
+  return path.join(FONT_DIR, 'Anton-Regular.ttf');
+}
+
+function parseTtfMetricsFromBuffer(buf: Buffer): ParsedTtfMetrics | null {
+  if (buf.length < 12) return null;
+  const numTables = buf.readUInt16BE(4);
+  const tables = new Map<string, { offset: number; length: number }>();
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    if (rec + 16 > buf.length) return null;
+    const tag = buf.slice(rec, rec + 4).toString('ascii');
+    tables.set(tag, {
+      offset: buf.readUInt32BE(rec + 8),
+      length: buf.readUInt32BE(rec + 12),
+    });
+  }
+  const head = tables.get('head');
+  const hhea = tables.get('hhea');
+  const hmtx = tables.get('hmtx');
+  const maxp = tables.get('maxp');
+  const cmapTable = tables.get('cmap');
+  if (!head || !hhea || !hmtx || !maxp || !cmapTable) return null;
+  if (head.offset + 20 > buf.length || hhea.offset + 36 > buf.length) {
+    return null;
+  }
+  if (maxp.offset + 6 > buf.length || cmapTable.offset + 4 > buf.length) {
+    return null;
+  }
+
+  const unitsPerEm = buf.readUInt16BE(head.offset + 18);
+  const numGlyphs = buf.readUInt16BE(maxp.offset + 4);
+  const numberOfHMetrics = buf.readUInt16BE(hhea.offset + 34);
+  if (!unitsPerEm || !numGlyphs || !numberOfHMetrics) return null;
+
+  const advanceWidths: number[] = [];
+  let lastAdvance = 0;
+  for (let g = 0; g < numGlyphs; g += 1) {
+    if (g < numberOfHMetrics) {
+      const pos = hmtx.offset + g * 4;
+      if (pos + 2 > buf.length) break;
+      lastAdvance = buf.readUInt16BE(pos);
+    }
+    advanceWidths.push(lastAdvance);
+  }
+
+  const numSubtables = buf.readUInt16BE(cmapTable.offset + 2);
+  let fmt12Offset: number | null = null;
+  let fmt4Offset: number | null = null;
+  for (let i = 0; i < numSubtables; i += 1) {
+    const rec = cmapTable.offset + 4 + i * 8;
+    if (rec + 8 > buf.length) break;
+    const platformId = buf.readUInt16BE(rec);
+    const encodingId = buf.readUInt16BE(rec + 2);
+    const subOffset = cmapTable.offset + buf.readUInt32BE(rec + 4);
+    if (subOffset + 4 > buf.length) continue;
+    const format = buf.readUInt16BE(subOffset);
+    if (
+      format === 12 &&
+      (platformId === 0 || (platformId === 3 && encodingId === 10))
+    ) {
+      fmt12Offset = subOffset;
+    } else if (
+      format === 4 &&
+      (platformId === 0 || (platformId === 3 && encodingId === 1))
+    ) {
+      fmt4Offset = subOffset;
+    }
+  }
+
+  const cmap = new Map<number, number>();
+  if (fmt12Offset !== null && fmt12Offset + 16 <= buf.length) {
+    const numGroups = buf.readUInt32BE(fmt12Offset + 12);
+    for (let i = 0; i < numGroups; i += 1) {
+      const g = fmt12Offset + 16 + i * 12;
+      if (g + 12 > buf.length) break;
+      const startChar = buf.readUInt32BE(g);
+      const endChar = buf.readUInt32BE(g + 4);
+      const startGlyph = buf.readUInt32BE(g + 8);
+      if (endChar - startChar > 0x10000) continue;
+      for (let cp = startChar; cp <= endChar; cp += 1) {
+        if (cp <= 0xffff) cmap.set(cp, startGlyph + (cp - startChar));
+      }
+    }
+  } else if (fmt4Offset !== null && fmt4Offset + 14 <= buf.length) {
+    const segCountX2 = buf.readUInt16BE(fmt4Offset + 6);
+    const segCount = segCountX2 / 2;
+    const endCodeStart = fmt4Offset + 14;
+    const startCodeStart = endCodeStart + segCountX2 + 2;
+    const idDeltaStart = startCodeStart + segCountX2;
+    const idRangeOffsetStart = idDeltaStart + segCountX2;
+    if (idRangeOffsetStart + segCountX2 <= buf.length) {
+      for (let i = 0; i < segCount; i += 1) {
+        const endCode = buf.readUInt16BE(endCodeStart + i * 2);
+        const startCode = buf.readUInt16BE(startCodeStart + i * 2);
+        if (startCode === 0xffff) break;
+        const idDelta = buf.readInt16BE(idDeltaStart + i * 2);
+        const idRangePos = idRangeOffsetStart + i * 2;
+        const idRangeOffset = buf.readUInt16BE(idRangePos);
+        for (let cp = startCode; cp <= endCode; cp += 1) {
+          let gid = 0;
+          if (idRangeOffset === 0) {
+            gid = (cp + idDelta) & 0xffff;
+          } else {
+            const gPos = idRangePos + idRangeOffset + (cp - startCode) * 2;
+            if (gPos + 2 <= buf.length) {
+              const rawGid = buf.readUInt16BE(gPos);
+              if (rawGid !== 0) gid = (rawGid + idDelta) & 0xffff;
+            }
+          }
+          if (gid !== 0) cmap.set(cp, gid);
+        }
+      }
+    }
+  }
+
+  return { unitsPerEm, advanceWidths, cmap };
+}
+
+function getBundledTtfMetrics(
+  fontFamily: string,
+  fontWeight: number
+): ParsedTtfMetrics | null {
+  const fontPath = resolveBundledFontPath(fontFamily, fontWeight);
+  const cached = ttfMetricsCache.get(fontPath);
+  if (cached !== undefined) return cached;
+  try {
+    const parsed = parseTtfMetricsFromBuffer(fs.readFileSync(fontPath));
+    ttfMetricsCache.set(fontPath, parsed);
+    return parsed;
+  } catch {
+    ttfMetricsCache.set(fontPath, null);
+    return null;
+  }
+}
+
+/**
+ * Measure exact rendered horizontal advance width (px) for text using the
+ * bundled static TTF `cmap` + `hmtx` tables (matching Resvg & Canvas 2D).
+ */
+export function measureBundledTextWidth(
+  text: string,
+  fontFamily: string,
+  fontWeight: number,
+  fontSize: number,
+  letterSpacing = 0
+): number {
+  if (!text) return 0;
+  const metrics = getBundledTtfMetrics(fontFamily, fontWeight);
+  const chars = Array.from(text);
+  if (!metrics) {
+    return (
+      chars.length * fontSize * 0.58 +
+      Math.max(0, chars.length - 1) * letterSpacing
+    );
+  }
+  const scale = fontSize / metrics.unitsPerEm;
+  const fallbackAdv = metrics.advanceWidths[0] ?? metrics.unitsPerEm * 0.55;
+  let totalUnits = 0;
+  for (const ch of chars) {
+    const cp = ch.codePointAt(0) ?? 32;
+    const gid = metrics.cmap.get(cp);
+    const adv =
+      gid !== undefined && metrics.advanceWidths[gid] !== undefined
+        ? metrics.advanceWidths[gid]!
+        : fallbackAdv;
+    totalUnits += adv;
+  }
+  return totalUnits * scale + Math.max(0, chars.length - 1) * letterSpacing;
 }
 
 export const TEXT_PRESET_STYLES: Record<TextPresetId, TextPresetStyle> = {
@@ -103,6 +435,9 @@ export interface BuildLayeredCanvasDocumentParams {
   logoAspectRatio?: number;
   screenshotAspectRatio?: number;
   faceBoxes?: BoxRect[];
+  foregroundSubjectUrl?: string;
+  foregroundPlateHash?: string;
+  textDepthOverride?: HeadlineTextDepth;
 }
 
 interface ScrimSpec {
@@ -157,7 +492,25 @@ const MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST = 3.0;
 const DEFAULT_SCRIM_OPACITY = 0.85;
 export const SCRIM_MID_STOP_RATIO = 0.7;
 export const SCRIM_MID_OPACITY_FACTOR = 0.78;
-const SCRIM_FAR_EDGE_COVERAGE_DIVISOR = 0.68;
+/**
+ * 11-stop hybrid eased scrim alpha ramp (Andreas Larsen easing-gradient pattern):
+ * holds strong contrast beneath headline text (`0..0.45`), then feathers smoothly
+ * (`d(alpha)/du -> 0`) across `0.45..1.0` to eliminate visible Mach banding.
+ */
+export const SCRIM_EASING_STOPS: ReadonlyArray<readonly [number, number]> = [
+  [0.0, 1.0],
+  [0.25, 0.94],
+  [0.45, 0.86],
+  [0.55, 0.8],
+  [0.65, 0.62],
+  [0.74, 0.42],
+  [0.82, 0.24],
+  [0.89, 0.11],
+  [0.94, 0.04],
+  [0.975, 0.01],
+  [1.0, 0.0],
+];
+const SCRIM_FAR_EDGE_COVERAGE_DIVISOR = 0.52;
 const MAX_SCRIM_COVERAGE = 0.95;
 
 /**
@@ -194,9 +547,24 @@ export function hexContrastRatio(hexA: string, hexB: string): number {
  */
 export function resolveSafeScrimColor(
   candidate?: string | undefined,
-  fallback = '#090B10'
+  fallback = '#090B10',
+  theme: ThumbnailThemeMode = 'dark'
 ): string {
   const trimmed = candidate?.trim();
+  if (theme === 'light') {
+    if (
+      trimmed &&
+      HEX_COLOR_RE.test(trimmed) &&
+      hexRelativeLuminance(trimmed) >= 0.78
+    ) {
+      return trimmed;
+    }
+    return fallback &&
+      HEX_COLOR_RE.test(fallback) &&
+      hexRelativeLuminance(fallback) >= 0.78
+      ? fallback
+      : '#FFFFFF';
+  }
   if (
     trimmed &&
     HEX_COLOR_RE.test(trimmed) &&
@@ -215,6 +583,7 @@ export interface ResolveHeadlineFillOptions {
   scrimColor: string;
   scrimOpacity?: number | undefined;
   highlightBg?: string | undefined;
+  theme?: ThumbnailThemeMode | undefined;
 }
 
 /**
@@ -225,6 +594,22 @@ function blendScrimOverWhite(scrimHex: string, opacity: number): string {
   const alpha = Math.max(0, Math.min(1, opacity));
   const blend = (channel: number): string =>
     Math.round(channel * alpha + 255 * (1 - alpha))
+      .toString(16)
+      .padStart(2, '0');
+  const r = parseInt(scrimHex.slice(1, 3), 16);
+  const g = parseInt(scrimHex.slice(3, 5), 16);
+  const b = parseInt(scrimHex.slice(5, 7), 16);
+  return `#${blend(r)}${blend(g)}${blend(b)}`;
+}
+
+/**
+ * Blend a translucent light scrim over pure black (`#000000`) to model
+ * worst-case dark photographic backgrounds beneath light-mode ink.
+ */
+function blendScrimOverBlack(scrimHex: string, opacity: number): string {
+  const alpha = Math.max(0, Math.min(1, opacity));
+  const blend = (channel: number): string =>
+    Math.round(channel * alpha)
       .toString(16)
       .padStart(2, '0');
   const r = parseInt(scrimHex.slice(1, 3), 16);
@@ -260,8 +645,8 @@ function headlineFarEdgeFraction(
 }
 
 /**
- * Evaluate the effective scrim alpha at the headline box's farthest edge along
- * the 3-stop gradient (`0 -> opacity`, `0.70*cov -> 0.78*opacity`, `cov -> 0`).
+ * Evaluate the effective scrim alpha at the headline box's farthest edge by
+ * piecewise-linearly interpolating `SCRIM_EASING_STOPS` (matching rendered SVG).
  */
 export function scrimOpacityAtHeadlineFarEdge(
   scrim: ScrimSpec,
@@ -273,15 +658,15 @@ export function scrimOpacityAtHeadlineFarEdge(
   const u = farFrac / cov;
   if (u <= 0) return opacity;
   if (u >= 1) return 0;
-  if (u <= SCRIM_MID_STOP_RATIO) {
-    return (
-      opacity *
-      (1 - (1 - SCRIM_MID_OPACITY_FACTOR) * (u / SCRIM_MID_STOP_RATIO))
-    );
+  for (let i = 1; i < SCRIM_EASING_STOPS.length; i += 1) {
+    const [u0, a0] = SCRIM_EASING_STOPS[i - 1]!;
+    const [u1, a1] = SCRIM_EASING_STOPS[i]!;
+    if (u <= u1) {
+      const t = u1 === u0 ? 0 : (u - u0) / (u1 - u0);
+      return opacity * (a0 + (a1 - a0) * t);
+    }
   }
-  return (
-    opacity * SCRIM_MID_OPACITY_FACTOR * ((1 - u) / (1 - SCRIM_MID_STOP_RATIO))
-  );
+  return 0;
 }
 
 /**
@@ -294,6 +679,52 @@ export function scrimOpacityAtHeadlineFarEdge(
 export function resolveHighContrastHeadlineFill(
   options: ResolveHeadlineFillOptions
 ): string {
+  const theme: ThumbnailThemeMode = options.theme ?? 'dark';
+  if (theme === 'light') {
+    const scrim = resolveSafeScrimColor(options.scrimColor, '#FFFFFF', 'light');
+    const blendedScrim = blendScrimOverBlack(
+      scrim,
+      options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY
+    );
+    const lightCandidates = [
+      options.candidatePrimary,
+      '#0A0A0A',
+      '#111827',
+      '#1E293B',
+    ];
+    let bestLightFallback = '#0A0A0A';
+    let bestLightScore = -1;
+    let bestLightMatchesScrim = false;
+    for (const raw of lightCandidates) {
+      const candidate = raw?.trim();
+      if (!candidate || !HEX_COLOR_RE.test(candidate)) continue;
+      const passesScrim =
+        hexContrastRatio(candidate, scrim) >= MIN_HEADLINE_CONTRAST_RATIO;
+      const blendedContrast = hexContrastRatio(candidate, blendedScrim);
+      if (
+        (passesScrim && !bestLightMatchesScrim) ||
+        (passesScrim === bestLightMatchesScrim &&
+          blendedContrast > bestLightScore)
+      ) {
+        bestLightMatchesScrim = passesScrim;
+        bestLightScore = blendedContrast;
+        bestLightFallback = candidate;
+      }
+      if (!passesScrim) continue;
+      if (blendedContrast < MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST) {
+        continue;
+      }
+      return candidate;
+    }
+    logger.warn('Light headline fill fell back to highest-contrast candidate', {
+      scrim,
+      scrimOpacity: options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY,
+      fallback: bestLightFallback,
+      blendedContrast: Number(bestLightScore.toFixed(2)),
+    });
+    return bestLightFallback;
+  }
+
   const stroke = HEX_COLOR_RE.test(options.strokeColor.trim())
     ? options.strokeColor.trim()
     : '#0A0A0A';
@@ -315,67 +746,102 @@ export function resolveHighContrastHeadlineFill(
     '#FACC15',
   ];
 
+  let bestFallback = '#FFFFFF';
+  let bestFallbackScore = -1;
+  let bestFallbackPassesBase = false;
   for (const raw of candidates) {
     const candidate = raw?.trim();
     if (!candidate || !HEX_COLOR_RE.test(candidate)) continue;
-    if (hexContrastRatio(candidate, stroke) < MIN_HEADLINE_CONTRAST_RATIO) {
-      continue;
-    }
-    if (hexContrastRatio(candidate, scrim) < MIN_HEADLINE_CONTRAST_RATIO) {
-      continue;
-    }
+    const passesBase =
+      hexContrastRatio(candidate, stroke) >= MIN_HEADLINE_CONTRAST_RATIO &&
+      hexContrastRatio(candidate, scrim) >= MIN_HEADLINE_CONTRAST_RATIO &&
+      (!pill ||
+        hexContrastRatio(candidate, pill) >= MIN_HEADLINE_CONTRAST_RATIO);
+    const blendedContrast = hexContrastRatio(candidate, blendedScrim);
     if (
-      !pill &&
-      hexContrastRatio(candidate, blendedScrim) <
-        MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+      (passesBase && !bestFallbackPassesBase) ||
+      (passesBase === bestFallbackPassesBase &&
+        blendedContrast > bestFallbackScore)
     ) {
-      continue;
+      bestFallbackPassesBase = passesBase;
+      bestFallbackScore = blendedContrast;
+      bestFallback = candidate;
     }
-    if (
-      pill &&
-      hexContrastRatio(candidate, pill) < MIN_HEADLINE_CONTRAST_RATIO
-    ) {
+    if (!passesBase) continue;
+    if (!pill && blendedContrast < MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST) {
       continue;
     }
     return candidate;
   }
 
-  return '#FFFFFF';
+  logger.warn('Headline fill fell back to highest-contrast candidate', {
+    scrim,
+    scrimOpacity: options.scrimOpacity ?? DEFAULT_SCRIM_OPACITY,
+    fallback: bestFallback,
+    blendedContrast: Number(bestFallbackScore.toFixed(2)),
+  });
+  return bestFallback;
+}
+
+function resolveLightModeAccentFill(
+  candidate: string | undefined,
+  scrimColor: string
+): string {
+  const safeScrim = resolveSafeScrimColor(scrimColor, '#FFFFFF', 'light');
+  const pool = [
+    candidate,
+    '#059669',
+    '#DC2626',
+    '#2563EB',
+    '#D97706',
+    '#7C3AED',
+  ];
+  for (const raw of pool) {
+    const c = raw?.trim();
+    if (!c || !HEX_COLOR_RE.test(c)) continue;
+    if (hexContrastRatio(c, safeScrim) >= 3.2) return c;
+  }
+  return '#DC2626';
 }
 
 export function scrimSpecForLane(bet: PlannedBet): ScrimSpec {
-  const color = resolveSafeScrimColor(bet.palette.scrimColor, '#090B10');
+  const theme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
+  const color =
+    theme === 'light'
+      ? resolveSafeScrimColor(bet.palette.scrimColor, '#FFFFFF', 'light')
+      : resolveSafeScrimColor(bet.palette.scrimColor, '#05070B');
+  const baseOpacity = theme === 'light' ? 0.92 : 0.85;
   switch (bet.textLane) {
     case 'left-third':
       return {
         direction: 'left',
         color,
-        opacity: 0.85,
-        coverage: 0.62,
+        opacity: baseOpacity,
+        coverage: 0.78,
         targetContrast: 7.0,
       };
     case 'right-third':
       return {
         direction: 'right',
         color,
-        opacity: 0.85,
-        coverage: 0.62,
+        opacity: baseOpacity,
+        coverage: 0.78,
         targetContrast: 7.0,
       };
     case 'top-band':
       return {
         direction: 'top',
         color,
-        opacity: 0.85,
-        coverage: 0.54,
+        opacity: baseOpacity,
+        coverage: 0.68,
         targetContrast: 7.0,
       };
     case 'bottom-band':
       return {
         direction: 'bottom',
         color,
-        opacity: 0.85,
-        coverage: 0.56,
+        opacity: baseOpacity,
+        coverage: 0.7,
         targetContrast: 7.0,
       };
   }
@@ -1369,7 +1835,16 @@ export function reflowOverlaySiblings(
           headlineLayer.fontSize = computeHeadlineFontSize(
             content,
             effectiveLane,
-            settledHeadlineRect
+            settledHeadlineRect,
+            typeof headlineLayer.fontFamily === 'string'
+              ? headlineLayer.fontFamily
+              : 'Anton',
+            typeof headlineLayer.fontWeight === 'number'
+              ? headlineLayer.fontWeight
+              : 400,
+            typeof headlineLayer.letterSpacing === 'number'
+              ? headlineLayer.letterSpacing
+              : -1
           );
         }
       }
@@ -1399,7 +1874,16 @@ export function reflowOverlaySiblings(
           headlineLayer.fontSize = computeHeadlineFontSize(
             content,
             effectiveLane,
-            settledHeadlineRect
+            settledHeadlineRect,
+            typeof headlineLayer.fontFamily === 'string'
+              ? headlineLayer.fontFamily
+              : 'Anton',
+            typeof headlineLayer.fontWeight === 'number'
+              ? headlineLayer.fontWeight
+              : 400,
+            typeof headlineLayer.letterSpacing === 'number'
+              ? headlineLayer.letterSpacing
+              : -1
           );
         }
       }
@@ -1538,35 +2022,54 @@ function paramsOrFallbackLane(lane: TextLane): TextLane {
   return lane;
 }
 
-function computeHeadlineFontSize(
+export function resolveHeadlineMaxChars(
+  rectWidth: number,
+  lane?: TextLane
+): number {
+  if (rectWidth >= 900 || lane === 'top-band') return 24;
+  if (rectWidth >= 780 || lane === 'bottom-band') return 18;
+  return 11;
+}
+
+export function computeHeadlineFontSize(
   headline: string,
   lane: TextLane,
-  rect: BoxRect
+  rect: BoxRect,
+  fontFamily = 'Anton',
+  fontWeight = 400,
+  letterSpacing = -1
 ): number {
-  const maxChars =
-    rect.width >= 800 || lane === 'top-band' || lane === 'bottom-band'
-      ? 18
-      : 11;
+  const maxChars = resolveHeadlineMaxChars(rect.width, lane);
   const lines = wrapHeadlineLines(headline, maxChars);
   const lineCount = Math.max(1, lines.length);
-  const longestLineChars = Math.max(1, ...lines.map(l => l.trim().length));
-  const baseFontSize =
-    lane === 'top-band' || lane === 'bottom-band'
-      ? lineCount === 1
-        ? 108
-        : 88
-      : lineCount === 1
-        ? 104
-        : lineCount === 2
-          ? 92
-          : 74;
-  const maxFontByWidth = Math.floor((rect.width * 1.45) / longestLineChars);
-  const capped = Math.min(baseFontSize, Math.max(40, maxFontByWidth));
-  if (rect.height <= 280) {
-    const maxFontByHeight = Math.floor((rect.height - 16) / (lineCount * 0.96));
-    return Math.max(40, Math.min(capped, maxFontByHeight));
-  }
-  return Math.max(40, capped);
+  const widestAt100 = Math.max(
+    1,
+    ...lines.map(l =>
+      measureBundledTextWidth(
+        l.trim(),
+        fontFamily,
+        fontWeight,
+        100,
+        letterSpacing
+      )
+    )
+  );
+  const maxCap =
+    lineCount === 1 && (lane === 'top-band' || lane === 'bottom-band')
+      ? 188
+      : lane === 'top-band'
+        ? 168
+        : 164;
+  const targetByWidth = Math.floor((rect.width * 0.94) / (widestAt100 / 100));
+  const targetByHeight = Math.floor((rect.height - 12) / (lineCount * 0.9));
+  const fitted = Math.min(maxCap, targetByWidth, targetByHeight);
+  return Math.max(
+    40,
+    Math.min(
+      maxCap,
+      fitted < 48 && targetByWidth >= 48 && targetByHeight >= 48 ? 48 : fitted
+    )
+  );
 }
 
 export function makeBaseLayerFields(
@@ -1599,7 +2102,10 @@ export function makeBaseLayerFields(
   };
 }
 
-function wrapHeadlineLines(text: string, maxCharsPerLine: number): string[] {
+export function wrapHeadlineLines(
+  text: string,
+  maxCharsPerLine: number
+): string[] {
   const words = text.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [''];
   const lines: string[] = [];
@@ -1620,6 +2126,750 @@ function wrapHeadlineLines(text: string, maxCharsPerLine: number): string[] {
   }
   if (current) lines.push(current);
   return lines.slice(0, 3);
+}
+
+const TILT_TO_DEGREES: Record<HeadlineTilt, number> = {
+  none: 0,
+  'subtle-ccw': -3,
+  'subtle-cw': 3,
+  'dynamic-ccw': -5,
+  'dynamic-cw': 5,
+};
+
+const EMPHASIS_STOPWORDS = new Set([
+  'THE',
+  'A',
+  'AN',
+  'TO',
+  'OF',
+  'IN',
+  'ON',
+  'AT',
+  'BY',
+  'FOR',
+  'IS',
+  'IT',
+  'SO',
+  'NO',
+  'MY',
+  'I',
+  'WE',
+  'US',
+  'YOU',
+  'NOT',
+  'AND',
+  'OR',
+  'VS',
+]);
+
+export interface BuildHeadlineTypographySpecOptions {
+  headline: string;
+  preset: TextPresetStyle;
+  dna?: TypographyDna | undefined;
+  wrappedLines?: string[] | undefined;
+  textAlign?: 'left' | 'center' | 'right' | undefined;
+  palettePrimary?: string | undefined;
+  paletteAccent?: string | undefined;
+  scrimColor: string;
+  scrimOpacity: number;
+  isMarkerPreset?: boolean | undefined;
+}
+
+export interface HeadlineTypographySpec {
+  fill: string;
+  fillGradient?: TextFillGradient | undefined;
+  stroke: string;
+  strokeWidth: number;
+  rotation: number;
+  fontStyle: 'normal' | 'italic';
+  liftShadow: boolean;
+  hardShadow: { offsetX: number; offsetY: number; color: string } | null;
+  extrude3d?: TextExtrude3d | null | undefined;
+  slabFit?: boolean | undefined;
+  fontFamilyOverride?: BundledFontFamily | undefined;
+  fontWeightOverride?: number | undefined;
+  textTransform?: 'uppercase' | 'none' | undefined;
+  accentDecoration?: HeadlineAccentDecoration | undefined;
+  accentDecorationColor?: string | undefined;
+  backingCard?: BackingCardConfig | null | undefined;
+  backgroundColor?: string | undefined;
+  backgroundPadding?: number | undefined;
+  styleRuns: TextStyleRunSpec[];
+}
+
+function findWordRange(
+  headline: string,
+  targetWord?: string | undefined
+): { start: number; end: number } | null {
+  const tokens: Array<{
+    word: string;
+    bare: string;
+    start: number;
+    end: number;
+  }> = [];
+  const wordRe = /\S+/g;
+  let m: RegExpExecArray | null = wordRe.exec(headline);
+  while (m !== null) {
+    const word = m[0];
+    tokens.push({
+      word,
+      bare: word.replace(/[^A-Za-z0-9]/g, '').toUpperCase(),
+      start: m.index,
+      end: m.index + word.length,
+    });
+    m = wordRe.exec(headline);
+  }
+  if (tokens.length === 0) return null;
+
+  const cleanedTarget = targetWord?.trim().toUpperCase();
+  if (cleanedTarget) {
+    const bareTarget = cleanedTarget.replace(/[^A-Za-z0-9]/g, '');
+    const exact = tokens.find(
+      t =>
+        t.word.toUpperCase() === cleanedTarget ||
+        (bareTarget && t.bare === bareTarget)
+    );
+    if (exact) return { start: exact.start, end: exact.end };
+  }
+
+  // Prefer words with punctuation/digits (e.g. "REPLACED?", "10X"), else last non-stopword
+  const punchy = [...tokens]
+    .reverse()
+    .find(t => /[!?$%\d]/.test(t.word) && !EMPHASIS_STOPWORDS.has(t.bare));
+  if (punchy) return { start: punchy.start, end: punchy.end };
+
+  const lastContent = [...tokens]
+    .reverse()
+    .find(t => t.bare.length > 0 && !EMPHASIS_STOPWORDS.has(t.bare));
+  if (lastContent) return { start: lastContent.start, end: lastContent.end };
+
+  const fallback = tokens[tokens.length - 1]!;
+  return { start: fallback.start, end: fallback.end };
+}
+
+function resolveDistinctAccentFill(
+  baseFill: string,
+  paletteAccent: string | undefined,
+  strokeColor: string,
+  scrimColor: string,
+  scrimOpacity: number
+): string {
+  const candidates = [
+    paletteAccent,
+    '#FACC15',
+    '#FFFFFF',
+    '#38BDF8',
+    '#A3E635',
+    '#FB923C',
+  ];
+  const baseUpper = baseFill.toUpperCase();
+  for (const raw of candidates) {
+    const c = raw?.trim();
+    if (!c || !HEX_COLOR_RE.test(c)) continue;
+    if (c.toUpperCase() === baseUpper) continue;
+    const checked = resolveHighContrastHeadlineFill({
+      candidatePrimary: c,
+      presetFill: c,
+      strokeColor,
+      scrimColor,
+      scrimOpacity,
+    });
+    if (checked.toUpperCase() === c.toUpperCase()) return c;
+  }
+  return baseUpper === '#FFFFFF' ? '#FACC15' : '#FFFFFF';
+}
+
+function resolveBestPillInk(pillBg: string): string {
+  // Prefer crisp white ink on saturated coral/red/blue tech pills (WCAG >= 3.0 large bold text)
+  return hexContrastRatio('#FFFFFF', pillBg) >= 3.0 ? '#FFFFFF' : '#0A0A0A';
+}
+
+function resolveVividPillBg(candidate?: string | undefined): string {
+  const trimmed = candidate?.trim();
+  if (trimmed && HEX_COLOR_RE.test(trimmed)) {
+    const lum = hexRelativeLuminance(trimmed);
+    // Avoid near-black or near-white pills that lose badge punch
+    if (lum >= 0.08 && lum <= 0.72) {
+      return trimmed;
+    }
+  }
+  return '#E11D48';
+}
+
+/**
+ * Pure mapper converting `TypographyDna` + palette/preset into native
+ * editable `TextLayer` styling (`styleRuns`, rotation, fontStyle, stroke,
+ * hard/lift shadows, and tight word-hugging pills).
+ */
+export function buildHeadlineTypographySpec(
+  options: BuildHeadlineTypographySpecOptions
+): HeadlineTypographySpec {
+  const { headline, preset, dna, scrimColor, scrimOpacity } = options;
+  const theme: ThumbnailThemeMode = dna?.theme ?? 'dark';
+  const isLightTheme = theme === 'light';
+  let stroke = HEX_COLOR_RE.test(preset.stroke.trim())
+    ? preset.stroke.trim()
+    : '#0A0A0A';
+  const baseFill = resolveHighContrastHeadlineFill({
+    candidatePrimary: options.palettePrimary,
+    candidateAccent: options.paletteAccent,
+    presetFill: preset.fill,
+    strokeColor: stroke,
+    scrimColor,
+    scrimOpacity,
+    theme,
+    // Only constrain base fill against pill bg when using legacy full-banner marker mode
+    highlightBg:
+      !dna && options.isMarkerPreset ? preset.highlightBg : undefined,
+  });
+
+  if (!dna) {
+    return {
+      fill: baseFill,
+      stroke,
+      strokeWidth: preset.strokeWidth,
+      rotation: 0,
+      fontStyle: 'normal',
+      liftShadow: false,
+      hardShadow: preset.hardShadow,
+      ...(preset.highlightBg
+        ? { backgroundColor: preset.highlightBg, backgroundPadding: 14 }
+        : {}),
+      styleRuns: [],
+    };
+  }
+
+  const isWhiteSticker = dna.strokeStyle === 'white-sticker';
+  const isExtrude3d = dna.shadowStyle === 'extrude-3d';
+  let strokeWidth =
+    dna.strokeWeight === 'none'
+      ? 0
+      : dna.strokeWeight === 'hairline'
+        ? 2
+        : dna.strokeWeight === 'thin'
+          ? 5
+          : dna.strokeWeight === 'bold'
+            ? 8
+            : dna.strokeWeight === 'heavy'
+              ? 11
+              : preset.strokeWidth;
+  if (isWhiteSticker) {
+    stroke = '#FFFFFF';
+    strokeWidth = Math.max(8, strokeWidth);
+  } else if (isExtrude3d) {
+    // Eliminate black stroke moat between bright 3D front face and extruded side
+    strokeWidth = 0;
+  } else if (isLightTheme) {
+    strokeWidth = 0;
+  }
+  const rawTilt = TILT_TO_DEGREES[dna.tilt] ?? 0;
+  const isStacked = Boolean(
+    options.wrappedLines && options.wrappedLines.length >= 2
+  );
+  const rotation =
+    dna.frameStyle === 'editorial-card' && dna.tilt === 'none'
+      ? 0
+      : dna.tilt === 'none' && isExtrude3d && isStacked
+        ? -3
+        : Math.max(-5, Math.min(5, rawTilt));
+  let fontStyle: 'normal' | 'italic' = dna.italic ? 'italic' : 'normal';
+  const liftShadow = isLightTheme
+    ? false
+    : isWhiteSticker ||
+      isExtrude3d ||
+      dna.shadowStyle === 'soft-lift' ||
+      dna.shadowStyle === 'dual';
+  const hardShadow =
+    !isExtrude3d &&
+    (!isLightTheme
+      ? dna.shadowStyle === 'hard-sticker' || dna.shadowStyle === 'dual'
+      : dna.shadowStyle === 'hard-sticker')
+      ? isLightTheme
+        ? { offsetX: 5, offsetY: 5, color: '#CBD5E1' }
+        : preset.hardShadow
+      : null;
+  const extrudeDx =
+    options.textAlign === 'right'
+      ? -0.45
+      : options.textAlign === 'left'
+        ? 0.45
+        : 0.25;
+  const extrudeDy =
+    options.textAlign === 'center' || !options.textAlign ? 0.9 : 0.85;
+  const extrude3d: TextExtrude3d | null = isExtrude3d
+    ? {
+        depth: 18,
+        dx: extrudeDx,
+        dy: extrudeDy,
+        ...(isLightTheme ? { color: '#94A3B8' } : {}),
+      }
+    : null;
+  const slabFit = Boolean(
+    isStacked &&
+      dna.emphasisStrategy !== 'weight-hierarchy' &&
+      (dna.emphasisStrategy === 'multi-line-rhythm' ||
+        dna.emphasisStrategy === 'line-split' ||
+        isExtrude3d)
+  );
+  const textTransform: 'uppercase' | 'none' =
+    dna.caseStyle === 'mixed' ? 'none' : 'uppercase';
+
+  const scaleFactor =
+    dna.scaleBoost === 'hero-word'
+      ? 1.28
+      : dna.scaleBoost === 'punch-boost'
+        ? 1.16
+        : 1.0;
+
+  const activeGradient =
+    dna.fillStyle &&
+    dna.fillStyle !== 'solid' &&
+    (!isWhiteSticker || dna.fillStyle === 'fire-gradient')
+      ? FILL_GRADIENT_PRESETS[dna.fillStyle]
+      : undefined;
+
+  const wordRange = findWordRange(headline, dna.emphasisWord);
+  const styleRuns: TextStyleRunSpec[] = [];
+  let effectiveBaseFill = baseFill;
+  let layerFillGradient: TextFillGradient | undefined;
+  let fontFamilyOverride: BundledFontFamily | undefined;
+  let fontWeightOverride: number | undefined;
+  const requestedFont: HeadlineFontChoice = dna.fontFamily ?? 'auto';
+  if (requestedFont !== 'auto') {
+    fontFamilyOverride = requestedFont;
+    fontWeightOverride =
+      requestedFont === 'Playfair Display'
+        ? 900
+        : requestedFont === 'Montserrat'
+          ? 900
+          : 400;
+  } else if (
+    isExtrude3d &&
+    preset.fontFamily === 'Montserrat' &&
+    dna.emphasisStrategy !== 'weight-hierarchy' &&
+    dna.caseStyle !== 'mixed'
+  ) {
+    fontFamilyOverride = 'Anton';
+    fontWeightOverride = 400;
+  }
+
+  if (isWhiteSticker) {
+    const stickerCandidates = [
+      options.palettePrimary,
+      options.paletteAccent,
+      '#DC2626',
+      '#B91C1C',
+      '#1D4ED8',
+      '#0A0A0A',
+    ];
+    effectiveBaseFill =
+      stickerCandidates
+        .find(
+          c =>
+            c &&
+            HEX_COLOR_RE.test(c.trim()) &&
+            hexContrastRatio(c.trim(), '#FFFFFF') >= 4.0
+        )
+        ?.trim() ?? '#DC2626';
+  }
+
+  const resolveLineRanges = (): Array<{ start: number; end: number }> => {
+    if (options.wrappedLines && options.wrappedLines.length >= 2) {
+      const ranges: Array<{ start: number; end: number }> = [];
+      let cursor = 0;
+      for (const rawLine of options.wrappedLines) {
+        const trimmedLine = rawLine.trim();
+        if (!trimmedLine) continue;
+        const firstWord = trimmedLine.split(/\s+/)[0]!;
+        const idx = headline.indexOf(firstWord, cursor);
+        const start = idx >= 0 ? idx : cursor;
+        const end = Math.min(headline.length, start + trimmedLine.length);
+        ranges.push({ start, end });
+        cursor = end;
+      }
+      if (ranges.length >= 2) return ranges;
+    }
+    const wordTokens: Array<{ start: number; end: number }> = [];
+    const wordRe = /\S+/g;
+    let m: RegExpExecArray | null = wordRe.exec(headline);
+    while (m !== null) {
+      wordTokens.push({ start: m.index, end: m.index + m[0].length });
+      m = wordRe.exec(headline);
+    }
+    return wordTokens;
+  };
+
+  if (dna.emphasisStrategy === 'weight-hierarchy') {
+    fontFamilyOverride =
+      requestedFont !== 'auto' ? requestedFont : 'Montserrat';
+    fontWeightOverride = requestedFont === 'Bangers' ? 400 : 400;
+    if (requestedFont === 'Playfair Display') {
+      fontWeightOverride = 700;
+    }
+    fontStyle = 'italic';
+    const ranges = resolveLineRanges();
+    let heroRange: { start: number; end: number } | null = null;
+    if (ranges.length >= 3) {
+      heroRange = ranges[1]!;
+    } else if (ranges.length === 2) {
+      heroRange = ranges[1]!;
+    } else {
+      heroRange = wordRange;
+    }
+    if (heroRange) {
+      if (isLightTheme) {
+        effectiveBaseFill = '#334155';
+      }
+      const heroFill = isLightTheme
+        ? activeGradient
+          ? resolveLightModeAccentFill(options.paletteAccent, scrimColor)
+          : '#0A0A0A'
+        : activeGradient
+          ? activeGradient.top
+          : isWhiteSticker
+            ? effectiveBaseFill
+            : '#FFFFFF';
+      styleRuns.push({
+        start: heroRange.start,
+        end: heroRange.end,
+        fill: heroFill,
+        ...(!isLightTheme && activeGradient
+          ? { fillGradient: activeGradient }
+          : {}),
+        fontWeight: 900,
+        fontStyle: 'normal',
+        fontScale: 1.22,
+      });
+    }
+  } else if (dna.emphasisStrategy === 'multi-line-rhythm') {
+    const ranges = resolveLineRanges();
+    const rhythmPalette = [
+      options.paletteAccent,
+      '#FFFFFF',
+      '#FACC15',
+      '#4ADE80',
+    ].map((c, idx) => {
+      if (idx === 0) {
+        return c &&
+          HEX_COLOR_RE.test(c) &&
+          hexContrastRatio(c, scrimColor) >= 3.0
+          ? c
+          : '#FF2E2E';
+      }
+      return c!;
+    });
+    ranges.forEach((range, idx) => {
+      const col = isWhiteSticker
+        ? idx % 2 === 0
+          ? '#DC2626'
+          : '#1D4ED8'
+        : rhythmPalette[idx % rhythmPalette.length]!;
+      const applyGrad = activeGradient && (idx === 0 || idx === 2);
+      styleRuns.push({
+        start: range.start,
+        end: range.end,
+        fill: applyGrad ? activeGradient.top : col,
+        ...(applyGrad ? { fillGradient: activeGradient } : {}),
+        ...(idx % 2 === 1 && !isExtrude3d ? { fontStyle: 'italic' } : {}),
+      });
+    });
+  } else if (dna.emphasisStrategy === 'line-split') {
+    if (!isWhiteSticker) {
+      effectiveBaseFill = isLightTheme ? '#0A0A0A' : '#FFFFFF';
+    }
+    const tokens: Array<{ start: number; end: number }> = [];
+    const wordRe = /\S+/g;
+    let m: RegExpExecArray | null = wordRe.exec(headline);
+    while (m !== null) {
+      tokens.push({ start: m.index, end: m.index + m[0].length });
+      m = wordRe.exec(headline);
+    }
+    let splitStart = -1;
+    if (options.wrappedLines && options.wrappedLines.length >= 2) {
+      const line1FirstWord = options.wrappedLines[0]!.trim().split(/\s+/)[0];
+      const line2FirstWord = options.wrappedLines[1]!.trim().split(/\s+/)[0];
+      if (line1FirstWord && line2FirstWord) {
+        const line1Len = options.wrappedLines[0]!.trim().length;
+        const foundIdx = headline.indexOf(
+          line2FirstWord,
+          Math.max(0, line1Len - 1)
+        );
+        if (foundIdx > 0) splitStart = foundIdx;
+      }
+    }
+    if (splitStart < 0 && tokens.length >= 2) {
+      splitStart = tokens[Math.floor(tokens.length / 2)]!.start;
+    }
+    if (splitStart > 0 && splitStart < headline.length) {
+      const accentFill = isLightTheme
+        ? resolveLightModeAccentFill(options.paletteAccent, scrimColor)
+        : activeGradient
+          ? activeGradient.top
+          : isWhiteSticker
+            ? '#1D4ED8'
+            : resolveDistinctAccentFill(
+                effectiveBaseFill,
+                options.paletteAccent,
+                stroke,
+                scrimColor,
+                scrimOpacity
+              );
+      styleRuns.push({
+        start: splitStart,
+        end: headline.length,
+        fill: accentFill,
+        ...(!isLightTheme && activeGradient
+          ? { fillGradient: activeGradient }
+          : {}),
+        ...(dna.scaleBoost === 'hero-word'
+          ? { fontScale: 1.12 }
+          : dna.scaleBoost === 'punch-boost'
+            ? { fontScale: 1.06 }
+            : {}),
+      });
+    } else if (activeGradient) {
+      layerFillGradient = activeGradient;
+      effectiveBaseFill = activeGradient.top;
+    }
+  } else if (wordRange && dna.emphasisStrategy !== 'clean-impact') {
+    if (dna.emphasisStrategy === 'accent-word-pill') {
+      const pillBg = resolveVividPillBg(
+        options.paletteAccent || preset.highlightBg || '#E11D48'
+      );
+      const pillInk = resolveBestPillInk(pillBg);
+      styleRuns.push({
+        start: wordRange.start,
+        end: wordRange.end,
+        fill: pillInk,
+        strokeColor:
+          strokeWidth <= 2 || pillInk === '#FFFFFF' ? pillBg : '#0A0A0A',
+        highlightBg: pillBg,
+        highlightPadX: 16,
+        highlightPadY: 8,
+        highlightRadius: 12,
+        ...(scaleFactor > 1 ? { fontScale: scaleFactor } : {}),
+      });
+    } else if (dna.emphasisStrategy === 'accent-word-color') {
+      const accentFill = activeGradient
+        ? activeGradient.top
+        : resolveDistinctAccentFill(
+            baseFill,
+            options.paletteAccent,
+            stroke,
+            scrimColor,
+            scrimOpacity
+          );
+      styleRuns.push({
+        start: wordRange.start,
+        end: wordRange.end,
+        fill: accentFill,
+        ...(activeGradient ? { fillGradient: activeGradient } : {}),
+        ...(scaleFactor > 1 ? { fontScale: scaleFactor } : {}),
+      });
+    } else if (dna.emphasisStrategy === 'scale-hierarchy') {
+      const accentFill = activeGradient
+        ? activeGradient.top
+        : resolveDistinctAccentFill(
+            baseFill,
+            options.paletteAccent,
+            stroke,
+            scrimColor,
+            scrimOpacity
+          );
+      styleRuns.push({
+        start: wordRange.start,
+        end: wordRange.end,
+        fill: accentFill,
+        ...(activeGradient ? { fillGradient: activeGradient } : {}),
+        fontScale: Math.max(1.22, scaleFactor),
+      });
+    }
+  } else {
+    if (activeGradient) {
+      layerFillGradient = activeGradient;
+      effectiveBaseFill = activeGradient.top;
+    }
+    if (wordRange && dna.scaleBoost !== 'uniform') {
+      styleRuns.push({
+        start: wordRange.start,
+        end: wordRange.end,
+        fontScale: scaleFactor,
+      });
+    }
+  }
+
+  const accentDecoration: HeadlineAccentDecoration | undefined =
+    dna.accentDecoration === 'brush-underline' ? 'brush-underline' : undefined;
+  const accentDecorationColor = accentDecoration
+    ? options.paletteAccent && HEX_COLOR_RE.test(options.paletteAccent.trim())
+      ? options.paletteAccent.trim()
+      : '#10B981'
+    : undefined;
+  const backingCard: BackingCardConfig | null =
+    dna.frameStyle === 'editorial-card'
+      ? isLightTheme
+        ? {
+            color: '#FFFFFF',
+            opacity: 0.96,
+            radius: 24,
+            borderColor: 'rgba(15,23,42,0.14)',
+          }
+        : {
+            color: '#05070B',
+            opacity: 0.92,
+            radius: 24,
+            borderColor: 'rgba(255,255,255,0.14)',
+          }
+      : null;
+
+  return {
+    fill: effectiveBaseFill,
+    ...(layerFillGradient ? { fillGradient: layerFillGradient } : {}),
+    stroke,
+    strokeWidth,
+    rotation,
+    fontStyle,
+    liftShadow,
+    hardShadow,
+    extrude3d,
+    slabFit,
+    ...(fontFamilyOverride ? { fontFamilyOverride } : {}),
+    ...(fontWeightOverride !== undefined ? { fontWeightOverride } : {}),
+    textTransform,
+    ...(accentDecoration ? { accentDecoration, accentDecorationColor } : {}),
+    ...(backingCard ? { backingCard } : {}),
+    styleRuns,
+  };
+}
+
+export interface BuildSubBadgeLayerOptions {
+  badgeText: string;
+  headlineRect: BoxRect;
+  headlineLineCount: number;
+  headlineFontSize: number;
+  headlineLineHeight: number;
+  align: 'left' | 'center' | 'right';
+  accentColor?: string | undefined;
+  badgeStyle?: SubBadgeStyle | undefined;
+  obstacles: BoxRect[];
+  faceBoxes?: BoxRect[] | undefined;
+}
+
+/**
+ * Pure helper placing an optional compact proof/stat sub-badge directly beneath
+ * the rendered headline block (matching YouTube tech-creator proof pills like
+ * "78 of 100 words wrong"), returning null when no collision-free slot exists.
+ */
+export function buildSubBadgeLayer(
+  options: BuildSubBadgeLayerOptions
+): { layer: Prisma.InputJsonObject; rect: BoxRect } | null {
+  const cleaned = options.badgeText.trim().slice(0, 36);
+  if (!cleaned) return null;
+
+  const padX = 18;
+  const padY = 10;
+  let badgeFontSize = 28;
+  let textW = measureBundledTextWidth(
+    cleaned,
+    'Montserrat',
+    700,
+    badgeFontSize,
+    0
+  );
+  while (badgeFontSize > 22 && textW + padX * 2 > options.headlineRect.width) {
+    badgeFontSize -= 2;
+    textW = measureBundledTextWidth(
+      cleaned,
+      'Montserrat',
+      700,
+      badgeFontSize,
+      0
+    );
+  }
+
+  const badgeW = Math.min(
+    CANVAS_WIDTH - CANVAS_MARGIN * 2,
+    Math.round(textW + padX * 2)
+  );
+  const badgeH = Math.round(badgeFontSize * 1.15 + padY * 2);
+  const badgeX =
+    options.align === 'center'
+      ? Math.round(
+          options.headlineRect.x + (options.headlineRect.width - badgeW) / 2
+        )
+      : options.align === 'right'
+        ? Math.round(
+            options.headlineRect.x + options.headlineRect.width - badgeW
+          )
+        : Math.round(options.headlineRect.x);
+
+  const lineStep = Math.round(
+    options.headlineFontSize * options.headlineLineHeight
+  );
+  const headlineBlockH = Math.max(
+    options.headlineFontSize,
+    options.headlineLineCount * lineStep
+  );
+  const headlineBlockBottom = Math.round(
+    options.headlineRect.y +
+      (options.headlineRect.height - headlineBlockH) / 2 +
+      headlineBlockH
+  );
+  const preferredY = Math.min(
+    options.headlineRect.y + options.headlineRect.height + 10,
+    headlineBlockBottom + 14
+  );
+
+  const candRect = clampRectOutOfDurationCorner(
+    clampRectToCanvas(
+      { x: badgeX, y: preferredY, width: badgeW, height: badgeH },
+      CANVAS_MARGIN
+    )
+  );
+
+  if (overlapsDurationSafeZone(candRect)) return null;
+  const paddedFaces = (options.faceBoxes ?? []).map(padFaceBox);
+  const collidesObstacle = options.obstacles.some(o =>
+    rectsOverlap(candRect, o, 8)
+  );
+  const collidesFace = paddedFaces.some(f => rectsOverlap(candRect, f, 4));
+  if (collidesObstacle || collidesFace) return null;
+
+  const effectiveBadgeStyle: SubBadgeStyle = options.badgeStyle ?? 'pill';
+  const accentHex = resolveVividPillBg(options.accentColor || '#F43F5E');
+  const badgeBg =
+    effectiveBadgeStyle === 'editorial-card' ? '#0A0D14' : accentHex;
+  const badgeInk =
+    effectiveBadgeStyle === 'editorial-card'
+      ? '#FFFFFF'
+      : resolveBestPillInk(badgeBg);
+
+  const layer = {
+    ...makeBaseLayerFields('sub-badge', 'Proof Sub-Badge', 'text', candRect),
+    content: cleaned,
+    fontFamily: 'Montserrat',
+    fontSize: badgeFontSize,
+    fontWeight: 700,
+    fontStyle: 'normal',
+    textAlign: 'center',
+    verticalAlign: 'middle',
+    fill: badgeInk,
+    stroke:
+      effectiveBadgeStyle === 'editorial-card' ? accentHex : 'transparent',
+    strokeWidth: effectiveBadgeStyle === 'editorial-card' ? 2 : 0,
+    outerStroke: false,
+    letterSpacing: 0,
+    lineHeight: 1.0,
+    textDecoration: 'none',
+    textTransform: 'none',
+    backgroundColor: badgeBg,
+    backgroundPadding: padY,
+    badgeStyle: effectiveBadgeStyle,
+    hardShadow: null,
+    liftShadow: true,
+  } as unknown as Prisma.InputJsonObject;
+
+  return { layer, rect: candRect };
 }
 
 /**
@@ -1652,10 +2902,47 @@ export function buildLayeredCanvasDocument(
       Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
     );
   }
-  const headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(
-    scrim,
-    textRect
-  );
+  let headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(scrim, textRect);
+  const scrimTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
+  const edgeContrastForBestInk = (opacityAtEdge: number): number =>
+    scrimTheme === 'light'
+      ? hexContrastRatio(
+          '#0A0A0A',
+          blendScrimOverBlack(scrim.color, opacityAtEdge)
+        )
+      : hexContrastRatio(
+          '#FFFFFF',
+          blendScrimOverWhite(scrim.color, opacityAtEdge)
+        );
+  if (
+    edgeContrastForBestInk(headlineEdgeScrimOpacity) <
+    MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+  ) {
+    scrim.coverage = Math.min(
+      1.0,
+      Math.max(
+        scrim.coverage,
+        Number((farFrac / SCRIM_FAR_EDGE_COVERAGE_DIVISOR).toFixed(2))
+      )
+    );
+    scrim.opacity = Math.min(0.95, Math.max(scrim.opacity, 0.95));
+    headlineEdgeScrimOpacity = scrimOpacityAtHeadlineFarEdge(scrim, textRect);
+    if (
+      edgeContrastForBestInk(headlineEdgeScrimOpacity) <
+      MIN_BLENDED_SCRIM_LARGE_TEXT_CONTRAST
+    ) {
+      logger.warn(
+        'Tall headline strip scrim cannot reach 3:1 contrast at far edge',
+        {
+          lane: effectiveLane,
+          farFrac: Number(farFrac.toFixed(3)),
+          coverage: scrim.coverage,
+          opacity: scrim.opacity,
+          edgeOpacity: Number(headlineEdgeScrimOpacity.toFixed(3)),
+        }
+      );
+    }
+  }
 
   const layers: Prisma.InputJsonObject[] = [];
   const layerOrder: string[] = [];
@@ -1698,10 +2985,48 @@ export function buildLayeredCanvasDocument(
   } as unknown as Prisma.InputJsonObject);
   layerOrder.push('adaptive-scrim');
 
+  const effectiveTextDepth: HeadlineTextDepth =
+    params.textDepthOverride ?? bet.typographyDna?.textDepth ?? 'front';
+  const effectiveFrameStyle: GraphicFrameStyle =
+    bet.typographyDna?.frameStyle ?? 'none';
+  const effectiveTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
+
+  // 1b. Optional solid top header bar behind top-band headlines
+  if (effectiveFrameStyle === 'header-bar') {
+    const barH = 224;
+    const barBg = effectiveTheme === 'light' ? '#FFFFFF' : '#090D16';
+    const barAccent =
+      effectiveTheme === 'light'
+        ? resolveLightModeAccentFill(bet.palette.accent, '#FFFFFF')
+        : bet.palette.accent;
+    layers.push({
+      ...makeBaseLayerFields('header-bar', 'Header Bar', 'shape', {
+        x: 0,
+        y: 0,
+        width: CANVAS_WIDTH,
+        height: barH,
+      }),
+      shapeType: 'rectangle',
+      fill: barBg,
+      stroke: 'transparent',
+      strokeWidth: 0,
+      headerBarConfig: {
+        color: barBg,
+        height: barH,
+        accentLineColor: barAccent,
+      },
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('header-bar');
+  }
+
   // 2. Optional crisp UI screenshot card (deterministic, never AI-redrawn)
+  const deferredOverlayLayers: Array<{
+    id: string;
+    layer: Prisma.InputJsonObject;
+  }> = [];
   if (screenshotUrl && layout.screenshotRect) {
     const shotRect = layout.screenshotRect;
-    layers.push({
+    const shotLayer = {
       ...makeBaseLayerFields(
         'screenshot-card',
         'UI Screenshot',
@@ -1726,14 +3051,19 @@ export function buildLayeredCanvasDocument(
         borderWidth: 2,
         shadow: true,
       },
-    } as unknown as Prisma.InputJsonObject);
-    layerOrder.push('screenshot-card');
+    } as unknown as Prisma.InputJsonObject;
+    if (params.foregroundSubjectUrl) {
+      deferredOverlayLayers.push({ id: 'screenshot-card', layer: shotLayer });
+    } else {
+      layers.push(shotLayer);
+      layerOrder.push('screenshot-card');
+    }
   }
 
   // 3. Optional crisp brand logo (deterministic rasterized PNG/URL)
   if (logoUrl && layout.logoRect) {
     const logoRect = layout.logoRect;
-    layers.push({
+    const logoLayer = {
       ...makeBaseLayerFields('brand-logo', 'Brand Logo', 'image', logoRect),
       src: logoUrl,
       originalWidth: logoRect.width,
@@ -1746,53 +3076,189 @@ export function buildLayeredCanvasDocument(
         blur: 0,
         sharpen: 0,
       },
-    } as unknown as Prisma.InputJsonObject);
-    layerOrder.push('brand-logo');
+    } as unknown as Prisma.InputJsonObject;
+    if (params.foregroundSubjectUrl) {
+      deferredOverlayLayers.push({ id: 'brand-logo', layer: logoLayer });
+    } else {
+      layers.push(logoLayer);
+      layerOrder.push('brand-logo');
+    }
   }
 
   // 4. Editable YouTube headline text
-  const headline = bet.headline.trim().toUpperCase() || 'WATCH THIS';
-  const fontSize = computeHeadlineFontSize(headline, effectiveLane, textRect);
-  const safeFill = resolveHighContrastHeadlineFill({
-    candidatePrimary: bet.palette.primary,
-    candidateAccent: bet.palette.accent,
-    presetFill: preset.fill,
-    strokeColor: preset.stroke,
+  const keepMixedCase = bet.typographyDna?.caseStyle === 'mixed';
+  const headline =
+    (keepMixedCase ? bet.headline.trim() : bet.headline.trim().toUpperCase()) ||
+    'WATCH THIS';
+  const headlineLineHeight = 0.88;
+  const wrappedLines = wrapHeadlineLines(
+    headline,
+    resolveHeadlineMaxChars(textRect.width, effectiveLane)
+  );
+  const typo = buildHeadlineTypographySpec({
+    headline,
+    preset,
+    dna: bet.typographyDna,
+    wrappedLines,
+    textAlign: align,
+    palettePrimary: bet.palette.primary,
+    paletteAccent: bet.palette.accent,
     scrimColor: scrim.color,
     scrimOpacity: headlineEdgeScrimOpacity,
-    highlightBg: preset.highlightBg,
+    isMarkerPreset: bet.textPreset === 'marker',
   });
+  const headlineFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+  const headlineFontWeight =
+    typo.fontWeightOverride ??
+    (headlineFontFamily === 'Montserrat' ? 900 : 400);
+  const fontSize = computeHeadlineFontSize(
+    headline,
+    effectiveLane,
+    textRect,
+    headlineFontFamily,
+    headlineFontWeight,
+    -1
+  );
 
   layers.push({
     ...makeBaseLayerFields('headline-text', 'Headline Text', 'text', textRect),
+    transform: {
+      ...textRect,
+      rotation: typo.rotation,
+      scaleX: 1,
+      scaleY: 1,
+      skewX: 0,
+      skewY: 0,
+    },
     content: headline,
-    fontFamily: preset.fontFamily,
+    fontFamily: headlineFontFamily,
     fontSize,
-    fontWeight: preset.fontFamily === 'Montserrat' ? 900 : 400,
-    fontStyle: 'normal',
+    fontWeight: headlineFontWeight,
+    fontStyle: typo.fontStyle,
     textAlign: align,
     verticalAlign: 'middle',
-    fill: safeFill,
-    stroke: preset.stroke,
-    strokeWidth: preset.strokeWidth,
+    fill: typo.fill,
+    ...(typo.fillGradient ? { fillGradient: typo.fillGradient } : {}),
+    stroke: typo.stroke,
+    strokeWidth: typo.strokeWidth,
+    outerStroke: typo.strokeWidth > 0,
     letterSpacing: -1,
-    lineHeight: 0.96,
+    lineHeight: headlineLineHeight,
     textDecoration: 'none',
-    textTransform: 'uppercase',
-    ...(preset.highlightBg
-      ? { backgroundColor: preset.highlightBg, backgroundPadding: 14 }
+    textTransform: typo.textTransform ?? (keepMixedCase ? 'none' : 'uppercase'),
+    ...(typo.backgroundColor
+      ? {
+          backgroundColor: typo.backgroundColor,
+          backgroundPadding: typo.backgroundPadding ?? 14,
+        }
       : {}),
-    hardShadow: preset.hardShadow,
-    liftShadow: false,
+    ...(typo.styleRuns.length > 0 ? { styleRuns: typo.styleRuns } : {}),
+    ...(typo.extrude3d ? { extrude3d: typo.extrude3d } : {}),
+    ...(typo.slabFit ? { slabFit: true } : {}),
+    ...(typo.accentDecoration
+      ? {
+          accentDecoration: typo.accentDecoration,
+          accentDecorationColor: typo.accentDecorationColor,
+        }
+      : {}),
+    ...(typo.backingCard ? { backingCard: typo.backingCard } : {}),
+    theme: effectiveTheme,
+    textDepth: effectiveTextDepth,
+    hardShadow: typo.hardShadow,
+    liftShadow: typo.liftShadow,
   } as unknown as Prisma.InputJsonObject);
   layerOrder.push('headline-text');
+
+  // 4b. Optional cached foreground subject cutout placed immediately after headline
+  // so Studio CanvasEngine & server compositor sandwich headline behind subject.
+  if (params.foregroundSubjectUrl) {
+    layers.push({
+      ...makeBaseLayerFields(
+        'foreground-subject',
+        'Subject Foreground',
+        'image',
+        {
+          x: 0,
+          y: 0,
+          width: CANVAS_WIDTH,
+          height: CANVAS_HEIGHT,
+        }
+      ),
+      visible: effectiveTextDepth === 'behind-subject',
+      src: params.foregroundSubjectUrl,
+      ...(params.foregroundPlateHash
+        ? { plateHash: params.foregroundPlateHash }
+        : {}),
+      originalWidth: CANVAS_WIDTH,
+      originalHeight: CANVAS_HEIGHT,
+      filters: {
+        brightness: 100,
+        contrast: 100,
+        saturation: 100,
+        hue: 0,
+        blur: 0,
+        sharpen: 0,
+      },
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('foreground-subject');
+
+    for (const deferred of deferredOverlayLayers) {
+      layers.push(deferred.layer);
+      layerOrder.push(deferred.id);
+    }
+  }
+
+  // 5. Optional compact proof/stat sub-badge directly beneath headline
+  if (bet.subBadge?.trim()) {
+    const obstacles: BoxRect[] = [];
+    if (layout.screenshotRect) obstacles.push(layout.screenshotRect);
+    if (layout.logoRect) obstacles.push(layout.logoRect);
+    const badge = buildSubBadgeLayer({
+      badgeText: bet.subBadge,
+      headlineRect: textRect,
+      headlineLineCount: Math.max(1, wrappedLines.length),
+      headlineFontSize: fontSize,
+      headlineLineHeight,
+      align,
+      accentColor: bet.palette.accent,
+      badgeStyle: bet.typographyDna?.subBadgeStyle ?? 'pill',
+      obstacles,
+      faceBoxes: params.faceBoxes,
+    });
+    if (badge) {
+      layers.push(badge.layer);
+      layerOrder.push('sub-badge');
+    }
+  }
+
+  // 6. Optional outer colored frame border on top of all layers
+  if (effectiveFrameStyle === 'outer-border') {
+    layers.push({
+      ...makeBaseLayerFields('frame-border', 'Frame Border', 'shape', {
+        x: 0,
+        y: 0,
+        width: CANVAS_WIDTH,
+        height: CANVAS_HEIGHT,
+      }),
+      shapeType: 'rectangle',
+      fill: bet.palette.accent,
+      stroke: 'transparent',
+      strokeWidth: 0,
+      frameBorderConfig: {
+        color: bet.palette.accent,
+        thickness: 18,
+        radius: 20,
+      },
+    } as unknown as Prisma.InputJsonObject);
+    layerOrder.push('frame-border');
+  }
 
   return {
     schemaVersion: 1,
     canvas: {
       width: CANVAS_WIDTH,
       height: CANVAS_HEIGHT,
-      backgroundColor: '#0F1117',
+      backgroundColor: effectiveTheme === 'light' ? '#FFFFFF' : '#0F1117',
     },
     layers,
     layerOrder,
@@ -1823,15 +3289,67 @@ const VALID_CALLOUT_STYLES = new Set([
   'marker-box',
 ]);
 
-/**
- * Pure helper generating the deterministic 1280×720 SVG overlay containing
- * directional contrast scrim + optional marker box + XML-escaped stacked
- * double-`<text>` outer stroke headline.
- */
-export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
+function buildScrimSvgParts(doc: CanvasDocument): string[] {
   const scrimLayer = doc.layers.find(
     l => (l as { id?: string }).id === 'adaptive-scrim'
   ) as { scrimConfig?: ScrimSpec } | undefined;
+  if (!scrimLayer?.scrimConfig) return [];
+
+  const sc = scrimLayer.scrimConfig;
+  const safeColor = /^#[0-9a-fA-F]{6}$/.test(sc.color) ? sc.color : '#05070B';
+  const covPct = Math.round(finiteNumOr(sc.coverage, 0.5, 0.2, 1) * 100);
+  const safeOpacity = finiteNumOr(sc.opacity, 0.72, 0, 1);
+  const coords =
+    sc.direction === 'left'
+      ? 'x1="0%" y1="0%" x2="100%" y2="0%"'
+      : sc.direction === 'right'
+        ? 'x1="100%" y1="0%" x2="0%" y2="0%"'
+        : sc.direction === 'top'
+          ? 'x1="0%" y1="0%" x2="0%" y2="100%"'
+          : 'x1="0%" y1="100%" x2="0%" y2="0%"';
+  const stopXml = SCRIM_EASING_STOPS.map(
+    ([u, a]) =>
+      `<stop offset="${(covPct * u).toFixed(1)}%" stop-color="${safeColor}" stop-opacity="${(safeOpacity * a).toFixed(3)}" />`
+  ).join('');
+  const parts: string[] = [
+    `<defs><linearGradient id="scrim" ${coords}>` +
+      stopXml +
+      `</linearGradient></defs>` +
+      `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="url(#scrim)" />`,
+  ];
+
+  // Optional solid top header bar directly above scrim and beneath headline
+  const headerLayer = doc.layers.find(
+    l =>
+      (l as { id?: string; visible?: boolean }).id === 'header-bar' &&
+      (l as { visible?: boolean }).visible !== false
+  ) as { headerBarConfig?: HeaderBarConfig } | undefined;
+  if (headerLayer?.headerBarConfig) {
+    const hb = headerLayer.headerBarConfig;
+    const hColor = HEX_COLOR_RE.test(hb.color ?? '') ? hb.color : '#090D16';
+    const hHeight = Math.round(finiteNumOr(hb.height, 224, 110, 320));
+    const accentLine =
+      hb.accentLineColor && HEX_COLOR_RE.test(hb.accentLineColor)
+        ? hb.accentLineColor
+        : null;
+    parts.push(
+      `<defs><linearGradient id="hb-shadow" x1="0" y1="0" x2="0" y2="1">` +
+        `<stop offset="0%" stop-color="#000000" stop-opacity="0.55" />` +
+        `<stop offset="100%" stop-color="#000000" stop-opacity="0" />` +
+        `</linearGradient></defs>` +
+        `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${hHeight}" fill="${hColor}" />` +
+        `<rect x="0" y="${hHeight}" width="${CANVAS_WIDTH}" height="28" fill="url(#hb-shadow)" />` +
+        (accentLine
+          ? `<rect x="0" y="${hHeight - 4}" width="${CANVAS_WIDTH}" height="4" fill="${accentLine}" />`
+          : '')
+    );
+  }
+
+  return parts;
+}
+
+function buildHeadlineSvgParts(doc: CanvasDocument): string[] {
+  const parts: string[] = [];
   const textLayer = doc.layers.find(
     l => (l as { id?: string }).id === 'headline-text'
   ) as
@@ -1839,48 +3357,31 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
         content?: string;
         fontFamily?: string;
         fontSize?: number;
+        fontWeight?: number;
+        fontStyle?: 'normal' | 'italic';
         fill?: string;
+        fillGradient?: TextFillGradient;
         stroke?: string;
         strokeWidth?: number;
+        letterSpacing?: number;
+        lineHeight?: number;
         textAlign?: 'left' | 'center' | 'right';
         backgroundColor?: string;
         backgroundPadding?: number;
         hardShadow?: { offsetX: number; offsetY: number; color: string } | null;
-        transform?: BoxRect;
+        extrude3d?: TextExtrude3d | null;
+        slabFit?: boolean;
+        liftShadow?: boolean;
+        theme?: ThumbnailThemeMode;
+        accentDecoration?: HeadlineAccentDecoration;
+        accentDecorationColor?: string;
+        backingCard?: BackingCardConfig | null;
+        styleRuns?: TextStyleRunSpec[];
+        transform?: BoxRect & { rotation?: number };
       }
     | undefined;
 
-  const parts: string[] = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" viewBox="0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}">`,
-  ];
-
-  // Directional gradient scrim
-  if (scrimLayer?.scrimConfig) {
-    const sc = scrimLayer.scrimConfig;
-    const safeColor = /^#[0-9a-fA-F]{6}$/.test(sc.color) ? sc.color : '#090B10';
-    const covPct = Math.round(finiteNumOr(sc.coverage, 0.5, 0.2, 1) * 100);
-    const safeOpacity = finiteNumOr(sc.opacity, 0.72, 0, 1);
-    const coords =
-      sc.direction === 'left'
-        ? 'x1="0%" y1="0%" x2="100%" y2="0%"'
-        : sc.direction === 'right'
-          ? 'x1="100%" y1="0%" x2="0%" y2="0%"'
-          : sc.direction === 'top'
-            ? 'x1="0%" y1="0%" x2="0%" y2="100%"'
-            : 'x1="0%" y1="100%" x2="0%" y2="0%"';
-    const midPct = Math.round(covPct * SCRIM_MID_STOP_RATIO);
-    const midOpacity = safeOpacity * SCRIM_MID_OPACITY_FACTOR;
-    parts.push(
-      `<defs><linearGradient id="scrim" ${coords}>` +
-        `<stop offset="0%" stop-color="${safeColor}" stop-opacity="${safeOpacity.toFixed(2)}" />` +
-        `<stop offset="${midPct}%" stop-color="${safeColor}" stop-opacity="${midOpacity.toFixed(2)}" />` +
-        `<stop offset="${covPct}%" stop-color="${safeColor}" stop-opacity="0" />` +
-        `</linearGradient></defs>` +
-        `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="url(#scrim)" />`
-    );
-  }
-
-  // Headline text (stacked double-<text> outer stroke — deterministic without paint-order)
+  // Headline text (resvg 0.34-safe word-by-word layout with styleRuns, per-run weight/italic, 3D extrusion, tight word pills, rotation, skewX italic, and lift shadow)
   if (textLayer?.content && textLayer.transform) {
     const t = textLayer.transform;
     const tx = finiteNum(t.x);
@@ -1896,76 +3397,813 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
       th > 0
     ) {
       const fontFamily = textLayer.fontFamily || 'Anton';
-      const fontSize = finiteNumOr(textLayer.fontSize, 92, 40, 130);
-      const fill = /^#[0-9a-fA-F]{6}$/.test(textLayer.fill ?? '')
+      const fontSize = finiteNumOr(textLayer.fontSize, 108, 40, 220);
+      const fontWeight = finiteNumOr(
+        textLayer.fontWeight,
+        fontFamily === 'Montserrat' ? 900 : 400,
+        400,
+        900
+      );
+      const baseFill = /^#[0-9a-fA-F]{6}$/.test(textLayer.fill ?? '')
         ? textLayer.fill!
         : '#FACC15';
-      const stroke = /^#[0-9a-fA-F]{6}$/.test(textLayer.stroke ?? '')
+      const baseGradient =
+        textLayer.fillGradient &&
+        HEX_COLOR_RE.test(textLayer.fillGradient.top ?? '') &&
+        HEX_COLOR_RE.test(textLayer.fillGradient.bottom ?? '')
+          ? textLayer.fillGradient
+          : undefined;
+      const baseStroke = /^#[0-9a-fA-F]{6}$/.test(textLayer.stroke ?? '')
         ? textLayer.stroke!
         : '#0A0A0A';
-      const strokeWidth = finiteNumOr(textLayer.strokeWidth, 10, 2, 16);
-      const align = textLayer.textAlign ?? 'left';
-      const anchor =
-        align === 'center' ? 'middle' : align === 'right' ? 'end' : 'start';
-      const anchorX =
-        align === 'center' ? tx + tw / 2 : align === 'right' ? tx + tw : tx;
-
-      const maxChars = tw >= 800 ? 18 : 11;
-      const lines = wrapHeadlineLines(textLayer.content, maxChars);
-      const lineStep = Math.round(fontSize * 0.96);
-      const blockHeight = lines.length * lineStep;
-      const firstBaselineY = Math.round(
-        ty + (th - blockHeight) / 2 + fontSize * 0.84
+      const strokeWidth = finiteNumOr(textLayer.strokeWidth, 10, 0, 16);
+      const letterSpacing = finiteNumOr(textLayer.letterSpacing, -1, -8, 12);
+      const lineHeightRatio = finiteNumOr(
+        textLayer.lineHeight,
+        0.88,
+        0.8,
+        1.35
       );
-
-      if (
-        textLayer.backgroundColor &&
-        /^#[0-9a-fA-F]{6}$/.test(textLayer.backgroundColor)
-      ) {
-        const pad = finiteNumOr(textLayer.backgroundPadding, 14, 0, 64);
-        const boxH = blockHeight + pad * 2;
-        const boxY = Math.max(12, firstBaselineY - fontSize * 0.88 - pad);
-        parts.push(
-          `<rect x="${Math.max(12, tx - pad)}" y="${boxY}" width="${Math.min(CANVAS_WIDTH - 24, tw + pad * 2)}" height="${boxH}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="1" />`
-        );
-      }
-
+      const align = textLayer.textAlign ?? 'left';
+      const rawContent = textLayer.content;
+      const runs = Array.isArray(textLayer.styleRuns)
+        ? textLayer.styleRuns
+        : [];
+      const rotation = finiteNumOr(t.rotation, 0, -25, 25);
+      const isItalic = textLayer.fontStyle === 'italic';
+      const hasLiftShadow = Boolean(textLayer.liftShadow);
       const shadow = textLayer.hardShadow;
+      const extrude =
+        textLayer.extrude3d &&
+        typeof textLayer.extrude3d.depth === 'number' &&
+        textLayer.extrude3d.depth > 0
+          ? {
+              depth: Math.round(
+                finiteNumOr(textLayer.extrude3d.depth, 18, 1, 24)
+              ),
+              dx: finiteNumOr(textLayer.extrude3d.dx, 0.55, -6, 6),
+              dy: finiteNumOr(textLayer.extrude3d.dy, 0.85, -6, 6),
+              color:
+                textLayer.extrude3d.color &&
+                HEX_COLOR_RE.test(textLayer.extrude3d.color)
+                  ? textLayer.extrude3d.color
+                  : undefined,
+            }
+          : null;
       const shadowOffsetX = shadow
         ? finiteNumOr(shadow.offsetX, 0, -64, 64)
         : 0;
       const shadowOffsetY = shadow
         ? finiteNumOr(shadow.offsetY, 0, -64, 64)
         : 0;
-      lines.forEach((line, idx) => {
-        const escaped = escapeXml(line);
-        const y = firstBaselineY + idx * lineStep;
 
-        // Optional hard sticker drop shadow behind stroke
-        if (shadow && /^#[0-9a-fA-F]{6}$/.test(shadow.color)) {
+      if (hasLiftShadow) {
+        parts.push(
+          `<defs><filter id="lift-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+            `<feGaussianBlur in="SourceAlpha" stdDeviation="4" result="blurTight" />` +
+            `<feOffset in="blurTight" dx="0" dy="4" result="offTight" />` +
+            `<feFlood flood-color="#000000" flood-opacity="0.78" result="colTight" />` +
+            `<feComposite in="colTight" in2="offTight" operator="in" result="shTight" />` +
+            `<feGaussianBlur in="SourceAlpha" stdDeviation="16" result="blurWide" />` +
+            `<feOffset in="blurWide" dx="0" dy="10" result="offWide" />` +
+            `<feFlood flood-color="#000000" flood-opacity="0.62" result="colWide" />` +
+            `<feComposite in="colWide" in2="offWide" operator="in" result="shWide" />` +
+            `<feMerge><feMergeNode in="shWide" /><feMergeNode in="shTight" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+            `</filter></defs>`
+        );
+      }
+
+      const maxChars = resolveHeadlineMaxChars(tw);
+      const wrappedLines = wrapHeadlineLines(rawContent, maxChars);
+
+      // Map each wrapped word sequentially back to UTF-16 indices inside rawContent
+      interface LaidOutWord {
+        word: string;
+        fill: string;
+        fillGradient?: TextFillGradient | undefined;
+        stroke: string;
+        fontSize: number;
+        fontWeight: number;
+        isItalic: boolean;
+        strokeWidth: number;
+        width: number;
+        x: number;
+        highlightBg?: string | undefined;
+        highlightPadX: number;
+        highlightPadY: number;
+        highlightRadius: number;
+      }
+
+      const matchRun = (
+        start: number,
+        end: number
+      ): TextStyleRunSpec | undefined =>
+        runs.find(r => r.start <= start && r.end >= end) ??
+        runs.find(r => r.start < end && r.end > start);
+
+      let searchCursor = 0;
+      const linesTokens = wrappedLines.map(line => {
+        const words = line.split(/\s+/).filter(Boolean);
+        return words.map(word => {
+          const foundIdx = rawContent.indexOf(word, searchCursor);
+          const start = foundIdx >= 0 ? foundIdx : searchCursor;
+          const end = start + word.length;
+          if (foundIdx >= 0) searchCursor = end;
+          const run = matchRun(start, end);
+          const scale = finiteNumOr(run?.fontScale, 1, 0.7, 1.5);
+          const wordFontSize = Math.round(fontSize * scale);
+          const wordFontWeight = finiteNumOr(
+            run?.fontWeight,
+            fontWeight,
+            400,
+            900
+          );
+          const wordItalic = run?.fontStyle
+            ? run.fontStyle === 'italic'
+            : isItalic;
+          const wordFill =
+            run?.fill && HEX_COLOR_RE.test(run.fill) ? run.fill : baseFill;
+          const runGradient =
+            run?.fillGradient &&
+            HEX_COLOR_RE.test(run.fillGradient.top ?? '') &&
+            HEX_COLOR_RE.test(run.fillGradient.bottom ?? '')
+              ? run.fillGradient
+              : run?.fill
+                ? undefined
+                : baseGradient;
+          const wordStroke =
+            run?.strokeColor && HEX_COLOR_RE.test(run.strokeColor)
+              ? run.strokeColor
+              : baseStroke;
+          const hasPill = Boolean(
+            run?.highlightBg && HEX_COLOR_RE.test(run.highlightBg)
+          );
+          const padX = hasPill ? finiteNumOr(run?.highlightPadX, 16, 4, 40) : 0;
+          const padY = hasPill ? finiteNumOr(run?.highlightPadY, 8, 2, 24) : 0;
+          const radius = hasPill
+            ? finiteNumOr(run?.highlightRadius, 12, 0, 32)
+            : 0;
+          const width = measureBundledTextWidth(
+            word,
+            fontFamily,
+            wordFontWeight,
+            wordFontSize,
+            letterSpacing
+          );
+          return {
+            word,
+            fill: wordFill,
+            ...(runGradient ? { fillGradient: runGradient } : {}),
+            stroke: wordStroke,
+            fontSize: wordFontSize,
+            fontWeight: wordFontWeight,
+            isItalic: wordItalic,
+            strokeWidth:
+              strokeWidth === 0
+                ? 0
+                : Math.max(2, Math.round(strokeWidth * Math.min(scale, 1.2))),
+            width,
+            x: 0,
+            ...(hasPill ? { highlightBg: run!.highlightBg } : {}),
+            highlightPadX: padX,
+            highlightPadY: padY,
+            highlightRadius: radius,
+          } as LaidOutWord;
+        });
+      });
+
+      const baseWordGap = Math.round(fontSize * 0.28);
+      const useSlabFit = Boolean(textLayer.slabFit && linesTokens.length >= 2);
+      const lineWordGaps = linesTokens.map(() => baseWordGap);
+
+      const measureLineWidth = (tokens: LaidOutWord[], gap: number): number => {
+        if (tokens.length === 0) return 0;
+        let w = 0;
+        tokens.forEach((tok, idx) => {
+          w += tok.width + tok.highlightPadX * 2;
+          if (idx < tokens.length - 1) w += gap;
+        });
+        return w;
+      };
+
+      const lineLetterScales = linesTokens.map(() => 1);
+      const scaleLineTokens = (
+        tokens: LaidOutWord[],
+        factor: number,
+        lineIdx: number
+      ): void => {
+        const nextGap = Math.max(
+          1,
+          Number((lineWordGaps[lineIdx]! * factor).toFixed(2))
+        );
+        lineWordGaps[lineIdx] = nextGap;
+        lineLetterScales[lineIdx] = lineLetterScales[lineIdx]! * factor;
+        tokens.forEach(tok => {
+          tok.fontSize = Math.max(
+            6,
+            Number((tok.fontSize * factor).toFixed(2))
+          );
+          tok.strokeWidth =
+            tok.strokeWidth === 0
+              ? 0
+              : Math.max(0.5, Number((tok.strokeWidth * factor).toFixed(2)));
+          tok.highlightPadX = Math.round(tok.highlightPadX * factor);
+          tok.highlightPadY = Math.round(tok.highlightPadY * factor);
+          tok.width = measureBundledTextWidth(
+            tok.word,
+            fontFamily,
+            tok.fontWeight,
+            tok.fontSize,
+            letterSpacing * lineLetterScales[lineIdx]!
+          );
+        });
+      };
+
+      let fitScale = 1;
+      if (useSlabFit) {
+        linesTokens.forEach((tokens, lineIdx) => {
+          const rawW = measureLineWidth(tokens, lineWordGaps[lineIdx]!);
+          if (rawW <= 0) return;
+          const lineScale = Math.min(2.15, Math.max(0.72, (tw * 0.96) / rawW));
+          if (Math.abs(lineScale - 1) > 0.02) {
+            scaleLineTokens(tokens, lineScale, lineIdx);
+          }
+        });
+        const maxStackH = th * 0.96;
+        const estH = linesTokens.reduce((sum, tokens) => {
+          const maxTok = Math.max(fontSize, ...tokens.map(tok => tok.fontSize));
+          return sum + Math.round(maxTok * lineHeightRatio);
+        }, 0);
+        if (estH > maxStackH && estH > 0) {
+          const vScale = maxStackH / estH;
+          linesTokens.forEach((tokens, lineIdx) => {
+            scaleLineTokens(tokens, vScale, lineIdx);
+          });
+        }
+      } else {
+        const lineWidths = linesTokens.map((tokens, lineIdx) =>
+          measureLineWidth(tokens, lineWordGaps[lineIdx]!)
+        );
+        const widestLine = Math.max(0, ...lineWidths);
+        fitScale = widestLine > tw ? Math.max(0.05, tw / widestLine) : 1;
+        if (fitScale < 1) {
+          linesTokens.forEach((tokens, lineIdx) => {
+            scaleLineTokens(tokens, fitScale, lineIdx);
+          });
+        }
+      }
+
+      const finalLineWidths = linesTokens.map((tokens, lineIdx) =>
+        measureLineWidth(tokens, lineWordGaps[lineIdx]!)
+      );
+      const maxFinalLineW = Math.max(0, ...finalLineWidths);
+
+      linesTokens.forEach((tokens, lineIdx) => {
+        const lw = finalLineWidths[lineIdx] ?? 0;
+        let cursorX =
+          align === 'center'
+            ? tx + (tw - lw) / 2
+            : align === 'right'
+              ? tx + tw - lw
+              : tx;
+        const gap = lineWordGaps[lineIdx]!;
+        tokens.forEach(tok => {
+          tok.x = cursorX + tok.highlightPadX;
+          cursorX += tok.width + tok.highlightPadX * 2 + gap;
+        });
+      });
+
+      const lineMaxSizes = linesTokens.map(tokens =>
+        useSlabFit
+          ? Math.max(6, ...tokens.map(tok => tok.fontSize))
+          : Math.max(fontSize * fitScale, ...tokens.map(tok => tok.fontSize))
+      );
+      const lineSteps = lineMaxSizes.map(sz =>
+        Math.round(sz * lineHeightRatio)
+      );
+      const blockHeight = lineSteps.reduce((sum, s) => sum + s, 0);
+      const firstLineTop = ty + (th - blockHeight) / 2;
+      const lineBaseYs: number[] = [];
+      let yCursor = firstLineTop;
+      lineMaxSizes.forEach((sz, idx) => {
+        lineBaseYs.push(Math.round(yCursor + sz * 0.84));
+        yCursor += lineSteps[idx]!;
+      });
+      const firstBaselineY = lineBaseYs[0] ?? Math.round(ty + fontSize * 0.84);
+
+      // Build vertical linearGradient defs (explicit + subtle surface lighting sheen on display text)
+      const gradientDefs: string[] = [];
+      const resolvedGradients = new Map<string, TextFillGradient>();
+      linesTokens.forEach((tokens, lineIdx) => {
+        const baseY = lineBaseYs[lineIdx]!;
+        tokens.forEach((tok, tokIdx) => {
+          const surfaceGrad =
+            !tok.fillGradient && !tok.highlightBg && tok.fontSize >= 56
+              ? subtleSurfaceGradient(tok.fill)
+              : null;
+          const activeTokGrad = tok.fillGradient ?? surfaceGrad;
+          if (!activeTokGrad) return;
+          const key = `${lineIdx}-${tokIdx}`;
+          resolvedGradients.set(key, activeTokGrad);
+          const y1 = (baseY - tok.fontSize * 0.84).toFixed(1);
+          const y2 = (baseY + tok.fontSize * 0.08).toFixed(1);
+          gradientDefs.push(
+            `<linearGradient id="tg-${key}" gradientUnits="userSpaceOnUse" x1="0" y1="${y1}" x2="0" y2="${y2}">` +
+              `<stop offset="0%" stop-color="${activeTokGrad.top}" />` +
+              `<stop offset="100%" stop-color="${activeTokGrad.bottom}" />` +
+              `</linearGradient>`
+          );
+        });
+      });
+      if (gradientDefs.length > 0) {
+        parts.push(`<defs>${gradientDefs.join('')}</defs>`);
+      }
+
+      // Photoshop anti-flat inner bevel (crisp top catch-light + subtle bottom inner shadow; resvg 0.34 safe)
+      const useBevelSurface =
+        fontSize >= 64 &&
+        !textLayer.backgroundColor &&
+        hexRelativeLuminance(baseFill) >= 0.12;
+      if (useBevelSurface) {
+        parts.push(
+          `<defs><filter id="bevel-surface" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+            `<feOffset in="SourceAlpha" dx="0" dy="2.5" result="bDown" />` +
+            `<feComposite in="SourceAlpha" in2="bDown" operator="out" result="bTopRim" />` +
+            `<feGaussianBlur in="bTopRim" stdDeviation="0.6" result="bTopSoft" />` +
+            `<feFlood flood-color="#FFFFFF" flood-opacity="0.48" result="bWhite" />` +
+            `<feComposite in="bWhite" in2="bTopSoft" operator="in" result="bTopHi" />` +
+            `<feComposite in="bTopHi" in2="SourceAlpha" operator="in" result="bTopClip" />` +
+            `<feBlend in="bTopClip" in2="SourceGraphic" mode="screen" result="bTopLit" />` +
+            `<feOffset in="SourceAlpha" dx="0" dy="-3.5" result="bUp" />` +
+            `<feComposite in="SourceAlpha" in2="bUp" operator="out" result="bBotRim" />` +
+            `<feGaussianBlur in="bBotRim" stdDeviation="2.5" result="bBotSoft" />` +
+            `<feFlood flood-color="#000000" flood-opacity="0.26" result="bDark" />` +
+            `<feComposite in="bDark" in2="bBotSoft" operator="in" result="bBotSh" />` +
+            `<feComposite in="bBotSh" in2="SourceAlpha" operator="in" result="bBotClip" />` +
+            `<feBlend in="bBotClip" in2="bTopLit" mode="multiply" />` +
+            `</filter></defs>`
+        );
+      }
+
+      // Soft ambient backlight bloom behind text (skipped on light mode so white canvas stays crisp)
+      if (
+        textLayer.theme !== 'light' &&
+        (hasLiftShadow || extrude) &&
+        !textLayer.backgroundColor &&
+        maxFinalLineW > 0
+      ) {
+        let bloomColor = baseGradient?.bottom ?? baseFill;
+        if (hexRelativeLuminance(bloomColor) > 0.85) {
+          const accentedTok = linesTokens
+            .flat()
+            .find(
+              tok => !tok.highlightBg && hexRelativeLuminance(tok.fill) <= 0.85
+            );
+          bloomColor =
+            accentedTok?.fillGradient?.bottom ?? accentedTok?.fill ?? '#38BDF8';
+        }
+        if (HEX_COLOR_RE.test(bloomColor)) {
+          const bloomCx =
+            align === 'center'
+              ? tx + tw / 2
+              : align === 'right'
+                ? tx + tw - maxFinalLineW / 2
+                : tx + maxFinalLineW / 2;
+          const bloomCy = firstLineTop + blockHeight / 2;
+          const bloomRx = Math.max(180, maxFinalLineW * 0.72);
+          const bloomRy = Math.max(110, blockHeight * 0.92);
           parts.push(
-            `<text x="${anchorX + shadowOffsetX}" y="${y + shadowOffsetY}" text-anchor="${anchor}" ` +
-              `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-              `fill="${shadow.color}" stroke="${shadow.color}" stroke-width="${strokeWidth * 2}" ` +
-              `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
+            `<defs><radialGradient id="text-bloom" cx="50%" cy="50%" r="50%">` +
+              `<stop offset="0%" stop-color="${bloomColor}" stop-opacity="0.20" />` +
+              `<stop offset="55%" stop-color="${bloomColor}" stop-opacity="0.08" />` +
+              `<stop offset="100%" stop-color="${bloomColor}" stop-opacity="0" />` +
+              `</radialGradient></defs>` +
+              `<ellipse cx="${bloomCx.toFixed(1)}" cy="${bloomCy.toFixed(1)}" rx="${bloomRx.toFixed(1)}" ry="${bloomRy.toFixed(1)}" fill="url(#text-bloom)" />`
           );
         }
+      }
 
-        // Layer 1: Outer stroke (2x width because half sits behind fill)
-        parts.push(
-          `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
-            `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-            `fill="none" stroke="${stroke}" stroke-width="${strokeWidth * 2}" ` +
-            `stroke-linejoin="round" stroke-linecap="round">${escaped}</text>`
+      const cx = tx + tw / 2;
+      const cy = ty + th / 2;
+      const transforms: string[] = [];
+      if (rotation !== 0) {
+        transforms.push(
+          `rotate(${rotation} ${cx.toFixed(1)} ${cy.toFixed(1)})`
         );
+      }
+      if (isItalic) {
+        transforms.push(
+          `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) skewX(-8) translate(${(-cx).toFixed(1)} ${(-cy).toFixed(1)})`
+        );
+      }
+      if (transforms.length > 0) {
+        parts.push(`<g transform="${transforms.join(' ')}">`);
+      }
 
-        // Layer 2: Crisp foreground fill
-        parts.push(
-          `<text x="${anchorX}" y="${y}" text-anchor="${anchor}" ` +
-            `font-family="${escapeXml(fontFamily)}" font-size="${fontSize}" font-weight="${fontFamily === 'Montserrat' ? 900 : 400}" ` +
-            `fill="${fill}" stroke="none">${escaped}</text>`
+      const wordSkewAttr = (tok: LaidOutWord, baseY: number): string => {
+        if (tok.isItalic === isItalic) return '';
+        const skewDeg = tok.isItalic ? -8 : 8;
+        const wcx = tok.x + tok.width / 2;
+        const wcy = baseY - tok.fontSize * 0.35;
+        return ` transform="translate(${wcx.toFixed(1)} ${wcy.toFixed(1)}) skewX(${skewDeg}) translate(${(-wcx).toFixed(1)} ${(-wcy).toFixed(1)})"`;
+      };
+
+      // Pass 0-card: Optional dark editorial rounded backing card snugly hugging laid-out headline
+      if (textLayer.backingCard) {
+        const bc = textLayer.backingCard;
+        const bcColor = HEX_COLOR_RE.test(bc.color ?? '')
+          ? bc.color
+          : '#05070B';
+        const bcOpacity = finiteNumOr(bc.opacity, 0.92, 0.2, 1);
+        const bcRadius = Math.round(finiteNumOr(bc.radius, 24, 0, 48));
+        const bcBorder = bc.borderColor || 'rgba(255,255,255,0.14)';
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        linesTokens.forEach((tokens, lineIdx) => {
+          const baseY = lineBaseYs[lineIdx]!;
+          tokens.forEach(tok => {
+            minX = Math.min(minX, tok.x - tok.highlightPadX);
+            maxX = Math.max(maxX, tok.x + tok.width + tok.highlightPadX);
+            minY = Math.min(minY, baseY - tok.fontSize * 0.86);
+            maxY = Math.max(maxY, baseY + tok.fontSize * 0.14);
+          });
+        });
+        if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+          const padX = 24;
+          const padY = 16;
+          const rxX = Math.max(8, minX - padX);
+          const rxY = Math.max(8, minY - padY);
+          const rxW = Math.min(CANVAS_WIDTH - 16, maxX + padX - rxX);
+          const rxH = Math.min(CANVAS_HEIGHT - 16, maxY + padY - rxY);
+          parts.push(
+            `<defs><filter id="hl-card-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+              `<feGaussianBlur in="SourceAlpha" stdDeviation="12" result="cb" />` +
+              `<feOffset in="cb" dx="0" dy="8" result="co" />` +
+              `<feFlood flood-color="#000000" flood-opacity="0.72" result="cc" />` +
+              `<feComposite in="cc" in2="co" operator="in" result="cs" />` +
+              `<feMerge><feMergeNode in="cs" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+              `</filter></defs>` +
+              `<g filter="url(#hl-card-shadow)">` +
+              `<rect x="${rxX.toFixed(1)}" y="${rxY.toFixed(1)}" width="${rxW.toFixed(1)}" height="${rxH.toFixed(1)}" rx="${bcRadius}" fill="${bcColor}" fill-opacity="${bcOpacity.toFixed(2)}" stroke="${escapeXml(bcBorder)}" stroke-width="1.5" />` +
+              `</g>`
+          );
+        }
+      }
+
+      // Pass 0a: Optional legacy layer-level banner (tight-hugging measured width, opaque)
+      if (
+        textLayer.backgroundColor &&
+        HEX_COLOR_RE.test(textLayer.backgroundColor) &&
+        maxFinalLineW > 0
+      ) {
+        const pad = finiteNumOr(textLayer.backgroundPadding, 14, 0, 64);
+        const boxW = Math.min(CANVAS_WIDTH - 24, maxFinalLineW + pad * 2);
+        const boxX =
+          align === 'center'
+            ? tx + (tw - boxW) / 2
+            : align === 'right'
+              ? tx + tw - boxW + pad
+              : Math.max(12, tx - pad);
+        const boxH = blockHeight + pad * 2;
+        const boxY = Math.max(
+          12,
+          firstBaselineY - lineMaxSizes[0]! * 0.88 - pad
         );
+        parts.push(
+          `<rect x="${Math.max(12, Math.min(CANVAS_WIDTH - 12 - boxW, boxX)).toFixed(1)}" y="${boxY.toFixed(1)}" width="${boxW.toFixed(1)}" height="${boxH.toFixed(1)}" rx="12" fill="${textLayer.backgroundColor}" fill-opacity="1" />`
+        );
+      }
+
+      // Pass 0b: Tight per-word rounded highlight pills (opaque for WCAG contrast)
+      linesTokens.forEach((tokens, lineIdx) => {
+        const baseY = lineBaseYs[lineIdx]!;
+        tokens.forEach(tok => {
+          if (!tok.highlightBg) return;
+          const pillX = tok.x - tok.highlightPadX;
+          const pillW = tok.width + tok.highlightPadX * 2;
+          const pillTop = baseY - tok.fontSize * 0.88 - tok.highlightPadY;
+          const pillH = tok.fontSize * 1.04 + tok.highlightPadY * 2;
+          parts.push(
+            `<rect x="${pillX.toFixed(1)}" y="${pillTop.toFixed(1)}" width="${pillW.toFixed(1)}" height="${pillH.toFixed(1)}" rx="${tok.highlightRadius}" fill="${tok.highlightBg}" fill-opacity="1" />`
+          );
+        });
       });
+
+      const escFamily = escapeXml(fontFamily);
+      const letterAttrForLine = (lineIdx: number): string =>
+        letterSpacing !== 0
+          ? ` letter-spacing="${(letterSpacing * (lineLetterScales[lineIdx] ?? fitScale)).toFixed(2)}"`
+          : '';
+
+      // Pass 1a: Optional soft ambient lift shadow (canvas-sized userSpaceOnUse filter)
+      if (hasLiftShadow) {
+        parts.push(`<g filter="url(#lift-shadow)">`);
+        linesTokens.forEach((tokens, lineIdx) => {
+          const baseY = lineBaseYs[lineIdx]!;
+          const safeLetterAttr = letterAttrForLine(lineIdx);
+          tokens.forEach(tok => {
+            const strokeAttrs =
+              tok.strokeWidth > 0
+                ? `stroke="#000000" stroke-width="${tok.strokeWidth * 2}" stroke-linejoin="round" stroke-linecap="round"`
+                : `stroke="none"`;
+            const sizeScale = Math.max(
+              0.45,
+              Math.min(1.25, tok.fontSize / 150)
+            );
+            const extrudeX = extrude
+              ? extrude.depth * extrude.dx * sizeScale
+              : 0;
+            const extrudeY = extrude
+              ? extrude.depth * extrude.dy * sizeScale
+              : 0;
+            parts.push(
+              `<text x="${(tok.x + extrudeX).toFixed(1)}" y="${(baseY + extrudeY).toFixed(1)}"${wordSkewAttr(tok, baseY)} text-anchor="start" ` +
+                `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+                `fill="#000000" ${strokeAttrs}>${escapeXml(tok.word)}</text>`
+            );
+          });
+        });
+        parts.push(`</g>`);
+      }
+
+      // Pass 1b: Optional hard sticker drop shadow behind stroke
+      if (shadow && HEX_COLOR_RE.test(shadow.color)) {
+        linesTokens.forEach((tokens, lineIdx) => {
+          const baseY = lineBaseYs[lineIdx]!;
+          const safeLetterAttr = letterAttrForLine(lineIdx);
+          tokens.forEach(tok => {
+            const strokeAttrs =
+              tok.strokeWidth > 0
+                ? `stroke="${shadow.color}" stroke-width="${tok.strokeWidth * 2}" stroke-linejoin="round" stroke-linecap="round"`
+                : `stroke="none"`;
+            parts.push(
+              `<text x="${(tok.x + shadowOffsetX).toFixed(1)}" y="${baseY + shadowOffsetY}"${wordSkewAttr(tok, baseY)} text-anchor="start" ` +
+                `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+                `fill="${shadow.color}" ${strokeAttrs}>${escapeXml(tok.word)}</text>`
+            );
+          });
+        });
+      }
+
+      // Pass 1c: Smooth font-proportional 3D stacked extrusion (zero stroke bloat, sharp 90° bevel)
+      if (extrude) {
+        linesTokens.forEach((tokens, lineIdx) => {
+          const baseY = lineBaseYs[lineIdx]!;
+          const safeLetterAttr = letterAttrForLine(lineIdx);
+          tokens.forEach(tok => {
+            const sizeScale = Math.max(
+              0.45,
+              Math.min(1.25, tok.fontSize / 150)
+            );
+            const baseFor3d = tok.fillGradient?.bottom ?? tok.fill;
+            const skew = wordSkewAttr(tok, baseY);
+            const totalDx = extrude.depth * extrude.dx * sizeScale;
+            const totalDy = extrude.depth * extrude.dy * sizeScale;
+            const totalLen = Math.hypot(totalDx, totalDy);
+            const renderSteps = Math.max(
+              extrude.depth,
+              Math.min(72, Math.ceil(totalLen / 0.45))
+            );
+            for (let step = renderSteps; step >= 1; step -= 1) {
+              const frac = step / renderSteps;
+              const ex = tok.x + totalDx * frac;
+              const ey = baseY + totalDy * frac;
+              const stepCol = extrudeStepColor(
+                baseFor3d,
+                step,
+                renderSteps,
+                extrude.color
+              );
+              parts.push(
+                `<text x="${ex.toFixed(1)}" y="${ey.toFixed(1)}"${skew} text-anchor="start" ` +
+                  `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+                  `fill="${stepCol}" stroke="none">${escapeXml(tok.word)}</text>`
+              );
+            }
+          });
+        });
+      }
+
+      // Pass 2: Outer stroke (skipped entirely when strokeWidth === 0)
+      linesTokens.forEach((tokens, lineIdx) => {
+        const baseY = lineBaseYs[lineIdx]!;
+        const safeLetterAttr = letterAttrForLine(lineIdx);
+        tokens.forEach(tok => {
+          if (tok.strokeWidth <= 0) return;
+          parts.push(
+            `<text x="${tok.x.toFixed(1)}" y="${baseY}"${wordSkewAttr(tok, baseY)} text-anchor="start" ` +
+              `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+              `fill="none" stroke="${tok.stroke}" stroke-width="${tok.strokeWidth * 2}" ` +
+              `stroke-linejoin="round" stroke-linecap="round">${escapeXml(tok.word)}</text>`
+          );
+        });
+      });
+
+      // Pass 3: Crisp foreground fill wrapped in anti-flat inner bevel when eligible
+      if (useBevelSurface) {
+        parts.push(`<g filter="url(#bevel-surface)">`);
+      }
+      linesTokens.forEach((tokens, lineIdx) => {
+        const baseY = lineBaseYs[lineIdx]!;
+        const safeLetterAttr = letterAttrForLine(lineIdx);
+        tokens.forEach((tok, tokIdx) => {
+          const key = `${lineIdx}-${tokIdx}`;
+          const fillAttr = resolvedGradients.has(key)
+            ? `url(#tg-${key})`
+            : tok.fill;
+          parts.push(
+            `<text x="${tok.x.toFixed(1)}" y="${baseY}"${wordSkewAttr(tok, baseY)} text-anchor="start" ` +
+              `font-family="${escFamily}" font-size="${tok.fontSize}" font-weight="${tok.fontWeight}"${safeLetterAttr} ` +
+              `fill="${fillAttr}" stroke="none">${escapeXml(tok.word)}</text>`
+          );
+        });
+      });
+      if (useBevelSurface) {
+        parts.push(`</g>`);
+      }
+
+      // Pass 4: Optional tapered organic brush underline swoop beneath emphasized word or last line
+      if (
+        textLayer.accentDecoration === 'brush-underline' &&
+        linesTokens.length > 0
+      ) {
+        const swoopColor =
+          textLayer.accentDecorationColor &&
+          HEX_COLOR_RE.test(textLayer.accentDecorationColor)
+            ? textLayer.accentDecorationColor
+            : '#10B981';
+        const swoopDark = darkenHexColor(swoopColor, 0.7);
+        const flatEmph = linesTokens
+          .map((tokens, lineIdx) => ({
+            lineIdx,
+            tokens: tokens.filter(
+              tok =>
+                !tok.highlightBg &&
+                (Boolean(tok.fillGradient) ||
+                  tok.fill.toUpperCase() !== baseFill.toUpperCase())
+            ),
+          }))
+          .filter(entry => entry.tokens.length > 0);
+        const targetLineIdx =
+          flatEmph.length > 0
+            ? flatEmph[flatEmph.length - 1]!.lineIdx
+            : linesTokens.length - 1;
+        const targetTokens =
+          flatEmph.length > 0
+            ? flatEmph[flatEmph.length - 1]!.tokens
+            : linesTokens[targetLineIdx]!;
+        if (targetTokens.length > 0) {
+          const sx1 = targetTokens[0]!.x - 6;
+          const sx2 =
+            targetTokens[targetTokens.length - 1]!.x +
+            targetTokens[targetTokens.length - 1]!.width +
+            10;
+          const sy = lineBaseYs[targetLineIdx]! + 16;
+          const span = Math.max(40, sx2 - sx1);
+          const midX = sx1 + span * 0.48;
+          const midY = sy - 7;
+          const d = [
+            `M ${sx1.toFixed(1)} ${(sy - 5).toFixed(1)}`,
+            `Q ${midX.toFixed(1)} ${(midY - 7).toFixed(1)} ${sx2.toFixed(1)} ${(sy - 11).toFixed(1)}`,
+            `Q ${(sx2 + 4).toFixed(1)} ${(sy - 8).toFixed(1)} ${(sx2 + 1).toFixed(1)} ${(sy - 5).toFixed(1)}`,
+            `Q ${midX.toFixed(1)} ${(midY + 6).toFixed(1)} ${(sx1 + 2).toFixed(1)} ${(sy + 11).toFixed(1)}`,
+            `Q ${(sx1 - 6).toFixed(1)} ${(sy + 4).toFixed(1)} ${sx1.toFixed(1)} ${(sy - 5).toFixed(1)}`,
+            'Z',
+          ].join(' ');
+          parts.push(
+            `<defs><linearGradient id="brush-swoop-grad" gradientUnits="userSpaceOnUse" x1="${sx1.toFixed(1)}" y1="0" x2="${sx2.toFixed(1)}" y2="0">` +
+              `<stop offset="0%" stop-color="${swoopDark}" stop-opacity="0.96" />` +
+              `<stop offset="72%" stop-color="${swoopColor}" stop-opacity="0.98" />` +
+              `<stop offset="100%" stop-color="${swoopColor}" stop-opacity="0.58" />` +
+              `</linearGradient></defs>` +
+              `<path d="${d}" fill="url(#brush-swoop-grad)" />`
+          );
+        }
+      }
+
+      if (transforms.length > 0) {
+        parts.push(`</g>`);
+      }
+    }
+  }
+
+  return parts;
+}
+
+function buildPostSubjectSvgParts(doc: CanvasDocument): string[] {
+  const parts: string[] = [];
+
+  // Optional compact proof/stat sub-badge pill directly beneath headline
+  const subBadgeLayer = doc.layers.find(
+    l =>
+      (l as { id?: string; visible?: boolean }).id === 'sub-badge' &&
+      (l as { visible?: boolean }).visible !== false
+  ) as
+    | {
+        content?: string;
+        fontFamily?: string;
+        fontSize?: number;
+        fontWeight?: number;
+        fill?: string;
+        stroke?: string;
+        backgroundColor?: string;
+        badgeStyle?: SubBadgeStyle;
+        transform?: BoxRect;
+      }
+    | undefined;
+  if (subBadgeLayer?.content && subBadgeLayer.transform) {
+    const bt = subBadgeLayer.transform;
+    const bx = finiteNum(bt.x);
+    const by = finiteNum(bt.y);
+    const bw = finiteNum(bt.width);
+    const bh = finiteNum(bt.height);
+    if (
+      bx !== null &&
+      by !== null &&
+      bw !== null &&
+      bh !== null &&
+      bw > 0 &&
+      bh > 0
+    ) {
+      const bFont = subBadgeLayer.fontFamily || 'Montserrat';
+      const bSize = finiteNumOr(subBadgeLayer.fontSize, 28, 16, 48);
+      const bWeight = finiteNumOr(subBadgeLayer.fontWeight, 700, 400, 900);
+      const bStyle: SubBadgeStyle = subBadgeLayer.badgeStyle ?? 'pill';
+      const bBg =
+        subBadgeLayer.backgroundColor &&
+        HEX_COLOR_RE.test(subBadgeLayer.backgroundColor)
+          ? subBadgeLayer.backgroundColor
+          : bStyle === 'editorial-card'
+            ? '#0A0D14'
+            : '#F43F5E';
+      const bFill =
+        subBadgeLayer.fill && HEX_COLOR_RE.test(subBadgeLayer.fill)
+          ? subBadgeLayer.fill
+          : '#FFFFFF';
+      const bStroke =
+        subBadgeLayer.stroke && HEX_COLOR_RE.test(subBadgeLayer.stroke)
+          ? subBadgeLayer.stroke
+          : '#F43F5E';
+      const textCx = bx + bw / 2;
+      const textCy = by + bh / 2;
+      const textBaseY = Math.round(textCy + bSize * 0.35);
+      const shadowDef =
+        `<defs><filter id="badge-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}">` +
+        `<feGaussianBlur in="SourceAlpha" stdDeviation="8" result="blur" />` +
+        `<feOffset in="blur" dx="0" dy="4" result="off" />` +
+        `<feFlood flood-color="#000000" flood-opacity="0.65" result="col" />` +
+        `<feComposite in="col" in2="off" operator="in" result="sh" />` +
+        `<feMerge><feMergeNode in="sh" /><feMergeNode in="SourceGraphic" /></feMerge>` +
+        `</filter></defs>`;
+      if (bStyle === 'jagged-brush') {
+        const jaggedD = [
+          `M ${(bx - 6).toFixed(1)} ${(by + 4).toFixed(1)}`,
+          `L ${(bx + bw * 0.25).toFixed(1)} ${(by - 2).toFixed(1)}`,
+          `L ${(bx + bw * 0.55).toFixed(1)} ${(by + 2).toFixed(1)}`,
+          `L ${(bx + bw * 0.85).toFixed(1)} ${(by - 2).toFixed(1)}`,
+          `L ${(bx + bw + 8).toFixed(1)} ${(by + 3).toFixed(1)}`,
+          `L ${(bx + bw + 2).toFixed(1)} ${(by + bh * 0.38).toFixed(1)}`,
+          `L ${(bx + bw + 9).toFixed(1)} ${(by + bh * 0.68).toFixed(1)}`,
+          `L ${(bx + bw + 3).toFixed(1)} ${(by + bh - 1).toFixed(1)}`,
+          `L ${(bx + bw * 0.72).toFixed(1)} ${(by + bh + 3).toFixed(1)}`,
+          `L ${(bx + bw * 0.4).toFixed(1)} ${(by + bh - 2).toFixed(1)}`,
+          `L ${(bx + bw * 0.12).toFixed(1)} ${(by + bh + 2).toFixed(1)}`,
+          `L ${(bx - 8).toFixed(1)} ${(by + bh - 2).toFixed(1)}`,
+          `L ${(bx - 2).toFixed(1)} ${(by + bh * 0.55).toFixed(1)}`,
+          'Z',
+        ].join(' ');
+        parts.push(
+          shadowDef +
+            `<g transform="rotate(-1.5 ${textCx.toFixed(1)} ${textCy.toFixed(1)})">` +
+            `<g filter="url(#badge-shadow)"><path d="${jaggedD}" fill="${bBg}" /></g>` +
+            `<text x="${textCx.toFixed(1)}" y="${textBaseY}" text-anchor="middle" ` +
+            `font-family="${escapeXml(bFont)}" font-size="${bSize}" font-weight="${bWeight}" ` +
+            `fill="${bFill}" stroke="none">${escapeXml(subBadgeLayer.content)}</text>` +
+            `</g>`
+        );
+      } else if (bStyle === 'editorial-card') {
+        parts.push(
+          shadowDef +
+            `<g filter="url(#badge-shadow)">` +
+            `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="12" fill="${bBg}" fill-opacity="0.92" stroke="${bStroke}" stroke-width="2" />` +
+            `</g>` +
+            `<text x="${textCx.toFixed(1)}" y="${textBaseY}" text-anchor="middle" ` +
+            `font-family="${escapeXml(bFont)}" font-size="${bSize}" font-weight="${bWeight}" ` +
+            `fill="${bFill}" stroke="none">${escapeXml(subBadgeLayer.content)}</text>`
+        );
+      } else {
+        parts.push(
+          shadowDef +
+            `<g filter="url(#badge-shadow)">` +
+            `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="12" fill="${bBg}" fill-opacity="1" />` +
+            `</g>` +
+            `<text x="${textCx.toFixed(1)}" y="${textBaseY}" text-anchor="middle" ` +
+            `font-family="${escapeXml(bFont)}" font-size="${bSize}" font-weight="${bWeight}" ` +
+            `fill="${bFill}" stroke="none">${escapeXml(subBadgeLayer.content)}</text>`
+        );
+      }
     }
   }
 
@@ -2042,8 +4280,75 @@ export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
     }
   }
 
-  parts.push('</svg>');
-  return parts.join('');
+  // Optional outer colored frame border (full-bleed square outer edge + rounded inner cutout)
+  const frameLayer = doc.layers.find(
+    l =>
+      (l as { id?: string; visible?: boolean }).id === 'frame-border' &&
+      (l as { visible?: boolean }).visible !== false
+  ) as { frameBorderConfig?: FrameBorderConfig } | undefined;
+  if (frameLayer?.frameBorderConfig) {
+    const fb = frameLayer.frameBorderConfig;
+    const fCol = HEX_COLOR_RE.test(fb.color ?? '') ? fb.color : '#F97316';
+    const t = finiteNumOr(fb.thickness, 18, 6, 48);
+    const r = finiteNumOr(fb.radius, 20, 0, 48);
+    const w = CANVAS_WIDTH;
+    const h = CANVAS_HEIGHT;
+    const framePath = [
+      `M 0 0 H ${w} V ${h} H 0 Z`,
+      `M ${t + r} ${t}`,
+      `H ${w - t - r}`,
+      `Q ${w - t} ${t} ${w - t} ${t + r}`,
+      `V ${h - t - r}`,
+      `Q ${w - t} ${h - t} ${w - t - r} ${h - t}`,
+      `H ${t + r}`,
+      `Q ${t} ${h - t} ${t} ${h - t - r}`,
+      `V ${t + r}`,
+      `Q ${t} ${t} ${t + r} ${t} Z`,
+    ].join(' ');
+    parts.push(
+      `<path d="${framePath}" fill="${fCol}" fill-rule="evenodd" />` +
+        `<rect x="${t}" y="${t}" width="${w - t * 2}" height="${h - t * 2}" rx="${r}" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.5" />`
+    );
+  }
+
+  return parts;
+}
+
+function buildForegroundSvgParts(doc: CanvasDocument): string[] {
+  return [...buildHeadlineSvgParts(doc), ...buildPostSubjectSvgParts(doc)];
+}
+
+const SVG_OPEN = `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" viewBox="0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}">`;
+
+export function buildScrimOnlySvg(doc: CanvasDocument): string | null {
+  const scrimParts = buildScrimSvgParts(doc);
+  if (scrimParts.length === 0) return null;
+  return `${SVG_OPEN}${scrimParts.join('')}</svg>`;
+}
+
+export function buildHeadlineOnlySvg(doc: CanvasDocument): string | null {
+  const parts = buildHeadlineSvgParts(doc);
+  if (parts.length === 0) return null;
+  return `${SVG_OPEN}${parts.join('')}</svg>`;
+}
+
+export function buildPostSubjectOverlaySvg(doc: CanvasDocument): string | null {
+  const parts = buildPostSubjectSvgParts(doc);
+  if (parts.length === 0) return null;
+  return `${SVG_OPEN}${parts.join('')}</svg>`;
+}
+
+export function buildForegroundOverlaySvg(doc: CanvasDocument): string {
+  return `${SVG_OPEN}${buildForegroundSvgParts(doc).join('')}</svg>`;
+}
+
+/**
+ * Pure helper generating the deterministic 1280×720 SVG overlay containing
+ * directional contrast scrim + optional marker box + XML-escaped stacked
+ * double-`<text>` outer stroke headline.
+ */
+export function buildLayeredOverlaySvg(doc: CanvasDocument): string {
+  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc).join('')}</svg>`;
 }
 
 async function buildRoundedCardBuffer(
@@ -2057,6 +4362,11 @@ async function buildRoundedCardBuffer(
       `<rect x="0" y="0" width="${width}" height="${height}" rx="${radius}" ry="${radius}" fill="#ffffff"/>` +
       `</svg>`
   );
+  const rimSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">` +
+      `<rect x="1" y="1" width="${Math.max(2, width - 2)}" height="${Math.max(2, height - 2)}" rx="${radius}" ry="${radius}" fill="none" stroke="rgba(255,255,255,0.24)" stroke-width="1.5"/>` +
+      `</svg>`
+  );
 
   return sharp(sourceBuffer, {
     failOn: 'error',
@@ -2065,7 +4375,145 @@ async function buildRoundedCardBuffer(
   })
     .resize(width, height, { fit: 'fill' })
     .ensureAlpha()
-    .composite([{ input: maskSvg, blend: 'dest-in' }])
+    .composite([
+      { input: maskSvg, blend: 'dest-in' },
+      { input: rimSvg, blend: 'over' },
+    ])
+    .png()
+    .toBuffer();
+}
+
+export interface HeadlineOcclusionMetrics {
+  totalOverlapRatio: number;
+  subjectCoverageRatio: number;
+  headlinePixels: number;
+  occludedPixels: number;
+}
+
+/**
+ * Measure alpha overlap between headline glyphs and a foreground subject matte
+ * at 320×180 (<5ms) so auto-depth can downgrade excessive occlusion (>30%) or
+ * empty/full-frame mattes safely.
+ */
+export async function measureHeadlineSubjectOcclusion(
+  doc: CanvasDocument,
+  foregroundSubjectBuffer: Buffer,
+  fontFiles?: string[]
+): Promise<HeadlineOcclusionMetrics> {
+  const measureW = 320;
+  const measureH = 180;
+  const headlineSvg = buildHeadlineOnlySvg(doc);
+  const fgRaw = await sharp(foregroundSubjectBuffer, {
+    failOn: 'error',
+    limitInputPixels: 25_000_000,
+    animated: false,
+  })
+    .resize(measureW, measureH, { fit: 'cover', position: 'centre' })
+    .ensureAlpha()
+    .raw()
+    .toBuffer();
+
+  const totalPixels = Math.floor(fgRaw.length / 4);
+  let subjectPixels = 0;
+  for (let i = 0; i < totalPixels; i += 1) {
+    if (fgRaw[i * 4 + 3]! > 128) subjectPixels += 1;
+  }
+  const subjectCoverageRatio =
+    totalPixels > 0 ? subjectPixels / totalPixels : 0;
+
+  if (!headlineSvg) {
+    return {
+      totalOverlapRatio: 0,
+      subjectCoverageRatio,
+      headlinePixels: 0,
+      occludedPixels: 0,
+    };
+  }
+
+  const resvg = new Resvg(headlineSvg, {
+    fitTo: { mode: 'width', value: measureW },
+    font: {
+      fontFiles: fontFiles ?? BUNDLED_FONT_FILES,
+      loadSystemFonts: false,
+      defaultFontFamily: 'Anton',
+    },
+  });
+  const hlPng = Buffer.from(resvg.render().asPng());
+  const hlRaw = await sharp(hlPng)
+    .resize(measureW, measureH, { fit: 'fill' })
+    .ensureAlpha()
+    .raw()
+    .toBuffer();
+
+  const count = Math.min(totalPixels, Math.floor(hlRaw.length / 4));
+  let headlinePixels = 0;
+  let occludedPixels = 0;
+  for (let i = 0; i < count; i += 1) {
+    const hlAlpha = hlRaw[i * 4 + 3]!;
+    if (hlAlpha > 180) {
+      headlinePixels += 1;
+      if (fgRaw[i * 4 + 3]! > 128) {
+        occludedPixels += 1;
+      }
+    }
+  }
+
+  return {
+    totalOverlapRatio: headlinePixels > 0 ? occludedPixels / headlinePixels : 0,
+    subjectCoverageRatio,
+    headlinePixels,
+    occludedPixels,
+  };
+}
+
+/**
+ * Create a soft offset subject cast shadow (exact 1280×720 RGBA PNG) intended
+ * to composite strictly `atop` the headline glyph layer so the subject casts
+ * realistic depth shadow onto the letters behind it.
+ */
+async function buildClippedSubjectCastShadow(
+  foregroundSubjectBuffer: Buffer
+): Promise<Buffer> {
+  const alphaRaw = await sharp(foregroundSubjectBuffer, {
+    failOn: 'error',
+    limitInputPixels: 25_000_000,
+    animated: false,
+  })
+    .resize(CANVAS_WIDTH, CANVAS_HEIGHT, { fit: 'cover', position: 'centre' })
+    .ensureAlpha()
+    .extractChannel(3)
+    .raw()
+    .toBuffer();
+
+  const dx = 6;
+  const dy = 8;
+  const shifted = Buffer.alloc(CANVAS_WIDTH * CANVAS_HEIGHT);
+  for (let y = dy; y < CANVAS_HEIGHT; y += 1) {
+    const srcRow = (y - dy) * CANVAS_WIDTH;
+    const dstRow = y * CANVAS_WIDTH;
+    alphaRaw.copy(shifted, dstRow + dx, srcRow, srcRow + (CANVAS_WIDTH - dx));
+  }
+
+  const { data: blurred, info: blurInfo } = await sharp(shifted, {
+    raw: { width: CANVAS_WIDTH, height: CANVAS_HEIGHT, channels: 1 },
+  })
+    .toColourspace('b-w')
+    .blur(14)
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const blurChannels = Math.max(1, blurInfo.channels);
+  const rgba = Buffer.alloc(CANVAS_WIDTH * CANVAS_HEIGHT * 4);
+  for (let i = 0; i < CANVAS_WIDTH * CANVAS_HEIGHT; i += 1) {
+    rgba[i * 4 + 3] = Math.min(
+      255,
+      Math.round(blurred[i * blurChannels]! * 0.45)
+    );
+  }
+
+  return sharp(rgba, {
+    raw: { width: CANVAS_WIDTH, height: CANVAS_HEIGHT, channels: 4 },
+  })
     .png()
     .toBuffer();
 }
@@ -2075,29 +4523,82 @@ export interface RenderLayeredPreviewParams {
   doc: CanvasDocument;
   screenshotBuffer?: Buffer;
   logoBuffer?: Buffer;
+  foregroundSubjectBuffer?: Buffer;
   fontFiles?: string[];
 }
 
 /**
  * Render a deterministic 1280×720 preview PNG by compositing the base plate,
- * optional rounded screenshot card, optional crisp logo, and @resvg/resvg-js
- * rasterized scrim + headline overlay.
+ * optional rounded screenshot card, optional crisp logo, optional behind-subject
+ * depth sandwiching + clipped cast shadow, and @resvg/resvg-js rasterized
+ * scrim + headline overlay.
  */
 export async function renderLayeredPreviewPng(
   params: RenderLayeredPreviewParams
 ): Promise<Buffer> {
-  const overlaySvg = buildLayeredOverlaySvg(params.doc);
-  const resvg = new Resvg(overlaySvg, {
-    fitTo: { mode: 'width', value: CANVAS_WIDTH },
-    font: {
-      fontFiles: params.fontFiles ?? BUNDLED_FONT_FILES,
-      loadSystemFonts: false,
-      defaultFontFamily: 'Anton',
-    },
-  });
-  const overlayPng = Buffer.from(resvg.render().asPng());
+  const rasterizeSvg = (svg: string, width = CANVAS_WIDTH): Buffer => {
+    const resvg = new Resvg(svg, {
+      fitTo: { mode: 'width', value: width },
+      font: {
+        fontFiles: params.fontFiles ?? BUNDLED_FONT_FILES,
+        loadSystemFonts: false,
+        defaultFontFamily: 'Anton',
+      },
+    });
+    return Buffer.from(resvg.render().asPng());
+  };
 
+  const headlineMeta = params.doc.layers.find(
+    l => (l as { id?: string }).id === 'headline-text'
+  ) as
+    | { textDepth?: HeadlineTextDepth; theme?: ThumbnailThemeMode }
+    | undefined;
+  const isLightTheme =
+    headlineMeta?.theme === 'light' ||
+    params.doc.canvas?.backgroundColor?.toUpperCase() === '#FFFFFF';
+  const fgMeta = params.doc.layers.find(
+    l => (l as { id?: string }).id === 'foreground-subject'
+  ) as { visible?: boolean } | undefined;
+  const isBehindSubjectActive =
+    headlineMeta?.textDepth === 'behind-subject' &&
+    Boolean(params.foregroundSubjectBuffer) &&
+    fgMeta?.visible !== false;
+
+  const hasCards = Boolean(params.screenshotBuffer || params.logoBuffer);
+  const scrimSvg =
+    hasCards || isBehindSubjectActive ? buildScrimOnlySvg(params.doc) : null;
   const composites: sharp.OverlayOptions[] = [];
+
+  // Place directional contrast scrim BELOW headline, subject cutout & cards
+  if (scrimSvg) {
+    composites.push({ input: rasterizeSvg(scrimSvg), left: 0, top: 0 });
+  }
+
+  // Depth sandwich: headline + clipped subject cast shadow -> foreground subject cutout
+  if (isBehindSubjectActive && params.foregroundSubjectBuffer) {
+    const headlineSvg = buildHeadlineOnlySvg(params.doc);
+    if (headlineSvg) {
+      const headlineBuf = rasterizeSvg(headlineSvg);
+      const castShadowBuf = await buildClippedSubjectCastShadow(
+        params.foregroundSubjectBuffer
+      );
+      const headlineWithShadow = await sharp(headlineBuf)
+        .composite([{ input: castShadowBuf, blend: 'atop' }])
+        .png()
+        .toBuffer();
+      composites.push({ input: headlineWithShadow, left: 0, top: 0 });
+    }
+    const fgCutoutPng = await sharp(params.foregroundSubjectBuffer, {
+      failOn: 'error',
+      limitInputPixels: 25_000_000,
+      animated: false,
+    })
+      .resize(CANVAS_WIDTH, CANVAS_HEIGHT, { fit: 'cover', position: 'centre' })
+      .ensureAlpha()
+      .png()
+      .toBuffer();
+    composites.push({ input: fgCutoutPng, left: 0, top: 0 });
+  }
 
   const shotLayer = params.doc.layers.find(
     l => (l as { id?: string }).id === 'screenshot-card'
@@ -2116,16 +4617,62 @@ export async function renderLayeredPreviewPng(
       tw > 0 &&
       th > 0
     ) {
+      const cardW = Math.max(16, Math.round(tw));
+      const cardH = Math.max(16, Math.round(th));
+      const cardX = Math.max(0, Math.min(CANVAS_WIDTH - cardW, Math.round(tx)));
+      const cardY = Math.max(
+        0,
+        Math.min(CANVAS_HEIGHT - cardH, Math.round(ty))
+      );
+      // Soft grounded drop shadow behind screenshot card (clamped cleanly to canvas bounds)
+      const shadowPad = 24;
+      const shFullW = cardW + shadowPad * 2;
+      const shFullH = cardH + shadowPad * 2;
+      const shSvg =
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${shFullW}" height="${shFullH}" viewBox="0 0 ${shFullW} ${shFullH}">` +
+        `<defs><filter id="card-sh" filterUnits="userSpaceOnUse" x="0" y="0" width="${shFullW}" height="${shFullH}">` +
+        `<feGaussianBlur stdDeviation="12" /></filter></defs>` +
+        `<rect x="${shadowPad}" y="${shadowPad + 8}" width="${cardW}" height="${cardH}" rx="16" fill="#000000" fill-opacity="0.72" filter="url(#card-sh)" />` +
+        `</svg>`;
+      const shRawBuf = rasterizeSvg(shSvg, shFullW);
+      const cropLeft = Math.max(0, shadowPad - cardX);
+      const cropTop = Math.max(0, shadowPad - cardY);
+      const destLeft = Math.max(0, cardX - shadowPad);
+      const destTop = Math.max(0, cardY - shadowPad);
+      const shMetaW = Math.min(shFullW - cropLeft, CANVAS_WIDTH - destLeft);
+      const shMetaH = Math.min(shFullH - cropTop, CANVAS_HEIGHT - destTop);
+      if (shMetaW > 0 && shMetaH > 0) {
+        const cardShadowBuf =
+          cropLeft === 0 &&
+          cropTop === 0 &&
+          shMetaW === shFullW &&
+          shMetaH === shFullH
+            ? shRawBuf
+            : await sharp(shRawBuf)
+                .extract({
+                  left: cropLeft,
+                  top: cropTop,
+                  width: shMetaW,
+                  height: shMetaH,
+                })
+                .png()
+                .toBuffer();
+        composites.push({
+          input: cardShadowBuf,
+          left: destLeft,
+          top: destTop,
+        });
+      }
       const roundedShot = await buildRoundedCardBuffer(
         params.screenshotBuffer,
-        Math.max(16, Math.round(tw)),
-        Math.max(16, Math.round(th)),
+        cardW,
+        cardH,
         16
       );
       composites.push({
         input: roundedShot,
-        left: Math.max(0, Math.round(tx)),
-        top: Math.max(0, Math.round(ty)),
+        left: cardX,
+        top: cardY,
       });
     }
   }
@@ -2165,8 +4712,37 @@ export async function renderLayeredPreviewPng(
     }
   }
 
-  // Place scrim + text overlay above cards so text remains legible
-  composites.push({ input: overlayPng, left: 0, top: 0 });
+  // Place foreground text/badge/callout above cards; when behind-subject is active only post-subject overlays sit on top
+  if (isBehindSubjectActive) {
+    const postSvg = buildPostSubjectOverlaySvg(params.doc);
+    if (postSvg) {
+      composites.push({ input: rasterizeSvg(postSvg), left: 0, top: 0 });
+    }
+  } else {
+    const topSvg = hasCards
+      ? buildForegroundOverlaySvg(params.doc)
+      : buildLayeredOverlaySvg(params.doc);
+    composites.push({ input: rasterizeSvg(topSvg), left: 0, top: 0 });
+  }
+
+  // Global post-composite optical unification (skip dark corner vignette on light mode so white stays pure)
+  const grainTileBuf = await getCachedFilmGrainTile();
+  if (!isLightTheme) {
+    const vignetteBuf = await getCachedVignetteBuffer(rasterizeSvg);
+    composites.push({
+      input: vignetteBuf,
+      left: 0,
+      top: 0,
+      blend: 'multiply',
+    });
+  }
+  composites.push({
+    input: grainTileBuf,
+    left: 0,
+    top: 0,
+    tile: true,
+    blend: 'soft-light',
+  });
 
   return sharp(params.basePlateBuffer, {
     failOn: 'error',
@@ -2179,4 +4755,52 @@ export async function renderLayeredPreviewPng(
     .composite(composites)
     .png({ compressionLevel: 6, force: true })
     .toBuffer();
+}
+
+let cachedGrainTilePromise: Promise<Buffer> | null = null;
+function getCachedFilmGrainTile(): Promise<Buffer> {
+  if (!cachedGrainTilePromise) {
+    const size = 256;
+    const raw = Buffer.alloc(size * size * 4);
+    let seed = 0x51a7c3d9;
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    for (let i = 0; i < size * size; i += 1) {
+      // Triangular pseudo-Gaussian noise centered on neutral 128 gray
+      const delta = Math.round((nextRand() + nextRand() - 1) * 34);
+      const val = Math.max(0, Math.min(255, 128 + delta));
+      const p = i * 4;
+      raw[p] = val;
+      raw[p + 1] = val;
+      raw[p + 2] = val;
+      raw[p + 3] = 14; // ~5.5% soft-light sensor grain
+    }
+    cachedGrainTilePromise = sharp(raw, {
+      raw: { width: size, height: size, channels: 4 },
+    })
+      .png()
+      .toBuffer();
+  }
+  return cachedGrainTilePromise;
+}
+
+let cachedVignettePromise: Promise<Buffer> | null = null;
+function getCachedVignetteBuffer(
+  rasterize: (svg: string, width?: number) => Buffer
+): Promise<Buffer> {
+  if (!cachedVignettePromise) {
+    const vigSvg =
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" viewBox="0 0 ${CANVAS_WIDTH} ${CANVAS_HEIGHT}">` +
+      `<defs><radialGradient id="vig" cx="50%" cy="50%" r="72%">` +
+      `<stop offset="0%" stop-color="#000000" stop-opacity="0" />` +
+      `<stop offset="62%" stop-color="#000000" stop-opacity="0" />` +
+      `<stop offset="100%" stop-color="#000000" stop-opacity="0.22" />` +
+      `</radialGradient></defs>` +
+      `<rect x="0" y="0" width="${CANVAS_WIDTH}" height="${CANVAS_HEIGHT}" fill="url(#vig)" />` +
+      `</svg>`;
+    cachedVignettePromise = Promise.resolve(rasterize(vigSvg, CANVAS_WIDTH));
+  }
+  return cachedVignettePromise;
 }

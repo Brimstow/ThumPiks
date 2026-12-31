@@ -4263,3 +4263,19 @@
   background: var(--editor-accent-subtle);
   color: var(--editor-accent-text);
 }
+
+/* Explicit sizing for EditorIcons inline SVGs (Tailwind v4 Preflight omits svg width/height) */
+.adaptive-rail__collapse-btn svg,
+.adaptive-layers-strip__toggle svg,
+.adaptive-ai-suggestions__dismiss svg,
+.adaptive-utility-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.adaptive-layers-strip__chevron svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}

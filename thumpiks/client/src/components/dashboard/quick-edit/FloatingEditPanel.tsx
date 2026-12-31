@@ -9,6 +9,8 @@ interface FloatingEditPanelProps {
   anchorRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onUpdate: (updates: Partial<TextOverlay>) => void;
+  onToggleBehindSubject?: () => void;
+  isMattingSubject?: boolean;
   savedPosRef: React.MutableRefObject<{ x: number; y: number } | null>;
 }
 
@@ -17,6 +19,8 @@ const FloatingEditPanel: React.FC<FloatingEditPanelProps> = ({
   anchorRef: _anchorRef,
   onClose,
   onUpdate,
+  onToggleBehindSubject,
+  isMattingSubject,
   savedPosRef,
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -296,6 +300,293 @@ const FloatingEditPanel: React.FC<FloatingEditPanelProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Tilt, Italic, Lift Shadow & Per-Word Accent DNA */}
+        <div className="space-y-1.5 pt-1 border-t border-gray-700/60">
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-gray-500 w-9">Tilt</span>
+            <input
+              type="range"
+              min={-15}
+              max={15}
+              value={overlay.rotation ?? 0}
+              onChange={e => onUpdate({ rotation: Number(e.target.value) })}
+              className="flex-1 accent-purple-500"
+              aria-label="Text tilt angle"
+            />
+            <span className="text-gray-400 text-[10px] w-7 text-right">
+              {overlay.rotation ?? 0}°
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() =>
+                onUpdate({
+                  fontStyle: overlay.fontStyle === 'italic' ? 'normal' : 'italic',
+                })
+              }
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold italic transition-colors ${
+                overlay.fontStyle === 'italic'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-gray-900 text-gray-400 hover:bg-gray-700 hover:text-white'
+              }`}
+              aria-pressed={overlay.fontStyle === 'italic'}
+            >
+              Italic
+            </button>
+            <button
+              onClick={() => onUpdate({ liftShadow: !overlay.liftShadow })}
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.liftShadow
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-gray-900 text-gray-400 hover:bg-gray-700 hover:text-white'
+              }`}
+              aria-pressed={Boolean(overlay.liftShadow)}
+            >
+              Lift Shadow
+            </button>
+            <button
+              onClick={() => {
+                const goldGrad = { top: '#FFF380', bottom: '#F59E0B' };
+                const activeRun = overlay.styleRuns?.[0];
+                if (activeRun) {
+                  const hasGrad = Boolean(activeRun.fillGradient);
+                  onUpdate({
+                    styleRuns: [
+                      {
+                        ...activeRun,
+                        fillGradient: hasGrad ? undefined : goldGrad,
+                        fill: hasGrad ? '#FACC15' : '#FFF380',
+                      },
+                    ],
+                  });
+                } else {
+                  onUpdate({
+                    fillGradient: overlay.fillGradient ? null : goldGrad,
+                  });
+                }
+              }}
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.styleRuns?.[0]?.fillGradient || overlay.fillGradient
+                  ? 'bg-amber-400 text-gray-950'
+                  : 'bg-gray-900 text-amber-300 hover:bg-gray-700 hover:text-amber-200'
+              }`}
+              aria-pressed={Boolean(
+                overlay.styleRuns?.[0]?.fillGradient || overlay.fillGradient
+              )}
+            >
+              Gold Grad
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() =>
+                onUpdate({
+                  extrude3d: overlay.extrude3d
+                    ? null
+                    : { depth: 18, dx: 0.55, dy: 0.85 },
+                })
+              }
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.extrude3d
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-gray-900 text-gray-400 hover:bg-gray-700 hover:text-white'
+              }`}
+              aria-pressed={Boolean(overlay.extrude3d)}
+            >
+              3D
+            </button>
+            <button
+              onClick={() =>
+                onUpdate({
+                  textTransform:
+                    overlay.textTransform === 'none' ? 'uppercase' : 'none',
+                })
+              }
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.textTransform === 'none'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-gray-900 text-gray-400 hover:bg-gray-700 hover:text-white'
+              }`}
+              aria-pressed={overlay.textTransform === 'none'}
+            >
+              Aa
+            </button>
+            {onToggleBehindSubject && (
+              <button
+                onClick={onToggleBehindSubject}
+                disabled={Boolean(isMattingSubject)}
+                className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors disabled:opacity-50 ${
+                  overlay.behindSubject
+                    ? 'bg-purple-600 text-white'
+                    : 'bg-gray-900 text-gray-400 hover:bg-gray-700 hover:text-white'
+                }`}
+                aria-pressed={Boolean(overlay.behindSubject)}
+                title="Place text behind the foreground subject (0 extra credits)"
+              >
+                {isMattingSubject ? '...' : 'Behind'}
+              </button>
+            )}
+            <button
+              onClick={() =>
+                onUpdate({
+                  accentDecoration:
+                    overlay.accentDecoration === 'brush-underline'
+                      ? 'none'
+                      : 'brush-underline',
+                  accentDecorationColor:
+                    overlay.accentDecorationColor || '#10B981',
+                })
+              }
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.accentDecoration === 'brush-underline'
+                  ? 'bg-emerald-500 text-gray-950'
+                  : 'bg-gray-900 text-emerald-300 hover:bg-gray-700 hover:text-emerald-200'
+              }`}
+              aria-pressed={overlay.accentDecoration === 'brush-underline'}
+              title="Toggle tapered brush underline swoop"
+            >
+              Swoop
+            </button>
+            <button
+              onClick={() => {
+                const isLight = overlay.color.toUpperCase() === '#0A0A0A';
+                onUpdate(
+                  isLight
+                    ? { color: '#FFFFFF', liftShadow: true }
+                    : {
+                        color: '#0A0A0A',
+                        textStroke: '',
+                        liftShadow: false,
+                        hardShadow: null,
+                      }
+                );
+              }}
+              className={`flex-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${
+                overlay.color.toUpperCase() === '#0A0A0A'
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'bg-gray-900 text-slate-300 hover:bg-gray-700 hover:text-white'
+              }`}
+              aria-pressed={overlay.color.toUpperCase() === '#0A0A0A'}
+              title="Toggle dark ink for light-mode editorial backgrounds"
+            >
+              Light
+            </button>
+          </div>
+          {(() => {
+            const rawText = overlay.text.toUpperCase();
+            const wordTokens: Array<{ word: string; start: number; end: number }> = [];
+            const re = /\S+/g;
+            let match: RegExpExecArray | null = re.exec(rawText);
+            while (match !== null) {
+              wordTokens.push({
+                word: match[0],
+                start: match.index,
+                end: match.index + match[0].length,
+              });
+              match = re.exec(rawText);
+            }
+            if (wordTokens.length === 0) return null;
+            const activeRun = overlay.styleRuns?.[0];
+            const accentSwatch = activeRun?.fill ?? '#FACC15';
+            const hasPill = Boolean(activeRun?.highlightBg);
+            return (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-gray-500 uppercase tracking-wider">
+                    Accent Word
+                  </span>
+                  {activeRun && (
+                    <button
+                      onClick={() => onUpdate({ styleRuns: [] })}
+                      className="text-[10px] text-gray-400 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 flex-wrap">
+                  {wordTokens.map(tok => {
+                    const isSelected =
+                      activeRun &&
+                      activeRun.start === tok.start &&
+                      activeRun.end === tok.end;
+                    return (
+                      <button
+                        key={`${tok.start}-${tok.end}`}
+                        onClick={() =>
+                          onUpdate({
+                            styleRuns: isSelected
+                              ? []
+                              : [
+                                  {
+                                    start: tok.start,
+                                    end: tok.end,
+                                    fill: hasPill ? '#FFFFFF' : accentSwatch,
+                                    ...(hasPill
+                                      ? {
+                                          highlightBg: '#E11D48',
+                                          highlightPadX: 12,
+                                          highlightPadY: 6,
+                                          highlightRadius: 10,
+                                        }
+                                      : { fontScale: 1.15 }),
+                                  },
+                                ],
+                          })
+                        }
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                          isSelected
+                            ? 'bg-amber-400 text-gray-950'
+                            : 'bg-gray-900 text-gray-300 hover:bg-gray-700'
+                        }`}
+                      >
+                        {tok.word}
+                      </button>
+                    );
+                  })}
+                  {activeRun && (
+                    <button
+                      onClick={() =>
+                        onUpdate({
+                          styleRuns: [
+                            {
+                              ...activeRun,
+                              ...(hasPill
+                                ? {
+                                    highlightBg: undefined,
+                                    highlightPadX: undefined,
+                                    highlightPadY: undefined,
+                                    highlightRadius: undefined,
+                                    fill: '#FACC15',
+                                    fontScale: 1.15,
+                                  }
+                                : {
+                                    fill: '#FFFFFF',
+                                    strokeColor: '#0A0A0A',
+                                    highlightBg: '#E11D48',
+                                    highlightPadX: 12,
+                                    highlightPadY: 6,
+                                    highlightRadius: 10,
+                                  }),
+                            },
+                          ],
+                        })
+                      }
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        hasPill
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-gray-900 text-rose-300 border border-rose-500/40 hover:bg-gray-700'
+                      }`}
+                    >
+                      Pill
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {/* Banner toggle */}

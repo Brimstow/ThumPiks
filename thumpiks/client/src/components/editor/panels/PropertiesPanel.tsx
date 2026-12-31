@@ -22,6 +22,11 @@ interface PropertiesPanelProps {
     updates: Partial<ImageLayer> | Partial<TextLayer> | Partial<ShapeLayer> | Partial<Layer>
   ) => void;
   onAddScrim?: (targetTextLayer?: TextLayer) => void;
+  onAddFrameBorder?: () => void;
+  onAddHeaderBar?: () => void;
+  onToggleTheme?: (textLayer: TextLayer) => void;
+  onToggleBehindSubject?: (textLayer: TextLayer) => void;
+  isMattingSubject?: boolean;
   onAddCallout?: (style: CalloutStyle) => void;
   onAddBuiltinLogo?: (logoId: string) => void;
   onUploadLogoFile?: (file: File) => void;
@@ -50,6 +55,11 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   selectedLayers,
   onUpdateLayer,
   onAddScrim,
+  onAddFrameBorder,
+  onAddHeaderBar,
+  onToggleTheme,
+  onToggleBehindSubject,
+  isMattingSubject,
   onAddCallout,
   onAddBuiltinLogo,
   onUploadLogoFile,
@@ -114,6 +124,26 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                   title="Insert WCAG 7:1 directional contrast scrim"
                 >
                   7:1 Scrim
+                </button>
+              )}
+              {onAddFrameBorder && (
+                <button
+                  type="button"
+                  className="properties-chip"
+                  onClick={onAddFrameBorder}
+                  title="Insert outer colored thumbnail frame border"
+                >
+                  Frame
+                </button>
+              )}
+              {onAddHeaderBar && (
+                <button
+                  type="button"
+                  className="properties-chip"
+                  onClick={onAddHeaderBar}
+                  title="Insert solid top header bar behind top-band headline"
+                >
+                  Header Bar
                 </button>
               )}
             </div>
@@ -1057,6 +1087,63 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                 >
                   Banner
                 </button>
+                <button
+                  type="button"
+                  className={`properties-chip ${textLayer.accentDecoration === 'brush-underline' ? 'properties-chip--active' : ''}`}
+                  onClick={() =>
+                    onUpdateLayer(textLayer.id, {
+                      accentDecoration:
+                        textLayer.accentDecoration === 'brush-underline'
+                          ? 'none'
+                          : 'brush-underline',
+                      accentDecorationColor:
+                        textLayer.accentDecorationColor || '#10B981',
+                    } as Partial<TextLayer>)
+                  }
+                  title="Add organic tapered brush underline swoop"
+                >
+                  Swoop
+                </button>
+                <button
+                  type="button"
+                  className={`properties-chip ${textLayer.backingCard ? 'properties-chip--active' : ''}`}
+                  onClick={() =>
+                    onUpdateLayer(textLayer.id, {
+                      backingCard: textLayer.backingCard
+                        ? null
+                        : {
+                            color: '#05070B',
+                            opacity: 0.92,
+                            radius: 24,
+                            borderColor: 'rgba(255,255,255,0.14)',
+                          },
+                    } as Partial<TextLayer>)
+                  }
+                  title="Add dark rounded editorial backing card behind headline"
+                >
+                  Card
+                </button>
+                {onToggleTheme && (
+                  <button
+                    type="button"
+                    className={`properties-chip ${textLayer.theme === 'light' ? 'properties-chip--active' : ''}`}
+                    onClick={() => onToggleTheme(textLayer)}
+                    title="Switch headline & scrim between dark obsidian and light-mode editorial"
+                  >
+                    Light Mode
+                  </button>
+                )}
+                {onToggleBehindSubject && (
+                  <button
+                    type="button"
+                    disabled={Boolean(isMattingSubject)}
+                    className={`properties-chip ${textLayer.textDepth === 'behind-subject' ? 'properties-chip--active' : ''}`}
+                    onClick={() => onToggleBehindSubject(textLayer)}
+                    title="Tuck headline text behind the foreground subject cutout (0 extra credits, cached per plate)"
+                  >
+                    {isMattingSubject ? 'Matting...' : 'Behind Subject'}
+                  </button>
+                )}
               </div>
             </div>
 

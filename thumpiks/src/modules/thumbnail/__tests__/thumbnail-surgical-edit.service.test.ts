@@ -1689,4 +1689,984 @@ describe('thumbnail-surgical-edit.service', () => {
       textUpdate.data.parameters.generationManifest.headline
     ).toBeUndefined();
   });
+
+  it('applies Typography DNA overrides (--accent-word, --pill-color, --tilt, --italic, --lift-shadow) and preserves existing fill on text-only edits', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-typo',
+      title: 'Typo Edit',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'NOT SO FAST',
+              fill: '#38BDF8',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 470,
+                height: 480,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'clean',
+          headline: 'NOT SO FAST',
+        },
+      },
+    });
+
+    const styled = await performSurgicalEdit('u1', 't-typo', {
+      scope: 'text',
+      accentWord: 'FAST',
+      pillColor: '#E11D48',
+      tilt: -4,
+      italic: true,
+      liftShadow: true,
+    });
+    expect(styled.statusCode).toBe(200);
+    const styledUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const styledLayer = styledUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(styledLayer.transform.rotation).toBe(-4);
+    expect(styledLayer.fontStyle).toBe('italic');
+    expect(styledLayer.liftShadow).toBe(true);
+    expect(styledLayer.fill).toBe('#38BDF8');
+    expect(styledLayer.styleRuns).toEqual([
+      expect.objectContaining({
+        start: 7,
+        end: 11,
+        highlightBg: '#E11D48',
+        fill: '#FFFFFF',
+      }),
+    ]);
+
+    // Text-only edit without preset preserves prior fill (#38BDF8)
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-preserve',
+      title: 'Preserve Fill',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: {
+        layered: true,
+        canvasDocument: styledUpdate.data.parameters.canvasDocument,
+        generationManifest: styledUpdate.data.parameters.generationManifest,
+      },
+    });
+    const renamed = await performSurgicalEdit('u1', 't-preserve', {
+      scope: 'text',
+      text: 'NO WAY',
+    });
+    expect(renamed.statusCode).toBe(200);
+    const renamedUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const renamedLayer =
+      renamedUpdate.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'headline-text'
+      );
+    expect(renamedLayer.content).toBe('NO WAY');
+    expect(renamedLayer.fill).toBe('#38BDF8');
+  });
+
+  it('supports pro tech-creator overrides (line-split, strokeWeight none, gold-gradient, subBadge) without 409 on sub-badge layer', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pro-typo',
+      title: 'Pro Typo',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+        generationManifest: {
+          textLane: 'top-band',
+          textPreset: 'clean',
+          headline: 'LOCAL AI WINS',
+        },
+      },
+    });
+
+    const proRes = await performSurgicalEdit('u1', 't-pro-typo', {
+      scope: 'text',
+      text: 'LOCAL AI WINS',
+      emphasisStrategy: 'line-split',
+      strokeWeight: 'none',
+      fillStyle: 'gold-gradient',
+      subBadge: '3 DEVS · 1 BUG',
+    });
+    expect(proRes.statusCode).toBe(200);
+    const proUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const proDoc = proUpdate.data.parameters.canvasDocument;
+    const proHl = proDoc.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    const proBadge = proDoc.layers.find(
+      (l: { id: string }) => l.id === 'sub-badge'
+    );
+    expect(proHl.strokeWidth).toBe(0);
+    expect(proHl.fontSize).toBeGreaterThanOrEqual(110);
+    expect(proHl.styleRuns[0]?.fillGradient).toEqual({
+      top: '#FFF380',
+      bottom: '#F59E0B',
+    });
+    expect(proBadge?.content).toBe('3 DEVS · 1 BUG');
+
+    // Subsequent edit on doc WITH sub-badge must succeed (never 409 UNSUPPORTED_LAYERS)
+    // and subBadge: "" removes the sub-badge cleanly.
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pro-clear',
+      title: 'Clear Badge',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: {
+        layered: true,
+        canvasDocument: proDoc,
+        generationManifest: proUpdate.data.parameters.generationManifest,
+      },
+    });
+    const cleared = await performSurgicalEdit('u1', 't-pro-clear', {
+      scope: 'text',
+      subBadge: '',
+    });
+    expect(cleared.statusCode).toBe(200);
+    const clearedUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const clearedBadge =
+      clearedUpdate.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'sub-badge'
+      );
+    expect(clearedBadge).toBeUndefined();
+    expect(
+      clearedUpdate.data.parameters.generationManifest.subBadge
+    ).toBeUndefined();
+  });
+
+  it('clears leftover fire hardShadow on clean zero-stroke edits and supports extrude-3d, white-sticker, and mixed case', async () => {
+    // v3 Bug #3 regression: fire preset orange hardShadow must clear on --stroke-weight none
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-fire-clean',
+      title: 'Fire Clean',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'fire',
+          headline: 'NOT SO FAST',
+        },
+      },
+    });
+    const cleanRes = await performSurgicalEdit('u1', 't-fire-clean', {
+      scope: 'text',
+      emphasisStrategy: 'line-split',
+      strokeWeight: 'none',
+      fillStyle: 'gold-gradient',
+    });
+    expect(cleanRes.statusCode).toBe(200);
+    const cleanUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const cleanHl = cleanUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(cleanHl.hardShadow).toBeNull();
+    expect(cleanHl.liftShadow).toBe(true);
+    expect(cleanHl.strokeWidth).toBe(0);
+
+    // Wave 2A: extrude-3d + white-sticker + mixed case
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2a',
+      title: 'Wave 2A',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'right-third',
+          textPreset: 'beast',
+          headline: 'Old Title',
+        },
+      },
+    });
+    const waveRes = await performSurgicalEdit('u1', 't-wave2a', {
+      scope: 'text',
+      text: 'A reset is coming',
+      emphasisStrategy: 'weight-hierarchy',
+      shadowStyle: 'extrude-3d',
+      strokeStyle: 'white-sticker',
+      caseStyle: 'mixed',
+    });
+    expect(waveRes.statusCode).toBe(200);
+    const waveUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const waveHl = waveUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(waveHl.content).toBe('A reset is coming');
+    expect(waveHl.textTransform).toBe('none');
+    expect(waveHl.fontFamily).toBe('Montserrat');
+    expect(waveHl.stroke).toBe('#FFFFFF');
+    expect(waveHl.extrude3d?.depth).toBe(18);
+  });
+
+  it('caches foreground matte per plateHash, reuses on text edits, preserves on front toggle, and invalidates on pixel edits', async () => {
+    const fgSvg = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">` +
+        `<rect x="520" y="90" width="240" height="630" rx="120" fill="#22c55e" />` +
+        `</svg>`
+    );
+    const sharpMod = jest.requireActual<typeof import('sharp')>('sharp');
+    const fgBuf = await sharpMod(fgSvg).png().toBuffer();
+    const fgDataUri = `data:image/png;base64,${fgBuf.toString('base64')}`;
+
+    const extractForegroundMatte = jest.fn(async () => ({
+      cutoutBuffer: fgBuf,
+      plateHash: 'deadbeef01234567',
+      model: 'fal-ai/birefnet/v2',
+      cached: false,
+    }));
+    mockSafeFetchBuffer.mockImplementation(async (url: string) =>
+      typeof url === 'string' && url.includes('fg-matte-')
+        ? fgBuf
+        : Buffer.from(sampleUri.split(',')[1]!, 'base64')
+    );
+
+    // 1. First behind-subject edit extracts matte once, charges 0 credits, orders foreground-subject after headline-text
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-depth-1',
+      title: 'Depth Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'top-band',
+          textPreset: 'beast',
+          headline: 'AI BROKE IT',
+        },
+      },
+    });
+    const first = await performSurgicalEdit(
+      'u1',
+      't-depth-1',
+      {
+        scope: 'text',
+        text: 'AI BROKE IT',
+        lane: 'top-band',
+        textDepth: 'behind-subject',
+      },
+      { extractForegroundMatte }
+    );
+    expect(first.statusCode).toBe(200);
+    expect(first.body.creditsCharged).toBe(0);
+    expect(extractForegroundMatte).toHaveBeenCalledTimes(1);
+
+    const firstUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const firstParams = firstUpdate.data.parameters;
+    const firstDoc = firstParams.canvasDocument;
+    const firstManifest = firstParams.generationManifest;
+    expect(firstManifest.foregroundMatteUrl).toBeTruthy();
+    expect(firstManifest.foregroundMattePlateHash).toBeTruthy();
+    const hlIdx = firstDoc.layerOrder.indexOf('headline-text');
+    const fgIdx = firstDoc.layerOrder.indexOf('foreground-subject');
+    expect(hlIdx).toBeGreaterThanOrEqual(0);
+    expect(fgIdx).toBe(hlIdx + 1);
+    const firstFg = firstDoc.layers.find(
+      (l: { id: string }) => l.id === 'foreground-subject'
+    );
+    expect(firstFg.visible).toBe(true);
+
+    // 2. Subsequent text edit on the SAME plate reuses cached matte (0 extra matte calls!)
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-depth-1',
+      title: 'Depth Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: firstParams,
+    });
+    const second = await performSurgicalEdit(
+      'u1',
+      't-depth-1',
+      { scope: 'text', text: 'REPLACED?' },
+      { extractForegroundMatte }
+    );
+    expect(second.statusCode).toBe(200);
+    expect(extractForegroundMatte).toHaveBeenCalledTimes(1);
+
+    const secondUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const secondParams = secondUpdate.data.parameters;
+    const secondHl = secondParams.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(secondHl.textDepth).toBe('behind-subject');
+
+    // 3. Toggle back to front keeps cached foregroundMatteUrl & src while hiding layer
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-depth-1',
+      title: 'Depth Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 2,
+      parameters: secondParams,
+    });
+    const toggledFront = await performSurgicalEdit(
+      'u1',
+      't-depth-1',
+      { scope: 'text', textDepth: 'front' },
+      { extractForegroundMatte }
+    );
+    expect(toggledFront.statusCode).toBe(200);
+    expect(extractForegroundMatte).toHaveBeenCalledTimes(1);
+    const frontUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const frontFg = frontUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'foreground-subject'
+    );
+    expect(frontFg.visible).toBe(false);
+    expect(
+      frontUpdate.data.parameters.generationManifest.foregroundMatteUrl
+    ).toBeTruthy();
+
+    // 4. Pixel scope edit (relight) invalidates stale matte cache and re-mattes when behind-subject is active
+    mockDeduct.mockResolvedValueOnce({
+      deducted: 3,
+      remainingBalance: 97,
+      receiptId: 'r-depth-relight',
+    });
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-depth-1',
+      title: 'Depth Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 2,
+      parameters: secondParams,
+    });
+    const altPlateBuf = await sharpMod({
+      create: {
+        width: 1280,
+        height: 720,
+        channels: 4,
+        background: { r: 24, g: 32, b: 48, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const altPlateUri = `data:image/png;base64,${altPlateBuf.toString('base64')}`;
+    const relit = await performSurgicalEdit(
+      'u1',
+      't-depth-1',
+      { scope: 'relight', prompt: 'dramatic neon rim light' },
+      {
+        extractForegroundMatte,
+        editBasePlate: jest.fn(async () => altPlateUri),
+      }
+    );
+    expect(relit.statusCode).toBe(200);
+    expect(extractForegroundMatte).toHaveBeenCalledTimes(2);
+    expect(fgDataUri.length).toBeGreaterThan(100);
+  });
+
+  it('supports Wave 2B fontFamily, accentDecoration, subBadgeStyle, and frameStyle overrides without 409', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2b-1',
+      title: 'Wave 2B Editorial',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'clean',
+          headline: 'STOP ERASING DEVS',
+        },
+      },
+    });
+    const editorial = await performSurgicalEdit('u1', 't-wave2b-1', {
+      scope: 'text',
+      text: 'STOP ERASING DEVS',
+      fontFamily: 'Playfair Display',
+      accentDecoration: 'brush-underline',
+      accentColor: '#10B981',
+      frameStyle: 'editorial-card',
+      subBadge: 'FULL BREAKDOWN',
+      subBadgeStyle: 'editorial-card',
+    });
+    expect(editorial.statusCode).toBe(200);
+    expect(editorial.body.creditsCharged).toBe(0);
+    const edUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const edParams = edUpdate.data.parameters;
+    const edHl = edParams.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(edHl.fontFamily).toBe('Playfair Display');
+    expect(edHl.fontWeight).toBe(900);
+    expect(edHl.accentDecoration).toBe('brush-underline');
+    expect(edHl.backingCard).toBeTruthy();
+
+    // Switch to outer-border (and ensure frame-border does not trigger 409 on subsequent edit!)
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2b-1',
+      title: 'Wave 2B Frame',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: edParams,
+    });
+    const bordered = await performSurgicalEdit('u1', 't-wave2b-1', {
+      scope: 'text',
+      fontFamily: 'Bangers',
+      frameStyle: 'outer-border',
+      frameColor: '#F97316',
+      subBadgeStyle: 'jagged-brush',
+    });
+    expect(bordered.statusCode).toBe(200);
+    const bUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const bDoc = bUpdate.data.parameters.canvasDocument;
+    expect(bDoc.layerOrder[bDoc.layerOrder.length - 1]).toBe('frame-border');
+    expect(
+      bDoc.layers.find((l: { id: string }) => l.id === 'sub-badge')?.badgeStyle
+    ).toBe('jagged-brush');
+
+    // Switch to header-bar on top of existing frame-border (must NOT 409!)
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2b-1',
+      title: 'Wave 2B Header',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 2,
+      parameters: bUpdate.data.parameters,
+    });
+    const headered = await performSurgicalEdit('u1', 't-wave2b-1', {
+      scope: 'text',
+      frameStyle: 'header-bar',
+      frameColor: '#090D16',
+    });
+    expect(headered.statusCode).toBe(200);
+    const hUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(hUpdate.data.parameters.canvasDocument.layerOrder).toContain(
+      'header-bar'
+    );
+    expect(hUpdate.data.parameters.canvasDocument.layerOrder).not.toContain(
+      'frame-border'
+    );
+  });
+
+  it('supports Wave 2C theme light/dark switching and resets editorial-card tilt to upright', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2c-1',
+      title: 'Light Mode Test',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'adaptive-scrim',
+              name: 'Contrast Scrim',
+              type: 'shape',
+              shapeType: 'rectangle',
+              fill: '#05070B',
+              stroke: 'transparent',
+              strokeWidth: 0,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              scrimConfig: {
+                direction: 'left',
+                color: '#05070B',
+                opacity: 0.85,
+                coverage: 0.62,
+                targetContrast: 7,
+              },
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'adaptive-scrim'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'clean',
+          headline: 'STOP ERASING DEVS',
+        },
+      },
+    });
+    const toLight = await performSurgicalEdit('u1', 't-wave2c-1', {
+      scope: 'text',
+      text: 'STOP ERASING DEVS',
+      theme: 'light',
+      frameStyle: 'editorial-card',
+      accentColor: '#DC2626',
+    });
+    expect(toLight.statusCode).toBe(200);
+    const lUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const lDoc = lUpdate.data.parameters.canvasDocument;
+    expect(lDoc.canvas.backgroundColor).toBe('#FFFFFF');
+    const lScrim = lDoc.layers.find(
+      (l: { id: string }) => l.id === 'adaptive-scrim'
+    );
+    expect(lScrim.scrimConfig.color).toBe('#FFFFFF');
+    const lHl = lDoc.layers.find(
+      (l: { id: string }) => l.id === 'headline-text'
+    );
+    expect(lHl.theme).toBe('light');
+    expect(lHl.fill).toBe('#0A0A0A');
+    expect(lHl.transform.rotation).toBe(0);
+    expect(lHl.backingCard.color).toBe('#FFFFFF');
+
+    // Flip cleanly back to dark
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-wave2c-1',
+      title: 'Dark Mode Restore',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 1,
+      parameters: lUpdate.data.parameters,
+    });
+    const toDark = await performSurgicalEdit('u1', 't-wave2c-1', {
+      scope: 'text',
+      theme: 'dark',
+    });
+    expect(toDark.statusCode).toBe(200);
+    const dUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const dDoc = dUpdate.data.parameters.canvasDocument;
+    expect(dDoc.canvas.backgroundColor).toBe('#0F1117');
+    expect(
+      dDoc.layers.find((l: { id: string }) => l.id === 'adaptive-scrim')
+        .scrimConfig.color
+    ).toBe('#05070B');
+  });
+
+  it('preserves chosen headline font on text-only edits and applies standalone frameColor updates', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-font-keep',
+      title: 'Font Keep',
+      projectId: 'p1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      editCount: 0,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#0F1117' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'frame-border',
+              name: 'Frame Border',
+              type: 'shape',
+              shapeType: 'rectangle',
+              fill: '#F97316',
+              stroke: 'transparent',
+              strokeWidth: 0,
+              visible: true,
+              locked: true,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              frameBorderConfig: {
+                color: '#F97316',
+                thickness: 18,
+                radius: 20,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'BIG STORY',
+              fontFamily: 'Playfair Display',
+              fontWeight: 700,
+              fill: '#FFFFFF',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text', 'frame-border'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'BIG STORY',
+        },
+      },
+    });
+
+    const res = await performSurgicalEdit('u1', 't-font-keep', {
+      scope: 'text',
+      text: 'NEW STORY',
+      frameColor: '#22C55E',
+    });
+    expect(res.statusCode).toBe(200);
+    const update =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const doc = update.data.parameters.canvasDocument;
+    const hl = doc.layers.find((l: { id: string }) => l.id === 'headline-text');
+    const border = doc.layers.find(
+      (l: { id: string }) => l.id === 'frame-border'
+    );
+    expect(hl.fontFamily).toBe('Playfair Display');
+    expect(hl.fontWeight).toBe(700);
+    expect(border.fill).toBe('#22C55E');
+    expect(border.frameBorderConfig.color).toBe('#22C55E');
+  });
+
+  it('preserves fillGradient, styleRuns, and extrude3d across single-field edits (PR 53 Qodo #2)', async () => {
+    const existingGradient = { top: '#FFE066', bottom: '#F59E0B' };
+    const existingExtrude = { depth: 8, dx: 0.45, dy: 0.85, color: '#78350F' };
+    const existingRuns = [
+      { start: 0, end: 4, fill: '#FACC15', highlightBg: '#DC2626' },
+    ];
+    mockFindFirst.mockResolvedValue({
+      id: 't-preserve-rich',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      displayImageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      parameters: {
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'GOLD RUSH!',
+              fontFamily: 'Anton',
+              fontWeight: 400,
+              fill: '#FACC15',
+              fillGradient: existingGradient,
+              extrude3d: existingExtrude,
+              styleRuns: existingRuns,
+              stroke: '#0A0A0A',
+              strokeWidth: 8,
+              hardShadow: { offsetX: 6, offsetY: 6, color: '#000000' },
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'GOLD RUSH!',
+        },
+      },
+    });
+
+    for (const patch of [
+      { scope: 'text', italic: true },
+      { scope: 'text', tilt: -4 },
+      { scope: 'text', frameColor: '#FF5500' },
+      { scope: 'text', fontFamily: 'Bangers' },
+    ]) {
+      const res = await performSurgicalEdit('u1', 't-preserve-rich', patch);
+      expect(res.statusCode).toBe(200);
+      const update =
+        mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+      const hl = update.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'headline-text'
+      );
+      expect(hl.fillGradient).toEqual(existingGradient);
+      expect(hl.extrude3d).toEqual(existingExtrude);
+      expect(hl.styleRuns).toEqual(existingRuns);
+      expect(hl.stroke).toBe('#0A0A0A');
+      expect(hl.strokeWidth).toBe(8);
+    }
+  });
+
+  it('rejects unmatched accentWord with 400 INVALID_EDIT and accepts punctuation variant (PR 53 Qodo #7)', async () => {
+    mockFindFirst.mockResolvedValue({
+      id: 't-accent-val',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      displayImageUrl: 'https://res.cloudinary.com/demo/plate.png',
+      parameters: {
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'STOP EVERYTHING!',
+              fontFamily: 'Anton',
+              fontWeight: 400,
+              fill: '#FFFFFF',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'STOP EVERYTHING!',
+        },
+      },
+    });
+
+    const bad = await performSurgicalEdit('u1', 't-accent-val', {
+      scope: 'text',
+      accentWord: 'TYPO_MISSING',
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.body.code).toBe('INVALID_EDIT');
+
+    const ok = await performSurgicalEdit('u1', 't-accent-val', {
+      scope: 'text',
+      accentWord: 'EVERYTHING',
+    });
+    expect(ok.statusCode).toBe(200);
+  });
 });

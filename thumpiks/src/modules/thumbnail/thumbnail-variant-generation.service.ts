@@ -63,9 +63,11 @@ import {
 import {
   VALID_STYLES,
   cometService,
+  falService,
   openRouterService,
   zenmuxService,
 } from './thumbnail.shared';
+import { extractForegroundSubjectMatte } from './foreground-matte.service';
 import {
   isAllowedRedirectImageUrl,
   isDataUri,
@@ -86,6 +88,7 @@ import {
 } from './thumbnail-planner.service';
 import {
   buildLayeredCanvasDocument,
+  measureHeadlineSubjectOcclusion,
   renderLayeredPreviewPng,
   sanitizeFaceBoxList,
   type BoxRect,
@@ -214,6 +217,7 @@ export interface GenerateVariantsDeps {
   planBets?: typeof planThumbnailBets;
   renderPreview?: typeof renderLayeredPreviewPng;
   detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
+  extractForegroundMatte?: typeof extractForegroundSubjectMatte;
   fetchYouTubeInspire?: typeof fetchYouTubeInspireImage;
   unitCost?: number;
   idempotencyKey?: string;
@@ -973,6 +977,7 @@ async function persistSingleVariant(params: {
   inspireVideoId?: string;
   renderPreview?: typeof renderLayeredPreviewPng;
   detectFaces?: (imageBase64: string) => Promise<BoxRect[]>;
+  extractForegroundMatte?: typeof extractForegroundSubjectMatte;
 }): Promise<GeneratedVariantSummary> {
   const prisma = getPrisma();
 
@@ -983,6 +988,9 @@ async function persistSingleVariant(params: {
   let detectedFaceBoxes: BoxRect[] = [];
   let resolvedTextLane: string | undefined;
   let previewSourceUrl = params.rawImageUrl;
+  let foregroundMatteUrl: string | undefined;
+  let foregroundMattePlateHash: string | undefined;
+  let foregroundMatteBuffer: Buffer | undefined;
 
   try {
     if (params.layered && params.bet) {
@@ -1070,6 +1078,42 @@ async function persistSingleVariant(params: {
       basePlateUrl = plateUpload.imageUrl;
       detectedFaceBoxes = facesResult;
 
+      // 2b. Optional lazy foreground subject matting when planner chose behind-subject depth
+      if (
+        params.bet.typographyDna?.textDepth === 'behind-subject' &&
+        cleanBasePlateBuffer &&
+        (params.extractForegroundMatte || falService.isConfigured())
+      ) {
+        try {
+          const matteFn =
+            params.extractForegroundMatte ?? extractForegroundSubjectMatte;
+          const matte = await matteFn({
+            basePlateBuffer: cleanBasePlateBuffer,
+            cacheScope: params.userId,
+          });
+          const fgUpload = await uploadVariantIfNeeded(
+            `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`,
+            `fg-matte-${uuidv4()}`
+          );
+          cleanupIds.push(fgUpload.publicId);
+          // Only persist non-inline URLs into Postgres JSONB (never bloat DB rows during storage outages).
+          if (!isDataUri(fgUpload.imageUrl)) {
+            foregroundMatteUrl = fgUpload.imageUrl;
+            foregroundMattePlateHash = matte.plateHash;
+          }
+          foregroundMatteBuffer = matte.cutoutBuffer;
+        } catch (matteErr) {
+          logger.warn(
+            'Foreground subject matting failed during generation; degrading textDepth to front',
+            {
+              userId: params.userId,
+              error:
+                matteErr instanceof Error ? matteErr.message : String(matteErr),
+            }
+          );
+        }
+      }
+
       canvasDocument = buildLayeredCanvasDocument({
         bet: params.bet,
         basePlateUrl,
@@ -1091,7 +1135,68 @@ async function persistSingleVariant(params: {
         ...(detectedFaceBoxes.length > 0
           ? { faceBoxes: detectedFaceBoxes }
           : {}),
+        ...(foregroundMatteUrl
+          ? {
+              foregroundSubjectUrl: foregroundMatteUrl,
+              ...(foregroundMattePlateHash
+                ? { foregroundPlateHash: foregroundMattePlateHash }
+                : {}),
+            }
+          : { textDepthOverride: 'front' as const }),
       });
+
+      // Readability occlusion guard: auto-downgrade if empty, full-frame, or >30% occluded
+      let activeFgBuffer: Buffer | undefined;
+      if (foregroundMatteBuffer) {
+        try {
+          const metrics = await measureHeadlineSubjectOcclusion(
+            canvasDocument,
+            foregroundMatteBuffer
+          );
+          if (
+            metrics.subjectCoverageRatio < 0.03 ||
+            metrics.subjectCoverageRatio > 0.92 ||
+            metrics.totalOverlapRatio > 0.3
+          ) {
+            logger.info(
+              'Auto-depth downgraded to front by readability occlusion guard',
+              {
+                userId: params.userId,
+                subjectCoverageRatio: Number(
+                  metrics.subjectCoverageRatio.toFixed(3)
+                ),
+                totalOverlapRatio: Number(metrics.totalOverlapRatio.toFixed(3)),
+              }
+            );
+            const hl = canvasDocument.layers.find(
+              l => (l as { id?: string }).id === 'headline-text'
+            ) as { textDepth?: string } | undefined;
+            if (hl) hl.textDepth = 'front';
+            const fg = canvasDocument.layers.find(
+              l => (l as { id?: string }).id === 'foreground-subject'
+            ) as { visible?: boolean } | undefined;
+            if (fg) fg.visible = false;
+          } else {
+            activeFgBuffer = foregroundMatteBuffer;
+          }
+        } catch (occErr) {
+          logger.warn(
+            'Occlusion check failed; downgrading textDepth to front',
+            {
+              userId: params.userId,
+              error: occErr instanceof Error ? occErr.message : String(occErr),
+            }
+          );
+          const hl = canvasDocument.layers.find(
+            l => (l as { id?: string }).id === 'headline-text'
+          ) as { textDepth?: string } | undefined;
+          if (hl) hl.textDepth = 'front';
+          const fg = canvasDocument.layers.find(
+            l => (l as { id?: string }).id === 'foreground-subject'
+          ) as { visible?: boolean } | undefined;
+          if (fg) fg.visible = false;
+        }
+      }
 
       const scrimLayer = canvasDocument.layers.find(
         l => (l as { id?: string }).id === 'adaptive-scrim'
@@ -1119,6 +1224,9 @@ async function persistSingleVariant(params: {
               : {}),
             ...(params.logoAsset
               ? { logoBuffer: params.logoAsset.buffer }
+              : {}),
+            ...(activeFgBuffer
+              ? { foregroundSubjectBuffer: activeFgBuffer }
               : {}),
           });
           previewSourceUrl = `data:image/png;base64,${compositedPng.toString('base64')}`;
@@ -1198,6 +1306,12 @@ async function persistSingleVariant(params: {
                 : {}),
               ...(detectedFaceBoxes.length > 0
                 ? { faceBoxes: detectedFaceBoxes }
+                : {}),
+              ...(foregroundMatteUrl && foregroundMattePlateHash
+                ? {
+                    foregroundMatteUrl,
+                    foregroundMattePlateHash,
+                  }
                 : {}),
             },
           }
@@ -1642,6 +1756,9 @@ export async function generateThumbnailVariants(
             : {}),
           ...(deps.renderPreview ? { renderPreview: deps.renderPreview } : {}),
           ...(deps.detectFaces ? { detectFaces: deps.detectFaces } : {}),
+          ...(deps.extractForegroundMatte
+            ? { extractForegroundMatte: deps.extractForegroundMatte }
+            : {}),
         });
       }
     );

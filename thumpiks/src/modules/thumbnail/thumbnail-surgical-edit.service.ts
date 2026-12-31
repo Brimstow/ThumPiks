@@ -62,22 +62,48 @@ import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   TEXT_PRESET_STYLES,
+  buildHeadlineTypographySpec,
+  buildSubBadgeLayer,
   clampRectOutOfDurationCorner,
+  computeHeadlineFontSize,
   computeLogoBox,
   computeScreenshotBox,
   makeBaseLayerFields,
+  measureHeadlineSubjectOcclusion,
   reflowOverlaySiblings,
   renderLayeredPreviewPng,
+  resolveHeadlineMaxChars,
   sanitizeFaceBoxList,
   scrimSpecForLane,
   textBoxForLane,
+  wrapHeadlineLines,
+  type BackingCardConfig,
   type BoxRect,
+  type BundledFontFamily,
 } from './thumbnail-layered-compositor.service';
+import {
+  computePlateHash,
+  extractForegroundSubjectMatte,
+} from './foreground-matte.service';
+import { falService } from './thumbnail.shared';
 import { checkScreenshotLegibilityWarning } from './thumbnail-variant-generation.service';
 import type {
+  EmphasisStrategy,
+  GraphicFrameStyle,
+  HeadlineAccentDecoration,
+  HeadlineCaseStyle,
+  HeadlineFillStyle,
+  HeadlineFontChoice,
+  HeadlineShadowStyle,
+  HeadlineStrokeStyle,
+  HeadlineStrokeWeight,
+  HeadlineTextDepth,
   PlannedBet,
+  SubBadgeStyle,
   TextLane,
   TextPresetId,
+  ThumbnailThemeMode,
+  TypographyDna,
 } from './thumbnail-planner.service';
 import { stripNulBytes, type CanvasDocument } from './types';
 
@@ -101,6 +127,26 @@ export interface SurgicalEditInput {
   text?: unknown;
   preset?: unknown;
   lane?: unknown;
+  accentWord?: unknown;
+  accentColor?: unknown;
+  pillColor?: unknown;
+  tilt?: unknown;
+  italic?: unknown;
+  liftShadow?: unknown;
+  strokeWeight?: unknown;
+  fillStyle?: unknown;
+  emphasisStrategy?: unknown;
+  shadowStyle?: unknown;
+  strokeStyle?: unknown;
+  caseStyle?: unknown;
+  textDepth?: unknown;
+  fontFamily?: unknown;
+  accentDecoration?: unknown;
+  subBadgeStyle?: unknown;
+  frameStyle?: unknown;
+  frameColor?: unknown;
+  theme?: unknown;
+  subBadge?: unknown;
   scrimOpacity?: unknown;
   scrimDirection?: unknown;
   scrimColor?: unknown;
@@ -121,6 +167,26 @@ export interface ValidatedSurgicalEdit {
   text?: string | undefined;
   preset?: TextPresetId | undefined;
   lane?: TextLane | undefined;
+  accentWord?: string | undefined;
+  accentColor?: string | undefined;
+  pillColor?: string | undefined;
+  tilt?: number | undefined;
+  italic?: boolean | undefined;
+  liftShadow?: boolean | undefined;
+  strokeWeight?: HeadlineStrokeWeight | undefined;
+  fillStyle?: HeadlineFillStyle | undefined;
+  emphasisStrategy?: EmphasisStrategy | undefined;
+  shadowStyle?: HeadlineShadowStyle | undefined;
+  strokeStyle?: HeadlineStrokeStyle | undefined;
+  caseStyle?: HeadlineCaseStyle | undefined;
+  textDepth?: HeadlineTextDepth | undefined;
+  fontFamily?: HeadlineFontChoice | undefined;
+  accentDecoration?: HeadlineAccentDecoration | undefined;
+  subBadgeStyle?: SubBadgeStyle | undefined;
+  frameStyle?: GraphicFrameStyle | undefined;
+  frameColor?: string | undefined;
+  theme?: ThumbnailThemeMode | undefined;
+  subBadge?: string | undefined;
   scrimOpacity?: number | undefined;
   scrimDirection?: 'left' | 'right' | 'top' | 'bottom' | undefined;
   scrimColor?: string | undefined;
@@ -150,6 +216,7 @@ export interface SurgicalEditDeps {
     tier: ModelTierId;
   }) => Promise<string>;
   renderPreview?: typeof renderLayeredPreviewPng;
+  extractForegroundMatte?: typeof extractForegroundSubjectMatte;
   detectFaces?: (
     imageBase64: string
   ) => Promise<BoxRect[] | { ok: boolean; faces: BoxRect[] }>;
@@ -162,10 +229,14 @@ const SURGICAL_EDIT_ROUTE = 'POST:/api/thumbnails/:id/surgical-edit';
 const SUPPORTED_LAYER_IDS = new Set<string>([
   'bg-plate',
   'adaptive-scrim',
+  'header-bar',
   'screenshot-card',
   'brand-logo',
   'callout-shape',
   'headline-text',
+  'foreground-subject',
+  'sub-badge',
+  'frame-border',
 ]);
 
 function buildSurgicalRequestHash(
@@ -180,6 +251,60 @@ function buildSurgicalRequestHash(
     ...(validated.text !== undefined ? { text: validated.text } : {}),
     ...(validated.preset !== undefined ? { preset: validated.preset } : {}),
     ...(validated.lane !== undefined ? { lane: validated.lane } : {}),
+    ...(validated.accentWord !== undefined
+      ? { accentWord: validated.accentWord }
+      : {}),
+    ...(validated.accentColor !== undefined
+      ? { accentColor: validated.accentColor }
+      : {}),
+    ...(validated.pillColor !== undefined
+      ? { pillColor: validated.pillColor }
+      : {}),
+    ...(validated.tilt !== undefined ? { tilt: validated.tilt } : {}),
+    ...(validated.italic !== undefined ? { italic: validated.italic } : {}),
+    ...(validated.liftShadow !== undefined
+      ? { liftShadow: validated.liftShadow }
+      : {}),
+    ...(validated.strokeWeight !== undefined
+      ? { strokeWeight: validated.strokeWeight }
+      : {}),
+    ...(validated.fillStyle !== undefined
+      ? { fillStyle: validated.fillStyle }
+      : {}),
+    ...(validated.emphasisStrategy !== undefined
+      ? { emphasisStrategy: validated.emphasisStrategy }
+      : {}),
+    ...(validated.shadowStyle !== undefined
+      ? { shadowStyle: validated.shadowStyle }
+      : {}),
+    ...(validated.strokeStyle !== undefined
+      ? { strokeStyle: validated.strokeStyle }
+      : {}),
+    ...(validated.caseStyle !== undefined
+      ? { caseStyle: validated.caseStyle }
+      : {}),
+    ...(validated.textDepth !== undefined
+      ? { textDepth: validated.textDepth }
+      : {}),
+    ...(validated.fontFamily !== undefined
+      ? { fontFamily: validated.fontFamily }
+      : {}),
+    ...(validated.accentDecoration !== undefined
+      ? { accentDecoration: validated.accentDecoration }
+      : {}),
+    ...(validated.subBadgeStyle !== undefined
+      ? { subBadgeStyle: validated.subBadgeStyle }
+      : {}),
+    ...(validated.frameStyle !== undefined
+      ? { frameStyle: validated.frameStyle }
+      : {}),
+    ...(validated.frameColor !== undefined
+      ? { frameColor: validated.frameColor }
+      : {}),
+    ...(validated.theme !== undefined ? { theme: validated.theme } : {}),
+    ...(validated.subBadge !== undefined
+      ? { subBadge: validated.subBadge }
+      : {}),
     ...(validated.scrimOpacity !== undefined
       ? { scrimOpacity: validated.scrimOpacity }
       : {}),
@@ -287,6 +412,58 @@ const VALID_LANES = new Set<string>([
   'bottom-band',
 ]);
 const VALID_DIRECTIONS = new Set<string>(['left', 'right', 'top', 'bottom']);
+const VALID_STROKE_WEIGHTS = new Set<string>([
+  'none',
+  'hairline',
+  'thin',
+  'bold',
+  'heavy',
+]);
+const VALID_FILL_STYLES = new Set<string>([
+  'solid',
+  'gold-gradient',
+  'fire-gradient',
+  'ice-gradient',
+]);
+const VALID_EMPHASIS_STRATEGIES = new Set<string>([
+  'accent-word-color',
+  'accent-word-pill',
+  'scale-hierarchy',
+  'line-split',
+  'weight-hierarchy',
+  'multi-line-rhythm',
+  'clean-impact',
+]);
+const VALID_SHADOW_STYLES = new Set<string>([
+  'hard-sticker',
+  'soft-lift',
+  'dual',
+  'extrude-3d',
+]);
+const VALID_STROKE_STYLES = new Set<string>(['dark', 'white-sticker']);
+const VALID_CASE_STYLES = new Set<string>(['uppercase', 'mixed']);
+const VALID_TEXT_DEPTHS = new Set<string>(['front', 'behind-subject']);
+const VALID_FONT_CHOICES = new Map<string, HeadlineFontChoice>([
+  ['auto', 'auto'],
+  ['anton', 'Anton'],
+  ['bebas neue', 'Bebas Neue'],
+  ['montserrat', 'Montserrat'],
+  ['bangers', 'Bangers'],
+  ['playfair display', 'Playfair Display'],
+]);
+const VALID_ACCENT_DECORATIONS = new Set<string>(['none', 'brush-underline']);
+const VALID_SUB_BADGE_STYLES = new Set<string>([
+  'pill',
+  'jagged-brush',
+  'editorial-card',
+]);
+const VALID_FRAME_STYLES = new Set<string>([
+  'none',
+  'outer-border',
+  'header-bar',
+  'editorial-card',
+]);
+const VALID_THEMES = new Set<string>(['dark', 'light']);
 const VALID_CALLOUTS = new Set<string>([
   'arrow-bold',
   'circle-highlight',
@@ -370,16 +547,263 @@ export function validateSurgicalEditInput(
         'lane must be one of: left-third, right-third, top-band, bottom-band'
       );
     }
+    const accentWord =
+      typeof raw.accentWord === 'string' && raw.accentWord.trim().length > 0
+        ? raw.accentWord.trim().slice(0, 32)
+        : undefined;
+    const accentColor =
+      typeof raw.accentColor === 'string' && raw.accentColor.trim().length > 0
+        ? raw.accentColor.trim()
+        : undefined;
+    if (accentColor !== undefined && !HEX_COLOR_RE.test(accentColor)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'accentColor must be a #RRGGBB hex string'
+      );
+    }
+    const pillColor =
+      typeof raw.pillColor === 'string' && raw.pillColor.trim().length > 0
+        ? raw.pillColor.trim()
+        : undefined;
+    if (pillColor !== undefined && !HEX_COLOR_RE.test(pillColor)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'pillColor must be a #RRGGBB hex string'
+      );
+    }
+    let tilt: number | undefined;
+    if (raw.tilt !== undefined) {
+      if (
+        raw.tilt === null ||
+        typeof raw.tilt === 'boolean' ||
+        (typeof raw.tilt === 'string' && raw.tilt.trim() === '')
+      ) {
+        return errRes(
+          400,
+          'INVALID_EDIT',
+          'tilt must be a number between -15 and 15 degrees'
+        );
+      }
+      const n = Number(raw.tilt);
+      if (!Number.isFinite(n) || n < -15 || n > 15) {
+        return errRes(
+          400,
+          'INVALID_EDIT',
+          'tilt must be a number between -15 and 15 degrees'
+        );
+      }
+      tilt = n;
+    }
+    const italic = typeof raw.italic === 'boolean' ? raw.italic : undefined;
+    const liftShadow =
+      typeof raw.liftShadow === 'boolean' ? raw.liftShadow : undefined;
+    const strokeWeightRaw =
+      raw.strokeWeight !== undefined
+        ? String(raw.strokeWeight).trim().toLowerCase()
+        : undefined;
     if (
-      !remove &&
-      text === undefined &&
-      presetRaw === undefined &&
-      laneRaw === undefined
+      strokeWeightRaw !== undefined &&
+      !VALID_STROKE_WEIGHTS.has(strokeWeightRaw)
     ) {
       return errRes(
         400,
         'INVALID_EDIT',
-        'text scope requires text, preset, lane, or remove: true'
+        'strokeWeight must be one of: none, hairline, thin, bold, heavy'
+      );
+    }
+    const fillStyleRaw =
+      raw.fillStyle !== undefined
+        ? String(raw.fillStyle).trim().toLowerCase()
+        : undefined;
+    if (fillStyleRaw !== undefined && !VALID_FILL_STYLES.has(fillStyleRaw)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'fillStyle must be one of: solid, gold-gradient, fire-gradient, ice-gradient'
+      );
+    }
+    const emphasisStrategyRaw =
+      raw.emphasisStrategy !== undefined
+        ? String(raw.emphasisStrategy).trim().toLowerCase()
+        : undefined;
+    if (
+      emphasisStrategyRaw !== undefined &&
+      !VALID_EMPHASIS_STRATEGIES.has(emphasisStrategyRaw)
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'emphasisStrategy must be one of: accent-word-color, accent-word-pill, scale-hierarchy, line-split, weight-hierarchy, multi-line-rhythm, clean-impact'
+      );
+    }
+    const shadowStyleRaw =
+      raw.shadowStyle !== undefined
+        ? String(raw.shadowStyle).trim().toLowerCase()
+        : undefined;
+    if (
+      shadowStyleRaw !== undefined &&
+      !VALID_SHADOW_STYLES.has(shadowStyleRaw)
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'shadowStyle must be one of: hard-sticker, soft-lift, dual, extrude-3d'
+      );
+    }
+    const strokeStyleRaw =
+      raw.strokeStyle !== undefined
+        ? String(raw.strokeStyle).trim().toLowerCase()
+        : undefined;
+    if (
+      strokeStyleRaw !== undefined &&
+      !VALID_STROKE_STYLES.has(strokeStyleRaw)
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'strokeStyle must be one of: dark, white-sticker'
+      );
+    }
+    const caseStyleRaw =
+      raw.caseStyle !== undefined
+        ? String(raw.caseStyle).trim().toLowerCase()
+        : undefined;
+    if (caseStyleRaw !== undefined && !VALID_CASE_STYLES.has(caseStyleRaw)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'caseStyle must be one of: uppercase, mixed'
+      );
+    }
+    const textDepthRaw =
+      raw.textDepth !== undefined
+        ? String(raw.textDepth).trim().toLowerCase()
+        : undefined;
+    if (textDepthRaw !== undefined && !VALID_TEXT_DEPTHS.has(textDepthRaw)) {
+      return errRes(
+        400,
+        'INVALID_TEXT_DEPTH',
+        'textDepth must be one of: front, behind-subject'
+      );
+    }
+    let fontFamily: HeadlineFontChoice | undefined;
+    if (raw.fontFamily !== undefined) {
+      const normalizedFont = String(raw.fontFamily).trim().toLowerCase();
+      const mapped = VALID_FONT_CHOICES.get(normalizedFont);
+      if (!mapped) {
+        return errRes(
+          400,
+          'INVALID_FONT_FAMILY',
+          'fontFamily must be one of: auto, Anton, Bebas Neue, Montserrat, Bangers, Playfair Display'
+        );
+      }
+      fontFamily = mapped;
+    }
+    const accentDecorationRaw =
+      raw.accentDecoration !== undefined
+        ? String(raw.accentDecoration).trim().toLowerCase()
+        : undefined;
+    if (
+      accentDecorationRaw !== undefined &&
+      !VALID_ACCENT_DECORATIONS.has(accentDecorationRaw)
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'accentDecoration must be one of: none, brush-underline'
+      );
+    }
+    const subBadgeStyleRaw =
+      raw.subBadgeStyle !== undefined
+        ? String(raw.subBadgeStyle).trim().toLowerCase()
+        : undefined;
+    if (
+      subBadgeStyleRaw !== undefined &&
+      !VALID_SUB_BADGE_STYLES.has(subBadgeStyleRaw)
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'subBadgeStyle must be one of: pill, jagged-brush, editorial-card'
+      );
+    }
+    const frameStyleRaw =
+      raw.frameStyle !== undefined
+        ? String(raw.frameStyle).trim().toLowerCase()
+        : undefined;
+    if (frameStyleRaw !== undefined && !VALID_FRAME_STYLES.has(frameStyleRaw)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'frameStyle must be one of: none, outer-border, header-bar, editorial-card'
+      );
+    }
+    const frameColor =
+      typeof raw.frameColor === 'string' && raw.frameColor.trim().length > 0
+        ? raw.frameColor.trim()
+        : undefined;
+    if (frameColor !== undefined && !HEX_COLOR_RE.test(frameColor)) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'frameColor must be a #RRGGBB hex string'
+      );
+    }
+    const themeRaw =
+      raw.theme !== undefined
+        ? String(raw.theme).trim().toLowerCase()
+        : undefined;
+    if (themeRaw !== undefined && !VALID_THEMES.has(themeRaw)) {
+      return errRes(400, 'INVALID_THEME', 'theme must be one of: dark, light');
+    }
+    let subBadge: string | undefined;
+    if (raw.subBadge !== undefined) {
+      if (typeof raw.subBadge !== 'string') {
+        return errRes(400, 'INVALID_EDIT', 'subBadge must be a string');
+      }
+      const trimmedBadge = raw.subBadge.trim();
+      if (trimmedBadge.length > 36) {
+        return errRes(
+          400,
+          'INVALID_EDIT',
+          'subBadge must be at most 36 characters'
+        );
+      }
+      subBadge = trimmedBadge;
+    }
+
+    if (
+      !remove &&
+      text === undefined &&
+      presetRaw === undefined &&
+      laneRaw === undefined &&
+      accentWord === undefined &&
+      accentColor === undefined &&
+      pillColor === undefined &&
+      tilt === undefined &&
+      italic === undefined &&
+      liftShadow === undefined &&
+      strokeWeightRaw === undefined &&
+      fillStyleRaw === undefined &&
+      emphasisStrategyRaw === undefined &&
+      shadowStyleRaw === undefined &&
+      strokeStyleRaw === undefined &&
+      caseStyleRaw === undefined &&
+      textDepthRaw === undefined &&
+      fontFamily === undefined &&
+      accentDecorationRaw === undefined &&
+      subBadgeStyleRaw === undefined &&
+      frameStyleRaw === undefined &&
+      frameColor === undefined &&
+      themeRaw === undefined &&
+      subBadge === undefined
+    ) {
+      return errRes(
+        400,
+        'INVALID_EDIT',
+        'text scope requires text, preset, lane, typography option, or remove: true'
       );
     }
     return {
@@ -389,6 +813,28 @@ export function validateSurgicalEditInput(
       text,
       preset: presetRaw as TextPresetId | undefined,
       lane: laneRaw as TextLane | undefined,
+      accentWord,
+      accentColor,
+      pillColor,
+      tilt,
+      italic,
+      liftShadow,
+      strokeWeight: strokeWeightRaw as HeadlineStrokeWeight | undefined,
+      fillStyle: fillStyleRaw as HeadlineFillStyle | undefined,
+      emphasisStrategy: emphasisStrategyRaw as EmphasisStrategy | undefined,
+      shadowStyle: shadowStyleRaw as HeadlineShadowStyle | undefined,
+      strokeStyle: strokeStyleRaw as HeadlineStrokeStyle | undefined,
+      caseStyle: caseStyleRaw as HeadlineCaseStyle | undefined,
+      textDepth: textDepthRaw as HeadlineTextDepth | undefined,
+      fontFamily,
+      accentDecoration: accentDecorationRaw as
+        | HeadlineAccentDecoration
+        | undefined,
+      subBadgeStyle: subBadgeStyleRaw as SubBadgeStyle | undefined,
+      frameStyle: frameStyleRaw as GraphicFrameStyle | undefined,
+      frameColor,
+      theme: themeRaw as ThumbnailThemeMode | undefined,
+      subBadge,
     };
   }
 
@@ -1077,6 +1523,10 @@ export async function performSurgicalEdit(
         faceDetectTask,
       ]);
       nextPlateWatermarked = wmFlag;
+      // Pixel edit changed the base plate, so any cached foreground matte is stale
+      delete manifest.foregroundMatteUrl;
+      delete manifest.foregroundMattePlateHash;
+      removeLayer(doc, 'foreground-subject');
 
       if (detectionResult?.ok === true) {
         const sanitized = sanitizeFaceBoxList(detectionResult.faces);
@@ -1125,7 +1575,9 @@ export async function performSurgicalEdit(
     } else if (validated.scope === 'text') {
       if (validated.remove) {
         removeLayer(doc, 'headline-text');
+        removeLayer(doc, 'sub-badge');
         delete manifest.headline;
+        delete manifest.subBadge;
       } else {
         const existingText = doc.layers.find(
           l => (l as { id?: string }).id === 'headline-text'
@@ -1133,11 +1585,502 @@ export async function performSurgicalEdit(
         const preset = TEXT_PRESET_STYLES[pseudoBet.textPreset];
         const { rect, align } = textBoxForLane(pseudoBet.textLane);
         const clampedRect = clampRectOutOfDurationCorner(rect);
-        const content = (
+        const existingTextTransform =
+          existingText?.textTransform === 'none' ? 'none' : 'uppercase';
+        const effectiveCaseStyle: HeadlineCaseStyle =
+          validated.caseStyle ??
+          (validated.emphasisStrategy === 'weight-hierarchy' ||
+          existingTextTransform === 'none'
+            ? 'mixed'
+            : 'uppercase');
+        const rawContent = (
           validated.text ?? String(existingText?.content ?? pseudoBet.headline)
-        )
-          .trim()
-          .toUpperCase();
+        ).trim();
+        const content =
+          effectiveCaseStyle === 'mixed'
+            ? rawContent
+            : rawContent.toUpperCase();
+        const hasTypoOverride =
+          validated.accentWord !== undefined ||
+          validated.accentColor !== undefined ||
+          validated.pillColor !== undefined ||
+          validated.tilt !== undefined ||
+          validated.italic !== undefined ||
+          validated.liftShadow !== undefined ||
+          validated.strokeWeight !== undefined ||
+          validated.fillStyle !== undefined ||
+          validated.emphasisStrategy !== undefined ||
+          validated.shadowStyle !== undefined ||
+          validated.strokeStyle !== undefined ||
+          validated.caseStyle !== undefined ||
+          validated.fontFamily !== undefined ||
+          validated.accentDecoration !== undefined ||
+          validated.frameStyle !== undefined ||
+          validated.frameColor !== undefined ||
+          validated.theme !== undefined;
+        // Validate explicit accentWord against headline tokens before mutating doc
+        // so typos fail loudly instead of silently highlighting an unrelated word.
+        if (
+          validated.accentWord !== undefined &&
+          validated.accentWord.trim().length > 0
+        ) {
+          const cleanedTarget = validated.accentWord.trim().toUpperCase();
+          const bareTarget = cleanedTarget.replace(/[^A-Za-z0-9]/g, '');
+          const contentTokens = [...content.matchAll(/\S+/g)].map(m => ({
+            upper: m[0].toUpperCase(),
+            bare: m[0].replace(/[^A-Za-z0-9]/g, '').toUpperCase(),
+          }));
+          const accentFound = contentTokens.some(
+            t =>
+              t.upper === cleanedTarget ||
+              (bareTarget.length > 0 && t.bare === bareTarget)
+          );
+          if (!accentFound) {
+            return errRes(
+              400,
+              'INVALID_EDIT',
+              `accentWord "${validated.accentWord}" was not found in headline "${content}"`
+            );
+          }
+        }
+        const isAccentColorForText =
+          validated.accentColor !== undefined &&
+          validated.accentDecoration !== 'brush-underline' &&
+          validated.frameStyle !== 'header-bar' &&
+          validated.frameStyle !== 'editorial-card' &&
+          validated.frameStyle !== 'outer-border';
+        const hasStructuralTypoOverride =
+          validated.emphasisStrategy !== undefined ||
+          validated.accentWord !== undefined ||
+          validated.pillColor !== undefined ||
+          validated.fillStyle !== undefined ||
+          validated.strokeStyle !== undefined ||
+          validated.strokeWeight !== undefined ||
+          validated.shadowStyle !== undefined ||
+          validated.theme !== undefined ||
+          isAccentColorForText;
+        const existingTransform = existingText?.transform as
+          | { rotation?: number }
+          | undefined;
+        const existingFill =
+          typeof existingText?.fill === 'string' &&
+          HEX_COLOR_RE.test(existingText.fill)
+            ? existingText.fill
+            : undefined;
+        const existingFillGradient =
+          existingText?.fillGradient &&
+          typeof existingText.fillGradient === 'object'
+            ? (existingText.fillGradient as { top: string; bottom: string })
+            : undefined;
+        const existingStroke =
+          typeof existingText?.stroke === 'string' &&
+          HEX_COLOR_RE.test(existingText.stroke)
+            ? existingText.stroke
+            : undefined;
+        const existingStrokeWidth =
+          typeof existingText?.strokeWidth === 'number' &&
+          Number.isFinite(existingText.strokeWidth)
+            ? existingText.strokeWidth
+            : undefined;
+        const existingHardShadow =
+          existingText?.hardShadow &&
+          typeof existingText.hardShadow === 'object'
+            ? (existingText.hardShadow as {
+                offsetX: number;
+                offsetY: number;
+                color: string;
+              })
+            : existingText?.hardShadow === null
+              ? null
+              : undefined;
+        const existingExtrude3d =
+          existingText?.extrude3d && typeof existingText.extrude3d === 'object'
+            ? (existingText.extrude3d as {
+                depth: number;
+                dx: number;
+                dy: number;
+                color?: string;
+              })
+            : null;
+        const existingRuns = Array.isArray(existingText?.styleRuns)
+          ? existingText.styleRuns
+          : undefined;
+        const existingBg =
+          typeof existingText?.backgroundColor === 'string'
+            ? existingText.backgroundColor
+            : undefined;
+        const existingBgPad =
+          typeof existingText?.backgroundPadding === 'number'
+            ? existingText.backgroundPadding
+            : undefined;
+        const existingFontStyle =
+          existingText?.fontStyle === 'italic' ? 'italic' : 'normal';
+        const existingLiftShadow = existingText?.liftShadow === true;
+        const existingTextDepth: HeadlineTextDepth =
+          existingText?.textDepth === 'behind-subject'
+            ? 'behind-subject'
+            : 'front';
+        const nextTextDepth: HeadlineTextDepth =
+          validated.textDepth ?? existingTextDepth;
+        const existingTheme: ThumbnailThemeMode =
+          existingText?.theme === 'light' ? 'light' : 'dark';
+        const nextTheme: ThumbnailThemeMode = validated.theme ?? existingTheme;
+        const existingAccentDecoration: HeadlineAccentDecoration | undefined =
+          existingText?.accentDecoration === 'brush-underline'
+            ? 'brush-underline'
+            : undefined;
+        const existingAccentDecorationColor =
+          typeof existingText?.accentDecorationColor === 'string' &&
+          HEX_COLOR_RE.test(existingText.accentDecorationColor)
+            ? existingText.accentDecorationColor
+            : undefined;
+        const existingBackingCard =
+          existingText?.backingCard &&
+          typeof existingText.backingCard === 'object'
+            ? (existingText.backingCard as BackingCardConfig)
+            : null;
+
+        const existingFontFamilyRaw = existingText?.fontFamily;
+        const allowedBundledFonts: readonly BundledFontFamily[] = [
+          'Anton',
+          'Bebas Neue',
+          'Montserrat',
+          'Bangers',
+          'Playfair Display',
+        ];
+        const existingFontFamily: BundledFontFamily | undefined =
+          typeof existingFontFamilyRaw === 'string' &&
+          (allowedBundledFonts as readonly string[]).includes(
+            existingFontFamilyRaw
+          )
+            ? (existingFontFamilyRaw as BundledFontFamily)
+            : undefined;
+        const existingFontWeight =
+          typeof existingText?.fontWeight === 'number' &&
+          Number.isFinite(existingText.fontWeight) &&
+          existingText.fontWeight > 0
+            ? existingText.fontWeight
+            : undefined;
+        let nextFontFamily: BundledFontFamily =
+          validated.fontFamily !== undefined && validated.fontFamily !== 'auto'
+            ? (validated.fontFamily as BundledFontFamily)
+            : validated.preset === undefined && existingFontFamily
+              ? existingFontFamily
+              : preset.fontFamily;
+        let nextFontWeight =
+          validated.preset === undefined &&
+          (validated.fontFamily === undefined ||
+            validated.fontFamily === 'auto' ||
+            validated.fontFamily === existingFontFamily) &&
+          existingFontWeight
+            ? existingFontWeight
+            : nextFontFamily === 'Montserrat'
+              ? 900
+              : nextFontFamily === 'Playfair Display'
+                ? 900
+                : 400;
+        let nextAccentDecoration: HeadlineAccentDecoration | undefined =
+          validated.accentDecoration === 'none'
+            ? undefined
+            : (validated.accentDecoration ?? existingAccentDecoration);
+        let nextAccentDecorationColor: string | undefined = nextAccentDecoration
+          ? (validated.accentColor ??
+            validated.frameColor ??
+            existingAccentDecorationColor ??
+            '#10B981')
+          : undefined;
+        let nextBackingCard: BackingCardConfig | null =
+          validated.frameStyle === undefined
+            ? existingBackingCard && validated.frameColor !== undefined
+              ? { ...existingBackingCard, color: validated.frameColor }
+              : existingBackingCard
+            : validated.frameStyle === 'editorial-card'
+              ? nextTheme === 'light'
+                ? {
+                    color: validated.frameColor ?? '#FFFFFF',
+                    opacity: 0.96,
+                    radius: 24,
+                    borderColor: validated.accentColor ?? 'rgba(15,23,42,0.14)',
+                  }
+                : {
+                    color: validated.frameColor ?? '#05070B',
+                    opacity: 0.92,
+                    radius: 24,
+                    borderColor:
+                      validated.accentColor ?? 'rgba(255,255,255,0.16)',
+                  }
+              : null;
+        let nextTextTransform: 'uppercase' | 'none' =
+          effectiveCaseStyle === 'mixed' ? 'none' : 'uppercase';
+        let nextFill =
+          validated.preset === undefined && existingFill
+            ? existingFill
+            : preset.fill;
+        let nextFillGradient: { top: string; bottom: string } | undefined =
+          validated.preset === undefined && validated.text === undefined
+            ? existingFillGradient
+            : undefined;
+        let nextStroke =
+          validated.preset === undefined && existingStroke
+            ? existingStroke
+            : preset.stroke;
+        let nextStrokeWidth =
+          validated.preset === undefined && existingStrokeWidth !== undefined
+            ? existingStrokeWidth
+            : preset.strokeWidth;
+        let nextFontStyle: 'normal' | 'italic' =
+          validated.italic !== undefined
+            ? validated.italic
+              ? 'italic'
+              : 'normal'
+            : existingFontStyle;
+        let nextLiftShadow =
+          validated.liftShadow !== undefined
+            ? validated.liftShadow
+            : existingLiftShadow;
+        let nextHardShadow: {
+          offsetX: number;
+          offsetY: number;
+          color: string;
+        } | null =
+          validated.preset === undefined && existingHardShadow !== undefined
+            ? existingHardShadow
+            : preset.hardShadow;
+        let nextExtrude3d: {
+          depth: number;
+          dx: number;
+          dy: number;
+          color?: string | undefined;
+        } | null = validated.preset === undefined ? existingExtrude3d : null;
+        let nextSlabFit =
+          validated.preset === undefined && existingText?.slabFit === true;
+        let nextRotation =
+          validated.tilt ??
+          (typeof existingTransform?.rotation === 'number'
+            ? existingTransform.rotation
+            : 0);
+        let nextBg: string | undefined =
+          validated.preset === undefined ? existingBg : preset.highlightBg;
+        let nextBgPad: number | undefined =
+          validated.preset === undefined
+            ? existingBgPad
+            : preset.highlightBg
+              ? 14
+              : undefined;
+        let nextStyleRuns: unknown[] | undefined =
+          validated.preset === undefined && validated.text === undefined
+            ? existingRuns
+            : undefined;
+
+        const headlineLineHeight = 0.88;
+        const wrappedLines = wrapHeadlineLines(
+          content,
+          resolveHeadlineMaxChars(clampedRect.width, pseudoBet.textLane)
+        );
+
+        if (
+          validated.preset === undefined &&
+          existingFill &&
+          !hasTypoOverride
+        ) {
+          // Preserve prior high-contrast palette choice (e.g. #38BDF8) when only editing text or lane
+          nextFill = existingFill;
+          nextFillGradient =
+            validated.text === undefined ? existingFillGradient : undefined;
+          nextBg = existingBg;
+          nextBgPad = existingBgPad;
+          nextStyleRuns =
+            validated.text === undefined ? existingRuns : undefined;
+        }
+
+        if (
+          validated.frameStyle === 'header-bar' ||
+          validated.frameStyle === 'editorial-card'
+        ) {
+          nextRotation = validated.tilt ?? 0;
+        }
+
+        if (hasStructuralTypoOverride || validated.preset !== undefined) {
+          const defaultCleanShadow: HeadlineShadowStyle =
+            validated.strokeWeight === 'none' ||
+            validated.strokeWeight === 'hairline' ||
+            validated.strokeStyle === 'white-sticker' ||
+            validated.emphasisStrategy === 'weight-hierarchy'
+              ? 'soft-lift'
+              : existingExtrude3d
+                ? 'extrude-3d'
+                : existingHardShadow && nextLiftShadow
+                  ? 'dual'
+                  : existingHardShadow
+                    ? 'hard-sticker'
+                    : nextLiftShadow
+                      ? 'dual'
+                      : 'hard-sticker';
+          const inferredFillStyle = existingFillGradient
+            ? 'gold-gradient'
+            : 'solid';
+          const inferredStrokeStyle =
+            existingStroke?.toUpperCase() === '#FFFFFF'
+              ? 'white-sticker'
+              : 'dark';
+          const overrideDna: TypographyDna = {
+            emphasisStrategy:
+              validated.emphasisStrategy ??
+              (validated.pillColor
+                ? 'accent-word-pill'
+                : validated.accentWord || isAccentColorForText
+                  ? 'accent-word-color'
+                  : 'clean-impact'),
+            emphasisWord: validated.accentWord ?? '',
+            scaleBoost:
+              validated.pillColor || validated.emphasisStrategy === 'line-split'
+                ? 'uniform'
+                : 'punch-boost',
+            tilt: 'none',
+            shadowStyle: validated.shadowStyle ?? defaultCleanShadow,
+            strokeWeight:
+              validated.strokeWeight ??
+              (validated.strokeStyle === 'white-sticker' ? 'bold' : 'heavy'),
+            italic: nextFontStyle === 'italic',
+            fillStyle: validated.fillStyle ?? inferredFillStyle,
+            strokeStyle: validated.strokeStyle ?? inferredStrokeStyle,
+            caseStyle: effectiveCaseStyle,
+            fontFamily:
+              validated.fontFamily ??
+              (validated.preset === undefined && existingFontFamily
+                ? existingFontFamily
+                : 'auto'),
+            accentDecoration: nextAccentDecoration ?? 'none',
+            frameStyle:
+              validated.frameStyle ??
+              (existingBackingCard ? 'editorial-card' : 'none'),
+            theme: nextTheme,
+          };
+          const scrim = scrimSpecForLane(pseudoBet);
+          const typo = buildHeadlineTypographySpec({
+            headline: content,
+            preset,
+            dna: overrideDna,
+            wrappedLines,
+            textAlign: align,
+            palettePrimary:
+              validated.preset === undefined && existingFill
+                ? existingFill
+                : preset.fill,
+            paletteAccent: validated.pillColor ?? validated.accentColor,
+            scrimColor: scrim.color,
+            scrimOpacity: scrim.opacity,
+          });
+          const rebuildAll =
+            validated.preset !== undefined || validated.theme !== undefined;
+          const updateFill = rebuildAll || validated.fillStyle !== undefined;
+          const updateStroke =
+            rebuildAll ||
+            validated.strokeStyle !== undefined ||
+            validated.strokeWeight !== undefined;
+          const updateShadow =
+            rebuildAll ||
+            validated.shadowStyle !== undefined ||
+            validated.liftShadow !== undefined ||
+            validated.strokeStyle !== undefined ||
+            validated.strokeWeight !== undefined;
+          const updateRuns =
+            rebuildAll ||
+            validated.emphasisStrategy !== undefined ||
+            validated.accentWord !== undefined ||
+            validated.pillColor !== undefined ||
+            isAccentColorForText ||
+            validated.text !== undefined;
+          const updateBg = rebuildAll || validated.pillColor !== undefined;
+
+          if (
+            validated.fontFamily !== undefined ||
+            rebuildAll ||
+            (validated.emphasisStrategy !== undefined &&
+              typo.fontFamilyOverride !== undefined)
+          ) {
+            nextFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+            nextFontWeight =
+              validated.preset === undefined &&
+              validated.fontFamily === undefined &&
+              existingFontFamily === nextFontFamily &&
+              existingFontWeight
+                ? existingFontWeight
+                : (typo.fontWeightOverride ??
+                  (nextFontFamily === 'Montserrat' ? 900 : 400));
+          }
+          nextFontStyle = typo.fontStyle;
+          nextTextTransform = typo.textTransform ?? nextTextTransform;
+          if (
+            validated.tilt === undefined &&
+            typo.rotation !== 0 &&
+            rebuildAll
+          ) {
+            nextRotation = typo.rotation;
+          }
+          if (updateFill) {
+            nextFill = typo.fill;
+            nextFillGradient = typo.fillGradient;
+          }
+          if (updateStroke) {
+            nextStroke = typo.stroke;
+            nextStrokeWidth = typo.strokeWidth;
+          }
+          if (updateShadow) {
+            nextHardShadow = typo.hardShadow;
+            nextLiftShadow = typo.liftShadow;
+            nextExtrude3d = typo.extrude3d ?? null;
+          }
+          if (updateRuns) {
+            nextSlabFit = Boolean(typo.slabFit);
+            nextStyleRuns = typo.styleRuns;
+          }
+          if (typo.accentDecoration) {
+            nextAccentDecoration = typo.accentDecoration;
+            nextAccentDecorationColor =
+              validated.accentColor ??
+              validated.frameColor ??
+              typo.accentDecorationColor ??
+              '#10B981';
+          }
+          if (validated.frameStyle === 'header-bar') {
+            nextRotation = validated.tilt ?? 0;
+          }
+          if (validated.frameStyle === 'editorial-card') {
+            nextRotation = validated.tilt ?? 0;
+            nextBackingCard =
+              nextTheme === 'light'
+                ? {
+                    color: validated.frameColor ?? '#FFFFFF',
+                    opacity: 0.96,
+                    radius: 24,
+                    borderColor: validated.accentColor ?? 'rgba(15,23,42,0.14)',
+                  }
+                : {
+                    color: validated.frameColor ?? '#05070B',
+                    opacity: 0.92,
+                    radius: 24,
+                    borderColor:
+                      validated.accentColor ?? 'rgba(255,255,255,0.16)',
+                  };
+          } else if (validated.frameStyle !== undefined) {
+            nextBackingCard = null;
+          }
+          if (updateBg) {
+            nextBg = typo.backgroundColor;
+            nextBgPad = typo.backgroundPadding;
+          }
+        }
+
+        const computedFontSize = computeHeadlineFontSize(
+          content,
+          pseudoBet.textLane,
+          clampedRect,
+          nextFontFamily,
+          nextFontWeight,
+          -1
+        );
+
         upsertLayer(doc, 'headline-text', {
           ...makeBaseLayerFields(
             'headline-text',
@@ -1145,37 +2088,263 @@ export async function performSurgicalEdit(
             'text',
             clampedRect
           ),
+          transform: {
+            ...clampedRect,
+            rotation: nextRotation,
+            scaleX: 1,
+            scaleY: 1,
+            skewX: 0,
+            skewY: 0,
+          },
           content,
-          fontFamily: preset.fontFamily,
-          fontSize:
-            pseudoBet.textLane === 'top-band' ||
-            pseudoBet.textLane === 'bottom-band'
-              ? 92
-              : 90,
-          fontWeight: preset.fontFamily === 'Montserrat' ? 900 : 400,
-          fontStyle: 'normal',
+          fontFamily: nextFontFamily,
+          fontSize: computedFontSize,
+          fontWeight: nextFontWeight,
+          fontStyle: nextFontStyle,
           textAlign: align,
           verticalAlign: 'middle',
-          fill: preset.fill,
-          stroke: preset.stroke,
-          strokeWidth: preset.strokeWidth,
+          fill: nextFill,
+          ...(nextFillGradient ? { fillGradient: nextFillGradient } : {}),
+          stroke: nextStroke,
+          strokeWidth: nextStrokeWidth,
+          outerStroke: nextStrokeWidth > 0,
           letterSpacing: -1,
-          lineHeight: 0.96,
+          lineHeight: headlineLineHeight,
           textDecoration: 'none',
-          textTransform: 'uppercase',
-          ...(preset.highlightBg
-            ? { backgroundColor: preset.highlightBg, backgroundPadding: 14 }
+          textTransform: nextTextTransform,
+          ...(nextBg
+            ? { backgroundColor: nextBg, backgroundPadding: nextBgPad ?? 14 }
             : {}),
-          hardShadow: preset.hardShadow,
-          liftShadow: false,
+          ...(nextStyleRuns && nextStyleRuns.length > 0
+            ? { styleRuns: nextStyleRuns }
+            : {}),
+          ...(nextExtrude3d ? { extrude3d: nextExtrude3d } : {}),
+          ...(nextSlabFit ? { slabFit: true } : {}),
+          ...(nextAccentDecoration
+            ? {
+                accentDecoration: nextAccentDecoration,
+                accentDecorationColor: nextAccentDecorationColor ?? '#10B981',
+              }
+            : {}),
+          ...(nextBackingCard ? { backingCard: nextBackingCard } : {}),
+          theme: nextTheme,
+          textDepth: nextTextDepth,
+          hardShadow: nextHardShadow,
+          liftShadow: nextLiftShadow,
         } as unknown as Prisma.InputJsonObject);
         const { effectiveLane } = reflowOverlaySiblings(doc, {
           pinnedLayerId: 'headline-text',
           lane: pseudoBet.textLane,
           faceBoxes: storedFaceBoxes,
           ...(storedAssetSlot ? { assetSlot: storedAssetSlot } : {}),
-          allowFaceReflow: validated.lane === undefined,
+          allowFaceReflow:
+            validated.lane === undefined && nextTextDepth !== 'behind-subject',
         });
+
+        if (
+          validated.subBadge !== undefined ||
+          validated.subBadgeStyle !== undefined
+        ) {
+          const existingBadge = doc.layers.find(
+            l => (l as { id?: string }).id === 'sub-badge'
+          ) as
+            | {
+                content?: string;
+                badgeStyle?: SubBadgeStyle;
+                backgroundColor?: string;
+              }
+            | undefined;
+          const targetBadgeText =
+            validated.subBadge !== undefined
+              ? validated.subBadge
+              : (existingBadge?.content ?? '');
+          if (targetBadgeText.length === 0) {
+            removeLayer(doc, 'sub-badge');
+            delete manifest.subBadge;
+          } else {
+            const hlAfter = doc.layers.find(
+              l => (l as { id?: string }).id === 'headline-text'
+            ) as
+              | {
+                  transform?: BoxRect;
+                  fontSize?: number;
+                  textAlign?: 'left' | 'center' | 'right';
+                }
+              | undefined;
+            const hlRect = hlAfter?.transform ?? clampedRect;
+            const hlAlign = hlAfter?.textAlign ?? align;
+            const obstacles: BoxRect[] = [];
+            for (const lid of ['screenshot-card', 'brand-logo']) {
+              const lyr = doc.layers.find(
+                l => (l as { id?: string }).id === lid
+              ) as { transform?: BoxRect } | undefined;
+              if (lyr?.transform) obstacles.push(lyr.transform);
+            }
+            const nextBadgeStyle: SubBadgeStyle =
+              validated.subBadgeStyle ?? existingBadge?.badgeStyle ?? 'pill';
+            const badge = buildSubBadgeLayer({
+              badgeText: targetBadgeText,
+              headlineRect: hlRect,
+              headlineLineCount: Math.max(1, wrappedLines.length),
+              headlineFontSize: hlAfter?.fontSize ?? computedFontSize,
+              headlineLineHeight,
+              align: hlAlign,
+              accentColor:
+                validated.pillColor ??
+                validated.accentColor ??
+                validated.frameColor ??
+                (nextTheme === 'light' ? '#10B981' : '#F43F5E'),
+              badgeStyle: nextBadgeStyle,
+              obstacles,
+              faceBoxes: storedFaceBoxes,
+            });
+            if (badge) {
+              upsertLayer(doc, 'sub-badge', badge.layer);
+              manifest.subBadge = targetBadgeText;
+            } else {
+              removeLayer(doc, 'sub-badge');
+              warnings.push(
+                'Sub-badge omitted because no collision-free space remained below the headline.'
+              );
+            }
+          }
+        }
+
+        // Keep canvas background and adaptive scrim synced with theme
+        doc.canvas = {
+          width: doc.canvas?.width ?? CANVAS_WIDTH,
+          height: doc.canvas?.height ?? CANVAS_HEIGHT,
+          backgroundColor: nextTheme === 'light' ? '#FFFFFF' : '#0F1117',
+        };
+        if (validated.theme !== undefined) {
+          const scrimLayer = doc.layers.find(
+            l => (l as { id?: string }).id === 'adaptive-scrim'
+          ) as
+            | { scrimConfig?: Record<string, unknown>; fill?: string }
+            | undefined;
+          const hasOpaqueLightFrame =
+            nextTheme === 'light' &&
+            (validated.frameStyle === 'header-bar' ||
+              validated.frameStyle === 'editorial-card');
+          const nextScrimCol = nextTheme === 'light' ? '#FFFFFF' : '#05070B';
+          const nextScrimOp =
+            nextTheme === 'light' ? (hasOpaqueLightFrame ? 0 : 0.92) : 0.85;
+          if (scrimLayer?.scrimConfig) {
+            scrimLayer.fill = nextScrimCol;
+            scrimLayer.scrimConfig = {
+              ...scrimLayer.scrimConfig,
+              color: nextScrimCol,
+              opacity: nextScrimOp,
+            };
+          }
+        }
+
+        // Give opaque editorial backing card clean >=24px breathing room above screenshot-card
+        if (nextBackingCard) {
+          const hlLayer = doc.layers.find(
+            l => (l as { id?: string }).id === 'headline-text'
+          ) as { transform?: BoxRect } | undefined;
+          const shotLayer = doc.layers.find(
+            l => (l as { id?: string }).id === 'screenshot-card'
+          ) as { transform?: BoxRect } | undefined;
+          if (hlLayer?.transform && shotLayer?.transform) {
+            const hl = hlLayer.transform;
+            const sh = shotLayer.transform;
+            const horizOverlap =
+              sh.x < hl.x + hl.width + 24 && sh.x + sh.width + 24 > hl.x;
+            const minShotY = hl.y + hl.height + 24;
+            if (horizOverlap && sh.y < minShotY) {
+              sh.y = Math.max(
+                0,
+                Math.min(CANVAS_HEIGHT - sh.height - 24, minShotY)
+              );
+            }
+          }
+        }
+
+        // Apply Wave 2B frame styles (header-bar / outer-border / editorial-card / none)
+        if (validated.frameStyle === 'outer-border') {
+          removeLayer(doc, 'header-bar');
+          const borderCol =
+            validated.frameColor ?? validated.accentColor ?? '#F97316';
+          upsertLayer(doc, 'frame-border', {
+            ...makeBaseLayerFields('frame-border', 'Frame Border', 'shape', {
+              x: 0,
+              y: 0,
+              width: CANVAS_WIDTH,
+              height: CANVAS_HEIGHT,
+            }),
+            shapeType: 'rectangle',
+            fill: borderCol,
+            stroke: 'transparent',
+            strokeWidth: 0,
+            frameBorderConfig: {
+              color: borderCol,
+              thickness: 18,
+              radius: 20,
+            },
+          } as unknown as Prisma.InputJsonObject);
+          doc.layerOrder = [
+            ...doc.layerOrder.filter(id => id !== 'frame-border'),
+            'frame-border',
+          ];
+        } else if (validated.frameStyle === 'header-bar') {
+          removeLayer(doc, 'frame-border');
+          const barCol =
+            validated.frameColor ??
+            (nextTheme === 'light' ? '#FFFFFF' : '#090D16');
+          const barH = 224;
+          upsertLayer(
+            doc,
+            'header-bar',
+            {
+              ...makeBaseLayerFields('header-bar', 'Header Bar', 'shape', {
+                x: 0,
+                y: 0,
+                width: CANVAS_WIDTH,
+                height: barH,
+              }),
+              shapeType: 'rectangle',
+              fill: barCol,
+              stroke: 'transparent',
+              strokeWidth: 0,
+              headerBarConfig: {
+                color: barCol,
+                height: barH,
+                accentLineColor:
+                  validated.accentColor ??
+                  (nextTheme === 'light' ? '#10B981' : '#EF4444'),
+              },
+            } as unknown as Prisma.InputJsonObject,
+            Math.min(2, doc.layerOrder.length)
+          );
+        } else if (
+          validated.frameStyle === 'editorial-card' ||
+          validated.frameStyle === 'none'
+        ) {
+          removeLayer(doc, 'frame-border');
+          removeLayer(doc, 'header-bar');
+        } else if (validated.frameColor !== undefined) {
+          const existingBorder = doc.layers.find(
+            l => (l as { id?: string }).id === 'frame-border'
+          ) as
+            | { fill?: string; frameBorderConfig?: { color?: string } }
+            | undefined;
+          if (existingBorder?.frameBorderConfig) {
+            existingBorder.fill = validated.frameColor;
+            existingBorder.frameBorderConfig.color = validated.frameColor;
+          }
+          const existingHeader = doc.layers.find(
+            l => (l as { id?: string }).id === 'header-bar'
+          ) as
+            | { fill?: string; headerBarConfig?: { color?: string } }
+            | undefined;
+          if (existingHeader?.headerBarConfig) {
+            existingHeader.fill = validated.frameColor;
+            existingHeader.headerBarConfig.color = validated.frameColor;
+          }
+        }
+
         manifest.textLane = effectiveLane;
         manifest.textPreset = pseudoBet.textPreset;
         manifest.headline = content;
@@ -1380,12 +2549,176 @@ export async function performSurgicalEdit(
       validated.scope === 'logo' && normalizedAsset
         ? normalizedAsset.buffer
         : ((await resolveBuffer(logoLayer?.src)) ?? undefined);
+
+    // Lazy-cached foreground subject matte for "Text Behind Subject" depth sandwiching
+    let foregroundSubjectBuffer: Buffer | undefined;
+    const currentPlateHash = computePlateHash(basePlateBuffer);
+    const headlineLayerAfter = doc.layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { textDepth?: HeadlineTextDepth } | undefined;
+    const effectiveTextDepth: HeadlineTextDepth =
+      headlineLayerAfter?.textDepth === 'behind-subject'
+        ? 'behind-subject'
+        : 'front';
+
+    if (effectiveTextDepth === 'behind-subject' && headlineLayerAfter) {
+      const existingFgLayer = doc.layers.find(
+        l => (l as { id?: string }).id === 'foreground-subject'
+      ) as { src?: string; plateHash?: string } | undefined;
+      const cachedSrc =
+        !isPixelScope(validated.scope) &&
+        existingFgLayer?.src &&
+        existingFgLayer.plateHash === currentPlateHash
+          ? existingFgLayer.src
+          : !isPixelScope(validated.scope) &&
+              typeof manifest.foregroundMatteUrl === 'string' &&
+              manifest.foregroundMattePlateHash === currentPlateHash
+            ? manifest.foregroundMatteUrl
+            : undefined;
+
+      let fgSrc = cachedSrc;
+      if (cachedSrc) {
+        const cachedBuf = await resolveBuffer(cachedSrc);
+        if (cachedBuf && cachedBuf.length > 0) {
+          foregroundSubjectBuffer = cachedBuf;
+        } else {
+          fgSrc = undefined;
+        }
+      }
+
+      if (!foregroundSubjectBuffer) {
+        if (deps.extractForegroundMatte || falService.isConfigured()) {
+          try {
+            const matteFn =
+              deps.extractForegroundMatte ?? extractForegroundSubjectMatte;
+            const matte = await matteFn({
+              basePlateBuffer,
+              cacheScope: userId,
+            });
+            const fgDataUri = `data:image/png;base64,${matte.cutoutBuffer.toString('base64')}`;
+            const fgUpload = await uploadImageBuffer(
+              matte.cutoutBuffer,
+              `fg-matte-${uuidv4()}`,
+              fgDataUri
+            );
+            cleanupIds.push(fgUpload.publicId);
+            fgSrc = fgUpload.imageUrl;
+            foregroundSubjectBuffer = matte.cutoutBuffer;
+            if (!isDataUri(fgUpload.imageUrl)) {
+              manifest.foregroundMatteUrl = fgUpload.imageUrl;
+              manifest.foregroundMattePlateHash = currentPlateHash;
+            }
+          } catch (matteErr) {
+            logger.warn(
+              'Surgical edit foreground matting failed; falling back to front text depth',
+              {
+                userId,
+                thumbnailId,
+                error:
+                  matteErr instanceof Error
+                    ? matteErr.message
+                    : String(matteErr),
+              }
+            );
+            headlineLayerAfter.textDepth = 'front';
+            warnings.push(
+              'Foreground subject matting failed; kept headline text in front.'
+            );
+          }
+        } else {
+          headlineLayerAfter.textDepth = 'front';
+          warnings.push(
+            'Foreground subject matting is not configured; kept headline text in front.'
+          );
+        }
+      }
+
+      if (foregroundSubjectBuffer && fgSrc) {
+        upsertLayer(doc, 'foreground-subject', {
+          ...makeBaseLayerFields(
+            'foreground-subject',
+            'Subject Foreground',
+            'image',
+            {
+              x: 0,
+              y: 0,
+              width: CANVAS_WIDTH,
+              height: CANVAS_HEIGHT,
+            }
+          ),
+          visible: true,
+          src: fgSrc,
+          plateHash: currentPlateHash,
+          originalWidth: CANVAS_WIDTH,
+          originalHeight: CANVAS_HEIGHT,
+          filters: {
+            brightness: 100,
+            contrast: 100,
+            saturation: 100,
+            hue: 0,
+            blur: 0,
+            sharpen: 0,
+          },
+        } as unknown as Prisma.InputJsonObject);
+        // Position foreground-subject immediately after headline-text in layerOrder
+        const orderWithoutFg = doc.layerOrder.filter(
+          id => id !== 'foreground-subject'
+        );
+        const hlIdx = orderWithoutFg.indexOf('headline-text');
+        if (hlIdx >= 0) {
+          orderWithoutFg.splice(hlIdx + 1, 0, 'foreground-subject');
+        } else {
+          orderWithoutFg.push('foreground-subject');
+        }
+        doc.layerOrder = orderWithoutFg;
+
+        try {
+          const metrics = await measureHeadlineSubjectOcclusion(
+            doc,
+            foregroundSubjectBuffer
+          );
+          if (
+            metrics.subjectCoverageRatio < 0.02 ||
+            metrics.subjectCoverageRatio > 0.95
+          ) {
+            headlineLayerAfter.textDepth = 'front';
+            const fgLayerRef = doc.layers.find(
+              l => (l as { id?: string }).id === 'foreground-subject'
+            ) as { visible?: boolean } | undefined;
+            if (fgLayerRef) fgLayerRef.visible = false;
+            foregroundSubjectBuffer = undefined;
+            warnings.push(
+              'Could not isolate a clean foreground subject for behind-subject depth; kept text in front.'
+            );
+          } else if (metrics.totalOverlapRatio > 0.3) {
+            warnings.push(
+              `Subject covers ${Math.round(metrics.totalOverlapRatio * 100)}% of headline glyphs — consider moving the headline lane or nudging text position in Studio.`
+            );
+          }
+        } catch (occErr) {
+          logger.warn('Surgical edit occlusion measurement failed', {
+            userId,
+            thumbnailId,
+            error: occErr instanceof Error ? occErr.message : String(occErr),
+          });
+        }
+      }
+    } else if (effectiveTextDepth === 'front') {
+      const existingFgLayer = doc.layers.find(
+        l => (l as { id?: string }).id === 'foreground-subject'
+      ) as { visible?: boolean } | undefined;
+      if (existingFgLayer) {
+        existingFgLayer.visible = false;
+      }
+    }
+
     const renderer = deps.renderPreview ?? renderLayeredPreviewPng;
     const composited = await renderer({
       basePlateBuffer,
       doc,
       ...(screenshotBuffer ? { screenshotBuffer } : {}),
       ...(logoBuffer ? { logoBuffer } : {}),
+      ...(foregroundSubjectBuffer ? { foregroundSubjectBuffer } : {}),
     });
     const previewDataUri = `data:image/png;base64,${composited.toString('base64')}`;
 

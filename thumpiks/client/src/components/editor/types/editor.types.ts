@@ -160,9 +160,40 @@ export interface ScrimConfig {
   targetContrast?: number; // e.g. 7.0
 }
 
+export interface FrameBorderConfig {
+  color: string;
+  thickness: number;
+  radius: number;
+}
+
+export interface HeaderBarConfig {
+  color: string;
+  height: number;
+  accentLineColor?: string;
+}
+
+export interface BackingCardConfig {
+  color: string;
+  opacity?: number;
+  radius?: number;
+  borderColor?: string;
+}
+
 export type CalloutStyle = 'arrow-bold' | 'circle-highlight' | 'strikethrough' | 'marker-box';
 
 export type TextWarpType = 'none' | 'arch' | 'wave' | 'bulge' | 'perspective';
+
+export interface TextFillGradient {
+  top: string;
+  bottom: string;
+}
+
+export interface TextExtrude3d {
+  depth: number;
+  dx: number;
+  dy: number;
+  color?: string;
+}
 
 export interface TextStyleRun {
   /** UTF-16 code unit start index (inclusive) in transformed content */
@@ -170,6 +201,7 @@ export interface TextStyleRun {
   /** UTF-16 code unit end index (exclusive) */
   end: number;
   fill?: string;
+  fillGradient?: TextFillGradient;
   strokeColor?: string;
   highlightBg?: string;
   highlightPadX?: number;
@@ -210,6 +242,8 @@ export interface ImageLayer extends BaseLayer {
   zoomCallout?: ZoomCalloutConfig;
   vignette?: { enabled: boolean; intensity: number };
   darkModeEdgeLift?: boolean;
+  /** Optional SHA-256 plate hash linking a cached foreground cutout matte to its source plate */
+  plateHash?: string;
 }
 
 export interface ShapeLayer extends BaseLayer {
@@ -227,6 +261,10 @@ export interface ShapeLayer extends BaseLayer {
   scrimConfig?: ScrimConfig;
   /** Optional bold YouTube callout styling */
   calloutStyle?: CalloutStyle;
+  /** Optional outer colored frame border (evenodd rounded cutout) */
+  frameBorderConfig?: FrameBorderConfig;
+  /** Optional solid top header bar behind top-band headlines */
+  headerBarConfig?: HeaderBarConfig;
 }
 
 export interface TextLayer extends BaseLayer {
@@ -262,6 +300,23 @@ export interface TextLayer extends BaseLayer {
   outerStroke?: boolean;
   /** Per-word rich styling runs inside one TextLayer */
   styleRuns?: TextStyleRun[];
+  /** Optional vertical gradient fill (top -> bottom) */
+  fillGradient?: TextFillGradient;
+  /** Optional stacked 3D block extrusion */
+  extrude3d?: TextExtrude3d | null;
+  /** Scale each wrapped line independently to fill box width */
+  slabFit?: boolean;
+  /** Render headline behind cached foreground subject cutout with cast shadow depth */
+  textDepth?: 'front' | 'behind-subject';
+  /** Light-mode editorial vs dark-mode obsidian styling */
+  theme?: 'dark' | 'light';
+  /** Optional tapered brush underline swoop decoration */
+  accentDecoration?: 'none' | 'brush-underline';
+  accentDecorationColor?: string;
+  /** Optional dark rounded editorial backing card behind stacked headline */
+  backingCard?: BackingCardConfig | null;
+  /** Optional sub-badge silhouette style */
+  badgeStyle?: 'pill' | 'jagged-brush' | 'editorial-card';
   /** Optional explicit BiDi direction */
   textDirection?: 'ltr' | 'rtl';
   /** Point text auto-grows width/height (default true). False = Area text fixed-width word-wrap. */

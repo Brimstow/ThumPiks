@@ -16,13 +16,103 @@
  * - Bold YouTube Callout Shapes (arrow-bold, circle-highlight, strikethrough, marker-box)
  */
 
-import type { ImageLayer, ShapeLayer } from '../types/editor.types';
+import type { ImageLayer, Layer, ShapeLayer } from '../types/editor.types';
 import {
   acquireScratchCanvas,
   getSrgbContext,
   releaseScratchCanvas,
   supportsCanvasFilter,
 } from './scratchCanvasPool';
+
+/**
+ * Locate the primary background photo layer (preferring explicit `'bg-plate'`,
+ * otherwise the first image layer that is not `'foreground-subject'`).
+ */
+export function findBackgroundPlateLayer(layers: Layer[]): ImageLayer | undefined {
+  return (layers.find((l) => l.id === 'bg-plate') ||
+    layers.find((l) => l.type === 'image' && l.id !== 'foreground-subject')) as
+    | ImageLayer
+    | undefined;
+}
+
+/**
+ * Derive affine transform and tonal color filters for `'foreground-subject'`
+ * from the active background plate so moving, scaling, rotating, or grading
+ * the photo never causes subject cutout drift. Background depth-blur is
+ * excluded (`blur: 0`) so the subject remains crisp.
+ */
+export function resolveSyncedForegroundLayer(
+  layer: ImageLayer,
+  layers: Layer[]
+): ImageLayer {
+  if (layer.id !== 'foreground-subject') return layer;
+  const bgPlate = findBackgroundPlateLayer(layers);
+  if (!bgPlate) return layer;
+  return {
+    ...layer,
+    transform: { ...bgPlate.transform },
+    filters: {
+      ...bgPlate.filters,
+      blur: 0,
+    },
+  };
+}
+
+/**
+ * Prepare a background plate source for the stateless `/api/thumbnails/depth-matte`
+ * endpoint without ever asking the server to read raw local `/uploads/` paths.
+ *
+ * - Inline `data:image/*` URIs and allowlisted `https://res.cloudinary.com/*` URLs pass through unchanged.
+ * - Same-origin `/uploads/...`, `/api/thumbnails/...`, and `blob:` sources are rasterized in the
+ *   browser to a bounded JPEG data URI (max 1280px long edge, aspect ratio preserved).
+ */
+export async function serializePlateForMatte(src: string): Promise<string> {
+  const trimmed = src.trim();
+  if (!trimmed) return trimmed;
+  if (
+    /^data:image\//i.test(trimmed) ||
+    /^https:\/\/res\.cloudinary\.com\//i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(trimmed)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        if (!natW || !natH) {
+          resolve(trimmed);
+          return;
+        }
+        const scale = Math.min(1, 1280 / Math.max(natW, natH));
+        const outW = Math.max(1, Math.round(natW * scale));
+        const outH = Math.max(1, Math.round(natH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = getSrgbContext(canvas);
+        if (!ctx) {
+          resolve(trimmed);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, outW, outH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve(dataUrl);
+      } catch {
+        resolve(trimmed);
+      }
+    };
+    img.onerror = () => resolve(trimmed);
+    img.src = trimmed;
+  });
+}
 
 function hexToRgba(hex: string, alpha01: number): string {
   const h = hex.replace(/^#/, '');
@@ -478,5 +568,80 @@ export function renderCalloutShape(
     }
   }
 
+  ctx.restore();
+}
+
+/**
+ * Full-bleed outer colored frame border with rounded inner cutout (`evenodd`).
+ */
+export function renderFrameBorderLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer
+): void {
+  const cfg = layer.frameBorderConfig;
+  if (!cfg) return;
+  const w = layer.transform.width;
+  const h = layer.transform.height;
+  const t = Math.max(4, Math.min(64, cfg.thickness || 18));
+  const r = Math.max(0, Math.min(64, cfg.radius || 20));
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  ctx.moveTo(t + r, t);
+  ctx.lineTo(w - t - r, t);
+  ctx.quadraticCurveTo(w - t, t, w - t, t + r);
+  ctx.lineTo(w - t, h - t - r);
+  ctx.quadraticCurveTo(w - t, h - t, w - t - r, h - t);
+  ctx.lineTo(t + r, h - t);
+  ctx.quadraticCurveTo(t, h - t, t, h - t - r);
+  ctx.lineTo(t, t + r);
+  ctx.quadraticCurveTo(t, t, t + r, t);
+  ctx.closePath();
+  ctx.fillStyle = cfg.color || '#F97316';
+  ctx.fill('evenodd');
+
+  // Subtle 1.5px inner specular hairline highlight
+  ctx.beginPath();
+  ctx.moveTo(t + r, t);
+  ctx.lineTo(w - t - r, t);
+  ctx.quadraticCurveTo(w - t, t, w - t, t + r);
+  ctx.lineTo(w - t, h - t - r);
+  ctx.quadraticCurveTo(w - t, h - t, w - t - r, h - t);
+  ctx.lineTo(t + r, h - t);
+  ctx.quadraticCurveTo(t, h - t, t, h - t - r);
+  ctx.lineTo(t, t + r);
+  ctx.quadraticCurveTo(t, t, t + r, t);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Solid top header banner with soft bottom shadow and optional 4px accent divider.
+ */
+export function renderHeaderBarLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: ShapeLayer
+): void {
+  const cfg = layer.headerBarConfig;
+  if (!cfg) return;
+  const w = layer.transform.width;
+  const h = Math.max(80, Math.min(360, cfg.height || layer.transform.height || 224));
+  ctx.save();
+  ctx.fillStyle = cfg.color || '#090D16';
+  ctx.fillRect(0, 0, w, h);
+
+  const grad = ctx.createLinearGradient(0, h, 0, h + 28);
+  grad.addColorStop(0, 'rgba(0,0,0,0.55)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, h, w, 28);
+
+  if (cfg.accentLineColor) {
+    ctx.fillStyle = cfg.accentLineColor;
+    ctx.fillRect(0, h - 4, w, 4);
+  }
   ctx.restore();
 }

@@ -23,6 +23,26 @@ export interface EditOptions {
   text?: string;
   preset?: string;
   lane?: string;
+  accentWord?: string;
+  accentColor?: string;
+  pillColor?: string;
+  tilt?: number;
+  italic?: boolean;
+  liftShadow?: boolean;
+  strokeWeight?: string;
+  fillStyle?: string;
+  emphasisStrategy?: string;
+  shadowStyle?: string;
+  strokeStyle?: string;
+  caseStyle?: string;
+  textDepth?: string;
+  fontFamily?: string;
+  accentDecoration?: string;
+  subBadgeStyle?: string;
+  frameStyle?: string;
+  frameColor?: string;
+  theme?: string;
+  subBadge?: string;
   scrimOpacity?: number;
   scrimDirection?: string;
   scrimColor?: string;
@@ -118,6 +138,26 @@ export async function runEdit(
     ...(options.text !== undefined ? { text: options.text } : {}),
     ...(options.preset !== undefined ? { preset: options.preset } : {}),
     ...(options.lane !== undefined ? { lane: options.lane } : {}),
+    ...(options.accentWord !== undefined ? { accentWord: options.accentWord } : {}),
+    ...(options.accentColor !== undefined ? { accentColor: options.accentColor } : {}),
+    ...(options.pillColor !== undefined ? { pillColor: options.pillColor } : {}),
+    ...(options.tilt !== undefined ? { tilt: options.tilt } : {}),
+    ...(options.italic !== undefined ? { italic: options.italic } : {}),
+    ...(options.liftShadow !== undefined ? { liftShadow: options.liftShadow } : {}),
+    ...(options.strokeWeight !== undefined ? { strokeWeight: options.strokeWeight } : {}),
+    ...(options.fillStyle !== undefined ? { fillStyle: options.fillStyle } : {}),
+    ...(options.emphasisStrategy !== undefined ? { emphasisStrategy: options.emphasisStrategy } : {}),
+    ...(options.shadowStyle !== undefined ? { shadowStyle: options.shadowStyle } : {}),
+    ...(options.strokeStyle !== undefined ? { strokeStyle: options.strokeStyle } : {}),
+    ...(options.caseStyle !== undefined ? { caseStyle: options.caseStyle } : {}),
+    ...(options.textDepth !== undefined ? { textDepth: options.textDepth } : {}),
+    ...(options.fontFamily !== undefined ? { fontFamily: options.fontFamily } : {}),
+    ...(options.accentDecoration !== undefined ? { accentDecoration: options.accentDecoration } : {}),
+    ...(options.subBadgeStyle !== undefined ? { subBadgeStyle: options.subBadgeStyle } : {}),
+    ...(options.frameStyle !== undefined ? { frameStyle: options.frameStyle } : {}),
+    ...(options.frameColor !== undefined ? { frameColor: options.frameColor } : {}),
+    ...(options.theme !== undefined ? { theme: options.theme } : {}),
+    ...(options.subBadge !== undefined ? { subBadge: options.subBadge } : {}),
     ...(options.scrimOpacity !== undefined ? { scrimOpacity: options.scrimOpacity } : {}),
     ...(options.scrimDirection !== undefined ? { scrimDirection: options.scrimDirection } : {}),
     ...(options.scrimColor !== undefined ? { scrimColor: options.scrimColor } : {}),

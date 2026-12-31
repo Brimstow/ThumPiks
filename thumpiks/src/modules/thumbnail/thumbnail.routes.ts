@@ -47,6 +47,10 @@ import { generateVariantsHandler } from './thumbnail-variant-generation.controll
 import { exportFeedMock, exportThumbnail } from './thumbnail-export.controller';
 import { surgicalEditHandler } from './thumbnail-surgical-edit.controller';
 import {
+  extractDepthMatteForImage,
+  getOrCreateDepthMatteForThumbnail,
+} from './thumbnail-depth-matte.controller';
+import {
   cacheMiddleware,
   invalidateCacheMiddleware,
 } from '../../middleware/cache.middleware';
@@ -86,6 +90,18 @@ router.post(
 // Session-only single-segment routes MUST precede GET /:id
 router.get('/trash', authenticateToken, (req, res) =>
   getDeletedThumbnails(req as unknown as AuthRequest, res)
+);
+
+router.post('/depth-matte', authenticateToken, userAiRateLimit, (req, res) =>
+  extractDepthMatteForImage(req as unknown as AuthRequest, res)
+);
+
+router.post(
+  '/:id/depth-matte',
+  authenticateToken,
+  userAiRateLimit,
+  (req, res) =>
+    getOrCreateDepthMatteForThumbnail(req as unknown as AuthRequest, res)
 );
 
 router.get('/:id/image', authenticateWithScope('thumbnails:read'), (req, res) =>
