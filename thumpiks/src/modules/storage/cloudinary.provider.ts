@@ -3,6 +3,7 @@ import {
   StorageProvider,
   StorageUploadOptions,
   StorageUploadResult,
+  StorageDeleteOptions,
   StorageDeleteResult,
   ImageTransformation,
 } from './storage.types';
@@ -129,15 +130,23 @@ export class CloudinaryProvider implements StorageProvider {
     return this.mapUploadResult(result, options.expiresIn);
   }
 
-  async delete(publicId: string): Promise<StorageDeleteResult> {
+  async delete(
+    publicId: string,
+    options?: StorageDeleteOptions
+  ): Promise<StorageDeleteResult> {
     if (!this.configured) {
       throw new Error('Cloudinary not configured');
     }
 
     try {
-      await cloudinary.uploader.destroy(publicId);
+      const res = await cloudinary.uploader.destroy(publicId, {
+        resource_type: options?.resourceType ?? 'image',
+        ...(options?.deliveryType ? { type: options.deliveryType } : {}),
+        invalidate: true,
+      });
+      const ok = !res || res.result === 'ok' || res.result === 'not found';
       return {
-        success: true,
+        success: ok,
         publicId,
         provider: 'cloudinary',
       };
@@ -214,6 +223,27 @@ export class CloudinaryProvider implements StorageProvider {
     return result;
   }
 
+  getPrivateDownloadUrl(
+    publicId: string,
+    options: {
+      resourceType?: 'image' | 'video' | 'raw';
+      deliveryType?: 'authenticated' | 'private';
+      expiresInSeconds?: number;
+    } = {}
+  ): string {
+    if (!this.configured) {
+      throw new Error('Cloudinary not configured');
+    }
+    const expiresAt =
+      Math.floor(Date.now() / 1000) + (options.expiresInSeconds ?? 120);
+    return cloudinary.utils.private_download_url(publicId, '', {
+      resource_type: options.resourceType ?? 'raw',
+      type: options.deliveryType ?? 'authenticated',
+      expires_at: expiresAt,
+      attachment: true,
+    });
+  }
+
   private buildUploadOptions(
     options: StorageUploadOptions
   ): Record<string, unknown> {
@@ -222,6 +252,10 @@ export class CloudinaryProvider implements StorageProvider {
       unique_filename: true,
       overwrite: false,
     };
+
+    if (options.deliveryType) {
+      uploadOptions.type = options.deliveryType;
+    }
 
     if (options.folder) {
       uploadOptions.folder = options.folder;

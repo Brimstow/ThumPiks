@@ -58,17 +58,19 @@ export class NotificationRouter {
   }
 
   /**
-   * Route a notification to all configured channels for the given event key.
-   * Fire-and-forget: errors on individual channels do not block others.
+   * Route a notification to all configured channels for the given event key
+   * and report whether at least one channel succeeded.
    */
-  async route(payload: NotificationPayload): Promise<void> {
+  async routeWithResult(
+    payload: NotificationPayload
+  ): Promise<{ enabled: boolean; delivered: number; failed: number }> {
     const config = await this.getConfig(payload.eventKey);
 
     if (!config.enabled) {
       logger.info('Notification skipped (disabled)', {
         eventKey: payload.eventKey,
       });
-      return;
+      return { enabled: false, delivered: 0, failed: 0 };
     }
 
     const results = await Promise.allSettled(
@@ -77,9 +79,16 @@ export class NotificationRouter {
       )
     );
 
-    // Log any channel failures
+    let delivered = 0;
+    let failed = 0;
+    // Log any channel failures; only count channels that actually dispatched as delivered
     results.forEach((result, idx) => {
-      if (result.status === 'rejected') {
+      if (result.status === 'fulfilled') {
+        if (result.value) {
+          delivered += 1;
+        }
+      } else {
+        failed += 1;
         logger.error(
           `Notification channel ${config.channels[idx]} failed`,
           result.reason instanceof Error
@@ -89,6 +98,16 @@ export class NotificationRouter {
         );
       }
     });
+
+    return { enabled: true, delivered, failed };
+  }
+
+  /**
+   * Route a notification to all configured channels for the given event key.
+   * Fire-and-forget: errors on individual channels do not block others.
+   */
+  async route(payload: NotificationPayload): Promise<void> {
+    await this.routeWithResult(payload);
   }
 
   /**
@@ -136,7 +155,7 @@ export class NotificationRouter {
     channel: NotificationChannel,
     payload: NotificationPayload,
     config: ChannelConfig
-  ): Promise<void> {
+  ): Promise<boolean> {
     switch (channel) {
       case 'admin_panel':
         return this.sendToAdminPanel(payload);
@@ -144,10 +163,13 @@ export class NotificationRouter {
         return this.sendToEmail(payload, config.emails);
       default:
         logger.warn(`Unknown notification channel: ${channel}`);
+        return false;
     }
   }
 
-  private async sendToAdminPanel(payload: NotificationPayload): Promise<void> {
+  private async sendToAdminPanel(
+    payload: NotificationPayload
+  ): Promise<boolean> {
     const prisma = getPrisma();
 
     await prisma.adminNotification.create({
@@ -173,17 +195,18 @@ export class NotificationRouter {
       eventKey: payload.eventKey,
       type: payload.type,
     });
+    return true;
   }
 
   private async sendToEmail(
     payload: NotificationPayload,
     recipients: string[]
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (recipients.length === 0) {
       logger.info('No email recipients configured', {
         eventKey: payload.eventKey,
       });
-      return;
+      return false;
     }
 
     const email = getService('email');
@@ -201,6 +224,7 @@ export class NotificationRouter {
     if (!result.success) {
       throw new Error(`Email delivery failed: ${result.error}`);
     }
+    return true;
   }
 
   private defaultHtml(payload: NotificationPayload): string {

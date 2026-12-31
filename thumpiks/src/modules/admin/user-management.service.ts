@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import { adminAuthService, AdminRoles } from './admin-auth.service';
 import { getPrisma } from '../../utils/prisma-factory';
 import { logger } from '../../utils/logger';
+import { getCloudinaryProvider } from '../storage/cloudinary.provider';
 
 const prisma = getPrisma();
 
@@ -440,6 +441,16 @@ export class UserManagementService {
       }
 
       if (hardDelete) {
+        // Collect custom uploaded font storage IDs before cascade removes BrandFont rows
+        const customFontsToDelete = await prisma.brandFont.findMany({
+          where: {
+            userId,
+            role: 'custom-upload',
+            publicId: { not: null },
+          },
+          select: { publicId: true },
+        });
+
         // Hard delete - remove all user data
         await prisma.$transaction(async tx => {
           // Delete related data in correct order
@@ -457,6 +468,39 @@ export class UserManagementService {
           await tx.adminRole.deleteMany({ where: { userId } });
           await tx.user.delete({ where: { id: userId } });
         });
+
+        if (customFontsToDelete.length > 0) {
+          const cloudinary = getCloudinaryProvider();
+          const cleanupResults = await Promise.allSettled(
+            customFontsToDelete
+              .map(f => f.publicId)
+              .filter((id): id is string => Boolean(id))
+              .map(publicId =>
+                cloudinary.delete(publicId, {
+                  resourceType: 'raw',
+                  deliveryType: 'authenticated',
+                })
+              )
+          );
+          cleanupResults.forEach((result, idx) => {
+            if (
+              result.status === 'rejected' ||
+              (result.status === 'fulfilled' && !result.value?.success)
+            ) {
+              logger.warn(
+                'Failed to delete custom font asset during user hard-delete',
+                {
+                  userId,
+                  publicId: customFontsToDelete[idx]?.publicId,
+                  error:
+                    result.status === 'rejected'
+                      ? String(result.reason)
+                      : 'delete returned failure',
+                }
+              );
+            }
+          });
+        }
 
         await adminAuthService.logAdminAction(
           adminId,

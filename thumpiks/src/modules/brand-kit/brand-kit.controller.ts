@@ -1,8 +1,10 @@
+import crypto from 'crypto';
 import { Response } from 'express';
 import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import { logger } from '../../utils/logger';
 import {
+  ALLOWED_LEGACY_FONT_ROLES,
   ALLOWED_LEGACY_GRAPHIC_TYPES,
   getBrandKitService,
 } from './brand-kit.service';
@@ -35,6 +37,20 @@ import {
   sanitizeCustomTextTextureBuffer,
   TextFillTextureSchema,
 } from '../thumbnail/text-texture.util';
+import {
+  CUSTOM_FONT_ALIAS_RE,
+  CUSTOM_FONT_MAX_BYTES,
+  CustomFontError,
+} from '../thumbnail/custom-font-sfnt.util';
+import {
+  FontRateLimitError,
+  FontSanitizerBusyError,
+  getFontSanitizerClient,
+} from '../thumbnail/font-sanitizer.service';
+import {
+  getFontUploadCooldownSeconds,
+  recordFontSecuritySignal,
+} from '../thumbnail/font-secops-alert.service';
 
 // ============================================
 // AI BRAND GENERATOR
@@ -425,7 +441,7 @@ export const addFont = async (req: AuthRequest, res: Response) => {
     const user = requireUser(req, res);
     if (!user) return;
 
-    const { name, fontFamily, weights, role, previewText } = req.body;
+    const { name, fontFamily, weights, role, previewText } = req.body ?? {};
 
     if (!name || !fontFamily) {
       return res
@@ -433,17 +449,37 @@ export const addFont = async (req: AuthRequest, res: Response) => {
         .json({ error: 'Name and fontFamily are required' });
     }
 
+    const effectiveRole = role === undefined ? 'custom' : role;
+    if (
+      typeof effectiveRole !== 'string' ||
+      !ALLOWED_LEGACY_FONT_ROLES.has(effectiveRole)
+    ) {
+      return res.status(400).json({
+        error:
+          'Invalid font role. Allowed roles: heading, subheading, body, custom.',
+      });
+    }
+
     const font = await getBrandKitService().addFont({
       userId: user.id,
       name,
       fontFamily,
       weights: weights || [],
-      role: role || 'custom',
+      role: effectiveRole,
       previewText,
     });
 
     return res.status(201).json({ font });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'INVALID_FONT_ROLE'
+    ) {
+      return res.status(400).json({
+        error:
+          'Invalid font role. Allowed roles: heading, subheading, body, custom.',
+      });
+    }
     logger.error(
       'Error adding font',
       error instanceof Error ? error : new Error(String(error))
@@ -458,11 +494,36 @@ export const updateFont = async (req: AuthRequest, res: Response) => {
     if (!user) return;
 
     const id = String(req.params.id);
-    const updates = req.body;
+    const { name, fontFamily, weights, role } = req.body ?? {};
+    const updates: Parameters<
+      ReturnType<typeof getBrandKitService>['updateFont']
+    >[2] = {};
+
+    if (name !== undefined) updates.name = name;
+    if (fontFamily !== undefined) updates.fontFamily = fontFamily;
+    if (weights !== undefined) updates.weights = weights;
+    if (role !== undefined) {
+      if (typeof role !== 'string' || !ALLOWED_LEGACY_FONT_ROLES.has(role)) {
+        return res.status(400).json({
+          error:
+            'Invalid font role. Allowed roles: heading, subheading, body, custom.',
+        });
+      }
+      updates.role = role;
+    }
 
     const font = await getBrandKitService().updateFont(id, user.id, updates);
     return res.status(200).json({ font });
   } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'INVALID_FONT_ROLE'
+    ) {
+      return res.status(400).json({
+        error:
+          'Invalid font role. Allowed roles: heading, subheading, body, custom.',
+      });
+    }
     if (error instanceof Error && error.message === 'Font not found') {
       return res.status(404).json({ error: 'Font not found' });
     }
@@ -999,6 +1060,33 @@ export const createTypographyStyle = async (
       });
     }
 
+    const styleFontFamily = parsed.data.typographyDna.fontFamily;
+    if (CUSTOM_FONT_ALIAS_RE.test(styleFontFamily)) {
+      if (!getTypographyFeatureFlags().customFonts) {
+        return res.status(403).json({
+          code: 'FEATURE_DISABLED',
+          error: 'Custom font uploads are not yet enabled.',
+        });
+      }
+      if (entitlements.customFontUploads <= 0) {
+        return res.status(403).json({
+          code: 'UPGRADE_REQUIRED',
+          requiredTier: 'ultra_pro',
+          error: 'Upgrade to Ultra Pro to save styles using custom fonts.',
+        });
+      }
+      const ownsFont = await getBrandKitService().verifyUserOwnsCustomFontAlias(
+        user.id,
+        styleFontFamily
+      );
+      if (!ownsFont) {
+        return res.status(400).json({
+          code: 'INVALID_STYLE',
+          error: 'Referenced custom font was not found.',
+        });
+      }
+    }
+
     const fillTexture = parsed.data.typographyDna.fillTexture;
     if (fillTexture) {
       if (!getTypographyFeatureFlags().textureFills) {
@@ -1400,6 +1488,308 @@ export const authorizeTextureExport = async (
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Failed to authorize export' });
+  }
+};
+
+// ============================================
+// WAVE 3C-3: SANDBOXED CUSTOM FONT UPLOADS
+// ============================================
+
+const CreateCustomFontSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, 'Font name is required')
+      .max(40, 'Font name must be 40 characters or fewer'),
+    fontData: z.string().min(1, 'Font file data is required'),
+  })
+  .strict();
+
+function decodeFontDataUri(input: string): Buffer {
+  const commaIdx = input.indexOf(',');
+  if (commaIdx <= 5 || input.slice(0, 5).toLowerCase() !== 'data:') {
+    throw new CustomFontError(
+      'INVALID_DATA_URI',
+      'Font file must be a base64 data URI.',
+      400
+    );
+  }
+  const headerParts = input.slice(5, commaIdx).split(';');
+  const encoding = headerParts.pop()?.trim().toLowerCase();
+  if (encoding !== 'base64') {
+    throw new CustomFontError(
+      'INVALID_DATA_URI',
+      'Font file data URI must be base64-encoded.',
+      400
+    );
+  }
+  const cleaned = input.slice(commaIdx + 1).replace(/\s+/g, '');
+  if (
+    cleaned.length === 0 ||
+    cleaned.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)
+  ) {
+    throw new CustomFontError(
+      'INVALID_DATA_URI',
+      'Font file base64 payload is invalid.',
+      400
+    );
+  }
+  const estimatedBytes = Math.ceil((cleaned.length * 3) / 4);
+  if (estimatedBytes > CUSTOM_FONT_MAX_BYTES + 2) {
+    throw new CustomFontError(
+      'FONT_TOO_LARGE',
+      'Font file must be 2 MB or smaller.',
+      413
+    );
+  }
+  return Buffer.from(cleaned, 'base64');
+}
+
+export const listCustomFonts = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const flags = getTypographyFeatureFlags();
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (!flags.customFonts) {
+      return res.status(200).json({
+        enabled: false,
+        tier: entitlements.tier,
+        limit: entitlements.customFontUploads,
+        canUpload: false,
+        fonts: [],
+      });
+    }
+
+    const canUpload = entitlements.customFontUploads > 0;
+    const fonts = canUpload
+      ? await getBrandKitService().listCustomFonts(user.id)
+      : [];
+    return res.status(200).json({
+      enabled: true,
+      tier: entitlements.tier,
+      limit: entitlements.customFontUploads,
+      canUpload,
+      fonts,
+    });
+  } catch (error: unknown) {
+    logger.error(
+      'Error listing custom fonts',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to load custom fonts' });
+  }
+};
+
+export const uploadCustomFont = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    // 1. Dark feature flag gate
+    if (!getTypographyFeatureFlags().customFonts) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Custom font uploads are not yet enabled.',
+      });
+    }
+
+    // 2. Enforce Ultra Pro entitlement BEFORE decoding/buffering fontData
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    const limit = entitlements.customFontUploads;
+    if (limit <= 0) {
+      return res.status(403).json({
+        code: 'UPGRADE_REQUIRED',
+        requiredTier: 'ultra_pro',
+        error: 'Upgrade to Ultra Pro to upload custom .ttf/.otf fonts.',
+      });
+    }
+
+    // 3. Enforce temporary SecOps upload cooldown (never suspends account)
+    const cooldownSeconds = getFontUploadCooldownSeconds(user.id);
+    if (cooldownSeconds > 0) {
+      res.setHeader('Retry-After', String(cooldownSeconds));
+      return res.status(429).json({
+        code: 'FONT_UPLOAD_COOLDOWN',
+        error: `Custom font uploads are temporarily paused for ${cooldownSeconds}s due to repeated invalid uploads.`,
+      });
+    }
+
+    // 4. Validate request shape & decode base64 with strict 2 MB cap
+    const parsed = CreateCustomFontSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        code: 'INVALID_FONT_REQUEST',
+        error: parsed.error.issues[0]?.message ?? 'Invalid font upload',
+      });
+    }
+    const rawBuf = decodeFontDataUri(parsed.data.fontData);
+
+    // 5. Fast count pre-check before sanitization or Cloudinary churn
+    const existingCount = await getBrandKitService().countCustomFonts(user.id);
+    if (existingCount >= limit) {
+      return res.status(403).json({
+        code: 'FONT_LIMIT_REACHED',
+        error: `You reached the Ultra Pro limit of ${limit} custom fonts.`,
+      });
+    }
+
+    // 6. Generate server-issued internal font alias
+    const alias = `tp_u_${crypto.randomBytes(8).toString('hex')}`;
+
+    // 7. Run 2-stage sanitization + sandboxed smoke render (Option A or B)
+    const sanitized = await getFontSanitizerClient().sanitizeAndSmokeTest({
+      buffer: rawBuf,
+      alias,
+      userId: user.id,
+    });
+
+    // 8. Persist sanitized binary in Cloudinary (raw) + BrandFont under advisory lock
+    const font = await getBrandKitService().createCustomFontWithCap({
+      userId: user.id,
+      name: parsed.data.name,
+      alias,
+      sanitizedBuffer: sanitized.buffer,
+      format: sanitized.format,
+      sha256: sanitized.sha256,
+      limit,
+    });
+
+    return res.status(201).json({ font });
+  } catch (error: unknown) {
+    if (error instanceof FontSanitizerBusyError) {
+      res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      return res.status(503).json({
+        code: error.code,
+        error: error.message,
+      });
+    }
+    if (error instanceof FontRateLimitError) {
+      res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      return res.status(429).json({
+        code: error.code,
+        error: error.message,
+      });
+    }
+    if (error instanceof CustomFontError) {
+      if (error.exploitSignal && req.user?.id) {
+        await recordFontSecuritySignal({
+          userId: req.user.id,
+          signal: error.exploitSignal,
+        });
+      }
+      return res.status(error.statusCode).json({
+        code: error.code,
+        error: error.message,
+      });
+    }
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'FONT_LIMIT_REACHED'
+    ) {
+      return res.status(403).json({
+        code: 'FONT_LIMIT_REACHED',
+        error: 'You reached the Ultra Pro limit of 25 custom fonts.',
+      });
+    }
+    logger.error(
+      'Error uploading custom font',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to upload custom font' });
+  }
+};
+
+export const getCustomFontFile = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().customFonts) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Custom font uploads are not yet enabled.',
+      });
+    }
+
+    const entitlements = await resolveUserTypographyEntitlements(user.id);
+    if (entitlements.customFontUploads <= 0) {
+      return res.status(403).json({
+        code: 'UPGRADE_REQUIRED',
+        requiredTier: 'ultra_pro',
+        error: 'Custom fonts require an active Ultra Pro subscription.',
+      });
+    }
+
+    const id = String(req.params.id);
+    const brandKitSvc = getBrandKitService();
+    const record = await brandKitSvc.getCustomFontForUser(id, user.id);
+    if (!record) {
+      return res.status(404).json({ error: 'Font not found' });
+    }
+    const downloadUrl =
+      typeof brandKitSvc.resolveCustomFontDownloadUrl === 'function'
+        ? brandKitSvc.resolveCustomFontDownloadUrl(record)
+        : record.fileUrl;
+    if (!downloadUrl) {
+      return res.status(404).json({ error: 'Font not found' });
+    }
+
+    const buffer = await safeFetchBuffer(downloadUrl, {
+      maxBytes: CUSTOM_FONT_MAX_BYTES,
+      timeoutMs: 10_000,
+    });
+    const contentType = record.fontFormat === 'otf' ? 'font/otf' : 'font/ttf';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Vary', 'Cookie, Authorization');
+    return res.status(200).send(buffer);
+  } catch (error: unknown) {
+    logger.error(
+      'Error serving custom font file',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to load custom font' });
+  }
+};
+
+export const deleteCustomFont = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    if (!getTypographyFeatureFlags().customFonts) {
+      return res.status(403).json({
+        code: 'FEATURE_DISABLED',
+        error: 'Custom font uploads are not yet enabled.',
+      });
+    }
+
+    const id = String(req.params.id);
+    await getBrandKitService().deleteCustomFont(id, user.id);
+    return res.status(200).json({ success: true });
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message === 'Font not found') {
+      return res.status(404).json({ error: 'Font not found' });
+    }
+    if (
+      error instanceof Error &&
+      (error as { code?: string }).code === 'FONT_STORAGE_DELETE_FAILED'
+    ) {
+      return res.status(502).json({
+        code: 'STORAGE_DELETE_FAILED',
+        error: 'Failed to delete font from storage; please retry.',
+      });
+    }
+    logger.error(
+      'Error deleting custom font',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res.status(500).json({ error: 'Failed to delete custom font' });
   }
 };
 

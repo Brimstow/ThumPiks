@@ -1,29 +1,33 @@
 import {
   StorageUploadOptions,
   StorageUploadResult,
+  StorageDeleteOptions,
   StorageDeleteResult,
   HybridStorageConfig,
   DEFAULT_HYBRID_CONFIG,
   ImageTransformation,
 } from './storage.types';
-import { CloudinaryProvider, getCloudinaryProvider } from './cloudinary.provider';
+import {
+  CloudinaryProvider,
+  getCloudinaryProvider,
+} from './cloudinary.provider';
 import { logger } from '../../utils/logger';
 
 /**
  * Hybrid Storage Service
- * 
+ *
  * Orchestrates uploads between multiple storage providers:
  * - Cloudinary: Primary for now, ephemeral visual search uploads
  * - Storacha: Future permanent decentralized storage
  * - Local: Development fallback
- * 
+ *
  * Usage:
  * ```typescript
  * const storage = StorageService.getInstance();
- * 
+ *
  * // Permanent thumbnail upload
  * const result = await storage.uploadThumbnail(buffer, { folder: 'thumbnails' });
- * 
+ *
  * // Temporary visual search upload (auto-deletes after TTL)
  * const tempResult = await storage.uploadEphemeral(imageUrl, { folder: 'visual-search' });
  * ```
@@ -129,7 +133,10 @@ export class StorageService {
     try {
       return await this.uploadToCloudinary(source, options);
     } catch (error) {
-      logger.error('Primary upload failed, attempting fallback', error instanceof Error ? error : undefined);
+      logger.error(
+        'Primary upload failed, attempting fallback',
+        error instanceof Error ? error : undefined
+      );
       // For now, rethrow since Cloudinary is both primary and fallback
       throw error;
     }
@@ -157,15 +164,23 @@ export class StorageService {
   /**
    * Delete an asset from storage.
    */
-  async delete(publicId: string): Promise<StorageDeleteResult> {
+  async delete(
+    publicId: string,
+    options?: StorageDeleteOptions
+  ): Promise<StorageDeleteResult> {
     // Currently only Cloudinary
-    return this.cloudinary.delete(publicId);
+    return options
+      ? this.cloudinary.delete(publicId, options)
+      : this.cloudinary.delete(publicId);
   }
 
   /**
    * Get a transformed URL for an image.
    */
-  getTransformedUrl(publicId: string, transformation: ImageTransformation): string {
+  getTransformedUrl(
+    publicId: string,
+    transformation: ImageTransformation
+  ): string {
     return this.cloudinary.getTransformedUrl(publicId, transformation);
   }
 

@@ -12,7 +12,7 @@
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "dev:frontend": "cd client && npm run dev",
     "dev:all": "concurrently \"npm run dev\" \"npm run dev:frontend\"",
-    "build": "tsc --project tsconfig.build.json",
+    "build": "tsc --project tsconfig.build.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/modules/thumbnail',{recursive:true});for(const f of ['font-smoke-render.worker.cjs','font-svg-raster.worker.cjs'])fs.copyFileSync('src/modules/thumbnail/'+f,'dist/modules/thumbnail/'+f);\"",
     "build:all": "npm run build && cd client && npm run build",
     "start": "sh start.sh",
     "start:server": "node dist/server.js",

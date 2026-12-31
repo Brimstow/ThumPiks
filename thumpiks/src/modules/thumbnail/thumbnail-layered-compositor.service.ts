@@ -8,7 +8,9 @@
  * containers without OS `fontconfig` dependencies.
  */
 
+import { fork } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import sharp from 'sharp';
 import { Resvg } from '@resvg/resvg-js';
@@ -391,19 +393,42 @@ function getBundledTtfMetrics(
   }
 }
 
+function getCustomTtfMetrics(
+  fontPath: string,
+  cache?: Map<string, ParsedTtfMetrics | null>
+): ParsedTtfMetrics | null {
+  if (cache?.has(fontPath)) {
+    return cache.get(fontPath) ?? null;
+  }
+  try {
+    const parsed = parseTtfMetricsFromBuffer(fs.readFileSync(fontPath));
+    cache?.set(fontPath, parsed);
+    return parsed;
+  } catch {
+    cache?.set(fontPath, null);
+    return null;
+  }
+}
+
 /**
  * Measure exact rendered horizontal advance width (px) for text using the
- * bundled static TTF `cmap` + `hmtx` tables (matching Resvg & Canvas 2D).
+ * bundled static TTF `cmap` + `hmtx` tables (matching Resvg & Canvas 2D),
+ * or an owner-verified custom font binary path when provided.
  */
 export function measureBundledTextWidth(
   text: string,
   fontFamily: string,
   fontWeight: number,
   fontSize: number,
-  letterSpacing = 0
+  letterSpacing = 0,
+  customFontPathsByAlias?: Record<string, string>,
+  customMetricsCache?: Map<string, ParsedTtfMetrics | null>
 ): number {
   if (!text) return 0;
-  const metrics = getBundledTtfMetrics(fontFamily, fontWeight);
+  const customPath = customFontPathsByAlias?.[fontFamily];
+  const metrics = customPath
+    ? getCustomTtfMetrics(customPath, customMetricsCache)
+    : getBundledTtfMetrics(fontFamily, fontWeight);
   const chars = Array.from(text);
   if (!metrics) {
     return (
@@ -4058,8 +4083,12 @@ function buildScrimSvgParts(doc: CanvasDocument): string[] {
 
 function buildHeadlineSvgParts(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string[] {
+  const customMetricsCache = customFontPathsByAlias
+    ? new Map<string, ParsedTtfMetrics | null>()
+    : undefined;
   const parts: string[] = [];
   const textLayer = doc.layers.find(
     l => (l as { id?: string }).id === 'headline-text'
@@ -4266,7 +4295,9 @@ function buildHeadlineSvgParts(
             fontFamily,
             wordFontWeight,
             wordFontSize,
-            letterSpacing
+            letterSpacing,
+            customFontPathsByAlias,
+            customMetricsCache
           );
           return {
             word,
@@ -4332,7 +4363,9 @@ function buildHeadlineSvgParts(
             fontFamily,
             tok.fontWeight,
             tok.fontSize,
-            letterSpacing * lineLetterScales[lineIdx]!
+            letterSpacing * lineLetterScales[lineIdx]!,
+            customFontPathsByAlias,
+            customMetricsCache
           );
         });
       };
@@ -5331,11 +5364,16 @@ function buildSocialCardSvgParts(doc: CanvasDocument): string[] {
 
 function buildForegroundSvgParts(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string[] {
   return [
     ...buildCalloutSvgParts(doc).underHeadline,
-    ...buildHeadlineSvgParts(doc, textureBase64ByLayerId),
+    ...buildHeadlineSvgParts(
+      doc,
+      textureBase64ByLayerId,
+      customFontPathsByAlias
+    ),
     ...buildPostSubjectSvgParts(doc),
   ];
 }
@@ -5350,9 +5388,14 @@ export function buildScrimOnlySvg(doc: CanvasDocument): string | null {
 
 export function buildHeadlineOnlySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string | null {
-  const parts = buildHeadlineSvgParts(doc, textureBase64ByLayerId);
+  const parts = buildHeadlineSvgParts(
+    doc,
+    textureBase64ByLayerId,
+    customFontPathsByAlias
+  );
   if (parts.length === 0) return null;
   return `${SVG_OPEN}${parts.join('')}</svg>`;
 }
@@ -5365,9 +5408,10 @@ export function buildPostSubjectOverlaySvg(doc: CanvasDocument): string | null {
 
 export function buildForegroundOverlaySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string {
-  return `${SVG_OPEN}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
+  return `${SVG_OPEN}${buildForegroundSvgParts(doc, textureBase64ByLayerId, customFontPathsByAlias).join('')}</svg>`;
 }
 
 /**
@@ -5377,9 +5421,10 @@ export function buildForegroundOverlaySvg(
  */
 export function buildLayeredOverlaySvg(
   doc: CanvasDocument,
-  textureBase64ByLayerId?: Record<string, string>
+  textureBase64ByLayerId?: Record<string, string>,
+  customFontPathsByAlias?: Record<string, string>
 ): string {
-  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc, textureBase64ByLayerId).join('')}</svg>`;
+  return `${SVG_OPEN}${buildScrimSvgParts(doc).join('')}${buildForegroundSvgParts(doc, textureBase64ByLayerId, customFontPathsByAlias).join('')}</svg>`;
 }
 
 async function buildRoundedCardBuffer(
@@ -5556,6 +5601,8 @@ export interface RenderLayeredPreviewParams {
   logoBuffer?: Buffer;
   foregroundSubjectBuffer?: Buffer;
   fontFiles?: string[];
+  /** Optional owner-verified local custom font paths keyed by `tp_u_<16hex>` alias for exact glyph-width measurement */
+  customFontPathsByAlias?: Record<string, string>;
   /** Optional sanitized PNG base64 textures by layer ID (custom uploads resolved by caller with DB access) */
   textureBase64ByLayerId?: Record<string, string>;
 }
@@ -5566,19 +5613,145 @@ export interface RenderLayeredPreviewParams {
  * depth sandwiching + clipped cast shadow, and @resvg/resvg-js rasterized
  * scrim + headline overlay.
  */
+function resolveSvgRasterWorkerPath(): string {
+  const sameDir = path.join(__dirname, 'font-svg-raster.worker.cjs');
+  if (fs.existsSync(sameDir)) return sameDir;
+  return path.resolve(
+    process.cwd(),
+    'src/modules/thumbnail/font-svg-raster.worker.cjs'
+  );
+}
+
+function readWorkerLinuxRssBytes(pid: number): number | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    const statm = fs.readFileSync(`/proc/${pid}/statm`, 'utf8').trim();
+    const residentPages = Number(statm.split(/\s+/)[1]);
+    if (!Number.isFinite(residentPages) || residentPages < 0) return null;
+    return residentPages * 4096;
+  } catch {
+    return null;
+  }
+}
+
+async function rasterizeSvgInForkedWorker(
+  svg: string,
+  width: number,
+  fontFiles: string[]
+): Promise<Buffer> {
+  const workerPath = resolveSvgRasterWorkerPath();
+  return new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, buf?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (rssTimer) clearInterval(rssTimer);
+      if (err) reject(err);
+      else resolve(buf!);
+    };
+
+    const child = fork(workerPath, [], {
+      cwd: os.tmpdir(),
+      env: {
+        NODE_ENV: 'production',
+        RAYON_NUM_THREADS: '1',
+        UV_THREADPOOL_SIZE: '1',
+      },
+      execArgv: ['--max-old-space-size=128'],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited child
+      }
+      finish(new Error('Custom font SVG rasterization timed out'));
+    }, 8000);
+
+    const rssTimer =
+      process.platform === 'linux' && child.pid
+        ? setInterval(() => {
+            const rss = child.pid ? readWorkerLinuxRssBytes(child.pid) : null;
+            if (rss !== null && rss > 256 * 1024 * 1024) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Ignore already-exited child
+              }
+              finish(
+                new Error('Custom font SVG rasterization exceeded memory limit')
+              );
+            }
+          }, 100)
+        : null;
+
+    child.on(
+      'message',
+      (msg: { ok?: boolean; pngBase64?: string; error?: string }) => {
+        if (msg?.ok && typeof msg.pngBase64 === 'string') {
+          finish(undefined, Buffer.from(msg.pngBase64, 'base64'));
+          return;
+        }
+        finish(new Error(msg?.error || 'Custom font SVG rasterization failed'));
+      }
+    );
+
+    child.on('error', err => finish(err));
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        finish(
+          new Error(
+            `Custom font SVG raster worker exited unexpectedly (code=${code}, signal=${signal})`
+          )
+        );
+      }
+    });
+
+    child.send({ svg, width, fontFiles });
+  });
+}
+
 export async function renderLayeredPreviewPng(
   params: RenderLayeredPreviewParams
 ): Promise<Buffer> {
+  const effectiveFontFiles = params.fontFiles ?? BUNDLED_FONT_FILES;
+  const hasCustomFontFiles = Boolean(
+    params.customFontPathsByAlias &&
+      Object.keys(params.customFontPathsByAlias).length > 0
+  );
+  // In-process Resvg strictly uses BUNDLED_FONT_FILES — never parse user-uploaded fonts in the API process.
   const rasterizeSvg = (svg: string, width = CANVAS_WIDTH): Buffer => {
     const resvg = new Resvg(svg, {
       fitTo: { mode: 'width', value: width },
       font: {
-        fontFiles: params.fontFiles ?? BUNDLED_FONT_FILES,
+        fontFiles: BUNDLED_FONT_FILES,
         loadSystemFonts: false,
         defaultFontFamily: 'Anton',
       },
     });
     return Buffer.from(resvg.render().asPng());
+  };
+  const rasterizeTextSvg = async (
+    svg: string,
+    width = CANVAS_WIDTH
+  ): Promise<Buffer> => {
+    if (hasCustomFontFiles) {
+      try {
+        return await rasterizeSvgInForkedWorker(svg, width, effectiveFontFiles);
+      } catch (err) {
+        logger.warn(
+          '[Compositor] Forked custom font render failed; falling back to bundled fonts',
+          {
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
+        return rasterizeSvg(svg, width);
+      }
+    }
+    return rasterizeSvg(svg, width);
   };
 
   const headlineMeta = params.doc.layers.find(
@@ -5642,9 +5815,13 @@ export async function renderLayeredPreviewPng(
         top: 0,
       });
     }
-    const headlineSvg = buildHeadlineOnlySvg(params.doc, resolvedTextures);
+    const headlineSvg = buildHeadlineOnlySvg(
+      params.doc,
+      resolvedTextures,
+      params.customFontPathsByAlias
+    );
     if (headlineSvg) {
-      const headlineBuf = rasterizeSvg(headlineSvg);
+      const headlineBuf = await rasterizeTextSvg(headlineSvg);
       const castShadowBuf = await buildClippedSubjectCastShadow(
         params.foregroundSubjectBuffer
       );
@@ -5786,9 +5963,17 @@ export async function renderLayeredPreviewPng(
     }
   } else {
     const topSvg = hasCards
-      ? buildForegroundOverlaySvg(params.doc, resolvedTextures)
-      : buildLayeredOverlaySvg(params.doc, resolvedTextures);
-    composites.push({ input: rasterizeSvg(topSvg), left: 0, top: 0 });
+      ? buildForegroundOverlaySvg(
+          params.doc,
+          resolvedTextures,
+          params.customFontPathsByAlias
+        )
+      : buildLayeredOverlaySvg(
+          params.doc,
+          resolvedTextures,
+          params.customFontPathsByAlias
+        );
+    composites.push({ input: await rasterizeTextSvg(topSvg), left: 0, top: 0 });
   }
 
   // Global post-composite optical unification (skip dark corner vignette on light mode so white stays pure)

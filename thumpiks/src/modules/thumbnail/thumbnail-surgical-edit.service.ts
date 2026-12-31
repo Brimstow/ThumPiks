@@ -12,6 +12,9 @@
  */
 
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type { Prisma } from '@prisma/client';
 import { v4 as uuidv4 } from 'uuid';
 import { getPrisma } from '../../utils/prisma-factory';
@@ -24,11 +27,18 @@ import {
   type CreditDeductionReceipt,
 } from '../credit/credit.service';
 import { getCurrentSubscription } from '../subscription/subscription.service';
-import { isPaidSubscriptionActive } from '../subscription/subscription.config';
+import {
+  getTypographyEntitlements,
+  isPaidSubscriptionActive,
+} from '../subscription/subscription.config';
 import { getStorageService } from '../storage';
 import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
 import { getBrandKitService } from '../brand-kit/brand-kit.service';
 import { TextFillTextureSchema } from './text-texture.util';
+import {
+  CUSTOM_FONT_ALIAS_RE,
+  CUSTOM_FONT_MAX_BYTES,
+} from './custom-font-sfnt.util';
 import {
   getCreditCostForTier,
   resolveModelFromTier,
@@ -62,6 +72,7 @@ import {
   sanitizeAndRasterizeUploadedAsset,
 } from './youtube-inspire.util';
 import {
+  BUNDLED_FONT_FILES,
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   TEXT_PRESET_STYLES,
@@ -1955,12 +1966,13 @@ export async function performSurgicalEdit(
           'JetBrains Mono',
           'Permanent Marker',
         ];
-        const existingFontFamily: BundledFontFamily | undefined =
+        const existingFontFamily: string | undefined =
           typeof existingFontFamilyRaw === 'string' &&
-          (allowedBundledFonts as readonly string[]).includes(
+          ((allowedBundledFonts as readonly string[]).includes(
             existingFontFamilyRaw
-          )
-            ? (existingFontFamilyRaw as BundledFontFamily)
+          ) ||
+            CUSTOM_FONT_ALIAS_RE.test(existingFontFamilyRaw))
+            ? existingFontFamilyRaw
             : undefined;
         const existingFontWeight =
           typeof existingText?.fontWeight === 'number' &&
@@ -1968,7 +1980,7 @@ export async function performSurgicalEdit(
           existingText.fontWeight > 0
             ? existingText.fontWeight
             : undefined;
-        let nextFontFamily: BundledFontFamily =
+        let nextFontFamily: string =
           validated.fontFamily !== undefined && validated.fontFamily !== 'auto'
             ? (validated.fontFamily as BundledFontFamily)
             : validated.preset === undefined && existingFontFamily
@@ -2158,8 +2170,10 @@ export async function performSurgicalEdit(
             caseStyle: effectiveCaseStyle,
             fontFamily:
               validated.fontFamily ??
-              (validated.preset === undefined && existingFontFamily
-                ? existingFontFamily
+              (validated.preset === undefined &&
+              existingFontFamily &&
+              !CUSTOM_FONT_ALIAS_RE.test(existingFontFamily)
+                ? (existingFontFamily as HeadlineFontChoice)
                 : 'auto'),
             accentDecoration: nextAccentDecoration ?? 'none',
             frameStyle:
@@ -2210,7 +2224,15 @@ export async function performSurgicalEdit(
             (validated.emphasisStrategy !== undefined &&
               typo.fontFamilyOverride !== undefined)
           ) {
-            nextFontFamily = typo.fontFamilyOverride ?? preset.fontFamily;
+            const keepExistingCustomFont =
+              validated.preset === undefined &&
+              (validated.fontFamily === undefined ||
+                validated.fontFamily === 'auto') &&
+              existingFontFamily !== undefined &&
+              CUSTOM_FONT_ALIAS_RE.test(existingFontFamily);
+            nextFontFamily = keepExistingCustomFont
+              ? existingFontFamily
+              : (typo.fontFamilyOverride ?? preset.fontFamily);
             nextFontWeight =
               validated.preset === undefined &&
               validated.fontFamily === undefined &&
@@ -3151,17 +3173,108 @@ export async function performSurgicalEdit(
       }
     }
 
+    const customFontTempPaths: string[] = [];
+    const customFontPathsByAlias: Record<string, string> = {};
+    if (getTypographyFeatureFlags().customFonts) {
+      const requestedAliases = new Set<string>();
+      for (const layer of doc.layers) {
+        const l = layer as { visible?: boolean; fontFamily?: unknown };
+        if (
+          l?.visible !== false &&
+          typeof l?.fontFamily === 'string' &&
+          CUSTOM_FONT_ALIAS_RE.test(l.fontFamily)
+        ) {
+          requestedAliases.add(l.fontFamily);
+        }
+      }
+
+      if (requestedAliases.size > 0) {
+        const fontSub = await getCurrentSubscription(userId);
+        const fontPaidActive = fontSub
+          ? isPaidSubscriptionActive(fontSub)
+          : false;
+        const fontEntitlements = getTypographyEntitlements(
+          fontSub?.planType,
+          fontPaidActive
+        );
+        if (fontEntitlements.customFontUploads > 0) {
+          const brandKitSvc = getBrandKitService();
+          const fetchResults = await Promise.allSettled(
+            Array.from(requestedAliases).map(async alias => {
+              const fontRecord = await brandKitSvc.getCustomFontByAliasForUser(
+                alias,
+                userId
+              );
+              if (!fontRecord) return null;
+              const downloadUrl =
+                typeof brandKitSvc.resolveCustomFontDownloadUrl === 'function'
+                  ? brandKitSvc.resolveCustomFontDownloadUrl(fontRecord)
+                  : fontRecord.fileUrl;
+              if (!downloadUrl) return null;
+              const fontBuf = await safeFetchBuffer(downloadUrl, {
+                maxBytes: CUSTOM_FONT_MAX_BYTES,
+                timeoutMs: 5_000,
+              });
+              const ext = fontRecord.fontFormat === 'otf' ? 'otf' : 'ttf';
+              const tempPath = path.join(
+                os.tmpdir(),
+                `tp-render-font-${uuidv4()}.${ext}`
+              );
+              await fs.promises.writeFile(tempPath, fontBuf, {
+                mode: 0o600,
+              });
+              return { alias, tempPath };
+            })
+          );
+          const aliasesList = Array.from(requestedAliases);
+          fetchResults.forEach((result, idx) => {
+            if (result.status === 'fulfilled' && result.value) {
+              customFontTempPaths.push(result.value.tempPath);
+              customFontPathsByAlias[result.value.alias] =
+                result.value.tempPath;
+            } else if (result.status === 'rejected') {
+              logger.warn(
+                'Custom font fetch failed during surgical edit; falling back to bundled fonts',
+                {
+                  userId,
+                  thumbnailId,
+                  alias: aliasesList[idx],
+                  error:
+                    result.reason instanceof Error
+                      ? result.reason.message
+                      : String(result.reason),
+                }
+              );
+            }
+          });
+        }
+      }
+    }
+
     const renderer = deps.renderPreview ?? renderLayeredPreviewPng;
-    const composited = await renderer({
-      basePlateBuffer,
-      doc,
-      ...(screenshotBuffer ? { screenshotBuffer } : {}),
-      ...(logoBuffer ? { logoBuffer } : {}),
-      ...(foregroundSubjectBuffer ? { foregroundSubjectBuffer } : {}),
-      ...(Object.keys(textureBase64ByLayerId).length > 0
-        ? { textureBase64ByLayerId }
-        : {}),
-    });
+    let composited: Buffer;
+    try {
+      composited = await renderer({
+        basePlateBuffer,
+        doc,
+        ...(screenshotBuffer ? { screenshotBuffer } : {}),
+        ...(logoBuffer ? { logoBuffer } : {}),
+        ...(foregroundSubjectBuffer ? { foregroundSubjectBuffer } : {}),
+        ...(Object.keys(textureBase64ByLayerId).length > 0
+          ? { textureBase64ByLayerId }
+          : {}),
+        ...(customFontTempPaths.length > 0
+          ? {
+              fontFiles: [...BUNDLED_FONT_FILES, ...customFontTempPaths],
+              customFontPathsByAlias,
+            }
+          : {}),
+      });
+    } finally {
+      await Promise.allSettled(
+        customFontTempPaths.map(p => fs.promises.unlink(p))
+      );
+    }
     const previewDataUri = `data:image/png;base64,${composited.toString('base64')}`;
 
     // Single-watermark invariant:

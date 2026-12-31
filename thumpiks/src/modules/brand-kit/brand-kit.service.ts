@@ -13,6 +13,7 @@ import {
   MAX_CUSTOM_TEXTURES_PER_USER,
   TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
 } from '../thumbnail/text-texture.util';
+import { MAX_CUSTOM_FONTS_PER_USER } from '../thumbnail/custom-font-sfnt.util';
 
 export const ALLOWED_LEGACY_GRAPHIC_TYPES = new Set([
   'overlay',
@@ -21,6 +22,14 @@ export const ALLOWED_LEGACY_GRAPHIC_TYPES = new Set([
   'sticker',
   'badge',
   'decorative',
+  'custom',
+]);
+
+export const CUSTOM_UPLOAD_FONT_ROLE = 'custom-upload';
+export const ALLOWED_LEGACY_FONT_ROLES = new Set([
+  'heading',
+  'subheading',
+  'body',
   'custom',
 ]);
 
@@ -117,7 +126,10 @@ export class BrandKitService {
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandFont.findMany({
-        where: { userId },
+        where: {
+          userId,
+          role: { not: CUSTOM_UPLOAD_FONT_ROLE },
+        },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandVoice.findUnique({
@@ -484,6 +496,14 @@ export class BrandKitService {
     role: string;
     previewText?: string;
   }) {
+    if (
+      typeof data.role !== 'string' ||
+      !ALLOWED_LEGACY_FONT_ROLES.has(data.role)
+    ) {
+      const err = new Error('INVALID_FONT_ROLE') as Error & { code: string };
+      err.code = 'INVALID_FONT_ROLE';
+      throw err;
+    }
     return this.prisma.brandFont.create({
       data: {
         id: uuidv4(),
@@ -508,7 +528,9 @@ export class BrandKitService {
     }>
   ) {
     const font = await this.prisma.brandFont.findUnique({ where: { id } });
-    if (font?.userId !== userId) throw new Error('Font not found');
+    if (font?.userId !== userId || font.role === CUSTOM_UPLOAD_FONT_ROLE) {
+      throw new Error('Font not found');
+    }
 
     const prismaUpdates: Record<string, unknown> = {};
     if (updates.name !== undefined) prismaUpdates.name = updates.name;
@@ -517,7 +539,17 @@ export class BrandKitService {
     if (updates.weights !== undefined)
       prismaUpdates.weights =
         updates.weights as unknown as Prisma.InputJsonValue;
-    if (updates.role !== undefined) prismaUpdates.role = updates.role;
+    if (updates.role !== undefined) {
+      if (
+        typeof updates.role !== 'string' ||
+        !ALLOWED_LEGACY_FONT_ROLES.has(updates.role)
+      ) {
+        const err = new Error('INVALID_FONT_ROLE') as Error & { code: string };
+        err.code = 'INVALID_FONT_ROLE';
+        throw err;
+      }
+      prismaUpdates.role = updates.role;
+    }
 
     return this.prisma.brandFont.update({
       where: { id },
@@ -527,7 +559,262 @@ export class BrandKitService {
 
   async deleteFont(id: string, userId: string) {
     const font = await this.prisma.brandFont.findUnique({ where: { id } });
-    if (font?.userId !== userId) throw new Error('Font not found');
+    if (font?.userId !== userId || font.role === CUSTOM_UPLOAD_FONT_ROLE) {
+      throw new Error('Font not found');
+    }
+
+    await this.prisma.brandFont.delete({ where: { id } });
+    return { success: true };
+  }
+
+  // ── WAVE 3C-3: SANDBOXED CUSTOM FONT UPLOADS (ULTRA PRO) ──────────────
+
+  async listCustomFonts(userId: string) {
+    const rows = await this.prisma.brandFont.findMany({
+      where: { userId, role: CUSTOM_UPLOAD_FONT_ROLE },
+      select: {
+        id: true,
+        name: true,
+        fontAlias: true,
+        fontFormat: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map(row => ({
+      id: row.id,
+      name: row.name,
+      alias: row.fontAlias ?? '',
+      format: (row.fontFormat === 'otf' ? 'otf' : 'ttf') as 'ttf' | 'otf',
+      createdAt: row.createdAt,
+    }));
+  }
+
+  async countCustomFonts(userId: string): Promise<number> {
+    return this.prisma.brandFont.count({
+      where: { userId, role: CUSTOM_UPLOAD_FONT_ROLE },
+    });
+  }
+
+  async getCustomFontForUser(id: string, userId: string) {
+    const font = await this.prisma.brandFont.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        name: true,
+        role: true,
+        fontAlias: true,
+        fontFormat: true,
+        fileUrl: true,
+        publicId: true,
+        fileHash: true,
+        createdAt: true,
+      },
+    });
+    if (font?.userId !== userId || font.role !== CUSTOM_UPLOAD_FONT_ROLE) {
+      return null;
+    }
+    return font;
+  }
+
+  async getCustomFontByAliasForUser(alias: string, userId: string) {
+    const font = await this.prisma.brandFont.findFirst({
+      where: {
+        userId,
+        fontAlias: alias,
+        role: CUSTOM_UPLOAD_FONT_ROLE,
+      },
+      select: {
+        id: true,
+        userId: true,
+        name: true,
+        fontAlias: true,
+        fontFormat: true,
+        fileUrl: true,
+        publicId: true,
+      },
+    });
+    return font ?? null;
+  }
+
+  async verifyUserOwnsCustomFontAlias(
+    userId: string,
+    alias: string
+  ): Promise<boolean> {
+    const count = await this.prisma.brandFont.count({
+      where: {
+        userId,
+        fontAlias: alias,
+        role: CUSTOM_UPLOAD_FONT_ROLE,
+      },
+    });
+    return count > 0;
+  }
+
+  resolveCustomFontDownloadUrl(record: {
+    fileUrl?: string | null;
+    publicId?: string | null;
+  }): string | null {
+    if (record.publicId) {
+      const cloudinary = getCloudinaryProvider();
+      if (typeof cloudinary.getPrivateDownloadUrl === 'function') {
+        return cloudinary.getPrivateDownloadUrl(record.publicId, {
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+          expiresInSeconds: 120,
+        });
+      }
+    }
+    return record.fileUrl ?? null;
+  }
+
+  async createCustomFontWithCap(params: {
+    userId: string;
+    name: string;
+    alias: string;
+    sanitizedBuffer: Buffer;
+    format: 'ttf' | 'otf';
+    sha256: string;
+    limit?: number;
+  }) {
+    const limit = params.limit ?? MAX_CUSTOM_FONTS_PER_USER;
+    if (limit >= 0) {
+      const existing = await this.countCustomFonts(params.userId);
+      if (existing >= limit) {
+        const err = new Error('FONT_LIMIT_REACHED') as Error & { code: string };
+        err.code = 'FONT_LIMIT_REACHED';
+        throw err;
+      }
+    }
+
+    const cloudinary = getCloudinaryProvider();
+    const uploadResult = await cloudinary.uploadFromBuffer(
+      params.sanitizedBuffer,
+      {
+        resourceType: 'raw',
+        deliveryType: 'authenticated',
+        folder: `brand-kit/${params.userId}/custom-fonts`,
+        publicId: `${params.alias}.${params.format}`,
+        tags: ['custom-font', params.userId],
+      }
+    );
+
+    try {
+      const created = await this.prisma.$transaction(async tx => {
+        if (limit >= 0) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('brand_custom_font'), hashtext(${params.userId}))`;
+          const count = await tx.brandFont.count({
+            where: { userId: params.userId, role: CUSTOM_UPLOAD_FONT_ROLE },
+          });
+          if (count >= limit) {
+            const err = new Error('FONT_LIMIT_REACHED') as Error & {
+              code: string;
+            };
+            err.code = 'FONT_LIMIT_REACHED';
+            throw err;
+          }
+        }
+        return tx.brandFont.create({
+          data: {
+            id: uuidv4(),
+            userId: params.userId,
+            name: params.name,
+            fontFamily: params.alias,
+            fontAlias: params.alias,
+            fileUrl: uploadResult.secureUrl,
+            publicId: uploadResult.publicId,
+            fileHash: params.sha256,
+            fontFormat: params.format,
+            weights: [
+              { weight: 700, label: 'Bold', style: 'normal' },
+            ] as unknown as Prisma.InputJsonValue,
+            role: CUSTOM_UPLOAD_FONT_ROLE,
+            previewText: 'Aa',
+          },
+          select: {
+            id: true,
+            name: true,
+            fontAlias: true,
+            fontFormat: true,
+            createdAt: true,
+          },
+        });
+      });
+
+      return {
+        id: created.id,
+        name: created.name,
+        alias: created.fontAlias ?? params.alias,
+        format: (created.fontFormat === 'otf' ? 'otf' : 'ttf') as 'ttf' | 'otf',
+        createdAt: created.createdAt,
+      };
+    } catch (err) {
+      if (uploadResult.publicId) {
+        try {
+          const delRes = await cloudinary.delete(uploadResult.publicId, {
+            resourceType: 'raw',
+            deliveryType: 'authenticated',
+          });
+          if (!delRes?.success) {
+            logger.warn(
+              'Cloudinary rollback delete returned failure for custom font',
+              {
+                publicId: uploadResult.publicId,
+                userId: params.userId,
+              }
+            );
+          }
+        } catch (cleanupErr) {
+          logger.warn('Cloudinary cleanup failed for rejected custom font', {
+            publicId: uploadResult.publicId,
+            userId: params.userId,
+            error: String(cleanupErr),
+          });
+        }
+      }
+      throw err;
+    }
+  }
+
+  async deleteCustomFont(id: string, userId: string) {
+    const font = await this.prisma.brandFont.findUnique({ where: { id } });
+    if (font?.userId !== userId || font.role !== CUSTOM_UPLOAD_FONT_ROLE) {
+      throw new Error('Font not found');
+    }
+
+    if (font.publicId) {
+      const cloudinary = getCloudinaryProvider();
+      let delRes: { success?: boolean } | undefined;
+      try {
+        delRes = await cloudinary.delete(font.publicId, {
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+        });
+      } catch (err) {
+        logger.warn('Cloudinary delete failed for custom font', {
+          publicId: font.publicId,
+          userId,
+          error: String(err),
+        });
+        const storageErr = new Error('FONT_STORAGE_DELETE_FAILED') as Error & {
+          code: string;
+        };
+        storageErr.code = 'FONT_STORAGE_DELETE_FAILED';
+        throw storageErr;
+      }
+      if (!delRes?.success) {
+        logger.warn('Cloudinary delete returned failure for custom font', {
+          publicId: font.publicId,
+          userId,
+        });
+        const storageErr = new Error('FONT_STORAGE_DELETE_FAILED') as Error & {
+          code: string;
+        };
+        storageErr.code = 'FONT_STORAGE_DELETE_FAILED';
+        throw storageErr;
+      }
+    }
 
     await this.prisma.brandFont.delete({ where: { id } });
     return { success: true };

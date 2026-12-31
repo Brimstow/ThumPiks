@@ -614,12 +614,19 @@ model BrandFont {
   name        String
   fontFamily  String
   weights     Json     @default("[]") // Array of {weight, label, style}
-  role        String   @default("custom") // heading, subheading, body, custom
+  role        String   @default("custom") // heading, subheading, body, custom, custom-upload
   previewText String   @default("Aa")
+  fileUrl     String?
+  publicId    String?
+  fontAlias   String?
+  fileHash    String?
+  fontFormat  String?
   createdAt   DateTime @default(now())
   User        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@unique([userId, fontAlias])
   @@index([userId])
+  @@index([userId, role])
   @@index([createdAt])
 }
 

@@ -17,6 +17,7 @@ import type {
 import { getSrgbContext, acquireScratchCanvas, releaseScratchCanvas } from './scratchCanvasPool';
 import { ensureFontsLoaded, renderEnhancedTextLayer } from './textRenderEngine';
 import { preloadLayerTextures } from './textTextureCache';
+import { preloadCustomFontsForLayers } from './customFontCache';
 import {
   renderEnhancedImageLayer,
   renderCalloutShape,
@@ -107,11 +108,17 @@ export async function renderSceneToSrgbCanvas(opts: {
 }): Promise<HTMLCanvasElement> {
   const { layers, layerOrder, width, height, backgroundColor, supersample = 2 } = opts;
 
-  // Await actual caption text fonts and any custom textures before painting
-  const [, texturePreload] = await Promise.all([
+  // Await actual caption text fonts, custom uploaded fonts, and custom textures before painting
+  const [, customFontPreload, texturePreload] = await Promise.all([
     ensureFontsLoaded(layers),
+    preloadCustomFontsForLayers(layers),
     preloadLayerTextures(layers),
   ]);
+  if (customFontPreload.failedAliases.length > 0) {
+    throw new Error(
+      `Cannot export: failed to load custom font(s): ${customFontPreload.failedAliases.join(', ')}`
+    );
+  }
   if (texturePreload.failedAssetIds.length > 0) {
     throw new Error(
       `Cannot export: failed to load custom texture(s): ${texturePreload.failedAssetIds.join(', ')}`

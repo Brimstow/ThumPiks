@@ -98,6 +98,8 @@ interface CanvasEngineProps {
   onImageDrop?: (file: File) => void;
   /** Stable identifier for the loaded document — resets auto-fit zoom when changed */
   documentKey?: string;
+  /** Bumped when dynamic custom FontFace entries load or are removed */
+  fontRevision?: number;
 }
 
 const CanvasEngine: React.FC<CanvasEngineProps> = ({
@@ -130,6 +132,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
   onLayerTransformSilent,
   onImageDrop,
   documentKey,
+  fontRevision = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -304,7 +307,7 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
       cancelled = true;
       fontSet?.removeEventListener('loadingdone', onFontDone);
     };
-  }, [layers]);
+  }, [layers, fontRevision]);
 
   // Effect rendering helpers imported from ./layerEffects (shared with canvasExport.ts)
 
