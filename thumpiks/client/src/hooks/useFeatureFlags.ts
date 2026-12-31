@@ -26,6 +26,9 @@ export function useFeatureFlags() {
     
     /** Brand Kit feature flags */
     brandKit: flags.brandKit,
+
+    /** Wave 3C Typography feature flags */
+    typography: flags.typography,
     
     /** Check if a specific feature is enabled */
     isEnabled: isFeatureEnabled,
@@ -53,6 +56,19 @@ export function useBrandKitFeatures() {
     
     /** Check if any advanced feature is available */
     hasAdvancedFeatures: brandKit.aiGenerator || brandKit.urlImport,
+  };
+}
+
+/**
+ * Hook specifically for Wave 3C Typography features (dark by default in prod)
+ */
+export function useTypographyFeatures() {
+  const { typography } = useFeatureFlags();
+
+  return {
+    canSaveStyles: typography.savedStyles,
+    canUseTextureFills: typography.textureFills,
+    canUploadCustomFonts: typography.customFonts,
   };
 }
 

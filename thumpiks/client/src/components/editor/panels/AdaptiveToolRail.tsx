@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import LayersPanel from './LayersPanel';
-import PropertiesPanel from './PropertiesPanel';
+import PropertiesPanel, { type SavedTypographyStyleItem } from './PropertiesPanel';
 import AIToolsPanel from './AIToolsPanel';
 import AdjustmentsPanel from './AdjustmentsPanel';
 import VideoFrameExtractor from './VideoFrameExtractor';
@@ -69,6 +69,13 @@ interface AdaptiveToolRailProps {
   onAddCallout: (style: CalloutStyle) => void;
   onAddBuiltinLogo: (logoId: string) => void;
   onUploadLogoFile: (file: File) => void;
+  savedStylesEnabled?: boolean;
+  savedTypographyStyles?: SavedTypographyStyleItem[];
+  savedStylesLimit?: number;
+  savedStylesTier?: string;
+  onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
+  onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
+  onRefreshTypographyStyles?: () => Promise<{ enabled: boolean; limit: number; count: number; tier: string } | null>;
 }
 
 const SUGGESTION_LABELS: Record<AdaptivePanelId, string> = {
@@ -135,6 +142,13 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   onAddCallout,
   onAddBuiltinLogo,
   onUploadLogoFile,
+  savedStylesEnabled,
+  savedTypographyStyles,
+  savedStylesLimit,
+  savedStylesTier,
+  onSaveTypographyStyle,
+  onDeleteTypographyStyle,
+  onRefreshTypographyStyles,
 }) => {
   const [imageSubView, setImageSubView] = useState<'props' | 'ai'>('props');
   const contextLabel = useMemo(() => getContextLabel(selectedLayers), [selectedLayers]);
@@ -380,6 +394,13 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   onAddCallout={onAddCallout}
                   onAddBuiltinLogo={onAddBuiltinLogo}
                   onUploadLogoFile={onUploadLogoFile}
+                  savedStylesEnabled={savedStylesEnabled}
+                  savedTypographyStyles={savedTypographyStyles}
+                  savedStylesLimit={savedStylesLimit}
+                  savedStylesTier={savedStylesTier}
+                  onSaveTypographyStyle={onSaveTypographyStyle}
+                  onDeleteTypographyStyle={onDeleteTypographyStyle}
+                  onRefreshTypographyStyles={onRefreshTypographyStyles}
                 />
                 {selectedLayers.length === 0 && (
                   <div className="adaptive-rail__start-grid">

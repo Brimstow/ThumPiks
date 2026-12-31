@@ -381,6 +381,7 @@ export async function exportUserData(
         overlayOpacity: true,
         fontPairing: true,
         colorScheme: true,
+        typographyDna: true,
         createdAt: true,
       },
       orderBy: { createdAt: 'desc' },

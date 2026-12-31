@@ -48,6 +48,9 @@ function createMockCtx() {
     fillText: jest.fn((t: string) => calls.push(`fillText:${t}`)),
     strokeText: jest.fn((t: string) => calls.push(`strokeText:${t}`)),
     measureText: jest.fn((t: string) => ({ width: t.length * 20 })),
+    createLinearGradient: jest.fn(() => ({
+      addColorStop: jest.fn(),
+    })),
   };
   return { ctx: ctx as unknown as CanvasRenderingContext2D, calls };
 }
@@ -297,5 +300,17 @@ describe('textRenderEngine', () => {
     // Justified line spreads the last word past its natural un-justified width
     const lastWord = firstLine[firstLine.length - 1];
     expect(lastWord.x).toBeGreaterThan(16);
+  });
+
+  it('wraps multi-word lines without splitting an overlong word when breakWords is false', () => {
+    const { ctx } = createMockCtx();
+    const layer = makeTextLayer({
+      content: 'MY CAMERA',
+      autoWidth: true,
+      strokeWidth: 0,
+    });
+    // Each character is 20px in createMockCtx; CAMERA is 120px (> 100px maxInnerWidth)
+    const lines = layoutFlatTextLines(ctx, layer, 100, false);
+    expect(lines.map((l) => l.text.trim())).toEqual(['MY', 'CAMERA']);
   });
 });

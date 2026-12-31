@@ -693,6 +693,7 @@ model BrandStylePreset {
   overlayOpacity Float    @default(0.5)
   fontPairing    Json     @default("{}") // {heading: string, body: string}
   colorScheme    Json     @default("[]") // String array of hex colors
+  typographyDna  Json? // Wave 3C-1: Full reusable Studio Typography DNA snapshot
   createdAt      DateTime @default(now())
   User           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
