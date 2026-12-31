@@ -9,6 +9,20 @@ import {
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
 import { validateBrandAssetBuffer } from '../../utils/image-validation.util';
+import {
+  MAX_CUSTOM_TEXTURES_PER_USER,
+  TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
+} from '../thumbnail/text-texture.util';
+
+export const ALLOWED_LEGACY_GRAPHIC_TYPES = new Set([
+  'overlay',
+  'shape',
+  'pattern',
+  'sticker',
+  'badge',
+  'decorative',
+  'custom',
+]);
 
 const RASTER_ALLOWED_FORMATS = [
   'png',
@@ -114,7 +128,10 @@ export class BrandKitService {
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandGraphic.findMany({
-        where: { userId },
+        where: {
+          userId,
+          type: { not: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE },
+        },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.brandIcon.findMany({
@@ -639,6 +656,14 @@ export class BrandKitService {
     imageData?: string;
     imageUrl?: string;
   }) {
+    if (
+      typeof data.type !== 'string' ||
+      !ALLOWED_LEGACY_GRAPHIC_TYPES.has(data.type)
+    ) {
+      throw new SafeUrlError(
+        'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.'
+      );
+    }
     let url = '';
     let publicId: string | null = null;
     let thumbnailUrl: string | null = null;
@@ -676,14 +701,38 @@ export class BrandKitService {
     userId: string,
     updates: Partial<{ name: string; type: string }>
   ) {
+    const safeUpdates: { name?: string; type?: string } = {};
+    if (updates.name !== undefined) {
+      if (typeof updates.name !== 'string' || !updates.name.trim()) {
+        throw new SafeUrlError('Graphic name must be a non-empty string');
+      }
+      safeUpdates.name = updates.name.trim();
+    }
+    if (updates.type !== undefined) {
+      if (
+        typeof updates.type !== 'string' ||
+        !ALLOWED_LEGACY_GRAPHIC_TYPES.has(updates.type)
+      ) {
+        throw new SafeUrlError(
+          'Invalid graphic type. Allowed types: overlay, shape, pattern, sticker, badge, custom.'
+        );
+      }
+      safeUpdates.type = updates.type;
+    }
+
     const graphic = await this.prisma.brandGraphic.findUnique({
       where: { id },
     });
-    if (graphic?.userId !== userId) throw new Error('Graphic not found');
+    if (
+      graphic?.userId !== userId ||
+      graphic.type === TEXT_TEXTURE_BRAND_GRAPHIC_TYPE
+    ) {
+      throw new Error('Graphic not found');
+    }
 
     return this.prisma.brandGraphic.update({
       where: { id },
-      data: updates,
+      data: safeUpdates,
     });
   }
 
@@ -691,7 +740,12 @@ export class BrandKitService {
     const graphic = await this.prisma.brandGraphic.findUnique({
       where: { id },
     });
-    if (graphic?.userId !== userId) throw new Error('Graphic not found');
+    if (
+      graphic?.userId !== userId ||
+      graphic.type === TEXT_TEXTURE_BRAND_GRAPHIC_TYPE
+    ) {
+      throw new Error('Graphic not found');
+    }
 
     if (graphic.publicId) {
       try {
@@ -699,6 +753,188 @@ export class BrandKitService {
         await cloudinary.delete(graphic.publicId);
       } catch (err) {
         logger.warn('Cloudinary delete failed', { error: String(err) });
+      }
+    }
+
+    await this.prisma.brandGraphic.delete({ where: { id } });
+    return { success: true };
+  }
+
+  // ── WAVE 3C-2: CUSTOM TEXT TEXTURES (isolated via type='text-texture') ─
+
+  async listTextTextures(userId: string) {
+    return this.prisma.brandGraphic.findMany({
+      where: {
+        userId,
+        type: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
+      },
+      select: {
+        id: true,
+        name: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createTextTextureWithCap(
+    userId: string,
+    name: string,
+    sanitizedPngBuffer: Buffer,
+    limit = MAX_CUSTOM_TEXTURES_PER_USER
+  ) {
+    // Fast pre-check before uploading to Cloudinary so over-cap callers don't churn storage
+    if (limit >= 0) {
+      const existing = await this.prisma.brandGraphic.count({
+        where: { userId, type: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE },
+      });
+      if (existing >= limit) {
+        const err = new Error('TEXTURE_LIMIT_REACHED') as Error & {
+          code: string;
+        };
+        err.code = 'TEXTURE_LIMIT_REACHED';
+        throw err;
+      }
+    }
+
+    const cloudinary = getCloudinaryProvider();
+    const uploadResult = await cloudinary.uploadFromBuffer(sanitizedPngBuffer, {
+      folder: `brand-kit/${userId}/text-textures`,
+      tags: ['text-texture', userId],
+      allowedFormats: ['png'],
+    });
+
+    try {
+      return await this.prisma.$transaction(async tx => {
+        if (limit >= 0) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('brand_text_texture'), hashtext(${userId}))`;
+          const count = await tx.brandGraphic.count({
+            where: { userId, type: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE },
+          });
+          if (count >= limit) {
+            const err = new Error('TEXTURE_LIMIT_REACHED') as Error & {
+              code: string;
+            };
+            err.code = 'TEXTURE_LIMIT_REACHED';
+            throw err;
+          }
+        }
+        return tx.brandGraphic.create({
+          data: {
+            id: uuidv4(),
+            userId,
+            name,
+            url: uploadResult.secureUrl,
+            publicId: uploadResult.publicId,
+            thumbnailUrl: null,
+            type: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
+          },
+          select: {
+            id: true,
+            name: true,
+            createdAt: true,
+          },
+        });
+      });
+    } catch (err) {
+      if (uploadResult.publicId) {
+        try {
+          const delRes = await cloudinary.delete(uploadResult.publicId);
+          if (!delRes?.success) {
+            logger.warn(
+              'Cloudinary rollback delete returned failure for text texture',
+              {
+                publicId: uploadResult.publicId,
+                userId,
+              }
+            );
+          }
+        } catch (cleanupErr) {
+          logger.warn('Cloudinary cleanup failed for rejected text texture', {
+            publicId: uploadResult.publicId,
+            userId,
+            error: String(cleanupErr),
+          });
+        }
+      }
+      throw err;
+    }
+  }
+
+  async getTextTextureForUser(id: string, userId: string) {
+    const graphic = await this.prisma.brandGraphic.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        userId: true,
+        name: true,
+        url: true,
+        type: true,
+      },
+    });
+    if (
+      graphic?.userId !== userId ||
+      graphic.type !== TEXT_TEXTURE_BRAND_GRAPHIC_TYPE
+    ) {
+      return null;
+    }
+    return graphic;
+  }
+
+  async verifyUserOwnsTextTextures(
+    userId: string,
+    assetIds: string[]
+  ): Promise<boolean> {
+    const uniqueIds = Array.from(new Set(assetIds));
+    if (uniqueIds.length === 0) return true;
+    const count = await this.prisma.brandGraphic.count({
+      where: {
+        userId,
+        type: TEXT_TEXTURE_BRAND_GRAPHIC_TYPE,
+        id: { in: uniqueIds },
+      },
+    });
+    return count === uniqueIds.length;
+  }
+
+  async deleteTextTexture(id: string, userId: string) {
+    const graphic = await this.prisma.brandGraphic.findUnique({
+      where: { id },
+    });
+    if (
+      graphic?.userId !== userId ||
+      graphic.type !== TEXT_TEXTURE_BRAND_GRAPHIC_TYPE
+    ) {
+      throw new Error('Texture not found');
+    }
+
+    if (graphic.publicId) {
+      const cloudinary = getCloudinaryProvider();
+      let delRes: { success?: boolean } | undefined;
+      try {
+        delRes = await cloudinary.delete(graphic.publicId);
+      } catch (err) {
+        logger.warn('Cloudinary delete failed for text texture', {
+          publicId: graphic.publicId,
+          userId,
+          error: String(err),
+        });
+        const storageErr = new Error(
+          'TEXTURE_STORAGE_DELETE_FAILED'
+        ) as Error & { code: string };
+        storageErr.code = 'TEXTURE_STORAGE_DELETE_FAILED';
+        throw storageErr;
+      }
+      if (!delRes?.success) {
+        logger.warn('Cloudinary delete returned failure for text texture', {
+          publicId: graphic.publicId,
+          userId,
+        });
+        const storageErr = new Error(
+          'TEXTURE_STORAGE_DELETE_FAILED'
+        ) as Error & { code: string };
+        storageErr.code = 'TEXTURE_STORAGE_DELETE_FAILED';
+        throw storageErr;
       }
     }
 

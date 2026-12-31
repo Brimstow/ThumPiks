@@ -313,4 +313,70 @@ describe('textRenderEngine', () => {
     const lines = layoutFlatTextLines(ctx, layer, 100, false);
     expect(lines.map((l) => l.text.trim())).toEqual(['MY', 'CAMERA']);
   });
+
+  it('safely falls back to base fill when createPattern is unavailable on textured text', () => {
+    const { ctx, calls } = createMockCtx();
+    renderEnhancedTextLayer(
+      ctx,
+      makeTextLayer({
+        content: 'GOLD',
+        fillTexture: { kind: 'builtin', presetId: 'gold-foil', scale: 1.2 },
+      })
+    );
+    const fillCalls = calls.filter((c) => c.startsWith('fillText:'));
+    expect(fillCalls.length).toBeGreaterThanOrEqual(1);
+    expect(fillCalls.map((c) => c.slice('fillText:'.length)).join('')).toBe('GOLD');
+  });
+
+  it('renders single-pass opaque built-in texture fill without double-alpha and guards unknown presets', () => {
+    const origCreateElement = document.createElement.bind(document);
+    const fakePattern = { setTransform: jest.fn() };
+    const { ctx, calls } = createMockCtx();
+    (ctx as unknown as { createPattern: jest.Mock }).createPattern = jest.fn(
+      () => fakePattern
+    );
+    const spy = jest.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      if (tag === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            createImageData: (w: number, h: number) => ({
+              data: new Uint8ClampedArray(w * h * 4),
+            }),
+            putImageData: jest.fn(),
+          }),
+        } as unknown as HTMLCanvasElement;
+      }
+      return origCreateElement(tag);
+    });
+    try {
+      renderEnhancedTextLayer(
+        ctx,
+        makeTextLayer({
+          content: 'GOLD',
+          fillTexture: { kind: 'builtin', presetId: 'gold-foil', scale: 1.2 },
+        })
+      );
+      expect((ctx as unknown as { createPattern: jest.Mock }).createPattern).toHaveBeenCalled();
+      const fillCalls = calls.filter((c) => c.startsWith('fillText:'));
+      expect(fillCalls.length).toBe(4); // single pass for opaque built-in tile
+
+      // Unknown preset must fall back cleanly without throwing
+      expect(() =>
+        renderEnhancedTextLayer(
+          ctx,
+          makeTextLayer({
+            content: 'SAFE',
+            fillTexture: {
+              kind: 'builtin',
+              presetId: 'unknown-preset' as never,
+            },
+          })
+        )
+      ).not.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

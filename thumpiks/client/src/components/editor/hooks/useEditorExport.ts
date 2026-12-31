@@ -11,6 +11,8 @@ interface UseEditorExportOptions {
   shouldWatermark: boolean;
   watermarkFreeRemaining: number;
   refreshSubscription: () => void;
+  /** Optional server-side pre-export gate (e.g. Wave 3C-2 texture fill entitlements) */
+  onBeforeExport?: (layers: Layer[]) => Promise<{ allowed: boolean; message?: string }>;
   /** Optional scene state for decoupled 2x supersampled sRGB export */
   getScene?: () => {
     layers: Layer[];
@@ -29,7 +31,7 @@ interface UseEditorExportReturn {
   exportError: string | null;
   setExportError: (error: string | null) => void;
   lastExportSizeBytes: number | null;
-  handleExport: () => Promise<void>;
+  handleExport: (opts?: { layersOverride?: Layer[]; skipBeforeExport?: boolean }) => Promise<void>;
   handleSave: (opts: {
     thumbnailId?: string;
     adjustments?: AdjustmentState;
@@ -51,6 +53,7 @@ export function useEditorExport({
   shouldWatermark,
   watermarkFreeRemaining,
   refreshSubscription,
+  onBeforeExport,
   getScene,
 }: UseEditorExportOptions): UseEditorExportReturn {
   const [exportFormat, setExportFormat] = useState<'png' | 'jpg' | 'webp'>('png');
@@ -141,18 +144,26 @@ export function useEditorExport({
     return { blob, finalQuality: initialQuality, usedFormat: effectiveFormat };
   }, [isYouTubeMode]);
 
-  const handleExport = useCallback(async () => {
+  const handleExport = useCallback(async (opts?: { layersOverride?: Layer[]; skipBeforeExport?: boolean }) => {
     setIsExporting(true);
     setExportError(null);
 
     try {
       const scene = getScene?.();
+      const exportLayers = opts?.layersOverride ?? scene?.layers ?? [];
+      if (onBeforeExport && !opts?.skipBeforeExport && exportLayers.length > 0) {
+        const gate = await onBeforeExport(exportLayers);
+        if (!gate.allowed) {
+          if (gate.message) setExportError(gate.message);
+          return;
+        }
+      }
       let sourceCanvas: HTMLCanvasElement | null = null;
       let disposeSource = false;
 
-      if (scene && scene.layers.length > 0) {
+      if (scene && exportLayers.length > 0) {
         sourceCanvas = await renderSceneToSrgbCanvas({
-          layers: scene.layers,
+          layers: exportLayers,
           layerOrder: scene.layerOrder,
           width: scene.canvas.width,
           height: scene.canvas.height,
@@ -237,7 +248,7 @@ export function useEditorExport({
     } finally {
       setIsExporting(false);
     }
-  }, [exportFormat, exportQuality, isYouTubeMode, canvasToOptimizedBlob, shouldWatermark, watermarkFreeRemaining, refreshSubscription, getScene]);
+  }, [exportFormat, exportQuality, isYouTubeMode, canvasToOptimizedBlob, shouldWatermark, watermarkFreeRemaining, refreshSubscription, onBeforeExport, getScene]);
 
   const handleSave = useCallback(async (opts: {
     thumbnailId?: string;

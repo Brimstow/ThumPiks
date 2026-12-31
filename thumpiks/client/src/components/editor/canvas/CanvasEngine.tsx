@@ -6,6 +6,7 @@ import { UploadZoneOverlay } from './UploadZoneOverlay';
 import { TemplateGroupDragHandle } from '../../../features/drag-drop/components/TemplateGroupDragHandle';
 import type { LayoutPreset } from '../../../features/composition-templates/types';
 import { getSrgbContext } from './scratchCanvasPool';
+import { preloadLayerTextures } from './textTextureCache';
 import {
   ensureFontsLoaded,
   renderEnhancedTextLayer,
@@ -285,10 +286,13 @@ const CanvasEngine: React.FC<CanvasEngineProps> = ({
     });
   }, [layers]);
 
-  // Preload actual caption text fonts before painting
+  // Preload actual caption text fonts and custom textures before painting
   useEffect(() => {
     let cancelled = false;
-    void ensureFontsLoaded(layers).then(() => {
+    void Promise.all([
+      ensureFontsLoaded(layers),
+      preloadLayerTextures(layers),
+    ]).then(() => {
       if (!cancelled) setFontsLoadedTick(prev => prev + 1);
     });
     const onFontDone = () => {

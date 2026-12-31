@@ -46,6 +46,11 @@ import {
   listTypographyStyles,
   createTypographyStyle,
   deleteTypographyStyle,
+  listTextTextures,
+  uploadTextTexture,
+  getTextTextureContent,
+  deleteTextTexture,
+  authorizeTextureExport,
   // Custom Categories
   addCustomCategory,
   deleteCustomCategory,
@@ -262,6 +267,35 @@ router.post('/typography-styles', (req, res) =>
 // DELETE /api/brand-kit/typography-styles/:id — Delete a saved Typography DNA preset
 router.delete('/typography-styles/:id', (req, res) =>
   deleteTypographyStyle(req as unknown as AuthRequest, res)
+);
+
+// ============================================
+// WAVE 3C-2: TEXTURE-MASKED TEXT FILLS
+// ============================================
+
+// GET /api/brand-kit/text-textures — List built-in presets & Ultra Pro custom textures
+router.get('/text-textures', (req, res) =>
+  listTextTextures(req as unknown as AuthRequest, res)
+);
+
+// POST /api/brand-kit/text-textures — Upload a Sharp-sanitized custom texture (Ultra Pro only)
+router.post('/text-textures', (req, res) =>
+  uploadTextTexture(req as unknown as AuthRequest, res)
+);
+
+// POST /api/brand-kit/text-textures/authorize-export — Server entitlement gate before Studio export
+router.post('/text-textures/authorize-export', (req, res) =>
+  authorizeTextureExport(req as unknown as AuthRequest, res)
+);
+
+// GET /api/brand-kit/text-textures/:id/content — Same-origin CORS-safe PNG proxy (IDOR-scoped)
+router.get('/text-textures/:id/content', (req, res) =>
+  getTextTextureContent(req as unknown as AuthRequest, res)
+);
+
+// DELETE /api/brand-kit/text-textures/:id — Delete a custom text texture
+router.delete('/text-textures/:id', (req, res) =>
+  deleteTextTexture(req as unknown as AuthRequest, res)
 );
 
 // ============================================

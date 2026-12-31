@@ -1,6 +1,9 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import LayersPanel from './LayersPanel';
-import PropertiesPanel, { type SavedTypographyStyleItem } from './PropertiesPanel';
+import PropertiesPanel, {
+  type CustomTextTextureItem,
+  type SavedTypographyStyleItem,
+} from './PropertiesPanel';
 import AIToolsPanel from './AIToolsPanel';
 import AdjustmentsPanel from './AdjustmentsPanel';
 import VideoFrameExtractor from './VideoFrameExtractor';
@@ -76,6 +79,12 @@ interface AdaptiveToolRailProps {
   onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
   onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
   onRefreshTypographyStyles?: () => Promise<{ enabled: boolean; limit: number; count: number; tier: string } | null>;
+  textureFillsEnabled?: boolean;
+  textureMode?: 'preview' | 'builtin' | 'custom';
+  customTextures?: CustomTextTextureItem[];
+  customTextureLimit?: number;
+  onUploadTextTexture?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
+  onDeleteTextTexture?: (id: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const SUGGESTION_LABELS: Record<AdaptivePanelId, string> = {
@@ -149,6 +158,12 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   onSaveTypographyStyle,
   onDeleteTypographyStyle,
   onRefreshTypographyStyles,
+  textureFillsEnabled,
+  textureMode,
+  customTextures,
+  customTextureLimit,
+  onUploadTextTexture,
+  onDeleteTextTexture,
 }) => {
   const [imageSubView, setImageSubView] = useState<'props' | 'ai'>('props');
   const contextLabel = useMemo(() => getContextLabel(selectedLayers), [selectedLayers]);
@@ -401,6 +416,12 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   onSaveTypographyStyle={onSaveTypographyStyle}
                   onDeleteTypographyStyle={onDeleteTypographyStyle}
                   onRefreshTypographyStyles={onRefreshTypographyStyles}
+                  textureFillsEnabled={textureFillsEnabled}
+                  textureMode={textureMode}
+                  customTextures={customTextures}
+                  customTextureLimit={customTextureLimit}
+                  onUploadTextTexture={onUploadTextTexture}
+                  onDeleteTextTexture={onDeleteTextTexture}
                 />
                 {selectedLayers.length === 0 && (
                   <div className="adaptive-rail__start-grid">

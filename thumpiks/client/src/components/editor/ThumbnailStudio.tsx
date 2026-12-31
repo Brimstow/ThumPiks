@@ -86,7 +86,14 @@ import type {
 import type { ExtractedFrame } from '../../services/video';
 import { config } from '../../config/environment';
 import { authDelete, authGet, authPost } from '../../utils/api';
-import PropertiesPanel, { type SavedTypographyStyleItem } from './panels/PropertiesPanel';
+import PropertiesPanel, {
+  type CustomTextTextureItem,
+  type SavedTypographyStyleItem,
+} from './panels/PropertiesPanel';
+import {
+  clearAllCustomTexturesFromCache,
+  clearCustomTextureFromCache,
+} from './canvas/textTextureCache';
 import { useTypographyFeatures } from '../../hooks/useFeatureFlags';
 import { useSubscription } from '../../hooks/useSubscription';
 import { safeCanvasToDataURL } from '../../utils/browserCompat';
@@ -213,17 +220,26 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
 
   // Subscription state for watermark enforcement
   const { shouldWatermark, watermarkFreeRemaining, refreshSubscription } = useSubscription();
-  const { canSaveStyles } = useTypographyFeatures();
+  const { canSaveStyles, canUseTextureFills } = useTypographyFeatures();
   const [savedStylesEnabled, setSavedStylesEnabled] = useState(false);
   const [savedTypographyStyles, setSavedTypographyStyles] = useState<SavedTypographyStyleItem[]>([]);
   const [savedStylesLimit, setSavedStylesLimit] = useState(0);
   const [savedStylesTier, setSavedStylesTier] = useState<string>('free');
+  const [textureFillsEnabled, setTextureFillsEnabled] = useState(false);
+  const [textureMode, setTextureMode] = useState<'preview' | 'builtin' | 'custom'>('preview');
+  const [customTextures, setCustomTextures] = useState<CustomTextTextureItem[]>([]);
+  const [customTextureLimit, setCustomTextureLimit] = useState(0);
+  const [textureExportGate, setTextureExportGate] = useState<{
+    requiredTier: 'pro' | 'ultra_pro';
+    message: string;
+  } | null>(null);
   const savedStylesMountedRef = useRef(true);
 
   useEffect(() => {
     savedStylesMountedRef.current = true;
     return () => {
       savedStylesMountedRef.current = false;
+      clearAllCustomTexturesFromCache();
     };
   }, []);
 
@@ -266,6 +282,152 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     };
   }, [canSaveStyles, refreshSavedTypographyStyles]);
 
+  const refreshTextTextures = useCallback(async () => {
+    if (!canUseTextureFills) return;
+    try {
+      const res = await authGet('/api/brand-kit/text-textures');
+      if (!res.ok || !savedStylesMountedRef.current) return;
+      const data = await res.json();
+      if (!savedStylesMountedRef.current) return;
+      setTextureFillsEnabled(Boolean(data.enabled));
+      if (data.textureMode === 'preview' || data.textureMode === 'builtin' || data.textureMode === 'custom') {
+        setTextureMode(data.textureMode);
+      }
+      setCustomTextureLimit(typeof data.customLimit === 'number' ? data.customLimit : 0);
+      setCustomTextures(Array.isArray(data.customTextures) ? data.customTextures : []);
+    } catch {
+      // Keep UI cleanly hidden on network failure
+    }
+  }, [canUseTextureFills]);
+
+  useEffect(() => {
+    if (!canUseTextureFills) return;
+    void refreshTextTextures();
+    const handleFocus = () => {
+      void refreshTextTextures();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [canUseTextureFills, refreshTextTextures]);
+
+  const handleUploadTextTexture = useCallback(async (name: string, file: File) => {
+    if (file.size > 5 * 1024 * 1024) {
+      return { ok: false, error: 'Texture file must be 5 MB or smaller.' };
+    }
+    try {
+      const imageData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await authPost('/api/brand-kit/text-textures', { name, imageData });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.texture) {
+        setCustomTextures((prev) => [data.texture as CustomTextTextureItem, ...prev]);
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        requiredTier: data.requiredTier,
+        error: data.error || 'Could not upload texture',
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
+  }, []);
+
+  const handleDeleteTextTexture = useCallback(async (textureId: string) => {
+    try {
+      const res = await authDelete(`/api/brand-kit/text-textures/${encodeURIComponent(textureId)}`);
+      if (res.ok) {
+        clearCustomTextureFromCache(textureId);
+        setCustomTextures((prev) => prev.filter((t) => t.id !== textureId));
+        // Clear dangling assetId references using latest live layersRef (never stale pre-DELETE snapshot)
+        for (const l of layersRef.current) {
+          if (
+            l.type === 'text' &&
+            l.fillTexture?.kind === 'custom' &&
+            l.fillTexture.assetId === textureId
+          ) {
+            dispatch({
+              type: 'UPDATE_LAYER',
+              layerId: l.id,
+              updates: { fillTexture: null } as Partial<TextLayer>,
+            });
+          }
+        }
+        return { ok: true };
+      }
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data.error || 'Could not delete texture' };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
+  }, [dispatch]);
+
+  const handleBeforeExportTextureGate = useCallback(
+    async (layers: Layer[]): Promise<{ allowed: boolean; message?: string }> => {
+      if (!canUseTextureFills) {
+        setTextureExportGate(null);
+        return { allowed: true };
+      }
+      // Deduplicate across ALL visible text layers (never truncate before server auth check)
+      const uniqueMap = new Map<string, NonNullable<TextLayer['fillTexture']>>();
+      for (const l of layers) {
+        if (l.type !== 'text' || l.visible === false || !l.fillTexture) continue;
+        const key =
+          l.fillTexture.kind === 'custom'
+            ? `custom:${l.fillTexture.assetId ?? ''}`
+            : `builtin:${l.fillTexture.presetId ?? ''}`;
+        if (!uniqueMap.has(key)) {
+          uniqueMap.set(key, l.fillTexture);
+        }
+      }
+      const textures = Array.from(uniqueMap.values());
+      if (textures.length === 0) {
+        setTextureExportGate(null);
+        return { allowed: true };
+      }
+      if (textures.length > 100) {
+        return { allowed: false, message: 'Too many distinct textures in document to authorize export.' };
+      }
+      try {
+        const res = await authPost('/api/brand-kit/text-textures/authorize-export', { textures });
+        if (res.ok) {
+          setTextureExportGate(null);
+          return { allowed: true };
+        }
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403 && data.code === 'FEATURE_DISABLED') {
+          setTextureExportGate(null);
+          return { allowed: true };
+        }
+        if (
+          res.status === 403 &&
+          (data.code === 'UPGRADE_REQUIRED' || data.code === 'INVALID_TEXTURE_ASSET')
+        ) {
+          const requiredTier = data.requiredTier === 'ultra_pro' ? 'ultra_pro' : 'pro';
+          const message =
+            data.error ||
+            (data.code === 'INVALID_TEXTURE_ASSET'
+              ? 'One or more custom textures are missing or deleted.'
+              : requiredTier === 'ultra_pro'
+                ? 'Exporting custom uploaded text textures requires Ultra Pro.'
+                : 'Exporting texture-masked headlines requires Creator Pro.');
+          setTextureExportGate({ requiredTier, message });
+          return { allowed: false, message };
+        }
+        return { allowed: false, message: data.error || 'Export authorization failed' };
+      } catch {
+        return { allowed: false, message: 'Could not verify export entitlement. Please retry.' };
+      }
+    },
+    [canUseTextureFills]
+  );
+
   const handleSaveTypographyStyle = useCallback(
     async (name: string, textLayer: TextLayer) => {
       try {
@@ -297,6 +459,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             curve: Math.max(-100, Math.min(100, Number(textLayer.curve ?? 0))),
             warpType: textLayer.warpType ?? 'none',
             warpIntensity: Math.max(0, Math.min(100, Number(textLayer.warpIntensity ?? 50))),
+            ...(textLayer.fillTexture ? { fillTexture: textLayer.fillTexture } : {}),
             theme: textLayer.theme === 'light' ? 'light' : 'dark',
           },
         });
@@ -1581,8 +1744,29 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     shouldWatermark,
     watermarkFreeRemaining,
     refreshSubscription,
+    onBeforeExport: handleBeforeExportTextureGate,
     getScene,
   });
+
+  const handleRemoveTexturesAndExport = useCallback(() => {
+    const stripped = state.layers.map((l) =>
+      l.type === 'text' && l.fillTexture
+        ? ({ ...l, fillTexture: null } as TextLayer)
+        : l
+    );
+    for (const l of state.layers) {
+      if (l.type === 'text' && l.fillTexture) {
+        dispatch({
+          type: 'UPDATE_LAYER',
+          layerId: l.id,
+          updates: { fillTexture: null } as Partial<TextLayer>,
+        });
+      }
+    }
+    setTextureExportGate(null);
+    setExportError(null);
+    void handleExport({ layersOverride: stripped, skipBeforeExport: true });
+  }, [state.layers, dispatch, handleExport, setExportError]);
 
   const handleSave = useCallback(async () => {
     await hookHandleSave({
@@ -2171,7 +2355,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           )}
           <button 
             className={`editor-btn ${isYouTubeMode ? 'editor-btn--youtube' : ''}`}
-            onClick={handleExport}
+            onClick={() => void handleExport()}
             disabled={isExporting}
             title={isYouTubeMode ? 'Export YouTube-ready thumbnail (JPG, max 2MB)' : 'Export thumbnail'}
             style={isYouTubeMode ? { borderColor: '#ff0000' } : undefined}
@@ -2185,7 +2369,76 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           </button>
           
           {/* Export error toast */}
-          {exportError && (
+          {textureExportGate && (
+            <div
+              role="alert"
+              style={{
+                position: 'absolute',
+                top: '100%',
+                right: '8px',
+                marginTop: '8px',
+                padding: '10px 12px',
+                backgroundColor: '#1E1B2E',
+                border: '1px solid rgba(245,158,11,0.55)',
+                color: '#FDE68A',
+                borderRadius: '8px',
+                fontSize: '12px',
+                maxWidth: '340px',
+                boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                zIndex: 110,
+                lineHeight: 1.4,
+              }}
+            >
+              <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                {textureExportGate.message}
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <a
+                  href="/dashboard/pricing"
+                  style={{
+                    color: '#0F172A',
+                    background: '#FBBF24',
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    fontWeight: 700,
+                    fontSize: 11,
+                    textDecoration: 'none',
+                  }}
+                >
+                  Upgrade to {textureExportGate.requiredTier === 'ultra_pro' ? 'Ultra Pro' : 'Creator Pro'}
+                </a>
+                <button
+                  type="button"
+                  onClick={handleRemoveTexturesAndExport}
+                  style={{
+                    color: '#E5E7EB',
+                    background: 'rgba(255,255,255,0.08)',
+                    border: '1px solid rgba(255,255,255,0.2)',
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Remove textures &amp; export free
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTextureExportGate(null)}
+                  style={{
+                    marginLeft: 'auto',
+                    background: 'none',
+                    border: 'none',
+                    cursor: 'pointer',
+                    color: '#9CA3AF',
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+          {exportError && !textureExportGate && (
             <div 
               className="editor-toolbar__export-error"
               style={{
@@ -2647,6 +2900,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     onSaveTypographyStyle={handleSaveTypographyStyle}
                     onDeleteTypographyStyle={handleDeleteTypographyStyle}
                     onRefreshTypographyStyles={refreshSavedTypographyStyles}
+                    textureFillsEnabled={canUseTextureFills && textureFillsEnabled}
+                    textureMode={textureMode}
+                    customTextures={customTextures}
+                    customTextureLimit={customTextureLimit}
+                    onUploadTextTexture={handleUploadTextTexture}
+                    onDeleteTextTexture={handleDeleteTextTexture}
                   />
                 ) : (
                   <>
@@ -2833,6 +3092,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         onSaveTypographyStyle={handleSaveTypographyStyle}
                         onDeleteTypographyStyle={handleDeleteTypographyStyle}
                         onRefreshTypographyStyles={refreshSavedTypographyStyles}
+                        textureFillsEnabled={canUseTextureFills && textureFillsEnabled}
+                        textureMode={textureMode}
+                        customTextures={customTextures}
+                        customTextureLimit={customTextureLimit}
+                        onUploadTextTexture={handleUploadTextTexture}
+                        onDeleteTextTexture={handleDeleteTextTexture}
                       />
                     </div>
                   )}

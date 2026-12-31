@@ -16,6 +16,7 @@ import type {
 } from '../types/editor.types';
 import { getSrgbContext, acquireScratchCanvas, releaseScratchCanvas } from './scratchCanvasPool';
 import { ensureFontsLoaded, renderEnhancedTextLayer } from './textRenderEngine';
+import { preloadLayerTextures } from './textTextureCache';
 import {
   renderEnhancedImageLayer,
   renderCalloutShape,
@@ -106,8 +107,16 @@ export async function renderSceneToSrgbCanvas(opts: {
 }): Promise<HTMLCanvasElement> {
   const { layers, layerOrder, width, height, backgroundColor, supersample = 2 } = opts;
 
-  // Await actual caption text fonts before painting
-  await ensureFontsLoaded(layers);
+  // Await actual caption text fonts and any custom textures before painting
+  const [, texturePreload] = await Promise.all([
+    ensureFontsLoaded(layers),
+    preloadLayerTextures(layers),
+  ]);
+  if (texturePreload.failedAssetIds.length > 0) {
+    throw new Error(
+      `Cannot export: failed to load custom texture(s): ${texturePreload.failedAssetIds.join(', ')}`
+    );
+  }
 
   // Preload all unique visible image sources in parallel (CORS-safe, report failures)
   const imageMap = new Map<string, HTMLImageElement>();

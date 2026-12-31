@@ -26,6 +26,9 @@ import {
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { isPaidSubscriptionActive } from '../subscription/subscription.config';
 import { getStorageService } from '../storage';
+import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
+import { getBrandKitService } from '../brand-kit/brand-kit.service';
+import { TextFillTextureSchema } from './text-texture.util';
 import {
   getCreditCostForTier,
   resolveModelFromTier,
@@ -3107,6 +3110,47 @@ export async function performSurgicalEdit(
       }
     }
 
+    const textureBase64ByLayerId: Record<string, string> = {};
+    if (getTypographyFeatureFlags().textureFills) {
+      const hlLayer = doc.layers.find(
+        l => (l as { id?: string }).id === 'headline-text'
+      ) as { visible?: boolean; fillTexture?: unknown } | undefined;
+      if (hlLayer?.visible !== false && hlLayer?.fillTexture) {
+        const parsedTex = TextFillTextureSchema.safeParse(hlLayer.fillTexture);
+        if (
+          parsedTex.success &&
+          parsedTex.data.kind === 'custom' &&
+          parsedTex.data.assetId
+        ) {
+          try {
+            const record = await getBrandKitService().getTextTextureForUser(
+              parsedTex.data.assetId,
+              userId
+            );
+            if (record?.url) {
+              const texBuf = await safeFetchBuffer(record.url, {
+                maxBytes: 2 * 1024 * 1024,
+                timeoutMs: 10_000,
+              });
+              textureBase64ByLayerId['headline-text'] =
+                texBuf.toString('base64');
+            }
+          } catch (texErr) {
+            logger.warn(
+              'Custom text texture fetch failed during surgical edit; falling back to base fill',
+              {
+                userId,
+                thumbnailId,
+                assetId: parsedTex.data.assetId,
+                error:
+                  texErr instanceof Error ? texErr.message : String(texErr),
+              }
+            );
+          }
+        }
+      }
+    }
+
     const renderer = deps.renderPreview ?? renderLayeredPreviewPng;
     const composited = await renderer({
       basePlateBuffer,
@@ -3114,6 +3158,9 @@ export async function performSurgicalEdit(
       ...(screenshotBuffer ? { screenshotBuffer } : {}),
       ...(logoBuffer ? { logoBuffer } : {}),
       ...(foregroundSubjectBuffer ? { foregroundSubjectBuffer } : {}),
+      ...(Object.keys(textureBase64ByLayerId).length > 0
+        ? { textureBase64ByLayerId }
+        : {}),
     });
     const previewDataUri = `data:image/png;base64,${composited.toString('base64')}`;
 

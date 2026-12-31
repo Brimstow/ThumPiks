@@ -16,7 +16,12 @@ import sharp from 'sharp';
 import { getPrisma } from '../../utils/prisma-factory';
 import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { getCurrentSubscription } from '../subscription/subscription.service';
-import { isPaidSubscriptionActive } from '../subscription/subscription.config';
+import {
+  getTypographyEntitlements,
+  isPaidSubscriptionActive,
+} from '../subscription/subscription.config';
+import { getTypographyFeatureFlags } from '../../config/feature-flags.config';
+import { extractLayerTextureRequirements } from './text-texture.util';
 import {
   applyFreemiumWatermark,
   isCleanOriginalExpired,
@@ -259,11 +264,52 @@ export async function exportThumbnailForUser(
   }
 
   const subscription = await getCurrentSubscription(userId);
-  const needsWatermark = !isPaidSubscriptionActive(subscription);
+  const paidActive = isPaidSubscriptionActive(subscription);
+  const needsWatermark = !paidActive;
   const paramsObj =
     thumbnail.parameters && typeof thumbnail.parameters === 'object'
       ? (thumbnail.parameters as Record<string, unknown>)
       : null;
+
+  // Wave 3C-2: Enforce server-side texture-fill entitlements on export
+  const docLayers = Array.isArray(
+    (paramsObj?.canvasDocument as { layers?: unknown } | undefined)?.layers
+  )
+    ? ((paramsObj?.canvasDocument as { layers: unknown[] }).layers ?? [])
+    : Array.isArray(paramsObj?.layers)
+      ? (paramsObj.layers as unknown[])
+      : [];
+  // Wave 3C-2: Enforce server-side texture-fill entitlements on export when enabled
+  // Only block edited/textured renders so unedited plain AI plates remain downloadable
+  const rasterMayContainTextures =
+    (thumbnail.editCount ?? 0) > 0 || paramsObj?.texturedRenderApplied === true;
+  if (
+    docLayers.length > 0 &&
+    rasterMayContainTextures &&
+    getTypographyFeatureFlags().textureFills
+  ) {
+    const texReq = extractLayerTextureRequirements(docLayers);
+    if (texReq.hasCustom || texReq.hasBuiltin) {
+      const texEntitlements = getTypographyEntitlements(
+        subscription?.planType,
+        paidActive
+      );
+      if (texReq.hasCustom && texEntitlements.textureFills !== 'custom') {
+        throw new ExportError(
+          403,
+          'UPGRADE_REQUIRED',
+          'Exporting custom uploaded text textures requires Ultra Pro'
+        );
+      }
+      if (texReq.hasBuiltin && texEntitlements.textureFills === 'preview') {
+        throw new ExportError(
+          403,
+          'UPGRADE_REQUIRED',
+          'Exporting texture-masked text fills requires Creator Pro'
+        );
+      }
+    }
+  }
   const isSurgicalWatermarked =
     paramsObj?.surgicalEditWatermarked === true &&
     (typeof paramsObj.surgicalEditWatermarkedEditCount !== 'number' ||

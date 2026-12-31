@@ -1,13 +1,16 @@
 import React from 'react';
 import type {
+  BuiltinTexturePresetId,
   CalloutStyle,
   ImageLayer,
   Layer,
   ShapeLayer,
+  TextFillTexture,
   TextLayer,
   TextStyleRun,
   TextWarpType,
 } from '../types/editor.types';
+import { BUILTIN_TEXTURE_PRESETS } from '../canvas/textTextureCache';
 import {
   THUMBNAIL_FONTS,
   TEXT_COLOR_PRESETS,
@@ -47,8 +50,15 @@ export interface SavedTypographyStyleItem {
     curve?: number;
     warpType?: TextWarpType;
     warpIntensity?: number;
+    fillTexture?: TextFillTexture | null;
     theme?: 'dark' | 'light';
   };
+}
+
+export interface CustomTextTextureItem {
+  id: string;
+  name: string;
+  createdAt?: string;
 }
 
 interface PropertiesPanelProps {
@@ -74,6 +84,12 @@ interface PropertiesPanelProps {
   onSaveTypographyStyle?: (name: string, textLayer: TextLayer) => Promise<{ ok: boolean; code?: string; requiredTier?: string; error?: string }>;
   onDeleteTypographyStyle?: (id: string) => Promise<{ ok: boolean; error?: string } | void>;
   onRefreshTypographyStyles?: () => Promise<{ enabled: boolean; limit: number; count: number; tier: string } | null>;
+  textureFillsEnabled?: boolean;
+  textureMode?: 'preview' | 'builtin' | 'custom';
+  customTextures?: CustomTextTextureItem[];
+  customTextureLimit?: number;
+  onUploadTextTexture?: (name: string, file: File) => Promise<{ ok: boolean; error?: string; requiredTier?: string }>;
+  onDeleteTextTexture?: (id: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const WARP_OPTIONS: Array<{ id: TextWarpType; label: string }> = [
@@ -115,12 +131,22 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onSaveTypographyStyle,
   onDeleteTypographyStyle,
   onRefreshTypographyStyles,
+  textureFillsEnabled,
+  textureMode = 'preview',
+  customTextures = [],
+  customTextureLimit = 0,
+  onUploadTextTexture,
+  onDeleteTextTexture,
 }) => {
   const [isSavingStyleOpen, setIsSavingStyleOpen] = React.useState(false);
   const [newStyleName, setNewStyleName] = React.useState('');
   const [styleError, setStyleError] = React.useState<string | null>(null);
   const [upsellTier, setUpsellTier] = React.useState<string | null>(null);
   const [isSubmittingStyle, setIsSubmittingStyle] = React.useState(false);
+  const [textureError, setTextureError] = React.useState<string | null>(null);
+  const [textureUpsell, setTextureUpsell] = React.useState<'pro' | 'ultra_pro' | null>(null);
+  const [isUploadingTexture, setIsUploadingTexture] = React.useState(false);
+  const textureFileInputRef = React.useRef<HTMLInputElement>(null);
   const toggleWordHighlight = (
     textLayer: TextLayer,
     start: number,
@@ -1203,6 +1229,297 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               </div>
             </div>
 
+            {/* Wave 3C-2: Texture-Masked Text Fills */}
+            {textureFillsEnabled && (
+              <div
+                data-testid="texture-fills-section"
+                style={{
+                  marginTop: 8,
+                  marginBottom: 8,
+                  padding: '8px',
+                  borderRadius: 8,
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  background: 'rgba(255,255,255,0.02)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginBottom: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="properties-label" style={{ margin: 0 }}>
+                      Texture Fill
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        padding: '1px 5px',
+                        borderRadius: 999,
+                        background:
+                          textureMode === 'preview'
+                            ? 'rgba(245,158,11,0.18)'
+                            : textureMode === 'custom'
+                              ? 'rgba(168,85,247,0.22)'
+                              : 'rgba(56,189,248,0.18)',
+                        color:
+                          textureMode === 'preview'
+                            ? '#FCD34D'
+                            : textureMode === 'custom'
+                              ? '#E9D5FF'
+                              : '#7DD3FC',
+                        fontWeight: 700,
+                      }}
+                    >
+                      {textureMode === 'preview'
+                        ? 'PREVIEW'
+                        : textureMode === 'custom'
+                          ? `${customTextures.length}/${customTextureLimit || 20}`
+                          : 'PRO'}
+                    </span>
+                  </div>
+                  {onUploadTextTexture && (
+                    <>
+                      <input
+                        ref={textureFileInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        style={{ display: 'none' }}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setTextureError(null);
+                          setTextureUpsell(null);
+                          setIsUploadingTexture(true);
+                          try {
+                            const label =
+                              file.name.replace(/\.[^.]+$/, '').slice(0, 32) ||
+                              'Custom Texture';
+                            const res = await onUploadTextTexture(label, file);
+                            if (!res.ok) {
+                              if (res.requiredTier === 'ultra_pro') {
+                                setTextureUpsell('ultra_pro');
+                              } else {
+                                setTextureError(res.error || 'Upload failed');
+                              }
+                            }
+                          } finally {
+                            setIsUploadingTexture(false);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="properties-chip"
+                        disabled={isUploadingTexture}
+                        style={{ padding: '2px 8px', fontSize: 10, minHeight: 22 }}
+                        onClick={() => {
+                          setTextureError(null);
+                          if (textureMode !== 'custom') {
+                            setTextureUpsell('ultra_pro');
+                            return;
+                          }
+                          textureFileInputRef.current?.click();
+                        }}
+                      >
+                        {isUploadingTexture ? 'Uploading...' : '+ Upload Texture'}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {textureUpsell && (
+                  <div
+                    role="status"
+                    style={{
+                      padding: '6px 8px',
+                      marginBottom: 6,
+                      borderRadius: 6,
+                      border: '1px solid rgba(245,158,11,0.4)',
+                      background: 'rgba(245,158,11,0.08)',
+                      fontSize: 10,
+                      color: '#FDE68A',
+                    }}
+                  >
+                    {textureUpsell === 'ultra_pro'
+                      ? 'Custom texture uploads require Ultra Pro. '
+                      : 'Exporting texture fills requires Creator Pro. '}
+                    <a
+                      href="/dashboard/pricing"
+                      style={{ color: '#38BDF8', textDecoration: 'underline', fontWeight: 600 }}
+                    >
+                      Upgrade Plan
+                    </a>
+                  </div>
+                )}
+
+                {textureError && (
+                  <div style={{ color: '#FCA5A5', fontSize: 10, marginBottom: 6 }}>
+                    {textureError}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 6 }}>
+                  <button
+                    type="button"
+                    className={`properties-chip ${!textLayer.fillTexture ? 'properties-chip--active' : ''}`}
+                    style={{ fontSize: 10, padding: '3px 7px' }}
+                    onClick={() =>
+                      onUpdateLayer(textLayer.id, {
+                        fillTexture: null,
+                      } as Partial<TextLayer>)
+                    }
+                  >
+                    None
+                  </button>
+                  {BUILTIN_TEXTURE_PRESETS.map((preset) => {
+                    const isActive =
+                      textLayer.fillTexture?.kind === 'builtin' &&
+                      textLayer.fillTexture.presetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`properties-chip ${isActive ? 'properties-chip--active' : ''}`}
+                        style={{
+                          fontSize: 10,
+                          padding: '3px 7px',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                        }}
+                        onClick={() => {
+                          const next: Partial<TextLayer> = {
+                            fillTexture: {
+                              kind: 'builtin',
+                              presetId: preset.id as BuiltinTexturePresetId,
+                              scale: textLayer.fillTexture?.scale ?? 1,
+                            },
+                          };
+                          if (
+                            preset.darkBase &&
+                            (!textLayer.strokeWidth || textLayer.strokeWidth === 0)
+                          ) {
+                            next.strokeWidth = 6;
+                            next.stroke = preset.defaultStroke;
+                            next.outerStroke = true;
+                          }
+                          onUpdateLayer(textLayer.id, next);
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 3,
+                            background: preset.swatchGradient,
+                            border: '1px solid rgba(255,255,255,0.3)',
+                            display: 'inline-block',
+                          }}
+                        />
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {customTextures.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 6 }}>
+                    {customTextures.map((tex) => {
+                      const isActive =
+                        textLayer.fillTexture?.kind === 'custom' &&
+                        textLayer.fillTexture.assetId === tex.id;
+                      return (
+                        <div key={tex.id} style={{ position: 'relative', display: 'inline-flex' }}>
+                          <button
+                            type="button"
+                            className={`properties-chip ${isActive ? 'properties-chip--active' : ''}`}
+                            style={{ fontSize: 10, padding: '3px 18px 3px 7px' }}
+                            onClick={() =>
+                              onUpdateLayer(textLayer.id, {
+                                fillTexture: {
+                                  kind: 'custom',
+                                  assetId: tex.id,
+                                  scale: textLayer.fillTexture?.scale ?? 1,
+                                },
+                              } as Partial<TextLayer>)
+                            }
+                            title={`Apply custom texture: ${tex.name}`}
+                          >
+                            {tex.name}
+                          </button>
+                          {onDeleteTextTexture && (
+                            <button
+                              type="button"
+                              aria-label={`Delete texture ${tex.name}`}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setTextureError(null);
+                                const res = await onDeleteTextTexture(tex.id);
+                                if (!res.ok) {
+                                  setTextureError(res.error || 'Could not delete texture');
+                                }
+                              }}
+                              style={{
+                                position: 'absolute',
+                                top: 2,
+                                right: 3,
+                                background: 'transparent',
+                                border: 'none',
+                                color: '#E5E7EB',
+                                fontSize: 10,
+                                cursor: 'pointer',
+                                padding: 0,
+                                lineHeight: 1,
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {textLayer.fillTexture && (
+                  <div className="properties-row" style={{ marginTop: 4, marginBottom: 0 }}>
+                    <span className="properties-label" style={{ fontSize: 10 }}>
+                      Scale
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1 }}>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.5}
+                        step={0.1}
+                        value={textLayer.fillTexture.scale ?? 1}
+                        onChange={(e) => {
+                          const scale = Math.max(
+                            0.5,
+                            Math.min(2.5, parseFloat(e.target.value) || 1)
+                          );
+                          if (!textLayer.fillTexture) return;
+                          onUpdateLayer(textLayer.id, {
+                            fillTexture: { ...textLayer.fillTexture, scale },
+                          } as Partial<TextLayer>);
+                        }}
+                        style={{ flex: 1 }}
+                      />
+                      <span style={{ fontSize: 10, color: '#9ca3af', minWidth: 28, textAlign: 'right' }}>
+                        {(textLayer.fillTexture.scale ?? 1).toFixed(1)}×
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Lift & Hard Sticker Shadows */}
             <div className="properties-row">
               <span className="properties-label">Effects</span>
@@ -1575,6 +1892,7 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                                 curve: d.curve ?? 0,
                                 warpType: d.warpType ?? 'none',
                                 warpIntensity: d.warpIntensity ?? 50,
+                                fillTexture: d.fillTexture ?? null,
                                 theme: d.theme ?? 'dark',
                               } as Partial<TextLayer>)
                             }

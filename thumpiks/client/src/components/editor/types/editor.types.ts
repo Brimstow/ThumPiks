@@ -204,6 +204,22 @@ export interface TextFillGradient {
   bottom: string;
 }
 
+export type BuiltinTexturePresetId =
+  | 'gold-foil'
+  | 'brushed-chrome'
+  | 'magma-fire'
+  | 'carbon-fiber'
+  | 'distressed-paper'
+  | 'neon-holo';
+
+export interface TextFillTexture {
+  kind: 'builtin' | 'custom';
+  presetId?: BuiltinTexturePresetId;
+  assetId?: string;
+  /** Tile scale factor in [0.5, 2.5], defaults to 1.0 */
+  scale?: number;
+}
+
 export interface TextExtrude3d {
   depth: number;
   dx: number;
@@ -324,6 +340,8 @@ export interface TextLayer extends BaseLayer {
   styleRuns?: TextStyleRun[];
   /** Optional vertical gradient fill (top -> bottom) */
   fillGradient?: TextFillGradient;
+  /** Optional Wave 3C-2 texture-masked headline fill (built-in or Ultra Pro custom) */
+  fillTexture?: TextFillTexture | null;
   /** Optional stacked 3D block extrusion */
   extrude3d?: TextExtrude3d | null;
   /** Scale each wrapped line independently to fill box width */
