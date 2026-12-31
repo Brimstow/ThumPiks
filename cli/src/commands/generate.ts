@@ -26,6 +26,7 @@ export interface GenerateOptions {
   screenshot?: string;
   inspire?: string;
   headline?: string;
+  noText?: boolean;
   flat?: boolean;
 }
 
@@ -178,6 +179,7 @@ export async function runGenerate(
     ...(options.projectId ? { projectId: options.projectId } : {}),
     ...(options.brandKit !== undefined ? { brandKit: options.brandKit } : {}),
     ...(options.headline ? { headline: options.headline } : {}),
+    ...(options.noText ? { noText: true } : {}),
     ...(Object.keys(assets).length > 0 ? { assets } : {}),
   };
 

@@ -62,6 +62,7 @@ interface AdaptiveToolRailProps {
   onAddScrim: (targetTextLayer?: TextLayer) => void;
   onAddFrameBorder?: () => void;
   onAddHeaderBar?: () => void;
+  onAddSocialCard?: () => void;
   onToggleTheme?: (textLayer: TextLayer) => void;
   onToggleBehindSubject?: (textLayer: TextLayer) => void;
   isMattingSubject?: boolean;
@@ -127,6 +128,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
   onAddScrim,
   onAddFrameBorder,
   onAddHeaderBar,
+  onAddSocialCard,
   onToggleTheme,
   onToggleBehindSubject,
   isMattingSubject,
@@ -371,6 +373,7 @@ export const AdaptiveToolRail: React.FC<AdaptiveToolRailProps> = ({
                   onAddScrim={onAddScrim}
                   onAddFrameBorder={onAddFrameBorder}
                   onAddHeaderBar={onAddHeaderBar}
+                  onAddSocialCard={onAddSocialCard}
                   onToggleTheme={onToggleTheme}
                   onToggleBehindSubject={onToggleBehindSubject}
                   isMattingSubject={isMattingSubject}

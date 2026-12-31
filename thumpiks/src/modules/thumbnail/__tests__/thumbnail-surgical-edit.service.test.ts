@@ -2669,4 +2669,930 @@ describe('thumbnail-surgical-edit.service', () => {
     });
     expect(ok.statusCode).toBe(200);
   });
+
+  it('supports Wave 3A fonts (expected weights) and arrow-curved / arrow-hand-drawn callout scopes', async () => {
+    for (const [fontFamily, expectedWeight] of [
+      ['Black Ops One', 400],
+      ['Chakra Petch', 700],
+      ['JetBrains Mono', 800],
+      ['Permanent Marker', 400],
+    ] as const) {
+      mockFindFirst.mockResolvedValueOnce({
+        id: `t-w3a-${fontFamily}`,
+        userId: 'u1',
+        imageUrl: sampleUri,
+        displayImageUrl: sampleUri,
+        parameters: {
+          layered: true,
+          canvasDocument: {
+            schemaVersion: 1,
+            canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+            layers: [
+              {
+                id: 'bg-plate',
+                name: 'Background Plate',
+                type: 'image',
+                src: sampleUri,
+                visible: true,
+                locked: false,
+                opacity: 100,
+                blendMode: 'normal',
+                transform: {
+                  x: 0,
+                  y: 0,
+                  width: 1280,
+                  height: 720,
+                  rotation: 0,
+                  scaleX: 1,
+                  scaleY: 1,
+                  skewX: 0,
+                  skewY: 0,
+                },
+              },
+              {
+                id: 'headline-text',
+                name: 'Headline Text',
+                type: 'text',
+                content: '00:47',
+                fontFamily: 'Anton',
+                fontWeight: 400,
+                fill: '#FFFFFF',
+                visible: true,
+                locked: false,
+                opacity: 100,
+                blendMode: 'normal',
+                transform: {
+                  x: 56,
+                  y: 120,
+                  width: 500,
+                  height: 220,
+                  rotation: 0,
+                  scaleX: 1,
+                  scaleY: 1,
+                  skewX: 0,
+                  skewY: 0,
+                },
+              },
+            ],
+            layerOrder: ['bg-plate', 'headline-text'],
+          },
+          generationManifest: {
+            textLane: 'left-third',
+            textPreset: 'beast',
+            headline: '00:47',
+          },
+        },
+      });
+      const res = await performSurgicalEdit('u1', `t-w3a-${fontFamily}`, {
+        scope: 'text',
+        fontFamily,
+      });
+      expect(res.statusCode).toBe(200);
+      const update =
+        mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+      const hl = update.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'headline-text'
+      );
+      expect(hl.fontFamily).toBe(fontFamily);
+      expect(hl.fontWeight).toBe(expectedWeight);
+    }
+
+    for (const style of ['arrow-curved', 'arrow-hand-drawn'] as const) {
+      mockFindFirst.mockResolvedValueOnce({
+        id: `t-w3a-${style}`,
+        userId: 'u1',
+        imageUrl: sampleUri,
+        displayImageUrl: sampleUri,
+        parameters: {
+          layered: true,
+          canvasDocument: {
+            schemaVersion: 1,
+            canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+            layers: [
+              {
+                id: 'bg-plate',
+                name: 'Background Plate',
+                type: 'image',
+                src: sampleUri,
+                visible: true,
+                locked: false,
+                opacity: 100,
+                blendMode: 'normal',
+                transform: {
+                  x: 0,
+                  y: 0,
+                  width: 1280,
+                  height: 720,
+                  rotation: 0,
+                  scaleX: 1,
+                  scaleY: 1,
+                  skewX: 0,
+                  skewY: 0,
+                },
+              },
+            ],
+            layerOrder: ['bg-plate'],
+          },
+          generationManifest: {
+            textLane: 'left-third',
+            textPreset: 'beast',
+          },
+        },
+      });
+      const calloutRes = await performSurgicalEdit('u1', `t-w3a-${style}`, {
+        scope: 'callout',
+        calloutStyle: style,
+      });
+      expect(calloutRes.statusCode).toBe(200);
+      const update =
+        mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+      const callout = update.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'callout-shape'
+      );
+      expect(callout.calloutStyle).toBe(style);
+      expect(callout.shapeType).toBe('arrow');
+      expect(callout.calloutDirection).toBe('left-to-right');
+      expect(callout.stroke).toBe('#0A0A0A');
+    }
+  });
+
+  it('supports Wave 3B social-card create/update/remove and textMode none', async () => {
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-w3b-card',
+      userId: 'u1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+        generationManifest: { textLane: 'left-third', textPreset: 'beast' },
+      },
+    });
+    const created = await performSurgicalEdit('u1', 't-w3b-card', {
+      scope: 'social-card',
+      author: 'Jordan',
+      handle: '@jordan',
+      quote: 'Shipped it in one hour.',
+      theme: 'light',
+      badgeLabel: 'QUOTE',
+      verified: true,
+    });
+    expect(created.statusCode).toBe(200);
+    const createdUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const card = createdUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'social-card'
+    );
+    expect(card.socialCardConfig.quote).toBe('Shipped it in one hour.');
+    expect(card.socialCardConfig.verified).toBe(true);
+
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-w3b-zero',
+      userId: 'u1',
+      imageUrl: sampleUri,
+      displayImageUrl: sampleUri,
+      parameters: {
+        layered: true,
+        canvasDocument: {
+          schemaVersion: 1,
+          canvas: { width: 1280, height: 720, backgroundColor: '#05070B' },
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Background Plate',
+              type: 'image',
+              src: sampleUri,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'adaptive-scrim',
+              name: 'Contrast Scrim',
+              type: 'shape',
+              shapeType: 'rectangle',
+              fill: '#05070B',
+              stroke: 'transparent',
+              strokeWidth: 0,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'OLD',
+              fontFamily: 'Anton',
+              fontWeight: 400,
+              fill: '#FFFFFF',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 56,
+                y: 120,
+                width: 500,
+                height: 220,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'adaptive-scrim', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'OLD',
+        },
+      },
+    });
+    const zeroRes = await performSurgicalEdit('u1', 't-w3b-zero', {
+      scope: 'text',
+      textMode: 'none',
+    });
+    expect(zeroRes.statusCode).toBe(200);
+    const zUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const zLayers = zUpdate.data.parameters.canvasDocument.layers;
+    expect(
+      zLayers.find((l: { id: string }) => l.id === 'headline-text')
+    ).toBeUndefined();
+    expect(
+      zLayers.find((l: { id: string }) => l.id === 'adaptive-scrim')
+    ).toBeUndefined();
+    expect(zUpdate.data.parameters.generationManifest.headline).toBeUndefined();
+  });
+
+  it('places newly created social-card clear of a left-third headline when x/y are omitted', async () => {
+    const headlineRect = { x: 56, y: 180, width: 480, height: 200 };
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-w3b-card-pos',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'headline-text',
+              name: 'Headline Text',
+              type: 'text',
+              content: 'LEFT HEADLINE',
+              fontFamily: 'Black Ops One',
+              fontSize: 80,
+              fontWeight: 400,
+              fill: '#FFFFFF',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                ...headlineRect,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'headline-text'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'LEFT HEADLINE',
+        },
+      },
+    });
+    const res = await performSurgicalEdit('u1', 't-w3b-card-pos', {
+      scope: 'social-card',
+      author: 'Alex Rivera',
+      handle: '@alexbuilds',
+      quote: 'Zero overlap verified.',
+      theme: 'light',
+      badgeLabel: 'PROOF',
+      verified: true,
+    });
+    expect(res.statusCode).toBe(200);
+    const update =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const card = update.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'social-card'
+    );
+    expect(card).toBeDefined();
+    const ct = card.transform;
+    const overlapX = Math.max(
+      0,
+      Math.min(ct.x + ct.width, headlineRect.x + headlineRect.width) -
+        Math.max(ct.x, headlineRect.x)
+    );
+    const overlapY = Math.max(
+      0,
+      Math.min(ct.y + ct.height, headlineRect.y + headlineRect.height) -
+        Math.max(ct.y, headlineRect.y)
+    );
+    expect(overlapX * overlapY).toBe(0);
+  });
+
+  it('preserves arrow direction/bend on callout edit, allows clearing handle, and returns 400 on empty textMode headline or missing quote', async () => {
+    // 1. Preserve right-to-left arrow direction & bend when editing color only
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-qodo-arrow',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'callout-shape',
+              name: 'Curved Arrow',
+              type: 'shape',
+              shapeType: 'arrow',
+              calloutStyle: 'arrow-curved',
+              calloutDirection: 'right-to-left',
+              curveBend: -0.36,
+              fill: '#FF2E2E',
+              stroke: '#0A0A0A',
+              strokeWidth: 4,
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 610,
+                y: 220,
+                width: 240,
+                height: 130,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'callout-shape'],
+        },
+        generationManifest: {
+          textLane: 'right-third',
+          textPreset: 'beast',
+          headline: 'H',
+        },
+      },
+    });
+    const arrowRes = await performSurgicalEdit('u1', 't-qodo-arrow', {
+      scope: 'callout',
+      calloutStyle: 'arrow-hand-drawn',
+      color: '#FFD600',
+    });
+    expect(arrowRes.statusCode).toBe(200);
+    const aUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const updatedArrow = aUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'callout-shape'
+    );
+    expect(updatedArrow.calloutDirection).toBe('right-to-left');
+    expect(updatedArrow.curveBend).toBe(-0.36);
+    expect(updatedArrow.transform.x).toBe(610);
+
+    // 2. Clearing handle with empty string "" removes handle from socialCardConfig
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-qodo-handle',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'social-card',
+              name: 'Social Quote Card',
+              type: 'shape',
+              shapeType: 'rectangle',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 700,
+                y: 64,
+                width: 520,
+                height: 230,
+                rotation: -2,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: {
+                author: 'Alex',
+                handle: '@alex',
+                quote: 'Keep quote',
+                theme: 'light',
+                verified: true,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'social-card'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'H',
+        },
+      },
+    });
+    const clearHandleRes = await performSurgicalEdit('u1', 't-qodo-handle', {
+      scope: 'social-card',
+      handle: '',
+    });
+    expect(clearHandleRes.statusCode).toBe(200);
+    const hUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const updatedCard = hUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'social-card'
+    );
+    expect(updatedCard.socialCardConfig.handle).toBeUndefined();
+
+    // 3. Creating social-card without quote returns 400
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-qodo-noquote',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [],
+          layerOrder: [],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'H',
+        },
+      },
+    });
+    const noQuoteRes = await performSurgicalEdit('u1', 't-qodo-noquote', {
+      scope: 'social-card',
+      author: 'No Quote Author',
+    });
+    expect(noQuoteRes.statusCode).toBe(400);
+
+    // 4. Restoring textMode: 'headline' on a zero-text doc without text returns 400
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-qodo-empty-hl',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [],
+          layerOrder: [],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: '',
+        },
+      },
+    });
+    const emptyHlRes = await performSurgicalEdit('u1', 't-qodo-empty-hl', {
+      scope: 'text',
+      textMode: 'headline',
+    });
+    expect(emptyHlRes.statusCode).toBe(400);
+  });
+
+  it('handles geometry-only social-card moves, zero-text removes social-card & persists textMode, blocks title resurrection, and recreates adaptive-scrim on restore', async () => {
+    // 1. Geometry-only social-card move succeeds and keeps existing quote
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-geom',
+      userId: 'u1',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'social-card',
+              name: 'Social Quote Card',
+              type: 'shape',
+              shapeType: 'rectangle',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 700,
+                y: 64,
+                width: 520,
+                height: 230,
+                rotation: -2,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: {
+                author: 'Alex',
+                quote: 'Keep me here.',
+                theme: 'light',
+                verified: true,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate', 'social-card'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'H',
+        },
+      },
+    });
+    const geomRes = await performSurgicalEdit('u1', 't-pr54-geom', {
+      scope: 'social-card',
+      x: 0.1,
+      y: 0.2,
+    });
+    expect(geomRes.statusCode).toBe(200);
+    const geomUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    const movedCard = geomUpdate.data.parameters.canvasDocument.layers.find(
+      (l: { id: string }) => l.id === 'social-card'
+    );
+    expect(movedCard.transform.x).toBe(Math.round(0.1 * 1280));
+    expect(movedCard.socialCardConfig.quote).toBe('Keep me here.');
+
+    // 2. textMode: 'none' removes social-card (including duplicates) and persists manifest.textMode = 'none'
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-zerotext',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'adaptive-scrim',
+              name: 'Contrast Scrim',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+            {
+              id: 'social-card',
+              name: 'Social Quote Card',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 600,
+                y: 64,
+                width: 520,
+                height: 230,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: { author: 'A', quote: 'Gone', theme: 'light' },
+            },
+            {
+              id: 'social-card-copy-1',
+              name: 'Social Quote Card Copy',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 600,
+                y: 320,
+                width: 520,
+                height: 230,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+              socialCardConfig: {
+                author: 'B',
+                quote: 'Also gone',
+                theme: 'dark',
+              },
+            },
+          ],
+          layerOrder: [
+            'bg-plate',
+            'adaptive-scrim',
+            'social-card',
+            'social-card-copy-1',
+          ],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          headline: 'OLD',
+        },
+      },
+    });
+    const zeroRes = await performSurgicalEdit('u1', 't-pr54-zerotext', {
+      scope: 'text',
+      textMode: 'none',
+    });
+    expect(zeroRes.statusCode).toBe(200);
+    const zUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(zUpdate.data.parameters.generationManifest.textMode).toBe('none');
+    expect(zUpdate.data.parameters.canvasDocument.layerOrder).toEqual([
+      'bg-plate',
+    ]);
+
+    // 3. Subsequent typography-only edit on zero-text doc does NOT resurrect thumbnail.title
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-no-resurrect',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [],
+          layerOrder: [],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          textMode: 'none',
+        },
+      },
+    });
+    const noResurrect = await performSurgicalEdit('u1', 't-pr54-no-resurrect', {
+      scope: 'text',
+      fontFamily: 'Anton',
+    });
+    expect(noResurrect.statusCode).toBe(400);
+
+    // 4. Explicit text restore recreates adaptive-scrim right after bg-plate and sets textMode = 'headline'
+    mockFindFirst.mockResolvedValueOnce({
+      id: 't-pr54-restore-scrim',
+      userId: 'u1',
+      title: 'DO NOT RESURRECT',
+      imageUrl: 'https://res.cloudinary.com/demo/old.png',
+      parameters: {
+        canvasDocument: {
+          width: 1280,
+          height: 720,
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'bg-plate',
+              name: 'Base Plate',
+              type: 'image',
+              src: 'https://res.cloudinary.com/demo/plate.png',
+              visible: true,
+              locked: false,
+              opacity: 100,
+              blendMode: 'normal',
+              transform: {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                scaleX: 1,
+                scaleY: 1,
+                skewX: 0,
+                skewY: 0,
+              },
+            },
+          ],
+          layerOrder: ['bg-plate'],
+        },
+        generationManifest: {
+          textLane: 'left-third',
+          textPreset: 'beast',
+          textMode: 'none',
+        },
+      },
+    });
+    const restoreRes = await performSurgicalEdit('u1', 't-pr54-restore-scrim', {
+      scope: 'text',
+      textMode: 'headline',
+      text: 'BACK AGAIN',
+    });
+    expect(restoreRes.statusCode).toBe(200);
+    const rUpdate =
+      mockUpdateMany.mock.calls[mockUpdateMany.mock.calls.length - 1]?.[0];
+    expect(rUpdate.data.parameters.generationManifest.textMode).toBe(
+      'headline'
+    );
+    expect(
+      rUpdate.data.parameters.canvasDocument.layers.find(
+        (l: { id: string }) => l.id === 'adaptive-scrim'
+      )
+    ).toBeDefined();
+    expect(rUpdate.data.parameters.canvasDocument.layerOrder[1]).toBe(
+      'adaptive-scrim'
+    );
+  });
 });

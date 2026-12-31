@@ -406,5 +406,117 @@ describe('parseCliArgs (two-stage node:util parseArgs)', () => {
         parseCliArgs(['edit', 'thumb-1', '--scope', 'text', '--theme', 'neon']),
       (err: unknown) => err instanceof CliError && err.exitCode === EXIT_CODES.USAGE
     );
+
+    for (const font of [
+      'Black Ops One',
+      'Chakra Petch',
+      'JetBrains Mono',
+      'Permanent Marker',
+    ]) {
+      const fEd = parseCliArgs([
+        'edit',
+        'thumb-1',
+        '--scope',
+        'text',
+        '--font-family',
+        font,
+      ]);
+      assert.equal(fEd.kind, 'command');
+      if (fEd.kind === 'command' && fEd.command === 'edit') {
+        assert.equal((fEd.options as Record<string, unknown>).fontFamily, font);
+      }
+    }
+
+    for (const style of ['arrow-curved', 'arrow-hand-drawn']) {
+      const cEd = parseCliArgs([
+        'edit',
+        'thumb-1',
+        '--scope',
+        'callout',
+        '--callout-style',
+        style,
+      ]);
+      assert.equal(cEd.kind, 'command');
+      if (cEd.kind === 'command' && cEd.command === 'edit') {
+        assert.equal(
+          (cEd.options as Record<string, unknown>).calloutStyle,
+          style
+        );
+      }
+    }
+
+    const noTextGen = parseCliArgs([
+      'generate',
+      '--prompt',
+      'Giant wagyu steak cooking challenge',
+      '--no-text',
+    ]);
+    assert.equal(noTextGen.kind, 'command');
+    if (noTextGen.kind === 'command' && noTextGen.command === 'generate') {
+      assert.equal((noTextGen.options as Record<string, unknown>).noText, true);
+    }
+
+    const cardEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'social-card',
+      '--author',
+      'Alex',
+      '--handle',
+      '@alex',
+      '--quote',
+      'This changed everything.',
+      '--badge-label',
+      'QUOTE',
+      '--verified',
+    ]);
+    assert.equal(cardEd.kind, 'command');
+    if (cardEd.kind === 'command' && cardEd.command === 'edit') {
+      const opts = cardEd.options as Record<string, unknown>;
+      assert.equal(opts.author, 'Alex');
+      assert.equal(opts.handle, '@alex');
+      assert.equal(opts.quote, 'This changed everything.');
+      assert.equal(opts.badgeLabel, 'QUOTE');
+      assert.equal(opts.verified, true);
+    }
+
+    const zeroEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'text',
+      '--text-mode',
+      'none',
+    ]);
+    assert.equal(zeroEd.kind, 'command');
+    if (zeroEd.kind === 'command' && zeroEd.command === 'edit') {
+      assert.equal((zeroEd.options as Record<string, unknown>).textMode, 'none');
+    }
+
+    const noVerEd = parseCliArgs([
+      'edit',
+      'thumb-1',
+      '--scope',
+      'social-card',
+      '--no-verified',
+    ]);
+    assert.equal(noVerEd.kind, 'command');
+    if (noVerEd.kind === 'command' && noVerEd.command === 'edit') {
+      assert.equal((noVerEd.options as Record<string, unknown>).verified, false);
+    }
+
+    assert.throws(
+      () =>
+        parseCliArgs([
+          'edit',
+          'thumb-1',
+          '--scope',
+          'social-card',
+          '--verified',
+          '--no-verified',
+        ]),
+      /Cannot pass both --verified and --no-verified/
+    );
   });
 });

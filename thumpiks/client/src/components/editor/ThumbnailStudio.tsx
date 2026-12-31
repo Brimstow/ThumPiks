@@ -904,11 +904,23 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   }, [handleIngestBlobAsLayer]);
 
   const handleAddCallout = useCallback((style: CalloutStyle) => {
-    const w = style === 'strikethrough' ? 260 : style === 'marker-box' ? 320 : 220;
-    const h = style === 'circle-highlight' ? 180 : style === 'marker-box' ? 96 : 120;
+    const isPointerArrow = style === 'arrow-curved' || style === 'arrow-hand-drawn';
+    const w = style === 'strikethrough' ? 260 : style === 'marker-box' ? 320 : isPointerArrow ? 240 : 220;
+    const h = style === 'circle-highlight' ? 180 : style === 'marker-box' ? 96 : isPointerArrow ? 130 : 120;
     const layer: ShapeLayer = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-      name: style === 'arrow-bold' ? 'Arrow Callout' : style === 'circle-highlight' ? 'Circle Highlight' : style === 'strikethrough' ? 'Strike-Through' : 'Marker Box',
+      name:
+        style === 'arrow-bold'
+          ? 'Arrow Callout'
+          : style === 'arrow-curved'
+            ? 'Curved Arrow'
+            : style === 'arrow-hand-drawn'
+              ? 'Marker Arrow'
+              : style === 'circle-highlight'
+                ? 'Circle Highlight'
+                : style === 'strikethrough'
+                  ? 'Strike-Through'
+                  : 'Marker Box',
       type: 'shape',
       visible: true,
       locked: false,
@@ -926,11 +938,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         skewY: 0,
       },
       effects: [],
-      shapeType: style === 'circle-highlight' ? 'ellipse' : style === 'arrow-bold' ? 'arrow' : 'rectangle',
-      fill: style === 'marker-box' ? '#FFD600' : '#FF2E2E',
-      stroke: '#FFFFFF',
-      strokeWidth: style === 'marker-box' ? 0 : 6,
+      shapeType: style === 'circle-highlight' ? 'ellipse' : style === 'arrow-bold' || isPointerArrow ? 'arrow' : 'rectangle',
+      fill: style === 'marker-box' || style === 'arrow-hand-drawn' ? '#FFD600' : '#FF2E2E',
+      stroke: isPointerArrow ? '#0A0A0A' : '#FFFFFF',
+      strokeWidth: style === 'marker-box' ? 0 : isPointerArrow ? 4 : 6,
       calloutStyle: style,
+      ...(isPointerArrow ? { calloutDirection: 'left-to-right' as const, curveBend: 0.36 } : {}),
     };
     dispatch({ type: 'ADD_LAYER', layer });
     openPanelTab('properties');
@@ -1077,6 +1090,139 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     orderWithout.splice(Math.min(2, orderWithout.length), 0, headerLayer.id);
     dispatch({ type: 'REORDER_LAYERS', layerIds: orderWithout });
   }, [state.layers, state.layerOrder, state.canvas.width, dispatch]);
+
+  const handleAddSocialCard = useCallback(() => {
+    const existing = state.layers.find((l) => l.id === 'social-card');
+    if (existing) {
+      dispatch({ type: 'UPDATE_LAYER', layerId: existing.id, updates: { visible: true } });
+      dispatch({ type: 'SET_SELECTION', selection: { layerIds: [existing.id] } });
+      openPanelTab('properties');
+      return;
+    }
+    const cw = state.canvas.width;
+    const ch = state.canvas.height;
+    const cardW = Math.max(1, Math.min(520, cw > 32 ? cw - 32 : cw));
+    const cardH = Math.max(1, Math.min(230, ch > 32 ? ch - 32 : ch));
+    const marginX = Math.min(16, Math.max(0, Math.floor((cw - cardW) / 2)));
+    const marginY = Math.min(16, Math.max(0, Math.floor((ch - cardH) / 2)));
+    const obstacles: Array<{ x: number; y: number; width: number; height: number; weight: number }> = [];
+    let headlineRect: { x: number; y: number; width: number; height: number } | null = null;
+    for (const l of state.layers) {
+      if (!l.visible) continue;
+      const t = l.transform;
+      const r = { x: t.x, y: t.y, width: t.width * (t.scaleX || 1), height: t.height * (t.scaleY || 1) };
+      if (r.width <= 0 || r.height <= 0) continue;
+      const isHeadline = l.id === 'headline-text';
+      const isSubBadge = l.id === 'sub-badge';
+      const isCallout =
+        l.id.startsWith('callout') ||
+        (l.type === 'shape' && Boolean((l as ShapeLayer).calloutStyle));
+      if (isHeadline) {
+        headlineRect = r;
+        obstacles.push({ ...r, weight: 2.0 });
+      } else if (isSubBadge || isCallout) {
+        obstacles.push({ ...r, weight: 1.5 });
+      } else if (!headlineRect && l.type === 'text' && !isSubBadge) {
+        headlineRect = r;
+        obstacles.push({ ...r, weight: 2.0 });
+      }
+    }
+    const candidates: Array<{ x: number; y: number }> = headlineRect
+      ? headlineRect.width > cw * 0.55
+        ? headlineRect.y + headlineRect.height / 2 < ch / 2
+          ? [
+              { x: 48, y: ch - cardH - 64 },
+              { x: Math.round((cw - cardW) / 2), y: ch - cardH - 64 },
+              { x: cw - cardW - 48, y: Math.round((ch - cardH) / 2) },
+            ]
+          : [
+              { x: 48, y: 56 },
+              { x: Math.round((cw - cardW) / 2), y: 56 },
+              { x: cw - cardW - 48, y: 56 },
+            ]
+        : headlineRect.x + headlineRect.width / 2 < cw / 2
+          ? [
+              { x: cw - cardW - 48, y: 64 },
+              { x: cw - cardW - 48, y: Math.round((ch - cardH) / 2) },
+              { x: Math.round((cw - cardW) / 2), y: 56 },
+              { x: 48, y: ch - cardH - 56 },
+            ]
+          : [
+              { x: 48, y: ch - cardH - 64 },
+              { x: 48, y: 64 },
+              { x: 48, y: Math.round((ch - cardH) / 2) },
+            ]
+      : [{ x: Math.round((cw - cardW) / 2), y: Math.round((ch - cardH) / 2) }];
+
+    const overlapArea = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number }
+    ) => {
+      const ox = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+      const oy = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+      return ox * oy;
+    };
+
+    let bestX = Math.round((cw - cardW) / 2);
+    let bestY = Math.round((ch - cardH) / 2);
+    let bestScore = Infinity;
+    candidates.forEach((cand, idx) => {
+      const cx = Math.max(marginX, Math.min(cw - cardW - marginX, cand.x));
+      let cy = Math.max(marginY, Math.min(ch - cardH - marginY, cand.y));
+      if (cx + cardW > cw - 220 && cy + cardH > ch - 120) {
+        cy = Math.max(marginY, ch - 120 - cardH - marginY);
+      }
+      const rect = { x: cx, y: cy, width: cardW, height: cardH };
+      let score = idx * 0.01;
+      for (const obs of obstacles) {
+        score += overlapArea(rect, obs) * obs.weight;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = cx;
+        bestY = cy;
+      }
+    });
+
+    const cardLayer: ShapeLayer = {
+      id: 'social-card',
+      name: 'Social Quote Card',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 100,
+      blendMode: 'normal',
+      transform: {
+        x: bestX,
+        y: bestY,
+        width: cardW,
+        height: cardH,
+        rotation: -2,
+        scaleX: 1,
+        scaleY: 1,
+        skewX: 0,
+        skewY: 0,
+      },
+      effects: [],
+      shapeType: 'rectangle',
+      fill: '#FFFFFF',
+      stroke: '#E2E8F0',
+      strokeWidth: 2,
+      cornerRadius: 20,
+      socialCardConfig: {
+        author: 'Creator',
+        handle: '@creator',
+        quote: 'This changes everything.',
+        theme: 'light',
+        badgeLabel: 'QUOTE',
+        verified: true,
+        accentColor: '#0EA5E9',
+      },
+    };
+    dispatch({ type: 'ADD_LAYER', layer: cardLayer });
+    dispatch({ type: 'SET_SELECTION', selection: { layerIds: [cardLayer.id] } });
+    openPanelTab('properties');
+  }, [state.layers, state.canvas.width, state.canvas.height, dispatch, openPanelTab]);
 
   const handleToggleTheme = useCallback((textLayer: TextLayer) => {
     const nextTheme = textLayer.theme === 'light' ? 'dark' : 'light';
@@ -2365,6 +2511,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                     onAddScrim={handleAddScrim}
                     onAddFrameBorder={handleAddFrameBorder}
                     onAddHeaderBar={handleAddHeaderBar}
+                    onAddSocialCard={handleAddSocialCard}
                     onToggleTheme={handleToggleTheme}
                     onToggleBehindSubject={(layer) => void handleToggleBehindSubject(layer)}
                     isMattingSubject={isMattingSubject}
@@ -2543,6 +2690,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
                         onAddScrim={handleAddScrim}
                         onAddFrameBorder={handleAddFrameBorder}
                         onAddHeaderBar={handleAddHeaderBar}
+                        onAddSocialCard={handleAddSocialCard}
                         onToggleTheme={handleToggleTheme}
                         onToggleBehindSubject={(layer) => void handleToggleBehindSubject(layer)}
                         isMattingSubject={isMattingSubject}

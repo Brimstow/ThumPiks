@@ -1,5 +1,6 @@
 import {
   extractFallbackHeadline,
+  isVisualSpectaclePrompt,
   planThumbnailBets,
   sanitizePlannerFallbackReason,
   supportsCustomTemperature,
@@ -561,6 +562,8 @@ describe('thumbnail-planner.service', () => {
       'subBadgeStyle',
       'frameStyle',
       'theme',
+      'calloutArrow',
+      'textMode',
     ]);
     expect(
       capturedBody!.response_format?.json_schema?.schema?.properties?.bets
@@ -778,7 +781,7 @@ describe('thumbnail-planner.service', () => {
     );
     expect(res.bets[0]?.typographyDna?.subBadgeStyle).toBe('editorial-card');
     expect(res.bets[0]?.typographyDna?.frameStyle).toBe('editorial-card');
-    expect(capturedSystemPrompt).toContain('For Wave 2B fonts & framing');
+    expect(capturedSystemPrompt).toContain('For Wave 2B/3A fonts & framing');
   });
 
   it('supports Wave 2C theme light with bright white lane instructions', async () => {
@@ -900,5 +903,535 @@ describe('thumbnail-planner.service', () => {
     expect(res.fallbackReason).toBe('timeout');
     expect(capturedSystemPrompt).toContain('For theme "dark" (default):');
     expect(capturedSystemPrompt).toContain('For theme "light":');
+  });
+
+  it('includes Wave 3A static fonts and calloutArrow in strict schema and parses LLM output', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let capturedSchema: Record<string, any> | null = null;
+    const mockFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      capturedSchema = body.response_format?.json_schema?.schema ?? null;
+      return {
+        ok: true,
+        json: async () => ({
+          model: 'openai/gpt-4.1-mini',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'left-third',
+                      archetype: 'proof-closeup',
+                      headline: '00:47 LEFT',
+                      subBadge: '',
+                      textPreset: 'beast',
+                      palette: {
+                        primary: '#FFFFFF',
+                        accent: '#FF2E2E',
+                        scrimColor: '#05070B',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'clean-impact',
+                        emphasisWord: '',
+                        scaleBoost: 'uniform',
+                        tilt: 'none',
+                        shadowStyle: 'soft-lift',
+                        strokeWeight: 'bold',
+                        italic: false,
+                        fillStyle: 'solid',
+                        strokeStyle: 'dark',
+                        caseStyle: 'uppercase',
+                        textDepth: 'front',
+                        fontFamily: 'Chakra Petch',
+                        accentDecoration: 'none',
+                        subBadgeStyle: 'pill',
+                        frameStyle: 'none',
+                        theme: 'dark',
+                        calloutArrow: 'curved',
+                      },
+                      scenePrompt: 'Close-up racing telemetry dash',
+                    },
+                    {
+                      textLane: 'right-third',
+                      archetype: 'metaphor-scene',
+                      headline: 'CLASSIFIED',
+                      subBadge: '',
+                      textPreset: 'clean',
+                      palette: {
+                        primary: '#FACC15',
+                        accent: '#DC2626',
+                        scrimColor: '#05070B',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'clean-impact',
+                        emphasisWord: '',
+                        scaleBoost: 'uniform',
+                        tilt: 'none',
+                        shadowStyle: 'soft-lift',
+                        strokeWeight: 'bold',
+                        italic: false,
+                        fillStyle: 'solid',
+                        strokeStyle: 'dark',
+                        caseStyle: 'uppercase',
+                        textDepth: 'front',
+                        fontFamily: 'Black Ops One',
+                        accentDecoration: 'none',
+                        subBadgeStyle: 'pill',
+                        frameStyle: 'none',
+                        theme: 'dark',
+                        calloutArrow: 'hand-drawn',
+                      },
+                      scenePrompt: 'Redacted dossier folder on steel desk',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const res = await planThumbnailBets({
+      prompt: 'Speedrun timer countdown and classified file reveal',
+      style: 'dramatic',
+      variants: 2,
+      openRouterApiKey: 'test-key',
+      fetchImpl: mockFetch,
+    });
+
+    const typoProps = (
+      capturedSchema as {
+        properties?: {
+          bets?: {
+            items?: {
+              properties?: {
+                typographyDna?: {
+                  properties?: {
+                    fontFamily?: { enum?: string[] };
+                    calloutArrow?: { enum?: string[] };
+                  };
+                  required?: string[];
+                };
+              };
+            };
+          };
+        };
+      } | null
+    )?.properties?.bets?.items?.properties?.typographyDna;
+    expect(typoProps?.properties?.fontFamily?.enum).toEqual(
+      expect.arrayContaining([
+        'Black Ops One',
+        'Chakra Petch',
+        'JetBrains Mono',
+        'Permanent Marker',
+      ])
+    );
+    expect(typoProps?.properties?.calloutArrow?.enum).toEqual([
+      'none',
+      'curved',
+      'hand-drawn',
+    ]);
+    expect(typoProps?.required).toContain('calloutArrow');
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.typographyDna?.fontFamily).toBe('Chakra Petch');
+    expect(res.bets[0]?.typographyDna?.calloutArrow).toBe('curved');
+    expect(res.bets[1]?.typographyDna?.fontFamily).toBe('Black Ops One');
+    expect(res.bets[1]?.typographyDna?.calloutArrow).toBe('hand-drawn');
+  });
+
+  it('enforces genre-aware zero-text guardrails and parses socialCard (Wave 3B)', async () => {
+    const makeResp = (bets: unknown[]) =>
+      ({
+        ok: true,
+        json: async () => ({
+          model: 'openai/gpt-4.1-mini',
+          choices: [{ message: { content: JSON.stringify({ bets }) } }],
+        }),
+      }) as unknown as Response;
+
+    // 1. Finance/tutorial prompt must block auto textMode: 'none'
+    const finBet = (lane: string, arch: string) => ({
+      textLane: lane,
+      archetype: arch,
+      headline: 'TAX SECRET',
+      subBadge: '',
+      textPreset: 'clean',
+      palette: {
+        primary: '#FFFFFF',
+        accent: '#FACC15',
+        scrimColor: '#05070B',
+      },
+      typographyDna: {
+        emphasisStrategy: 'clean-impact',
+        emphasisWord: '',
+        scaleBoost: 'uniform',
+        tilt: 'none',
+        shadowStyle: 'soft-lift',
+        strokeWeight: 'bold',
+        italic: false,
+        fillStyle: 'solid',
+        strokeStyle: 'dark',
+        caseStyle: 'uppercase',
+        textDepth: 'front',
+        fontFamily: 'auto',
+        accentDecoration: 'none',
+        subBadgeStyle: 'pill',
+        frameStyle: 'none',
+        theme: 'dark',
+        calloutArrow: 'none',
+        textMode: 'none',
+      },
+      socialCard: {
+        author: 'IRS Guide',
+        handle: '@taxpro',
+        quote: '',
+        theme: 'light',
+        badgeLabel: '',
+        verified: false,
+      },
+      scenePrompt: 'Serious finance desk with dramatic studio lighting',
+    });
+
+    const finRes = await planThumbnailBets({
+      prompt: 'Finance tax investing tutorial for beginners',
+      style: 'editorial',
+      variants: 2,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([
+          finBet('left-third', 'proof-closeup'),
+          finBet('right-third', 'emotion-reaction'),
+        ])
+      ) as unknown as typeof fetch,
+    });
+    expect(
+      finRes.bets.every(b => b.typographyDna?.textMode === 'headline')
+    ).toBe(true);
+
+    // 2. Visual spectacle prompt allows at most 1/2 auto textMode: 'none'
+    const specRes = await planThumbnailBets({
+      prompt: 'Extreme 24 hours cooking giant wagyu steak challenge',
+      style: 'cinematic',
+      variants: 2,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([
+          finBet('left-third', 'proof-closeup'),
+          finBet('right-third', 'emotion-reaction'),
+        ])
+      ) as unknown as typeof fetch,
+    });
+    expect(
+      specRes.bets.filter(b => b.typographyDna?.textMode === 'none')
+    ).toHaveLength(1);
+    expect(specRes.bets[0]?.headline).toBe('');
+    expect(specRes.bets[0]?.scenePrompt).toContain(
+      'ZERO-TEXT FULL-FRAME COMPOSITION'
+    );
+
+    // 3. Explicit headlineOverride beats noText: true
+    const lockedRes = await planThumbnailBets({
+      prompt: 'Extreme steak cooking challenge',
+      style: 'cinematic',
+      variants: 1,
+      headlineOverride: 'WAGYU TEST',
+      noText: true,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([finBet('left-third', 'proof-closeup')])
+      ) as unknown as typeof fetch,
+    });
+    expect(lockedRes.bets[0]?.typographyDna?.textMode).toBe('headline');
+    expect(lockedRes.bets[0]?.headline).toBe('WAGYU TEST');
+
+    // 4. socialCard with non-empty quote forces headline mode and preserves card
+    const socialBet = {
+      ...finBet('left-third', 'proof-closeup'),
+      socialCard: {
+        author: 'Jane Dev',
+        handle: '@janedev',
+        quote: 'We deleted 400 lines today.',
+        theme: 'light',
+        badgeLabel: 'POST',
+        verified: true,
+      },
+    };
+    const socialRes = await planThumbnailBets({
+      prompt: 'Extreme cooking challenge with quote proof',
+      style: 'dramatic',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([socialBet])
+      ) as unknown as typeof fetch,
+    });
+    expect(socialRes.bets[0]?.socialCard?.quote).toBe(
+      'We deleted 400 lines today.'
+    );
+    expect(socialRes.bets[0]?.typographyDna?.textMode).toBe('headline');
+  });
+
+  it('honors noText on fallback, overrides LLM socialCard on explicit noText, truncates overlong socialCard fields, and resets textDepth to front', async () => {
+    const makeResp = (bets: unknown[]) => ({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ bets }) } }],
+      }),
+    });
+
+    // 1. Fallback path honors noText: true
+    const fallbackNoText = await planThumbnailBets({
+      prompt: 'Lava waterfall in ocean canyon',
+      style: 'cinematic',
+      variants: 1,
+      noText: true,
+      openRouterApiKey: '',
+    });
+    expect(fallbackNoText.plannerFallback).toBe(true);
+    expect(fallbackNoText.bets[0]?.headline).toBe('');
+    expect(fallbackNoText.bets[0]?.typographyDna?.textMode).toBe('none');
+    expect(fallbackNoText.bets[0]?.typographyDna?.textDepth).toBe('front');
+    expect(fallbackNoText.bets[0]?.typographyDna?.calloutArrow).toBe('none');
+    expect(fallbackNoText.bets[0]?.scenePrompt).toContain(
+      'ZERO-TEXT FULL-FRAME COMPOSITION'
+    );
+
+    // 2. Explicit noText: true overrides LLM socialCard & forces textDepth/calloutArrow reset
+    const overrideRes = await planThumbnailBets({
+      prompt: 'Extreme molten volcano eruption',
+      style: 'cinematic',
+      variants: 1,
+      noText: true,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([
+          {
+            textLane: 'top-band',
+            archetype: 'emotion-reaction',
+            headline: 'SHOULD DROP',
+            subBadge: 'DROP ME',
+            textPreset: 'beast',
+            palette: {
+              primary: '#FFFFFF',
+              accent: '#FF2E2E',
+              scrimColor: '#05070B',
+            },
+            typographyDna: {
+              emphasisStrategy: 'clean-impact',
+              emphasisWord: '',
+              scaleBoost: 'uniform',
+              fillStyle: 'solid',
+              strokeStyle: 'dark',
+              strokeWeight: 'bold',
+              shadowStyle: 'soft-lift',
+              caseStyle: 'uppercase',
+              tilt: 'none',
+              italic: false,
+              textDepth: 'behind-subject',
+              fontFamily: 'Anton',
+              accentDecoration: 'none',
+              subBadgeStyle: 'pill',
+              frameStyle: 'none',
+              theme: 'dark',
+              calloutArrow: 'curved',
+              textMode: 'headline',
+            },
+            socialCard: {
+              author: 'A'.repeat(60),
+              handle: '@'.padEnd(60, 'h'),
+              quote: 'Q'.repeat(180),
+              theme: 'dark',
+              badgeLabel: 'B'.repeat(40),
+              verified: true,
+            },
+            scenePrompt:
+              'Dramatic molten volcano erupting at dusk with intense warm orange rim light.',
+          },
+        ])
+      ) as unknown as typeof fetch,
+    });
+    expect(overrideRes.plannerFallback).toBe(false);
+    expect(overrideRes.bets[0]?.typographyDna?.textMode).toBe('none');
+    expect(overrideRes.bets[0]?.typographyDna?.textDepth).toBe('front');
+    expect(overrideRes.bets[0]?.typographyDna?.calloutArrow).toBe('none');
+    expect(overrideRes.bets[0]?.headline).toBe('');
+    expect(overrideRes.bets[0]?.socialCard).toBeUndefined();
+
+    // 3. Overlong socialCard fields truncate cleanly instead of discarding the plan
+    const longSocialRes = await planThumbnailBets({
+      prompt: 'Tech benchmark launch',
+      style: 'dramatic',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async () =>
+        makeResp([
+          {
+            textLane: 'left-third',
+            archetype: 'proof-closeup',
+            headline: 'FAST',
+            subBadge: '',
+            textPreset: 'beast',
+            palette: {
+              primary: '#FFFFFF',
+              accent: '#0EA5E9',
+              scrimColor: '#05070B',
+            },
+            typographyDna: {
+              emphasisStrategy: 'clean-impact',
+              emphasisWord: '',
+              scaleBoost: 'uniform',
+              fillStyle: 'solid',
+              strokeStyle: 'dark',
+              strokeWeight: 'bold',
+              shadowStyle: 'soft-lift',
+              caseStyle: 'uppercase',
+              tilt: 'none',
+              italic: false,
+              textDepth: 'front',
+              fontFamily: 'Montserrat',
+              accentDecoration: 'none',
+              subBadgeStyle: 'pill',
+              frameStyle: 'none',
+              theme: 'dark',
+              calloutArrow: 'none',
+              textMode: 'headline',
+            },
+            socialCard: {
+              author: 'A'.repeat(60),
+              handle: '@'.padEnd(60, 'x'),
+              quote: 'W'.repeat(160),
+              theme: 'light',
+              badgeLabel: 'L'.repeat(40),
+              verified: true,
+            },
+            scenePrompt:
+              'Dramatic dark tech studio with crisp cyan rim lighting and hardware.',
+          },
+        ])
+      ) as unknown as typeof fetch,
+    });
+    expect(longSocialRes.plannerFallback).toBe(false);
+    expect(
+      longSocialRes.bets[0]?.socialCard?.author.length
+    ).toBeLessThanOrEqual(28);
+    expect(longSocialRes.bets[0]?.socialCard?.quote.length).toBeLessThanOrEqual(
+      90
+    );
+    expect(
+      longSocialRes.bets[0]?.socialCard?.badgeLabel?.length
+    ).toBeLessThanOrEqual(16);
+  });
+
+  it('includes socialCard.accentColor in strict schema and blocks tech comparisons from auto zero-text', async () => {
+    expect(
+      isVisualSpectaclePrompt('iPhone vs Pixel camera test', 'cinematic')
+    ).toBe(false);
+    expect(isVisualSpectaclePrompt('React vs Vue in 2026', 'editorial')).toBe(
+      false
+    );
+    expect(
+      isVisualSpectaclePrompt(
+        'Extreme 24 hours cooking giant wagyu steak challenge',
+        'cinematic'
+      )
+    ).toBe(true);
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const res = await planThumbnailBets({
+      prompt: 'Product launch showcase',
+      style: 'cinematic',
+      variants: 1,
+      openRouterApiKey: 'test-key',
+      fetchImpl: jest.fn(async (_url: unknown, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}'));
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    bets: [
+                      {
+                        textLane: 'left-third',
+                        archetype: 'proof-closeup',
+                        headline: 'FAST LAUNCH',
+                        subBadge: '',
+                        textPreset: 'beast',
+                        palette: {
+                          primary: '#FFFFFF',
+                          accent: '#FACC15',
+                          scrimColor: '#05070B',
+                        },
+                        typographyDna: {
+                          emphasisStrategy: 'clean-impact',
+                          emphasisWord: '',
+                          scaleBoost: 'uniform',
+                          fillStyle: 'solid',
+                          strokeStyle: 'dark',
+                          strokeWeight: 'bold',
+                          shadowStyle: 'soft-lift',
+                          caseStyle: 'uppercase',
+                          tilt: 'none',
+                          italic: false,
+                          textDepth: 'front',
+                          fontFamily: 'Montserrat',
+                          accentDecoration: 'none',
+                          subBadgeStyle: 'pill',
+                          frameStyle: 'none',
+                          theme: 'dark',
+                          calloutArrow: 'none',
+                          textMode: 'headline',
+                        },
+                        socialCard: {
+                          author: 'Alex',
+                          handle: '@alex',
+                          quote: 'Shipped faster.',
+                          theme: 'light',
+                          badgeLabel: 'PROOF',
+                          verified: true,
+                          accentColor: '#10B981',
+                        },
+                        scenePrompt:
+                          'Dramatic dark studio product launch with warm edge rim light.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch,
+    });
+    expect(res.plannerFallback).toBe(false);
+    expect(res.bets[0]?.socialCard?.accentColor).toBe('#10B981');
+    const schema = (
+      capturedBody as unknown as {
+        response_format?: {
+          json_schema?: {
+            schema?: {
+              properties?: {
+                bets?: {
+                  items?: {
+                    properties?: {
+                      socialCard?: {
+                        properties?: Record<string, unknown>;
+                        required?: string[];
+                      };
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+      }
+    )?.response_format?.json_schema?.schema?.properties?.bets?.items?.properties
+      ?.socialCard;
+    expect(schema?.properties?.accentColor).toBeDefined();
+    expect(schema?.required).toContain('accentColor');
   });
 });

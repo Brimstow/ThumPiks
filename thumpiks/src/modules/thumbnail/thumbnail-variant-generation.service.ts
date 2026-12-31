@@ -127,6 +127,7 @@ export interface GenerateVariantsInput {
   brandKit?: unknown;
   layered?: unknown;
   headline?: unknown;
+  noText?: unknown;
   assets?: unknown;
 }
 
@@ -139,6 +140,7 @@ export interface ValidatedVariantsInput {
   brandKit?: string | boolean;
   layered: boolean;
   headline?: string;
+  noText?: boolean;
   assets?: ValidatedVariantAssets;
 }
 
@@ -154,6 +156,7 @@ export interface GeneratedVariantSummary {
   archetype?: string;
   textLane?: string;
   headline?: string;
+  noText?: boolean;
 }
 
 export interface GenerateVariantsResponseBody {
@@ -465,6 +468,7 @@ function validateVariantInput(
     }
   }
 
+  const noText = raw.noText === true;
   return {
     prompt,
     variants: variantsRaw,
@@ -474,6 +478,7 @@ function validateVariantInput(
     ...(brandKit !== undefined ? { brandKit } : {}),
     layered,
     ...(headline !== undefined ? { headline } : {}),
+    ...(noText ? { noText: true } : {}),
     ...(assets !== undefined ? { assets } : {}),
   };
 }
@@ -966,6 +971,7 @@ async function persistSingleVariant(params: {
   variationNumber: number;
   rawImageUrl: string;
   layered?: boolean;
+  noText?: boolean;
   bet?: PlannedBet;
   plannerFallback?: boolean;
   plannerFallbackReason?: string;
@@ -1292,6 +1298,9 @@ async function persistSingleVariant(params: {
               textLane: resolvedTextLane ?? params.bet.textLane,
               textPreset: params.bet.textPreset,
               headline: params.bet.headline,
+              ...(params.bet.typographyDna?.textMode === 'none'
+                ? { textMode: 'none' }
+                : {}),
               palette: params.bet.palette,
               plannerFallback: Boolean(params.plannerFallback),
               ...(params.plannerFallbackReason
@@ -1376,8 +1385,13 @@ async function persistSingleVariant(params: {
             archetype: params.bet.archetype,
             textLane: resolvedTextLane ?? params.bet.textLane,
             headline: params.bet.headline,
+            ...(params.bet.typographyDna?.textMode === 'none'
+              ? { noText: true }
+              : {}),
           }
-        : {}),
+        : params.noText
+          ? { noText: true }
+          : {}),
     };
   } catch (persistErr) {
     await deleteStorageAssetsBestEffort(cleanupIds);
@@ -1597,6 +1611,7 @@ export async function generateThumbnailVariants(
         style: validated.style,
         variants: validated.variants,
         ...(validated.headline ? { headlineOverride: validated.headline } : {}),
+        ...(validated.noText ? { noText: true } : {}),
         brandContext,
         hasFaceRefs: resolvedAssets.faceDataUris.length > 0,
         faceRefCount: resolvedAssets.faceDataUris.length,
@@ -1722,7 +1737,7 @@ export async function generateThumbnailVariants(
           ...(resolvedAssets.faceDataUris.length > 0
             ? { referenceImages: resolvedAssets.faceDataUris }
             : {}),
-          ...(validated.layered ? { textFree: true } : {}),
+          ...(validated.layered || validated.noText ? { textFree: true } : {}),
         });
 
         const targetProjectId = await getOrCreateTargetProjectId();
@@ -1739,6 +1754,7 @@ export async function generateThumbnailVariants(
           variationNumber: index + 1,
           rawImageUrl,
           layered: validated.layered,
+          ...(validated.noText ? { noText: true } : {}),
           ...(bet ? { bet } : {}),
           ...(plannerFallback !== undefined ? { plannerFallback } : {}),
           ...(plannerFallbackReason ? { plannerFallbackReason } : {}),

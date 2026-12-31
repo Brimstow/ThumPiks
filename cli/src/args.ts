@@ -60,6 +60,7 @@ export type ParsedCommand =
         screenshot?: string;
         inspire?: string;
         headline?: string;
+        noText?: boolean;
         flat?: boolean;
       };
     }
@@ -163,6 +164,7 @@ Commands:
     --tier <flash|standard|pro>          Model quality tier (default: standard)
     --style <style>                      Optional preset (${VALID_STYLES.join(', ')})
     --headline <text>                    Optional headline override (max 80 chars)
+  --no-text                            Zero-text full-frame mode (omits headline & scrim)
     --face <path>                        Subject face reference (repeatable, max 3)
     --logo <path>                        Crisp brand logo PNG/JPG/WebP/SVG (max 5 MiB)
     --screenshot <path>                  Crisp UI screenshot PNG/JPG/WebP (max 5 MiB)
@@ -177,12 +179,13 @@ Commands:
   projects get <projectId>
   projects create --name <name> [--description <text>] [--parent-id <id>]
   export <thumbnailId> --out <file.png> [--width N] [--height N]
-  edit <thumbnailId> --scope <text|scrim|logo|screenshot|callout|expression|bg|relight> [options]
+  edit <thumbnailId> --scope <text|scrim|logo|screenshot|callout|social-card|expression|bg|relight> [options]
     --text <text> | --preset <beast|fire|neon|clean|marker> | --lane <left-third|right-third|top-band|bottom-band>
     --accent-word <word> | --accent-color <#RRGGBB> | --pill-color <#RRGGBB> | --tilt <-15..15> | --italic | --lift-shadow
-    --stroke-weight <none|hairline|thin|bold|heavy> | --fill-style <solid|gold-gradient|fire-gradient|ice-gradient> | --emphasis <accent-word-color|accent-word-pill|scale-hierarchy|line-split|weight-hierarchy|multi-line-rhythm|clean-impact> | --shadow-style <hard-sticker|soft-lift|dual|extrude-3d> | --stroke-style <dark|white-sticker> | --case-style <uppercase|mixed> | --text-depth <front|behind-subject> | --font-family <auto|Anton|Bebas Neue|Montserrat|Bangers|Playfair Display> | --accent-decoration <none|brush-underline> | --sub-badge-style <pill|jagged-brush|editorial-card> | --frame-style <none|outer-border|header-bar|editorial-card> | --frame-color <#RRGGBB> | --theme <dark|light> | --sub-badge <text>
+    --stroke-weight <none|hairline|thin|bold|heavy> | --fill-style <solid|gold-gradient|fire-gradient|ice-gradient> | --emphasis <accent-word-color|accent-word-pill|scale-hierarchy|line-split|weight-hierarchy|multi-line-rhythm|clean-impact> | --shadow-style <hard-sticker|soft-lift|dual|extrude-3d> | --stroke-style <dark|white-sticker> | --case-style <uppercase|mixed> | --text-depth <front|behind-subject> | --font-family <auto|Anton|Bebas Neue|Montserrat|Bangers|Playfair Display|Black Ops One|Chakra Petch|JetBrains Mono|Permanent Marker> | --accent-decoration <none|brush-underline> | --sub-badge-style <pill|jagged-brush|editorial-card> | --frame-style <none|outer-border|header-bar|editorial-card> | --frame-color <#RRGGBB> | --theme <dark|light> | --text-mode <headline|none> | --sub-badge <text>
+    --quote <text> | --author <name> | --handle <@handle> | --badge-label <label> | --verified | --no-verified
     --scrim-opacity <0-1> | --scrim-direction <left|right|top|bottom> | --scrim-color <#RRGGBB>
-    --asset <path> | --remove | --callout-style <arrow-bold|circle-highlight|strikethrough|marker-box>
+    --asset <path> | --remove | --callout-style <arrow-bold|arrow-curved|arrow-hand-drawn|circle-highlight|strikethrough|marker-box>
     --prompt <text> | --tier <flash|standard|pro> | --out <file.png> [--idempotency-key <key>]
   preview <thumbnailId> --feed-mock --out <file.png> [--title <text>] [--duration <12:34>]
   editor-command --prompt <text> --context <json>
@@ -701,6 +704,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       screenshot: { type: 'string' },
       inspire: { type: 'string' },
       headline: { type: 'string' },
+      'no-text': { type: 'boolean' },
       flat: { type: 'boolean' },
     } as const);
 
@@ -752,6 +756,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     const screenshot = getStringFlag(sub.values, 'screenshot')?.trim();
     const inspire = getStringFlag(sub.values, 'inspire')?.trim();
     const flat = getBoolFlag(sub.values, 'flat');
+    const noText = getBoolFlag(sub.values, 'no-text');
 
     return {
       kind: 'command',
@@ -777,6 +782,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(screenshot ? { screenshot } : {}),
         ...(inspire ? { inspire } : {}),
         ...(headline ? { headline } : {}),
+        ...(noText ? { noText: true } : {}),
         ...(flat ? { flat: true } : {}),
       },
     };
@@ -911,6 +917,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       'logo',
       'screenshot',
       'callout',
+      'social-card',
       'expression',
       'bg',
       'relight',
@@ -939,7 +946,14 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       'frame-style': { type: 'string' },
       'frame-color': { type: 'string' },
       theme: { type: 'string' },
+      'text-mode': { type: 'string' },
       'sub-badge': { type: 'string' },
+      quote: { type: 'string' },
+      author: { type: 'string' },
+      handle: { type: 'string' },
+      'badge-label': { type: 'string' },
+      verified: { type: 'boolean' },
+      'no-verified': { type: 'boolean' },
       'scrim-opacity': { type: 'string' },
       'scrim-direction': { type: 'string' },
       'scrim-color': { type: 'string' },
@@ -967,7 +981,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     const scope = getStringFlag(sub.values, 'scope')?.trim().toLowerCase();
     if (!scope || !VALID_SCOPES.has(scope)) {
       throw new CliError(
-        '`edit` requires --scope <text|scrim|logo|screenshot|callout|expression|bg|relight>.',
+        '`edit` requires --scope <text|scrim|logo|screenshot|callout|social-card|expression|bg|relight>.',
         { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
       );
     }
@@ -1065,6 +1079,27 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       );
     }
 
+    const rawTextMode = getStringFlag(sub.values, 'text-mode')?.trim().toLowerCase();
+    if (
+      rawTextMode !== undefined &&
+      rawTextMode !== 'headline' &&
+      rawTextMode !== 'none'
+    ) {
+      throw new CliError(
+        `Invalid --text-mode "${rawTextMode}". Expected "headline" or "none".`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
+    const wantsVerified = getBoolFlag(sub.values, 'verified');
+    const wantsNoVerified = getBoolFlag(sub.values, 'no-verified');
+    if (wantsVerified && wantsNoVerified) {
+      throw new CliError(
+        'Cannot pass both --verified and --no-verified on the same edit.',
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+
     const scrimOpacity = parseUnit('scrim-opacity');
     const x = parseUnit('x');
     const y = parseUnit('y');
@@ -1130,9 +1165,27 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
           ? { frameColor: getStringFlag(sub.values, 'frame-color') }
           : {}),
         ...(rawTheme !== undefined ? { theme: rawTheme } : {}),
+        ...(rawTextMode !== undefined ? { textMode: rawTextMode } : {}),
         ...(getStringFlag(sub.values, 'sub-badge') !== undefined
           ? { subBadge: getStringFlag(sub.values, 'sub-badge') }
           : {}),
+        ...(getStringFlag(sub.values, 'quote') !== undefined
+          ? { quote: getStringFlag(sub.values, 'quote') }
+          : {}),
+        ...(getStringFlag(sub.values, 'author') !== undefined
+          ? { author: getStringFlag(sub.values, 'author') }
+          : {}),
+        ...(getStringFlag(sub.values, 'handle') !== undefined
+          ? { handle: getStringFlag(sub.values, 'handle') }
+          : {}),
+        ...(getStringFlag(sub.values, 'badge-label') !== undefined
+          ? { badgeLabel: getStringFlag(sub.values, 'badge-label') }
+          : {}),
+        ...(wantsVerified
+          ? { verified: true }
+          : wantsNoVerified
+            ? { verified: false }
+            : {}),
         ...(scrimOpacity !== undefined ? { scrimOpacity } : {}),
         ...(getStringFlag(sub.values, 'scrim-direction')
           ? { scrimDirection: getStringFlag(sub.values, 'scrim-direction') }

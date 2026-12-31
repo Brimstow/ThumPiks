@@ -13,6 +13,7 @@ export type SurgicalEditScope =
   | 'logo'
   | 'screenshot'
   | 'callout'
+  | 'social-card'
   | 'expression'
   | 'bg'
   | 'relight';
@@ -42,7 +43,13 @@ export interface EditOptions {
   frameStyle?: string;
   frameColor?: string;
   theme?: string;
+  textMode?: string;
   subBadge?: string;
+  quote?: string;
+  author?: string;
+  handle?: string;
+  badgeLabel?: string;
+  verified?: boolean;
   scrimOpacity?: number;
   scrimDirection?: string;
   scrimColor?: string;
@@ -157,7 +164,13 @@ export async function runEdit(
     ...(options.frameStyle !== undefined ? { frameStyle: options.frameStyle } : {}),
     ...(options.frameColor !== undefined ? { frameColor: options.frameColor } : {}),
     ...(options.theme !== undefined ? { theme: options.theme } : {}),
+    ...(options.textMode !== undefined ? { textMode: options.textMode } : {}),
     ...(options.subBadge !== undefined ? { subBadge: options.subBadge } : {}),
+    ...(options.quote !== undefined ? { quote: options.quote } : {}),
+    ...(options.author !== undefined ? { author: options.author } : {}),
+    ...(options.handle !== undefined ? { handle: options.handle } : {}),
+    ...(options.badgeLabel !== undefined ? { badgeLabel: options.badgeLabel } : {}),
+    ...(options.verified !== undefined ? { verified: options.verified } : {}),
     ...(options.scrimOpacity !== undefined ? { scrimOpacity: options.scrimOpacity } : {}),
     ...(options.scrimDirection !== undefined ? { scrimDirection: options.scrimDirection } : {}),
     ...(options.scrimColor !== undefined ? { scrimColor: options.scrimColor } : {}),

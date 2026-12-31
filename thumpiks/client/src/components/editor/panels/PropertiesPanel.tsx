@@ -24,6 +24,7 @@ interface PropertiesPanelProps {
   onAddScrim?: (targetTextLayer?: TextLayer) => void;
   onAddFrameBorder?: () => void;
   onAddHeaderBar?: () => void;
+  onAddSocialCard?: () => void;
   onToggleTheme?: (textLayer: TextLayer) => void;
   onToggleBehindSubject?: (textLayer: TextLayer) => void;
   isMattingSubject?: boolean;
@@ -57,6 +58,7 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   onAddScrim,
   onAddFrameBorder,
   onAddHeaderBar,
+  onAddSocialCard,
   onToggleTheme,
   onToggleBehindSubject,
   isMattingSubject,
@@ -107,6 +109,12 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               <button type="button" className="properties-chip" onClick={() => onAddCallout('arrow-bold')}>
                 Arrow
               </button>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('arrow-curved')}>
+                Curved Arrow
+              </button>
+              <button type="button" className="properties-chip" onClick={() => onAddCallout('arrow-hand-drawn')}>
+                Marker Arrow
+              </button>
               <button type="button" className="properties-chip" onClick={() => onAddCallout('circle-highlight')}>
                 Circle
               </button>
@@ -144,6 +152,16 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                   title="Insert solid top header bar behind top-band headline"
                 >
                   Header Bar
+                </button>
+              )}
+              {onAddSocialCard && (
+                <button
+                  type="button"
+                  className="properties-chip"
+                  onClick={onAddSocialCard}
+                  title="Insert trademark-safe social quote callout card"
+                >
+                  Quote Card
                 </button>
               )}
             </div>
@@ -357,6 +375,83 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
                   className="properties-slider"
                 />
                 <span className="properties-value">{Math.round(cfg.coverage * 100)}%</span>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Social Quote Card Controls */}
+      {selectedLayers.length === 1 &&
+        selectedLayers[0].type === 'shape' &&
+        (selectedLayers[0] as ShapeLayer).socialCardConfig && (() => {
+          const shape = selectedLayers[0] as ShapeLayer;
+          const sc = shape.socialCardConfig!;
+          const updateCard = (patch: Partial<typeof sc>) =>
+            onUpdateLayer(shape.id, {
+              socialCardConfig: { ...sc, ...patch },
+            } as Partial<ShapeLayer>);
+          return (
+            <div className="properties-section">
+              <h4 className="properties-section__title">Social Quote Card</h4>
+              <div className="properties-row">
+                <span className="properties-label">Quote</span>
+                <input
+                  type="text"
+                  value={sc.quote}
+                  maxLength={90}
+                  onChange={(e) => updateCard({ quote: e.target.value })}
+                  className="properties-input"
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Author</span>
+                <input
+                  type="text"
+                  value={sc.author}
+                  maxLength={28}
+                  onChange={(e) => updateCard({ author: e.target.value })}
+                  className="properties-input"
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Handle</span>
+                <input
+                  type="text"
+                  value={sc.handle ?? ''}
+                  maxLength={28}
+                  onChange={(e) => updateCard({ handle: e.target.value })}
+                  className="properties-input"
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div className="properties-row">
+                <span className="properties-label">Badge</span>
+                <input
+                  type="text"
+                  value={sc.badgeLabel ?? ''}
+                  maxLength={16}
+                  onChange={(e) => updateCard({ badgeLabel: e.target.value })}
+                  className="properties-input"
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                <button
+                  type="button"
+                  className={`properties-chip${sc.theme === 'light' ? ' is-active' : ''}`}
+                  onClick={() => updateCard({ theme: sc.theme === 'light' ? 'dark' : 'light' })}
+                >
+                  {sc.theme === 'light' ? 'Light Card' : 'Dark Card'}
+                </button>
+                <button
+                  type="button"
+                  className={`properties-chip${sc.verified ? ' is-active' : ''}`}
+                  onClick={() => updateCard({ verified: !sc.verified })}
+                >
+                  {sc.verified ? 'Check: On' : 'Check: Off'}
+                </button>
               </div>
             </div>
           );
@@ -800,11 +895,16 @@ const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               <select
                 className="properties-input"
                 value={textLayer.fontFamily}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextFont = e.target.value;
+                  const matched = THUMBNAIL_FONTS.find((f) => f.value === nextFont);
                   onUpdateLayer(textLayer.id, {
-                    fontFamily: e.target.value,
-                  } as Partial<TextLayer>)
-                }
+                    fontFamily: nextFont,
+                    ...(matched?.defaultWeight !== undefined
+                      ? { fontWeight: matched.defaultWeight }
+                      : {}),
+                  } as Partial<TextLayer>);
+                }}
               >
                 {THUMBNAIL_FONTS.map((f) => (
                   <option key={f.value} value={f.value}>

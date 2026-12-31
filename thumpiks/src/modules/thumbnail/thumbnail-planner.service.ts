@@ -64,7 +64,12 @@ export type HeadlineFontChoice =
   | 'Bebas Neue'
   | 'Montserrat'
   | 'Bangers'
-  | 'Playfair Display';
+  | 'Playfair Display'
+  | 'Black Ops One'
+  | 'Chakra Petch'
+  | 'JetBrains Mono'
+  | 'Permanent Marker';
+export type CalloutArrowStyle = 'none' | 'curved' | 'hand-drawn';
 export type HeadlineAccentDecoration = 'none' | 'brush-underline';
 export type SubBadgeStyle = 'pill' | 'jagged-brush' | 'editorial-card';
 export type GraphicFrameStyle =
@@ -73,6 +78,16 @@ export type GraphicFrameStyle =
   | 'header-bar'
   | 'editorial-card';
 export type ThumbnailThemeMode = 'dark' | 'light';
+export type HeadlineTextMode = 'headline' | 'none';
+export interface SocialCardSpec {
+  author: string;
+  handle?: string | undefined;
+  quote: string;
+  theme: 'light' | 'dark';
+  badgeLabel?: string | undefined;
+  verified?: boolean | undefined;
+  accentColor?: string | undefined;
+}
 export type HeadlineFillStyle =
   | 'solid'
   | 'gold-gradient'
@@ -96,6 +111,8 @@ export interface TypographyDna {
   subBadgeStyle?: SubBadgeStyle | undefined;
   frameStyle?: GraphicFrameStyle | undefined;
   theme?: ThumbnailThemeMode | undefined;
+  calloutArrow?: CalloutArrowStyle | undefined;
+  textMode?: HeadlineTextMode | undefined;
 }
 
 export interface AssetSlot {
@@ -117,6 +134,7 @@ export interface PlannedBet {
     scrimColor: string;
   };
   typographyDna?: TypographyDna | undefined;
+  socialCard?: SocialCardSpec | undefined;
   assetSlot?: AssetSlot | undefined;
   scenePrompt: string;
 }
@@ -126,6 +144,7 @@ export interface PlanThumbnailBetsParams {
   style: string;
   variants: number;
   headlineOverride?: string;
+  noText?: boolean | undefined;
   brandContext?: BrandPromptContext | null;
   hasFaceRefs?: boolean;
   faceRefCount?: number;
@@ -213,6 +232,10 @@ export const TypographyDnaSchema = z.object({
       'Montserrat',
       'Bangers',
       'Playfair Display',
+      'Black Ops One',
+      'Chakra Petch',
+      'JetBrains Mono',
+      'Permanent Marker',
     ])
     .optional()
     .default('auto'),
@@ -229,7 +252,60 @@ export const TypographyDnaSchema = z.object({
     .optional()
     .default('none'),
   theme: z.enum(['dark', 'light']).optional().default('dark'),
+  calloutArrow: z
+    .enum(['none', 'curved', 'hand-drawn'])
+    .optional()
+    .default('none'),
+  textMode: z.enum(['headline', 'none']).optional().default('headline'),
 });
+
+const SocialCardSchema = z.object({
+  author: z
+    .string()
+    .default('')
+    .transform(s => s.trim().slice(0, 40)),
+  handle: z
+    .string()
+    .optional()
+    .default('')
+    .transform(s => s.trim().slice(0, 40)),
+  quote: z
+    .string()
+    .default('')
+    .transform(s => s.trim().slice(0, 120)),
+  theme: z.enum(['light', 'dark']).optional().default('light'),
+  badgeLabel: z
+    .string()
+    .optional()
+    .default('')
+    .transform(s => s.trim().slice(0, 24)),
+  verified: z.boolean().optional().default(false),
+  accentColor: z
+    .string()
+    .optional()
+    .default('')
+    .transform(s => (HEX_COLOR_RE.test(s.trim()) ? s.trim() : '')),
+});
+
+const NON_ZERO_TEXT_NICHE_RE =
+  /\b(finance|stock|stocks|invest|investing|tax|taxes|crypto|commentary|tutorial|guide|review|verdict|news|podcast|interview|coding|code|programming|developer|ai tool|ai tools|saas|explained|essay|how to|iphone|pixel|android|apple|samsung|mac|pc|windows|linux|laptop|gpu|cpu|react|vue|nextjs|python|rust|benchmark|comparison|compared|ranked|tier list|debate)\b/i;
+
+const VISUAL_SPECTACLE_NICHE_RE =
+  /\b(challenge|mrbeast|survive|before and after|transformation|cooking|recipe|steak|burger|ramen|food|travel|supercar|hypercar|lamborghini|ferrari|minecraft|fortnite|gta|extreme|stunt|100 days|24 hours|waterfall|volcano|lava|canyon)\b/i;
+
+/**
+ * Deterministic genre guard for automatic `textMode: 'none'` (zero-text thumbnails).
+ * Verbal/abstract/talking-head niches always require text; pure physical spectacle
+ * niches (food, challenge, gaming action, cars, before/after) may use zero-text.
+ */
+export function isVisualSpectaclePrompt(
+  prompt: string,
+  style: string
+): boolean {
+  const combined = `${prompt} ${style}`;
+  if (NON_ZERO_TEXT_NICHE_RE.test(combined)) return false;
+  return VISUAL_SPECTACLE_NICHE_RE.test(combined);
+}
 
 export const DEFAULT_TYPOGRAPHY_DNA: readonly TypographyDna[] = [
   {
@@ -249,6 +325,8 @@ export const DEFAULT_TYPOGRAPHY_DNA: readonly TypographyDna[] = [
     subBadgeStyle: 'pill',
     frameStyle: 'none',
     theme: 'dark',
+    calloutArrow: 'none',
+    textMode: 'headline',
   },
   {
     emphasisStrategy: 'line-split',
@@ -267,6 +345,8 @@ export const DEFAULT_TYPOGRAPHY_DNA: readonly TypographyDna[] = [
     subBadgeStyle: 'pill',
     frameStyle: 'none',
     theme: 'dark',
+    calloutArrow: 'none',
+    textMode: 'headline',
   },
   {
     emphasisStrategy: 'weight-hierarchy',
@@ -285,6 +365,8 @@ export const DEFAULT_TYPOGRAPHY_DNA: readonly TypographyDna[] = [
     subBadgeStyle: 'pill',
     frameStyle: 'none',
     theme: 'dark',
+    calloutArrow: 'none',
+    textMode: 'headline',
   },
   {
     emphasisStrategy: 'multi-line-rhythm',
@@ -303,6 +385,8 @@ export const DEFAULT_TYPOGRAPHY_DNA: readonly TypographyDna[] = [
     subBadgeStyle: 'pill',
     frameStyle: 'none',
     theme: 'dark',
+    calloutArrow: 'none',
+    textMode: 'headline',
   },
 ] as const;
 
@@ -314,7 +398,7 @@ export const PlannedBetSchema = z.object({
     'versus-contrast',
     'metaphor-scene',
   ]),
-  headline: z.string().min(1).max(80),
+  headline: z.string().max(80),
   subBadge: z.string().max(40).optional().default(''),
   textPreset: z.enum(['beast', 'fire', 'neon', 'clean', 'marker']),
   palette: z.object({
@@ -323,6 +407,7 @@ export const PlannedBetSchema = z.object({
     scrimColor: z.string().regex(HEX_COLOR_RE),
   }),
   typographyDna: TypographyDnaSchema.optional(),
+  socialCard: SocialCardSchema.optional(),
   assetSlot: AssetSlotSchema.optional(),
   scenePrompt: z.string().min(20).max(1200),
 });
@@ -814,7 +899,8 @@ function applyIdentityAndTextFreeContract(
   faceRefCount: number,
   hasScreenshot = false,
   textDepth: HeadlineTextDepth = 'front',
-  theme: ThumbnailThemeMode = 'dark'
+  theme: ThumbnailThemeMode = 'dark',
+  textMode: HeadlineTextMode = 'headline'
 ): string {
   const trimmed = scenePrompt.trim();
   const parts: string[] = [];
@@ -831,7 +917,11 @@ function applyIdentityAndTextFreeContract(
 
   parts.push(trimmed);
 
-  if (
+  if (textMode === 'none') {
+    parts.push(
+      'ZERO-TEXT FULL-FRAME COMPOSITION: fill the entire 16:9 frame edge-to-edge with the dramatic visual spectacle and hero subject centered/balanced — do NOT leave an empty negative-space column or dark overlay band for text.'
+    );
+  } else if (
     !trimmed.toLowerCase().includes('negative space') &&
     !trimmed.toLowerCase().includes('uncluttered')
   ) {
@@ -877,6 +967,11 @@ function enforceOrthogonality(
   const headlineOverride = params.headlineOverride?.trim();
   const hasFaceRefs = Boolean(params.hasFaceRefs);
   const faceRefCount = params.faceRefCount ?? (hasFaceRefs ? 1 : 0);
+  const spectacleEligible = isVisualSpectaclePrompt(
+    params.prompt,
+    params.style
+  );
+  let autoZeroTextCount = 0;
 
   return bets.slice(0, params.variants).map((bet, idx) => {
     let lane = bet.textLane;
@@ -933,8 +1028,62 @@ function enforceOrthogonality(
           frameStyle:
             bet.typographyDna.frameStyle ?? fallbackDna.frameStyle ?? 'none',
           theme: bet.typographyDna.theme ?? fallbackDna.theme ?? 'dark',
+          calloutArrow:
+            bet.typographyDna.calloutArrow ??
+            fallbackDna.calloutArrow ??
+            'none',
+          textMode: bet.typographyDna.textMode ?? 'headline',
         }
       : { ...fallbackDna };
+
+    const rawSocial = bet.socialCard;
+    const normalizedSocial: SocialCardSpec | undefined =
+      rawSocial && rawSocial.quote.trim().length > 0
+        ? {
+            author: rawSocial.author.trim().slice(0, 28) || 'Creator',
+            ...(rawSocial.handle?.trim()
+              ? { handle: rawSocial.handle.trim().slice(0, 28) }
+              : {}),
+            quote: rawSocial.quote.trim().slice(0, 90),
+            theme: rawSocial.theme === 'dark' ? 'dark' : 'light',
+            ...(rawSocial.badgeLabel?.trim()
+              ? { badgeLabel: rawSocial.badgeLabel.trim().slice(0, 16) }
+              : {}),
+            verified: Boolean(rawSocial.verified),
+            ...(rawSocial.accentColor &&
+            HEX_COLOR_RE.test(rawSocial.accentColor)
+              ? { accentColor: rawSocial.accentColor }
+              : {}),
+          }
+        : undefined;
+
+    // Hard deterministic textMode guardrails:
+    // 1. Explicit headlineOverride ALWAYS forces headline mode.
+    // 2. Explicit params.noText ALWAYS forces zero-text mode (even over LLM socialCard).
+    // 3. Otherwise a valid socialCard forces headline mode.
+    // 4. Auto zero-text allowed ONLY on visual-spectacle prompts, max 1/batch.
+    let resolvedTextMode: HeadlineTextMode = 'headline';
+    if (headlineOverride) {
+      resolvedTextMode = 'headline';
+    } else if (params.noText === true) {
+      resolvedTextMode = 'none';
+    } else if (normalizedSocial) {
+      resolvedTextMode = 'headline';
+    } else if (
+      typographyDna.textMode === 'none' &&
+      spectacleEligible &&
+      autoZeroTextCount < 1
+    ) {
+      resolvedTextMode = 'none';
+      autoZeroTextCount += 1;
+    }
+    typographyDna.textMode = resolvedTextMode;
+    if (resolvedTextMode === 'none') {
+      typographyDna.textDepth = 'front';
+      typographyDna.calloutArrow = 'none';
+    }
+    const effectiveSocial =
+      resolvedTextMode === 'none' ? undefined : normalizedSocial;
 
     const finalPrompt = applyIdentityAndTextFreeContract(
       scenePrompt,
@@ -943,29 +1092,37 @@ function enforceOrthogonality(
       faceRefCount,
       Boolean(params.hasScreenshot),
       typographyDna.textDepth ?? 'front',
-      typographyDna.theme ?? 'dark'
+      typographyDna.theme ?? 'dark',
+      resolvedTextMode
     );
 
-    const headline = (
-      headlineOverride ||
-      bet.headline ||
-      extractFallbackHeadline(params.prompt, idx)
-    )
-      .trim()
-      .slice(0, 80);
+    const headline =
+      resolvedTextMode === 'none'
+        ? ''
+        : (
+            headlineOverride ||
+            bet.headline ||
+            extractFallbackHeadline(params.prompt, idx)
+          )
+            .trim()
+            .slice(0, 80);
 
     const assetSlot =
       params.hasScreenshot || params.hasLogo
         ? (bet.assetSlot ?? defaultAssetSlotForLane(lane))
         : bet.assetSlot;
 
-    const normalizedSubBadge = (bet.subBadge ?? '').trim().slice(0, 36);
+    const normalizedSubBadge =
+      resolvedTextMode === 'none'
+        ? ''
+        : (bet.subBadge ?? '').trim().slice(0, 36);
 
     return {
       textLane: lane,
       archetype,
       headline,
       ...(normalizedSubBadge ? { subBadge: normalizedSubBadge } : {}),
+      ...(effectiveSocial ? { socialCard: effectiveSocial } : {}),
       textPreset: TEXT_PRESETS.includes(bet.textPreset)
         ? bet.textPreset
         : DEFAULT_PALETTES[idx % DEFAULT_PALETTES.length]!.preset,
@@ -979,6 +1136,8 @@ function enforceOrthogonality(
 
 function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
   const headlineOverride = params.headlineOverride?.trim();
+  const fallbackTextMode: HeadlineTextMode =
+    !headlineOverride && params.noText === true ? 'none' : 'headline';
   const count = Math.max(1, Math.min(4, params.variants));
   const bets: PlannedBet[] = [];
 
@@ -987,12 +1146,21 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
     const archetype = BET_ARCHETYPES[i % BET_ARCHETYPES.length]!;
     const pal = DEFAULT_PALETTES[i % DEFAULT_PALETTES.length]!;
     const headlineBase =
-      headlineOverride || extractFallbackHeadline(params.prompt, i);
+      fallbackTextMode === 'none'
+        ? ''
+        : headlineOverride || extractFallbackHeadline(params.prompt, i);
+    const dna: TypographyDna = {
+      ...DEFAULT_TYPOGRAPHY_DNA[i % DEFAULT_TYPOGRAPHY_DNA.length]!,
+      textMode: fallbackTextMode,
+      ...(fallbackTextMode === 'none'
+        ? { textDepth: 'front' as const, calloutArrow: 'none' as const }
+        : {}),
+    };
     const rawScene = [
       `High-impact 16:9 YouTube thumbnail background (${params.style} mood): ${params.prompt}.`,
       ARCHETYPE_FRAMING[archetype],
       `Committed palette anchored around ${pal.primary} and ${pal.accent} accents against deep ${pal.scrimColor} shadows.`,
-      LANE_SPACE_INSTRUCTIONS[lane],
+      ...(fallbackTextMode === 'none' ? [] : [LANE_SPACE_INSTRUCTIONS[lane]]),
       'Avoid generic sci-fi space/hologram wallpaper and sterile SaaS icon boxes.',
     ].join(' ');
 
@@ -1014,9 +1182,7 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
             : pal.accent,
         scrimColor: pal.scrimColor,
       },
-      typographyDna: {
-        ...DEFAULT_TYPOGRAPHY_DNA[i % DEFAULT_TYPOGRAPHY_DNA.length]!,
-      },
+      typographyDna: dna,
       ...(params.hasScreenshot || params.hasLogo
         ? { assetSlot: defaultAssetSlotForLane(lane) }
         : {}),
@@ -1026,10 +1192,9 @@ function buildFallbackBets(params: PlanThumbnailBetsParams): PlannedBet[] {
         Boolean(params.hasFaceRefs),
         params.faceRefCount ?? (params.hasFaceRefs ? 1 : 0),
         Boolean(params.hasScreenshot),
-        DEFAULT_TYPOGRAPHY_DNA[i % DEFAULT_TYPOGRAPHY_DNA.length]!.textDepth ??
-          'front',
-        DEFAULT_TYPOGRAPHY_DNA[i % DEFAULT_TYPOGRAPHY_DNA.length]!.theme ??
-          'dark'
+        fallbackTextMode === 'none' ? 'front' : (dna.textDepth ?? 'front'),
+        dna.theme ?? 'dark',
+        fallbackTextMode
       ),
     });
   }
@@ -1190,9 +1355,13 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                     'Montserrat',
                     'Bangers',
                     'Playfair Display',
+                    'Black Ops One',
+                    'Chakra Petch',
+                    'JetBrains Mono',
+                    'Permanent Marker',
                   ],
                   description:
-                    'Font family override. Use Playfair Display for bold authority/editorial/commentary serif headlines, Bangers for comic/reaction/challenge display headlines, Montserrat for modern mixed-case tech tutorials, Anton/Bebas Neue for loud impact, or auto to follow preset.',
+                    'Font family override. Use Playfair Display for authority/editorial/commentary serif headlines, Bangers for comic/reaction/challenge display, Black Ops One for documentary/military/stencil impact, Chakra Petch for sporty digital timers/esports/speed/automotive, JetBrains Mono for tabular countdowns/prices/code/benchmarks, Permanent Marker for handwritten marker accents/DIY/breakdowns, Montserrat for modern mixed-case tech tutorials, Anton/Bebas Neue for loud impact, or auto to follow preset.',
                 },
                 accentDecoration: {
                   type: 'string',
@@ -1223,6 +1392,18 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                   description:
                     'dark = pitch-black obsidian studio void with bright headlines (default); light = crisp high-key bright white studio background (#FFFFFF scrim) with dark #0A0A0A editorial typography (Apple/Notion/github/ai-editing style).',
                 },
+                calloutArrow: {
+                  type: 'string',
+                  enum: ['none', 'curved', 'hand-drawn'],
+                  description:
+                    'Optional single pointer arrow from headline toward a focal proof/detail: none (default), curved = bold tapered YouTube curved pointer, hand-drawn = organic marker-style arrow. Use sparingly (at most 1 bet per batch when pointing genuinely clarifies the hook).',
+                },
+                textMode: {
+                  type: 'string',
+                  enum: ['headline', 'none'],
+                  description:
+                    'headline (default) renders bold overlay text. Set none ONLY for self-explanatory visual spectacle (food, extreme challenge, before/after, cars, gaming action) with no required verbal hook — max 1 bet per batch, NEVER for finance/tutorial/news/commentary.',
+                },
               },
               required: [
                 'emphasisStrategy',
@@ -1241,6 +1422,37 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                 'subBadgeStyle',
                 'frameStyle',
                 'theme',
+                'calloutArrow',
+                'textMode',
+              ],
+              additionalProperties: false,
+            },
+            socialCard: {
+              type: 'object',
+              description:
+                'Optional trademark-safe social quote/post callout card (generic monogram avatar + circular check, NO X/Twitter logos). Leave quote empty string "" unless a punchy 4-8 word quote/claim strictly grounded in the user prompt adds huge visual proof.',
+              properties: {
+                author: { type: 'string', maxLength: 40 },
+                handle: { type: 'string', maxLength: 40 },
+                quote: { type: 'string', maxLength: 120 },
+                theme: { type: 'string', enum: ['light', 'dark'] },
+                badgeLabel: { type: 'string', maxLength: 24 },
+                verified: { type: 'boolean' },
+                accentColor: {
+                  type: 'string',
+                  maxLength: 16,
+                  description:
+                    'Optional #RRGGBB hex accent color or empty string "" if unused.',
+                },
+              },
+              required: [
+                'author',
+                'handle',
+                'quote',
+                'theme',
+                'badgeLabel',
+                'verified',
+                'accentColor',
               ],
               additionalProperties: false,
             },
@@ -1254,6 +1466,7 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
             'textPreset',
             'palette',
             'typographyDna',
+            'socialCard',
             'scenePrompt',
           ],
           additionalProperties: false,
@@ -1279,10 +1492,16 @@ function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
     '7. Commit each bet to a crisp 2-3 color hex palette (#RRGGBB). For theme "dark" (default): palette.primary MUST be a BRIGHT, high-contrast headline text fill color (e.g. #FFFFFF, #FACC15, #38BDF8, #A3E635) — NEVER dark/black/charcoal; palette.accent is the vivid punch accent (e.g. #FF2E2E, #FACC15, #F43F5E); palette.scrimColor MUST be a very dark pitch-black shadow tint (#05070B, #06080E, #0F172A). For theme "light": set palette.primary to "#0A0A0A", palette.scrimColor to "#FFFFFF", and palette.accent to a saturated dark-friendly accent (e.g. #10B981, #DC2626, #2563EB).',
     '8. Vary typographyDna across bets favoring elite creator craft: use line-split (Line 1 pure white + Line 2 blazing accent or gold/fire gradient) with clean strokeWeight "none" or "hairline" and soft-lift shadow, weight-hierarchy (regular italic setup + black bold hero, caseStyle "mixed"), multi-line-rhythm (alternating vivid colors per stacked line), extrude-3d (bold stacked 3D block depth), or white-sticker (saturated fill with thick #FFFFFF outer stroke). Emit a crisp 2-5 word proof/stat subBadge ONLY when strictly grounded in facts from the user prompt (never invent unrelated metrics), otherwise "".',
     '   For textDepth: set "behind-subject" ONLY when (a) the inspiration thumbnail visibly layers the subject in front of headline text, (b) the user prompt explicitly asks for poster/editorial/behind-subject depth, or (c) on at most 1 hero top-band or bottom-band portrait bet with a short 1-3 word giant headline. Keep textDepth "front" on left-third/right-third side-split layouts, mixed-case/badge-heavy layouts, and flat-lay/abstract scenes.',
-    '   For Wave 2B fonts & framing: use fontFamily "Playfair Display" + frameStyle "editorial-card" for authority/commentary/documentary topics; "Bangers" + subBadgeStyle "jagged-brush" for comic/reaction/challenge energy; frameStyle "outer-border" for bold branded product/release frames; frameStyle "header-bar" for breaking-news top-band banners; accentDecoration "brush-underline" for clean tutorial/dev-tool swoops. Keep framing restrained (at most 1 framed/editorial bet per batch unless the inspire image shows it).',
+    '   For Wave 2B/3A fonts & framing: use fontFamily "Playfair Display" + frameStyle "editorial-card" for authority/commentary/documentary topics; "Bangers" + subBadgeStyle "jagged-brush" for comic/reaction/challenge energy; "Black Ops One" for stencil/military/documentary/survival; "Chakra Petch" for sporty digital timers/esports/speed/automotive; "JetBrains Mono" for tabular countdowns/prices/code/benchmarks; "Permanent Marker" for handwritten marker accents/DIY/breakdowns; frameStyle "outer-border" for bold branded product/release frames; frameStyle "header-bar" for breaking-news top-band banners; accentDecoration "brush-underline" for clean tutorial/dev-tool swoops. Use calloutArrow "curved" or "hand-drawn" ONLY when pointing from headline toward a focal detail clarifies the hook (at most 1 arrow bet per batch). Keep framing restrained (at most 1 framed/editorial bet per batch unless the inspire image shows it).',
     '   For theme: default "dark". Use "light" ONLY when (a) the inspire image is bright/minimalist white, (b) the prompt explicitly asks for a white/light studio background, or (c) clean minimalist tutorial/editorial styling fits best — pair theme "light" with scrimColor "#FFFFFF", primary "#0A0A0A", and a saturated accent (e.g. #10B981, #DC2626, #2563EB).',
+    '   For Wave 3B socialCard & textMode: leave socialCard.quote as "" by default; populate a short 4-8 word quote ONLY when a social-post/news quote card genuinely strengthens proof (never invent fake quotes or trademarked X/Twitter logos). Set textMode "none" (with headline "") ONLY for pure visual spectacle (food, challenge, cars, before/after, extreme gaming) on at most 1 bet per batch.',
   ];
 
+  if (params.noText === true && !params.headlineOverride?.trim()) {
+    lines.push(
+      'ZERO-TEXT MODE REQUESTED: set textMode="none", headline="", socialCard.quote="", textDepth="front", calloutArrow="none" for every bet and compose full-bleed edge-to-edge visuals.'
+    );
+  }
   if (params.headlineOverride?.trim()) {
     lines.push(
       `9. The user locked the headline to "${params.headlineOverride.trim()}". Use this exact headline for every bet.`
@@ -1300,7 +1519,7 @@ function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
   }
   if (params.inspireImageDataUri) {
     lines.push(
-      'INSPIRE IMAGE RULE: Extract ONLY high-level visual DNA (framing, lighting contrast, energy, color hierarchy, scale). Also extract Typography DNA from the inspiration thumbnail (emphasis strategy: line-split vs. weight-hierarchy vs. multi-line-rhythm vs. colored accent word vs. tight word-pill vs. big-word scale hierarchy, fillStyle: solid vs. vertical gold/fire/ice gradient, strokeStyle: dark vs. white-sticker, caseStyle: uppercase vs. mixed, fontFamily: auto/Anton/Bebas Neue/Montserrat/Bangers/Playfair Display, accentDecoration: brush-underline when a marker swoop underlines text, subBadgeStyle: pill/jagged-brush/editorial-card, frameStyle: none/outer-border/header-bar/editorial-card, theme: light when the thumbnail uses a clean bright white background with dark text vs. dark, textDepth: behind-subject when subject overlaps in front of headline vs. front, tilt direction, stroke weight including none/hairline, shadowStyle including hard-sticker/soft-lift/dual/extrude-3d, italic slant, and optional stat/proof subBadge) and encode it into typographyDna. NEVER copy competitor faces, logos, text, or pixels.'
+      'INSPIRE IMAGE RULE: Extract ONLY high-level visual DNA (framing, lighting contrast, energy, color hierarchy, scale). Also extract Typography DNA from the inspiration thumbnail (emphasis strategy: line-split vs. weight-hierarchy vs. multi-line-rhythm vs. colored accent word vs. tight word-pill vs. big-word scale hierarchy, fillStyle: solid vs. vertical gold/fire/ice gradient, strokeStyle: dark vs. white-sticker, caseStyle: uppercase vs. mixed, fontFamily: auto/Anton/Bebas Neue/Montserrat/Bangers/Playfair Display/Black Ops One/Chakra Petch/JetBrains Mono/Permanent Marker, accentDecoration: brush-underline when a marker swoop underlines text, subBadgeStyle: pill/jagged-brush/editorial-card, frameStyle: none/outer-border/header-bar/editorial-card, calloutArrow: none/curved/hand-drawn when a pointer arrow directs attention from text to a subject/proof, theme: light when the thumbnail uses a clean bright white background with dark text vs. dark, textDepth: behind-subject when subject overlaps in front of headline vs. front, tilt direction, stroke weight including none/hairline, shadowStyle including hard-sticker/soft-lift/dual/extrude-3d, italic slant, and optional stat/proof subBadge) and encode it into typographyDna. NEVER copy competitor faces, logos, text, or pixels.'
     );
   }
   if (params.brandContext?.primaryColor || params.brandContext?.tone) {
