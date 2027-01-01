@@ -1,5 +1,9 @@
 export { AvatarsPage } from './components/AvatarsPage';
 export {
+  AvatarAngleGuide,
+  type AvatarAngleGuideProps,
+} from './components/AvatarAngleGuide';
+export {
   AvatarPhotoLightbox,
   type AvatarPhotoLightboxProps,
   type LightboxZoomMode,

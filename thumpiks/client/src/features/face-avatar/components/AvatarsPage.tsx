@@ -42,6 +42,7 @@ import {
   type UpdateFaceAvatarInput,
 } from '../types';
 import { AvatarIntakePanel } from './AvatarIntakePanel';
+import { AvatarAngleGuide } from './AvatarAngleGuide';
 import { AvatarPhotoLightbox } from './AvatarPhotoLightbox';
 
 const MAX_AVATAR_NAME_LENGTH = 60;
@@ -921,9 +922,14 @@ export const AvatarsPage: React.FC = () => {
                     Add Reference Photos
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Add clear front and 3/4 angles from uploads, clipboard paste, webcam, or your YouTube channel.
+                    Add 1–3 clear photos (straight-on and slight head turns) from uploads, clipboard paste, webcam, or your YouTube channel.
                   </p>
                 </div>
+
+                <AvatarAngleGuide
+                  coveredAngles={selectedAvatar.photos.map(p => p.angle)}
+                  defaultOpen={selectedAvatar.photos.length === 0}
+                />
 
                 <AvatarIntakePanel
                   avatarId={selectedAvatar.id}
