@@ -9,6 +9,7 @@ import {
   getFaceAvatar,
   listFaceAvatars,
   previewYouTubeChannel,
+  reorderAvatarPhotos,
   updateAvatarPhoto,
   updateFaceAvatar,
 } from '../services/faceAvatarApi';
@@ -322,5 +323,77 @@ describe('faceAvatarApi', () => {
     await expect(previewYouTubeChannel('@test')).rejects.toThrow(
       FaceAvatarApiError
     );
+  });
+
+  it('reorders avatar photos via PATCH /photos/reorder and returns canonical ordered photos', async () => {
+    const photo2: FaceAvatarPhotoRecord = {
+      ...VALID_PHOTO,
+      id: 'photo-2',
+      isPrimary: true,
+      sortOrder: 0,
+    };
+    const photo1: FaceAvatarPhotoRecord = {
+      ...VALID_PHOTO,
+      id: 'photo-1',
+      isPrimary: false,
+      sortOrder: 1,
+    };
+
+    const authPatchSpy = jest
+      .spyOn(apiUtils, 'authPatch')
+      .mockResolvedValueOnce(
+        makeJsonResponse({ success: true, photos: [photo2, photo1] })
+      );
+
+    const reordered = await reorderAvatarPhotos('av/1', ['photo-2', 'photo-1']);
+    expect(reordered).toEqual([photo2, photo1]);
+    expect(authPatchSpy).toHaveBeenCalledWith(
+      '/api/face-avatars/av%2F1/photos/reorder',
+      { photoIds: ['photo-2', 'photo-1'] }
+    );
+  });
+
+  it('attaches canonicalPhotos to FaceAvatarApiError when reorder returns 409 PHOTO_LIST_STALE', async () => {
+    const canonical: FaceAvatarPhotoRecord[] = [
+      { ...VALID_PHOTO, id: 'photo-3', isPrimary: true, sortOrder: 0 },
+      { ...VALID_PHOTO, id: 'photo-1', isPrimary: false, sortOrder: 1 },
+    ];
+
+    jest.spyOn(apiUtils, 'authPatch').mockResolvedValueOnce(
+      makeJsonResponse(
+        {
+          success: false,
+          error: 'Avatar photo list is out of date.',
+          code: 'PHOTO_LIST_STALE',
+          photos: canonical,
+        },
+        false,
+        409
+      )
+    );
+
+    let caught: unknown;
+    try {
+      await reorderAvatarPhotos('avatar-1', ['photo-2', 'photo-1']);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(FaceAvatarApiError);
+    const apiErr = caught as FaceAvatarApiError;
+    expect(apiErr.status).toBe(409);
+    expect(apiErr.code).toBe('PHOTO_LIST_STALE');
+    expect(apiErr.message).toBe('Avatar photo list is out of date.');
+    expect(apiErr.canonicalPhotos).toEqual(canonical);
+  });
+
+  it('throws FaceAvatarApiError on malformed 200 reorder response', async () => {
+    jest
+      .spyOn(apiUtils, 'authPatch')
+      .mockResolvedValueOnce(makeJsonResponse({ success: true, photos: [null] }));
+
+    await expect(
+      reorderAvatarPhotos('avatar-1', ['photo-1'])
+    ).rejects.toThrow(FaceAvatarApiError);
   });
 });

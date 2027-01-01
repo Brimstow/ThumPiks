@@ -472,12 +472,14 @@ model UserAsset {
   mimeType        String?
   width           Int?
   height          Int?
+  sortOrder       Int      @default(0)
   createdAt       DateTime @default(now())
   User            User     @relation(fields: [userId], references: [id])
 
   @@index([userId])
   @@index([type])
   @@index([createdAt])
+  @@index([userId, sortOrder])
 }
 
 model UserUrlHistory {

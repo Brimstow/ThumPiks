@@ -1,6 +1,6 @@
 import React from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
-import { Youtube, Instagram, Music, Twitter, User, Image, Palette, ArrowRightLeft } from 'lucide-react';
+import { Youtube, Instagram, Music, Twitter, User, Image, Palette, ArrowRightLeft, UserCircle } from 'lucide-react';
 
 // ═══════════════════════════════════════════════════════════════════
 // TYPES
@@ -23,6 +23,7 @@ interface AssetContextMenuProps extends BaseCMProps {
   variant: 'asset';
   currentType: AssetType;
   onRecategorize: (type: AssetType) => void;
+  onAddToAvatar?: () => void;
 }
 
 type Props = ThumbnailContextMenuProps | AssetContextMenuProps;
@@ -110,6 +111,18 @@ const AssetContextMenu: React.FC<Props> = (props) => {
                   )}
                 </ContextMenu.Item>
               ))}
+              {props.onAddToAvatar && (
+                <>
+                  <ContextMenu.Separator className="my-1 h-px bg-slate-800" />
+                  <ContextMenu.Item
+                    onSelect={props.onAddToAvatar}
+                    className={menuItemClass}
+                  >
+                    <UserCircle className="w-4 h-4 text-indigo-400" />
+                    Add to Face Avatar…
+                  </ContextMenu.Item>
+                </>
+              )}
             </>
           )}
         </ContextMenu.Content>

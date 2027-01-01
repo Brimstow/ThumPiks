@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { z } from 'zod';
 import { getPrisma } from '../../utils/prisma-factory';
 import { getCloudinaryProvider } from '../storage/cloudinary.provider';
 import type {
@@ -79,11 +80,58 @@ export const FACE_UPLOAD_WARNINGS = {
 
 const MIN_SHARP_FOCUS_SCORE = 0.45;
 const FACE_ALLOWED_FORMATS = ['jpg', 'png', 'webp'];
+const MAX_REORDER_USER_ASSETS = 200;
+const USER_ASSET_ID_MAX_LEN = 128;
+const HTTP_BAD_REQUEST = 400;
+const HTTP_CONFLICT = 409;
+
+export const ReorderUserAssetsSchema = z
+  .object({
+    assetIds: z
+      .array(z.string().trim().min(1).max(USER_ASSET_ID_MAX_LEN))
+      .min(1, 'At least one asset ID is required')
+      .max(
+        MAX_REORDER_USER_ASSETS,
+        `Cannot reorder more than ${MAX_REORDER_USER_ASSETS} assets at once`
+      )
+      .refine(
+        ids => new Set(ids).size === ids.length,
+        'Duplicate asset IDs are not allowed'
+      ),
+  })
+  .strict();
 
 export class UnsupportedImageFormatError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'UnsupportedImageFormatError';
+  }
+}
+
+export class UserAssetValidationError extends Error {
+  readonly statusCode = HTTP_BAD_REQUEST;
+  readonly code: string;
+
+  constructor(message: string, code = 'INVALID_USER_ASSET_INPUT') {
+    super(message);
+    this.name = 'UserAssetValidationError';
+    this.code = code;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export class UserAssetConflictError extends Error {
+  readonly statusCode = HTTP_CONFLICT;
+  readonly code: string;
+
+  constructor(
+    message = 'One or more assets no longer exist or do not belong to your account.',
+    code = 'ASSET_LIST_STALE'
+  ) {
+    super(message);
+    this.name = 'UserAssetConflictError';
+    this.code = code;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
@@ -340,7 +388,47 @@ export class UserAssetService {
 
     return this.prisma.userAsset.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async reorderAssets(userId: string, assetIds: string[]) {
+    const parsed = ReorderUserAssetsSchema.safeParse({ assetIds });
+    if (!parsed.success) {
+      throw new UserAssetValidationError(
+        parsed.error.issues[0]?.message ?? 'Invalid assetIds'
+      );
+    }
+
+    const normalizedIds = parsed.data.assetIds;
+
+    return this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'user_assets:' + userId}))`;
+
+      const found = await tx.userAsset.findMany({
+        where: { userId, id: { in: normalizedIds } },
+        select: { id: true },
+      });
+
+      if (found.length !== normalizedIds.length) {
+        throw new UserAssetConflictError(
+          'One or more assets no longer exist or do not belong to your account.',
+          'ASSET_LIST_STALE'
+        );
+      }
+
+      for (let index = 0; index < normalizedIds.length; index += 1) {
+        const assetId = normalizedIds[index]!;
+        await tx.userAsset.updateMany({
+          where: { id: assetId, userId },
+          data: { sortOrder: index },
+        });
+      }
+
+      return tx.userAsset.findMany({
+        where: { userId, id: { in: normalizedIds } },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+      });
     });
   }
 

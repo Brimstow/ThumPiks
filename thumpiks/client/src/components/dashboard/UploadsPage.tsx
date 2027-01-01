@@ -1,9 +1,33 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Upload, Search, RefreshCw, Loader2, AlertCircle, AlertTriangle, Trash2, X, Image } from 'lucide-react';
-import { DragDropProvider } from '@dnd-kit/react';
-import { useDraggable, useDroppable } from '@dnd-kit/react';
+import {
+  Upload,
+  Search,
+  RefreshCw,
+  Loader2,
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  GripVertical,
+  Trash2,
+  UserCircle,
+  X,
+  Image,
+} from 'lucide-react';
+import { DragDropProvider, useDraggable, useDroppable } from '@dnd-kit/react';
+import { useSortable } from '@dnd-kit/react/sortable';
+import { isSortable, type SortableDraggable } from '@dnd-kit/dom/sortable';
 import type { DndEvent } from '../../features/drag-drop/types';
-import { getUserAssets, uploadAssetWithWarnings, deleteAsset, getStorageUsage, recategorizeAsset, UserAsset } from '../../services/quickEditService';
+import {
+  getUserAssets,
+  uploadAssetWithWarnings,
+  deleteAsset,
+  getStorageUsage,
+  recategorizeAsset,
+  reorderUserAssets,
+  UserAsset,
+} from '../../services/quickEditService';
+import { AddAssetToAvatarModal } from '../../features/face-avatar';
 import { formatRelativeTime, formatFileSize } from '../../lib/formatters';
 import ImagePreviewModal from '../ui/ImagePreviewModal';
 import AssetContextMenu, { AssetType } from '../ui/AssetContextMenu';
@@ -287,15 +311,64 @@ export async function prefetchUploadsData(): Promise<void> {
 // DRAG-DROP HELPERS
 // ═══════════════════════════════════════════════════════════════════
 
-/** Wrapper that makes an asset card draggable */
+function arrayMove<T>(items: readonly T[], fromIndex: number, toIndex: number): T[] {
+  const next = items.slice();
+  const [moved] = next.splice(fromIndex, 1);
+  if (moved !== undefined) {
+    next.splice(toIndex, 0, moved);
+  }
+  return next;
+}
+
+interface AssetCardRenderArgs {
+  handleRef: (element: Element | null) => void;
+  isDragging: boolean;
+}
+
+/** Sortable wrapper for an asset card when grid shuffling is enabled */
+const SortableAssetCard: React.FC<{
+  id: string;
+  index: number;
+  children: (args: AssetCardRenderArgs) => React.ReactNode;
+}> = ({ id, index, children }) => {
+  const { ref, handleRef, isDragSource, isDragging } = useSortable({
+    id,
+    index,
+    data: { type: 'asset', assetId: id },
+  });
+  const active = Boolean(isDragSource || isDragging);
+  return (
+    <div
+      ref={ref}
+      style={{
+        opacity: active ? 0.45 : 1,
+        transition: 'opacity 150ms',
+      }}
+    >
+      {children({ handleRef, isDragging: active })}
+    </div>
+  );
+};
+
+/** Draggable-only wrapper used when search filtering disables grid shuffling */
 const DraggableAssetCard: React.FC<{
   id: string;
-  children: React.ReactNode;
+  children: (args: AssetCardRenderArgs) => React.ReactNode;
 }> = ({ id, children }) => {
-  const { ref, isDragSource } = useDraggable({ id, data: { type: 'asset', assetId: id } });
+  const { ref, handleRef, isDragSource, isDragging } = useDraggable({
+    id,
+    data: { type: 'asset', assetId: id },
+  });
+  const active = Boolean(isDragSource || isDragging);
   return (
-    <div ref={ref} style={{ opacity: isDragSource ? 0.4 : 1, transition: 'opacity 150ms' }}>
-      {children}
+    <div
+      ref={ref}
+      style={{
+        opacity: active ? 0.45 : 1,
+        transition: 'opacity 150ms',
+      }}
+    >
+      {children({ handleRef, isDragging: active })}
     </div>
   );
 };
@@ -309,6 +382,38 @@ const DroppableFilterTab: React.FC<{
   return (
     <div ref={ref} className={`relative transition-all ${isDropTarget ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-[#020817] rounded-lg scale-105' : ''}`}>
       {children}
+    </div>
+  );
+};
+
+/** Droppable action chip beside filter tabs for dragging uploads into a Face Avatar */
+const DroppableAvatarChip: React.FC<{
+  isInternalDragActive: boolean;
+}> = ({ isInternalDragActive }) => {
+  const { ref, isDropTarget } = useDroppable({
+    id: 'action-add-to-avatar',
+    data: { action: 'add-to-avatar' },
+  });
+
+  return (
+    <div
+      ref={ref}
+      data-testid="drop-add-to-avatar"
+      className={`mb-2 inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium select-none transition-all ${
+        isDropTarget
+          ? 'border-indigo-400 bg-indigo-500/25 text-indigo-100 ring-2 ring-indigo-500/50 ring-offset-2 ring-offset-[#020817] scale-105 shadow-lg shadow-indigo-500/20'
+          : isInternalDragActive
+            ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200 border-dashed'
+            : 'border-slate-700/80 bg-slate-900/70 text-slate-300'
+      }`}
+    >
+      <UserCircle
+        className={`w-4 h-4 flex-shrink-0 ${
+          isDropTarget || isInternalDragActive ? 'text-indigo-300' : 'text-indigo-400'
+        }`}
+        aria-hidden="true"
+      />
+      <span>Drop → Add to Avatar</span>
     </div>
   );
 };
@@ -334,10 +439,27 @@ const UploadsPage: React.FC = () => {
   // Upload
   const [isUploading, setIsUploading] = useState(false);
   const isUploadingRef = useRef(false);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
   const [uploadType, setUploadType] = useState<UploadAssetType>('face');
   const [uploadWarnings, setUploadWarnings] = useState<string[]>([]);
   const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Internal @dnd-kit drag tracking (prevents Desktop dropzone activation during card drags)
+  const [isInternalDragActive, setIsInternalDragActive] = useState(false);
+  const isInternalDragActiveRef = useRef(false);
+  const reorderSeqRef = useRef(0);
+
+  // Add to Face Avatar modal & toast/banner
+  const [avatarModalAsset, setAvatarModalAsset] = useState<UserAsset | null>(null);
+  const [avatarSuccessBanner, setAvatarSuccessBanner] = useState<{
+    avatarName: string;
+    warnings: string[];
+  } | null>(null);
 
   // Delete
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -458,98 +580,222 @@ const UploadsPage: React.FC = () => {
   // UPLOAD HANDLERS
   // ─────────────────────────────────────────────────────────────────
 
-  const handleFileUpload = useCallback(async (file: File) => {
-    if (isUploadingRef.current) {
-      return;
-    }
+  const handleFilesUpload = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0 || isUploadingRef.current) {
+        return;
+      }
 
-    setUploadWarnings([]);
+      setUploadWarnings([]);
+      setError(null);
 
-    if (file.size > MAX_FILE_SIZE) {
-      setError(`File too large. Maximum size is ${formatFileSize(MAX_FILE_SIZE)}.`);
-      return;
-    }
-
-    if (!isAllowedUploadFileMeta(file)) {
-      setError(UNSUPPORTED_IMAGE_MESSAGE);
-      return;
-    }
-
-    isUploadingRef.current = true;
-    setIsUploading(true);
-    setError(null);
-
-    try {
-      const headerBytes = await readFileHeaderBytes(file);
-      let detectedMime: 'image/jpeg' | 'image/png' | 'image/webp' | null = null;
-      if (headerBytes !== null) {
-        detectedMime = detectAllowedImageMagicMime(headerBytes);
-        if (!detectedMime) {
+      // Fast-path validation for single-file upload so obvious rejections avoid spinner flicker
+      if (files.length === 1) {
+        const single = files[0];
+        if (single.size > MAX_FILE_SIZE) {
+          setError(
+            `File too large. Maximum size is ${formatFileSize(MAX_FILE_SIZE)}.`
+          );
+          return;
+        }
+        if (!isAllowedUploadFileMeta(single)) {
           setError(UNSUPPORTED_IMAGE_MESSAGE);
           return;
         }
       }
 
-      const base64 = await readFileAsDataUrl(file);
-      if (detectedMime === null) {
-        const decodedBytes = decodeDataUrlHeaderBytes(base64);
-        detectedMime = decodedBytes
-          ? detectAllowedImageMagicMime(decodedBytes)
-          : null;
-        if (!detectedMime) {
-          setError(UNSUPPORTED_IMAGE_MESSAGE);
-          return;
+      isUploadingRef.current = true;
+      setIsUploading(true);
+      setUploadProgress(
+        files.length > 1 ? { current: 1, total: files.length } : null
+      );
+
+      const collectedWarnings: string[] = [];
+      const errors: string[] = [];
+      let uploadedCount = 0;
+
+      try {
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          if (files.length > 1) {
+            setUploadProgress({ current: i + 1, total: files.length });
+          }
+
+          if (file.size > MAX_FILE_SIZE) {
+            errors.push(
+              files.length > 1
+                ? `${file.name}: File too large. Maximum size is ${formatFileSize(MAX_FILE_SIZE)}.`
+                : `File too large. Maximum size is ${formatFileSize(MAX_FILE_SIZE)}.`
+            );
+            continue;
+          }
+
+          if (!isAllowedUploadFileMeta(file)) {
+            errors.push(
+              files.length > 1
+                ? `${file.name}: ${UNSUPPORTED_IMAGE_MESSAGE}`
+                : UNSUPPORTED_IMAGE_MESSAGE
+            );
+            continue;
+          }
+
+          try {
+            const headerBytes = await readFileHeaderBytes(file);
+            let detectedMime: 'image/jpeg' | 'image/png' | 'image/webp' | null =
+              null;
+            if (headerBytes !== null) {
+              detectedMime = detectAllowedImageMagicMime(headerBytes);
+              if (!detectedMime) {
+                errors.push(
+                  files.length > 1
+                    ? `${file.name}: ${UNSUPPORTED_IMAGE_MESSAGE}`
+                    : UNSUPPORTED_IMAGE_MESSAGE
+                );
+                continue;
+              }
+            }
+
+            const base64 = await readFileAsDataUrl(file);
+            if (detectedMime === null) {
+              const decodedBytes = decodeDataUrlHeaderBytes(base64);
+              detectedMime = decodedBytes
+                ? detectAllowedImageMagicMime(decodedBytes)
+                : null;
+              if (!detectedMime) {
+                errors.push(
+                  files.length > 1
+                    ? `${file.name}: ${UNSUPPORTED_IMAGE_MESSAGE}`
+                    : UNSUPPORTED_IMAGE_MESSAGE
+                );
+                continue;
+              }
+            }
+
+            const normalizedImageData = normalizeDataUrlMime(
+              base64,
+              detectedMime
+            );
+            const { warnings } = await uploadAssetWithWarnings({
+              type: uploadType,
+              imageData: normalizedImageData,
+              name: file.name,
+            });
+            uploadedCount += 1;
+            if (warnings.length > 0) {
+              collectedWarnings.push(...warnings);
+            }
+          } catch (err) {
+            console.error('Upload failed:', err);
+            const msg = err instanceof Error ? err.message : 'Upload failed';
+            errors.push(files.length > 1 ? `${file.name}: ${msg}` : msg);
+          }
         }
+
+        if (uploadedCount > 0) {
+          cancelInFlightAssetsFetch();
+          cancelInFlightUsageFetch();
+          invalidateUploadsCache();
+          await Promise.all([fetchAssets(), fetchStorageUsage()]);
+        }
+
+        if (collectedWarnings.length > 0) {
+          setUploadWarnings(collectedWarnings);
+        }
+
+        if (errors.length === 1) {
+          setError(errors[0]);
+        } else if (errors.length > 1) {
+          setError(
+            `${errors.length} files could not be uploaded: ${errors.join(' ')}`
+          );
+        }
+      } finally {
+        isUploadingRef.current = false;
+        setIsUploading(false);
+        setUploadProgress(null);
+      }
+    },
+    [
+      uploadType,
+      fetchAssets,
+      fetchStorageUsage,
+      cancelInFlightAssetsFetch,
+      cancelInFlightUsageFetch,
+    ]
+  );
+
+  const isExternalFileDrag = useCallback((e: React.DragEvent): boolean => {
+    if (isInternalDragActiveRef.current) return false;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    return types.includes('Files');
+  }, []);
+
+  const handleDragEnter = useCallback(
+    (e: React.DragEvent) => {
+      if (!isExternalFileDrag(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragActive(true);
+    },
+    [isExternalFileDrag]
+  );
+
+  const handleDragOver = useCallback(
+    (e: React.DragEvent) => {
+      if (!isExternalFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+      setDragActive(true);
+    },
+    [isExternalFileDrag]
+  );
+
+  const handleDragLeave = useCallback(
+    (e: React.DragEvent) => {
+      if (!isExternalFileDrag(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setDragActive(false);
+      }
+    },
+    [isExternalFileDrag]
+  );
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent) => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+      if (isInternalDragActiveRef.current) return;
+
+      const types = Array.from(e.dataTransfer?.types ?? []);
+      const droppedFiles = Array.from(e.dataTransfer?.files ?? []);
+      const hasFilesType = types.includes('Files');
+
+      if (!hasFilesType && (types.length > 0 || droppedFiles.length === 0)) {
+        return;
       }
 
-      const normalizedImageData = normalizeDataUrlMime(base64, detectedMime);
-      const { warnings } = await uploadAssetWithWarnings({
-        type: uploadType,
-        imageData: normalizedImageData,
-        name: file.name,
-      });
-      cancelInFlightAssetsFetch();
-      cancelInFlightUsageFetch();
-      setUploadWarnings(warnings);
-      invalidateUploadsCache();
-      await Promise.all([fetchAssets(), fetchStorageUsage()]);
-    } catch (err) {
-      console.error('Upload failed:', err);
-      setError(err instanceof Error ? err.message : 'Upload failed');
-    } finally {
-      isUploadingRef.current = false;
-      setIsUploading(false);
-    }
-  }, [
-    uploadType,
-    fetchAssets,
-    fetchStorageUsage,
-    cancelInFlightAssetsFetch,
-    cancelInFlightUsageFetch,
-  ]);
+      e.preventDefault();
+      if (droppedFiles.length > 0) {
+        void handleFilesUpload(droppedFiles);
+      }
+    },
+    [handleFilesUpload]
+  );
 
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setDragActive(false);
-    const file = e.dataTransfer.files[0];
-    if (file) handleFileUpload(file);
-  }, [handleFileUpload]);
-
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setDragActive(true);
-  }, []);
-
-  const handleDragLeave = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setDragActive(false);
-  }, []);
-
-  const handleFileInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) handleFileUpload(file);
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }, [handleFileUpload]);
+  const handleFileInputChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      if (files.length > 0) {
+        void handleFilesUpload(files);
+      }
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    },
+    [handleFilesUpload]
+  );
 
   // ─────────────────────────────────────────────────────────────────
   // DELETE HANDLER
@@ -614,28 +860,136 @@ const UploadsPage: React.FC = () => {
   // RENDER
   // ─────────────────────────────────────────────────────────────────
 
-  // Map filter tab value → asset type for drag-drop recategorization
-  const tabToAssetType: Record<string, AssetType> = { face: 'face', background: 'background', logo: 'logo' };
+  const isShuffleEnabled = !searchQuery.trim();
 
-  const handleDragEnd = useCallback((event: DndEvent) => {
-    const source = event.operation?.source;
-    const target = event.operation?.target;
-    if (!source || !target) return;
+  const handleReorderAssets = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= assets.length ||
+        toIndex >= assets.length
+      ) {
+        return;
+      }
 
-    const assetId = (source.data as Record<string, unknown>)?.assetId as string | undefined;
-    const tabValue = (target.data as Record<string, unknown>)?.tabValue as AssetTypeFilter | undefined;
-    if (assetId && tabValue && tabValue !== 'all' && tabToAssetType[tabValue]) {
-      handleRecategorizeAsset(assetId, tabToAssetType[tabValue]);
-    }
-  }, [handleRecategorizeAsset]);
+      const reordered = arrayMove(assets, fromIndex, toIndex);
+      const reorderedIds = reordered.map((a) => a.id);
+      const seq = ++reorderSeqRef.current;
+
+      cancelInFlightAssetsFetch();
+      setError(null);
+      setAssets(reordered);
+
+      try {
+        const persisted = await reorderUserAssets(reorderedIds);
+        if (seq !== reorderSeqRef.current) return;
+
+        invalidateUploadsCache();
+        if (typeFilter === 'all') {
+          uploadsAssetsCache = persisted;
+          setAssets(persisted);
+        } else {
+          const filteredPersisted = persisted.filter(
+            (item) => item.type === typeFilter
+          );
+          setAssets(
+            filteredPersisted.length > 0 ? filteredPersisted : reordered
+          );
+        }
+      } catch (err) {
+        if (seq !== reorderSeqRef.current) return;
+        console.error('Reorder failed:', err);
+        const reorderErrorMessage =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : 'Could not save the new upload order. Refreshing your uploads.';
+        invalidateUploadsCache();
+        await fetchAssets();
+        if (seq === reorderSeqRef.current) {
+          setError(reorderErrorMessage);
+        }
+      }
+    },
+    [assets, typeFilter, cancelInFlightAssetsFetch, fetchAssets]
+  );
+
+  const handleDragStart = useCallback(() => {
+    isInternalDragActiveRef.current = true;
+    setIsInternalDragActive(true);
+    dragDepthRef.current = 0;
+    setDragActive(false);
+  }, []);
+
+  const handleDragEnd = useCallback(
+    (event: DndEvent) => {
+      isInternalDragActiveRef.current = false;
+      setIsInternalDragActive(false);
+
+      if (event.canceled) return;
+
+      const source = event.operation?.source;
+      const target = event.operation?.target;
+      if (!source) return;
+
+      const sourceData = source.data as Record<string, unknown> | undefined;
+      const targetData = target?.data as Record<string, unknown> | undefined;
+      const assetId = sourceData?.assetId as string | undefined;
+
+      // 1. Drop onto filter tab -> recategorize
+      const tabToAssetType: Record<string, AssetType> = {
+        face: 'face',
+        background: 'background',
+        logo: 'logo',
+      };
+      const tabValue = targetData?.tabValue as AssetTypeFilter | undefined;
+      if (assetId && tabValue && tabValue !== 'all' && tabToAssetType[tabValue]) {
+        void handleRecategorizeAsset(assetId, tabToAssetType[tabValue]);
+        return;
+      }
+
+      // 2. Drop onto "Drop -> Add to Avatar" chip -> open AddAssetToAvatarModal
+      if (
+        assetId &&
+        (targetData?.action === 'add-to-avatar' ||
+          target?.id === 'action-add-to-avatar')
+      ) {
+        const droppedAsset = assets.find((item) => item.id === assetId);
+        if (droppedAsset) {
+          setAvatarModalAsset(droppedAsset);
+        }
+        return;
+      }
+
+      // 3. Sortable grid shuffle (disabled while search query is actively filtering)
+      if (
+        !searchQuery.trim() &&
+        isSortable(source as unknown as Parameters<typeof isSortable>[0])
+      ) {
+        const sortableSource = source as SortableDraggable<Record<string, unknown>>;
+        const initialIndex = sortableSource.initialIndex;
+        const finalIndex = sortableSource.index;
+        if (
+          typeof initialIndex === 'number' &&
+          typeof finalIndex === 'number' &&
+          initialIndex !== finalIndex
+        ) {
+          void handleReorderAssets(initialIndex, finalIndex);
+        }
+      }
+    },
+    [assets, searchQuery, handleRecategorizeAsset, handleReorderAssets]
+  );
 
   return (
-    <DragDropProvider onDragEnd={handleDragEnd}>
+    <DragDropProvider onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
     <div className="space-y-8 pb-12">
       {/* Hidden file input */}
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         accept={ACCEPTED_IMAGE_MIMES_ATTR}
         onChange={handleFileInputChange}
         className="hidden"
@@ -712,6 +1066,7 @@ const UploadsPage: React.FC = () => {
       {/* Upload Drop Zone */}
       <div
         onDrop={handleDrop}
+        onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         className={`relative border-2 border-dashed rounded-xl p-8 text-center transition-all ${
@@ -729,14 +1084,18 @@ const UploadsPage: React.FC = () => {
           {isUploading ? (
             <>
               <Loader2 className="w-10 h-10 text-blue-500 animate-spin" />
-              <p className="text-sm text-slate-300">Uploading...</p>
+              <p className="text-sm text-slate-300">
+                {uploadProgress
+                  ? `Uploading ${uploadProgress.current} of ${uploadProgress.total}...`
+                  : 'Uploading...'}
+              </p>
             </>
           ) : (
             <>
               <Upload className="w-10 h-10 text-slate-500" />
               <div>
                 <p className="text-sm text-slate-300">
-                  {dragActive ? 'Drop file to upload' : 'Drag and drop files here, or click to browse'}
+                  {dragActive ? 'Drop files to upload' : 'Drag and drop files here, or click to browse'}
                 </p>
                 <p className="text-xs text-slate-500 mt-1">JPG, PNG, or WebP up to 10MB</p>
               </div>
@@ -765,29 +1124,72 @@ const UploadsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Filter Tabs */}
-      <div className="flex items-center gap-8 border-b border-slate-800 pb-1">
-        {FILTER_TABS.map((tab) => {
-          const count = tab.value === 'all'
-            ? Object.values(typeCounts).reduce((sum, c) => sum + c, 0)
-            : (typeCounts[tab.value] || 0);
-          return (
-            <DroppableFilterTab key={tab.value} tabValue={tab.value}>
-            <button
-              onClick={() => setTypeFilter(tab.value)}
-              className={`relative pb-4 text-sm font-semibold whitespace-nowrap transition-colors ${
-                typeFilter === tab.value ? 'text-slate-50' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {tab.label} ({count})
-              {typeFilter === tab.value && (
-                <span className="absolute bottom-0 left-0 w-full h-0.5 bg-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.6)]" />
-              )}
-            </button>
-            </DroppableFilterTab>
-          );
-        })}
+      {/* Filter Tabs + Add-to-Avatar Drop Chip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-1">
+        <div className="flex items-center gap-8">
+          {FILTER_TABS.map((tab) => {
+            const count = tab.value === 'all'
+              ? Object.values(typeCounts).reduce((sum, c) => sum + c, 0)
+              : (typeCounts[tab.value] || 0);
+            return (
+              <DroppableFilterTab key={tab.value} tabValue={tab.value}>
+              <button
+                onClick={() => setTypeFilter(tab.value)}
+                className={`relative pb-4 text-sm font-semibold whitespace-nowrap transition-colors ${
+                  typeFilter === tab.value ? 'text-slate-50' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab.label} ({count})
+                {typeFilter === tab.value && (
+                  <span className="absolute bottom-0 left-0 w-full h-0.5 bg-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.6)]" />
+                )}
+              </button>
+              </DroppableFilterTab>
+            );
+          })}
+        </div>
+        <DroppableAvatarChip isInternalDragActive={isInternalDragActive} />
       </div>
+
+      {/* Face Avatar Attach Success Banner */}
+      {avatarSuccessBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-start gap-3 p-4 bg-emerald-500/10 border border-emerald-500/40 rounded-xl"
+        >
+          <CheckCircle2 className="w-5 h-5 text-emerald-400 flex-shrink-0 mt-0.5" />
+          <div className="flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-sm font-medium text-emerald-200">
+                Added to Face Avatar &ldquo;{avatarSuccessBanner.avatarName}&rdquo;
+              </p>
+              <a
+                href="/dashboard/avatars"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-300 hover:text-indigo-200 underline"
+              >
+                <span>View Face Avatars</span>
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            </div>
+            {avatarSuccessBanner.warnings.length > 0 && (
+              <ul className="list-disc list-inside space-y-0.5 text-xs text-amber-300/90">
+                {avatarSuccessBanner.warnings.map((warning, index) => (
+                  <li key={`${index}-${warning}`}>{warning}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setAvatarSuccessBanner(null)}
+            aria-label="Dismiss avatar notification"
+            className="text-emerald-400 hover:text-emerald-200 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Non-blocking Upload Warnings */}
       {uploadWarnings.length > 0 && (
@@ -881,79 +1283,112 @@ const UploadsPage: React.FC = () => {
       {/* Asset Grid */}
       {!loading && filteredAssets.length > 0 && (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
-          {filteredAssets.map((asset) => {
+          {filteredAssets.map((asset, index) => {
             const badge = ASSET_TYPE_BADGE[asset.type] || ASSET_TYPE_BADGE.other;
-            return (
-              <DraggableAssetCard key={asset.id} id={asset.id}>
+            const renderCard = ({ handleRef }: AssetCardRenderArgs) => (
               <AssetContextMenu
                 variant="asset"
                 currentType={asset.type as AssetType}
                 onRecategorize={(newType) => handleRecategorizeAsset(asset.id, newType)}
+                onAddToAvatar={() => setAvatarModalAsset(asset)}
               >
-              <div className="group relative">
-                {/* Type Badge */}
-                <div className="absolute top-2 right-2 z-10">
-                  <span className={`text-[10px] font-medium px-2 py-0.5 rounded border ${badge.className}`}>
-                    {badge.label}
-                  </span>
-                </div>
+                <div className="group relative">
+                  {/* Drag Handle */}
+                  <button
+                    type="button"
+                    ref={handleRef}
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label={`Reorder or drag ${asset.name || `${badge.label} upload`}`}
+                    className="absolute top-2 left-2 z-20 p-1 rounded-md bg-slate-950/75 hover:bg-slate-900 border border-slate-700/80 text-slate-300 hover:text-white cursor-grab active:cursor-grabbing opacity-80 group-hover:opacity-100 transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                  >
+                    <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
 
-                {/* Image */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setPreviewIndex(filteredAssets.indexOf(asset))}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setPreviewIndex(filteredAssets.indexOf(asset));
-                    }
-                  }}
-                  className="aspect-square bg-slate-900 rounded-xl border border-slate-800/80 overflow-hidden relative mb-3 shadow-lg transition-all duration-300 group-hover:border-slate-600 group-hover:shadow-xl cursor-pointer"
-                >
-                  <img
-                    src={asset.url}
-                    alt={asset.name || asset.type}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                  />
+                  {/* Type Badge */}
+                  <div className="absolute top-2 right-2 z-10">
+                    <span className={`text-[10px] font-medium px-2 py-0.5 rounded border ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  </div>
 
-                  {/* Hover Overlay */}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300">
-                    <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between">
-                      <span className="text-xs text-slate-300 truncate">
-                        {asset.sizeBytes ? formatFileSize(asset.sizeBytes) : ''}
-                      </span>
-                      <Tooltip content="Delete" side="top">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteConfirmId(asset.id);
-                        }}
-                        className="p-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/40 text-red-300 hover:text-red-200 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                      </Tooltip>
+                  {/* Image */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setPreviewIndex(index)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setPreviewIndex(index);
+                      }
+                    }}
+                    className="aspect-square bg-slate-900 rounded-xl border border-slate-800/80 overflow-hidden relative mb-3 shadow-lg transition-all duration-300 group-hover:border-slate-600 group-hover:shadow-xl cursor-pointer"
+                  >
+                    <img
+                      src={asset.url}
+                      alt={asset.name || asset.type}
+                      draggable={false}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 select-none"
+                    />
+
+                    {/* Hover Overlay */}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300">
+                      <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between">
+                        <span className="text-xs text-slate-300 truncate">
+                          {asset.sizeBytes ? formatFileSize(asset.sizeBytes) : ''}
+                        </span>
+                        <Tooltip content="Delete" side="top">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteConfirmId(asset.id);
+                          }}
+                          className="p-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/40 text-red-300 hover:text-red-200 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                        </Tooltip>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* Info */}
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-200 mb-1 group-hover:text-blue-400 transition-colors truncate">
-                    {asset.name || `${badge.label} upload`}
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    {formatRelativeTime(asset.createdAt)}
-                  </p>
+                  {/* Info */}
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-200 mb-1 group-hover:text-blue-400 transition-colors truncate">
+                      {asset.name || `${badge.label} upload`}
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      {formatRelativeTime(asset.createdAt)}
+                    </p>
+                  </div>
                 </div>
-              </div>
               </AssetContextMenu>
+            );
+
+            return isShuffleEnabled ? (
+              <SortableAssetCard key={asset.id} id={asset.id} index={index}>
+                {renderCard}
+              </SortableAssetCard>
+            ) : (
+              <DraggableAssetCard key={asset.id} id={asset.id}>
+                {renderCard}
               </DraggableAssetCard>
             );
           })}
         </div>
       )}
+
+      {/* Add to Face Avatar Modal */}
+      <AddAssetToAvatarModal
+        open={avatarModalAsset !== null}
+        asset={avatarModalAsset}
+        onOpenChange={(open) => {
+          if (!open) setAvatarModalAsset(null);
+        }}
+        onAttached={(avatarName, warnings) => {
+          setAvatarSuccessBanner({ avatarName, warnings });
+        }}
+      />
 
       {/* Delete Confirmation Modal */}
       {deleteConfirmId && (

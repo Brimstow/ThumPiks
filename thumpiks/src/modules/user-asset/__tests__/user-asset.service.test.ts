@@ -28,10 +28,26 @@ jest.mock('../../../utils/sharp-semaphore.util', () => ({
   })),
 }));
 
-import { UserAssetService, getUserAssetService } from '../user-asset.service';
+import {
+  UserAssetConflictError,
+  UserAssetService,
+  UserAssetValidationError,
+  getUserAssetService,
+} from '../user-asset.service';
 
 // Build a stable prisma mock and inject it via constructor
+const mockTx: any = {
+  $executeRaw: jest.fn(),
+  userAsset: {
+    findMany: jest.fn(),
+    updateMany: jest.fn(),
+  },
+};
+
 const mockPrisma: any = {
+  $transaction: jest.fn(async (fn: (tx: typeof mockTx) => Promise<unknown>) =>
+    fn(mockTx)
+  ),
   userAsset: {
     create: jest.fn(),
     findMany: jest.fn(),
@@ -90,6 +106,9 @@ describe('UserAssetService', () => {
     mockPrisma.userAsset.groupBy.mockResolvedValue([
       { type: 'face', _count: 2 },
     ]);
+    mockTx.$executeRaw.mockResolvedValue(1);
+    mockTx.userAsset.findMany.mockResolvedValue([mockAsset]);
+    mockTx.userAsset.updateMany.mockResolvedValue({ count: 1 });
   });
 
   describe('uploadAsset', () => {
@@ -170,11 +189,11 @@ describe('UserAssetService', () => {
   });
 
   describe('getAssetsByUser', () => {
-    it('returns all assets for a user', async () => {
+    it('returns all assets for a user ordered by sortOrder asc, createdAt desc', async () => {
       const result = await service.getAssetsByUser('user-abc');
       expect(mockPrisma.userAsset.findMany).toHaveBeenCalledWith({
         where: { userId: 'user-abc' },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
       });
       expect(result).toEqual([mockAsset]);
     });
@@ -183,8 +202,83 @@ describe('UserAssetService', () => {
       await service.getAssetsByUser('user-abc', 'face');
       expect(mockPrisma.userAsset.findMany).toHaveBeenCalledWith({
         where: { userId: 'user-abc', type: 'face' },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
       });
+    });
+  });
+
+  describe('reorderAssets', () => {
+    it('acquires advisory lock, verifies ownership, updates sortOrder 0..N-1, and returns reordered assets', async () => {
+      const assetA = { ...mockAsset, id: 'asset-a', sortOrder: 1 };
+      const assetB = { ...mockAsset, id: 'asset-b', sortOrder: 0 };
+      mockTx.userAsset.findMany
+        .mockResolvedValueOnce([{ id: 'asset-b' }, { id: 'asset-a' }])
+        .mockResolvedValueOnce([assetB, assetA]);
+
+      const result = await service.reorderAssets('user-abc', [
+        'asset-b',
+        'asset-a',
+      ]);
+
+      expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(mockTx.$executeRaw).toHaveBeenCalledTimes(1);
+      const [templateStrings, lockKey] = mockTx.$executeRaw.mock.calls[0] as [
+        TemplateStringsArray,
+        string,
+      ];
+      expect(templateStrings.join(' ')).toContain(
+        'pg_advisory_xact_lock(hashtext('
+      );
+      expect(lockKey).toBe('user_assets:user-abc');
+
+      expect(mockTx.userAsset.findMany).toHaveBeenNthCalledWith(1, {
+        where: { userId: 'user-abc', id: { in: ['asset-b', 'asset-a'] } },
+        select: { id: true },
+      });
+      expect(mockTx.userAsset.updateMany).toHaveBeenNthCalledWith(1, {
+        where: { id: 'asset-b', userId: 'user-abc' },
+        data: { sortOrder: 0 },
+      });
+      expect(mockTx.userAsset.updateMany).toHaveBeenNthCalledWith(2, {
+        where: { id: 'asset-a', userId: 'user-abc' },
+        data: { sortOrder: 1 },
+      });
+      expect(mockTx.userAsset.findMany).toHaveBeenNthCalledWith(2, {
+        where: { userId: 'user-abc', id: { in: ['asset-b', 'asset-a'] } },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+      });
+      expect(result).toEqual([assetB, assetA]);
+    });
+
+    it('rejects empty, duplicate, whitespace-only, or >200 assetIds with UserAssetValidationError', async () => {
+      for (const badIds of [
+        [],
+        ['asset-a', 'asset-a'],
+        ['asset-a', ' asset-a '],
+        ['   '],
+        Array.from({ length: 201 }, (_, i) => `asset-${i}`),
+      ]) {
+        await expect(
+          service.reorderAssets('user-abc', badIds)
+        ).rejects.toBeInstanceOf(UserAssetValidationError);
+      }
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects foreign or stale assetIds with 409 UserAssetConflictError (ASSET_LIST_STALE) and zero updates', async () => {
+      mockTx.userAsset.findMany.mockResolvedValueOnce([{ id: 'asset-a' }]);
+
+      let caught: unknown;
+      try {
+        await service.reorderAssets('user-abc', ['asset-a', 'foreign-asset']);
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(UserAssetConflictError);
+      expect((caught as UserAssetConflictError).statusCode).toBe(409);
+      expect((caught as UserAssetConflictError).code).toBe('ASSET_LIST_STALE');
+      expect(mockTx.userAsset.updateMany).not.toHaveBeenCalled();
     });
   });
 

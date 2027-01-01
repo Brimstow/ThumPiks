@@ -298,6 +298,35 @@ export class FaceAvatarRepository {
     });
   }
 
+  async listPhotosByAvatar(
+    avatarId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceAvatarPhoto[]> {
+    return this.getClient(tx).faceAvatarPhoto.findMany({
+      where: { avatarId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+  }
+
+  async reorderPhotos(
+    avatarId: string,
+    orderedPhotoIds: readonly string[],
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceAvatarPhoto[]> {
+    const client = this.getClient(tx);
+    for (let index = 0; index < orderedPhotoIds.length; index += 1) {
+      const photoId = orderedPhotoIds[index]!;
+      await client.faceAvatarPhoto.updateMany({
+        where: { id: photoId, avatarId },
+        data: {
+          sortOrder: index,
+          isPrimary: index === 0,
+        },
+      });
+    }
+    return this.listPhotosByAvatar(avatarId, tx);
+  }
+
   async updatePhoto(
     photoId: string,
     avatarId: string,

@@ -39,6 +39,32 @@ export interface AvatarIntakePanelProps {
   onPhotoAdded: (photo: FaceAvatarPhotoRecord, warnings: string[]) => void;
   disabled?: boolean;
   enableClipboardPaste?: boolean;
+  isInternalDragActive?: boolean;
+}
+
+function extractDroppedFiles(dataTransfer: DataTransfer | null): File[] {
+  if (!dataTransfer) return [];
+  if (dataTransfer.files && dataTransfer.files.length > 0) {
+    return Array.from(dataTransfer.files);
+  }
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    const extracted: File[] = [];
+    for (let i = 0; i < dataTransfer.items.length; i += 1) {
+      const item = dataTransfer.items[i];
+      if (
+        item &&
+        item.kind === 'file' &&
+        typeof item.getAsFile === 'function'
+      ) {
+        const file = item.getAsFile();
+        if (file) {
+          extracted.push(file);
+        }
+      }
+    }
+    return extracted;
+  }
+  return [];
 }
 
 function stopMediaStreamTracks(stream: MediaStream | null): void {
@@ -58,10 +84,12 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
   onPhotoAdded,
   disabled = false,
   enableClipboardPaste = true,
+  isInternalDragActive = false,
 }) => {
   const [isBusy, setIsBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
 
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [pendingSavedAssets, setPendingSavedAssets] = useState<
@@ -84,8 +112,24 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
   const mountedRef = useRef(true);
   const activeAvatarIdRef = useRef(avatarId);
   const avatarSessionSeqRef = useRef(0);
+  const dragDepthRef = useRef(0);
 
   const isDisabled = disabled || remainingSlots <= 0;
+
+  const hasFiles = useCallback(
+    (e: React.DragEvent): boolean =>
+      !isInternalDragActive &&
+      !isDisabled &&
+      Array.from(e.dataTransfer?.types ?? []).includes('Files'),
+    [isInternalDragActive, isDisabled]
+  );
+
+  const resetFileDragState = useCallback(() => {
+    dragDepthRef.current = 0;
+    if (mountedRef.current) {
+      setIsFileDragOver(false);
+    }
+  }, []);
 
   const isSessionCurrent = useCallback(
     (sessionSeq: number, targetAvatarId: string): boolean =>
@@ -156,8 +200,10 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
     activeAvatarIdRef.current = avatarId;
     avatarSessionSeqRef.current += 1;
     isBusyRef.current = false;
+    dragDepthRef.current = 0;
     stopWebcam();
     setIsBusy(false);
+    setIsFileDragOver(false);
     setWarnings([]);
     setErrorMessage(null);
     setPendingSavedAssets([]);
@@ -169,8 +215,29 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
   useEffect(() => {
     if (isDisabled) {
       stopWebcam();
+      resetFileDragState();
     }
-  }, [isDisabled, stopWebcam]);
+  }, [isDisabled, stopWebcam, resetFileDragState]);
+
+  // Never keep dropzone highlighted while internal card sorting is active
+  useEffect(() => {
+    if (isInternalDragActive) {
+      resetFileDragState();
+    }
+  }, [isInternalDragActive, resetFileDragState]);
+
+  // Clear dropzone highlight if user leaves the window or drops elsewhere
+  useEffect(() => {
+    const handleWindowCleanup = () => {
+      resetFileDragState();
+    };
+    window.addEventListener('blur', handleWindowCleanup);
+    window.addEventListener('drop', handleWindowCleanup);
+    return () => {
+      window.removeEventListener('blur', handleWindowCleanup);
+      window.removeEventListener('drop', handleWindowCleanup);
+    };
+  }, [resetFileDragState]);
 
   // Stop webcam unconditionally on tab switch / page hide
   useEffect(() => {
@@ -201,29 +268,74 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
     };
   }, [isWebcamOpen, isWebcamReady]);
 
-  const attachValidatedRaster = useCallback(
-    async (file: File, sourceType: 'upload' | 'clipboard') => {
-      if (isBusyRef.current || isDisabled) return;
+  const attachValidatedRasterBatch = useCallback(
+    async (
+      files: File[],
+      sourceType: 'upload' | 'clipboard',
+      originLabel: 'dropped' | 'selected'
+    ) => {
+      if (files.length === 0 || isBusyRef.current || isDisabled) return;
 
       const targetAvatarId = avatarId;
       const sessionSeq = avatarSessionSeqRef.current;
+      const availableSlots = Math.max(0, remainingSlots);
+      if (availableSlots <= 0) return;
 
       isBusyRef.current = true;
       setIsBusy(true);
       setErrorMessage(null);
 
       try {
-        const { dataUri } = await readAndValidateRasterFile(file);
-        if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
+        const validDataUris: string[] = [];
+        let firstValidationError: string | null = null;
+        let skippedForCapCount = 0;
 
-        const result = await attachAvatarPhoto(targetAvatarId, {
-          sourceType,
-          imageData: dataUri,
-        });
-        if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
+        for (const file of files) {
+          if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
 
-        appendWarnings(result.warnings);
-        onPhotoAdded(result.photo, result.warnings);
+          if (validDataUris.length >= availableSlots) {
+            skippedForCapCount += 1;
+            continue;
+          }
+
+          try {
+            const { dataUri } = await readAndValidateRasterFile(file);
+            if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
+            validDataUris.push(dataUri);
+          } catch (err) {
+            if (!firstValidationError) {
+              firstValidationError = getErrorMessage(
+                err,
+                'Failed to add photo to avatar.'
+              );
+            }
+          }
+        }
+
+        let uploadedCount = 0;
+        for (const dataUri of validDataUris) {
+          if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
+
+          const result = await attachAvatarPhoto(targetAvatarId, {
+            sourceType,
+            imageData: dataUri,
+          });
+          if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
+
+          uploadedCount += 1;
+          appendWarnings(result.warnings);
+          onPhotoAdded(result.photo, result.warnings);
+        }
+
+        if (skippedForCapCount > 0 && uploadedCount > 0) {
+          appendWarnings([
+            `Uploaded ${uploadedCount} of ${files.length} ${originLabel} photos (avatar limit reached).`,
+          ]);
+        }
+
+        if (firstValidationError) {
+          setErrorMessage(firstValidationError);
+        }
       } catch (err) {
         if (!isSessionCurrent(sessionSeq, targetAvatarId)) return;
         setErrorMessage(
@@ -238,17 +350,72 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
         }
       }
     },
-    [avatarId, isDisabled, isSessionCurrent, appendWarnings, onPhotoAdded]
+    [
+      avatarId,
+      remainingSlots,
+      isDisabled,
+      isSessionCurrent,
+      appendWarnings,
+      onPhotoAdded,
+    ]
   );
 
-  // Path 2: Upload File
+  const attachValidatedRaster = useCallback(
+    async (file: File, sourceType: 'upload' | 'clipboard') => {
+      await attachValidatedRasterBatch([file], sourceType, 'selected');
+    },
+    [attachValidatedRasterBatch]
+  );
+
+  // Path 2: Upload File (supports multi-select)
   const handleFileChange = async (
     event: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = event.target.files?.[0] ?? null;
+    const selectedFiles = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (!file) return;
-    await attachValidatedRaster(file, 'upload');
+    if (selectedFiles.length === 0) return;
+    await attachValidatedRasterBatch(selectedFiles, 'upload', 'selected');
+  };
+
+  // Native OS Desktop Drag-and-Drop handlers
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsFileDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragDepthRef.current === 0) return;
+    if (isInternalDragActive) {
+      resetFileDragState();
+      return;
+    }
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsFileDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsFileDragOver(false);
+
+    const droppedFiles = extractDroppedFiles(e.dataTransfer);
+    if (droppedFiles.length === 0) return;
+    void attachValidatedRasterBatch(droppedFiles, 'upload', 'dropped');
   };
 
   // Path 3: Ctrl+V Clipboard Paste
@@ -527,7 +694,33 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
   };
 
   return (
-    <div className="space-y-3">
+    <div
+      data-testid="avatar-intake-dropzone"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={`relative rounded-xl border-2 border-dashed p-3.5 space-y-3 transition-colors ${
+        isFileDragOver
+          ? 'border-indigo-500 bg-indigo-500/10 ring-2 ring-indigo-500/40'
+          : 'border-slate-300 dark:border-slate-700/80 bg-slate-50/40 dark:bg-slate-950/30'
+      }`}
+    >
+      {isFileDragOver && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-indigo-950/80 backdrop-blur-[1px]">
+          <div className="inline-flex items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-lg ring-2 ring-indigo-300/60">
+            <Upload className="w-4 h-4" aria-hidden="true" />
+            <span>Drop photos to upload (JPG, PNG, WebP)</span>
+          </div>
+        </div>
+      )}
+
+      {!isDisabled && (
+        <p className="text-xs text-slate-600 dark:text-slate-400">
+          Drop photos here from your desktop, or click Upload File
+        </p>
+      )}
+
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
@@ -557,6 +750,7 @@ export const AvatarIntakePanel: React.FC<AvatarIntakePanelProps> = ({
           id={fileInputId}
           ref={fileInputRef}
           type="file"
+          multiple
           accept="image/jpeg,image/png,image/webp"
           aria-label="Upload face photo"
           onChange={handleFileChange}

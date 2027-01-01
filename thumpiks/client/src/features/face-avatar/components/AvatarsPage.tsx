@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { DragDropProvider } from '@dnd-kit/react';
+import { isSortable, useSortable } from '@dnd-kit/react/sortable';
 import {
   AlertCircle,
   Check,
+  GripVertical,
   Loader2,
   Plus,
   RefreshCw,
@@ -25,7 +28,9 @@ import {
   createFaceAvatar,
   deleteAvatarPhoto,
   deleteFaceAvatar,
+  FaceAvatarApiError,
   listFaceAvatars,
+  reorderAvatarPhotos,
   updateAvatarPhoto,
   updateFaceAvatar,
 } from '../services/faceAvatarApi';
@@ -59,6 +64,179 @@ const PRESERVE_TRAIT_OPTIONS: ReadonlyArray<{
   { key: 'keepNaturalAge', label: 'Keep natural age' },
 ];
 
+interface SortableAvatarPhotoCardProps {
+  avatarId: string;
+  avatarName: string;
+  photo: FaceAvatarPhotoRecord;
+  index: number;
+  totalPhotos: number;
+  isPhotoBusy: boolean;
+  onInspect: (photoId: string) => void;
+  onRegisterInspectTrigger: (
+    photoId: string,
+    node: HTMLButtonElement | null
+  ) => void;
+  onUpdatePhoto: (
+    avatarId: string,
+    photoId: string,
+    patch: {
+      angle?: AvatarAngle;
+      expression?: ExpressionTag;
+      isPrimary?: boolean;
+    }
+  ) => void;
+  onDeletePhoto: (avatarId: string, photoId: string) => void;
+}
+
+const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
+  avatarId,
+  avatarName,
+  photo,
+  index,
+  totalPhotos,
+  isPhotoBusy,
+  onInspect,
+  onRegisterInspectTrigger,
+  onUpdatePhoto,
+  onDeletePhoto,
+}) => {
+  const isDragDisabled = isPhotoBusy || totalPhotos <= 1;
+  const { ref, handleRef, isDragSource } = useSortable({
+    id: photo.id,
+    index,
+    disabled: isDragDisabled,
+  });
+  const safeUrl = getSafePhotoUrl(photo);
+
+  return (
+    <div
+      ref={ref}
+      data-testid="avatar-photo-card"
+      data-photo-id={photo.id}
+      className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden flex flex-col transition-shadow ${
+        isDragSource ? 'opacity-60 ring-2 ring-indigo-500 shadow-lg' : ''
+      }`}
+    >
+      <div className="relative aspect-square bg-slate-200 dark:bg-slate-900 overflow-hidden group">
+        <button
+          ref={node => onRegisterInspectTrigger(photo.id, node)}
+          type="button"
+          aria-label={`Inspect ${avatarName} photo (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+          onClick={() => onInspect(photo.id)}
+          className="w-full h-full flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 cursor-zoom-in"
+        >
+          {safeUrl ? (
+            <img
+              src={safeUrl}
+              alt={`${avatarName} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+              draggable={false}
+              className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
+              loading="lazy"
+            />
+          ) : (
+            <UserCircle
+              className="w-12 h-12 text-slate-400 dark:text-slate-600"
+              aria-hidden="true"
+            />
+          )}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-black/70 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shadow"
+          >
+            <ZoomIn className="w-3.5 h-3.5" aria-hidden="true" />
+            Inspect
+          </span>
+        </button>
+
+        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5">
+          <button
+            ref={handleRef}
+            type="button"
+            disabled={isDragDisabled}
+            aria-label={`Drag to reorder ${avatarName} photo ${index + 1}`}
+            title={
+              totalPhotos <= 1
+                ? 'Add another photo to reorder'
+                : 'Drag to reorder'
+            }
+            className="pointer-events-auto p-1.5 rounded-lg bg-black/60 hover:bg-indigo-600 text-white cursor-grab active:cursor-grabbing transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          {photo.isPrimary && (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white shadow">
+              Primary
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          aria-label="Delete photo"
+          disabled={isPhotoBusy}
+          onClick={() => onDeletePhoto(avatarId, photo.id)}
+          className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 hover:bg-red-600 text-white transition-colors disabled:opacity-50"
+        >
+          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="p-3 space-y-2">
+        <div className="grid grid-cols-2 gap-2">
+          <select
+            aria-label="Photo angle"
+            value={photo.angle}
+            disabled={isPhotoBusy}
+            onChange={e =>
+              onUpdatePhoto(avatarId, photo.id, {
+                angle: e.target.value as AvatarAngle,
+              })
+            }
+            className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+          >
+            {AVATAR_ANGLES.map(angle => (
+              <option key={angle} value={angle}>
+                {AVATAR_ANGLE_LABELS[angle]}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Photo expression"
+            value={photo.expression}
+            disabled={isPhotoBusy}
+            onChange={e =>
+              onUpdatePhoto(avatarId, photo.id, {
+                expression: e.target.value as ExpressionTag,
+              })
+            }
+            className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
+          >
+            {EXPRESSION_TAGS.map(expr => (
+              <option key={expr} value={expr}>
+                {EXPRESSION_LABELS[expr]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {!photo.isPrimary && (
+          <button
+            type="button"
+            disabled={isPhotoBusy}
+            onClick={() =>
+              onUpdatePhoto(avatarId, photo.id, { isPrimary: true })
+            }
+            className="w-full py-1.5 rounded-lg text-xs font-medium bg-slate-200/80 hover:bg-slate-300/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 transition-colors disabled:opacity-50"
+          >
+            Set Primary
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const AvatarsPage: React.FC = () => {
   const [avatars, setAvatars] = useState<FaceAvatarRecord[]>([]);
   const [selectedAvatarId, setSelectedAvatarId] = useState<string | null>(null);
@@ -75,6 +253,7 @@ export const AvatarsPage: React.FC = () => {
   const [isDeletingAvatar, setIsDeletingAvatar] = useState(false);
   const [busyPhotoIds, setBusyPhotoIds] = useState<Record<string, boolean>>({});
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [isSortingPhotos, setIsSortingPhotos] = useState(false);
   const isSavingSettings = savingSettingsCount > 0;
 
   const newAvatarInputId = useId();
@@ -85,6 +264,8 @@ export const AvatarsPage: React.FC = () => {
   const fetchSeqRef = useRef(0);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const settingsSeqByAvatarRef = useRef<Map<string, number>>(new Map());
+  const reorderChainByAvatarRef = useRef<Map<string, Promise<void>>>(new Map());
+  const reorderSeqByAvatarRef = useRef<Map<string, number>>(new Map());
   const busyPhotoIdsRef = useRef<Set<string>>(new Set());
   const avatarsRef = useRef<FaceAvatarRecord[]>(avatars);
   avatarsRef.current = avatars;
@@ -189,10 +370,22 @@ export const AvatarsPage: React.FC = () => {
     setConfirmDeleteAvatar(false);
   }, [selectedAvatar?.id, selectedAvatar?.name]);
 
-  // Close lightbox cleanly whenever selected avatar changes
+  // Close lightbox and clear sort flag cleanly whenever selected avatar changes
   useEffect(() => {
     setLightboxPhotoId(null);
+    setIsSortingPhotos(false);
   }, [selectedAvatar?.id]);
+
+  const registerInspectTrigger = useCallback(
+    (photoId: string, node: HTMLButtonElement | null) => {
+      if (node) {
+        photoTriggerRefs.current.set(photoId, node);
+      } else {
+        photoTriggerRefs.current.delete(photoId);
+      }
+    },
+    []
+  );
 
   const lightboxIndex = useMemo(() => {
     if (!lightboxPhotoId || !selectedAvatar) return -1;
@@ -394,6 +587,10 @@ export const AvatarsPage: React.FC = () => {
       targetId,
       (settingsSeqByAvatarRef.current.get(targetId) ?? 0) + 1
     );
+    reorderSeqByAvatarRef.current.set(
+      targetId,
+      (reorderSeqByAvatarRef.current.get(targetId) ?? 0) + 1
+    );
     setIsDeletingAvatar(true);
     setErrorMessage(null);
     try {
@@ -442,6 +639,32 @@ export const AvatarsPage: React.FC = () => {
     invalidatePendingFetch();
     setPhotoBusy(photoId, true);
     setErrorMessage(null);
+
+    if (patch.isPrimary === true) {
+      reorderSeqByAvatarRef.current.set(
+        avatarId,
+        (reorderSeqByAvatarRef.current.get(avatarId) ?? 0) + 1
+      );
+      setAvatars(prev =>
+        prev.map(avatar => {
+          if (avatar.id !== avatarId) return avatar;
+          const idx = avatar.photos.findIndex(p => p.id === photoId);
+          if (idx === -1) return avatar;
+          const reordered = [...avatar.photos];
+          const [promoted] = reordered.splice(idx, 1);
+          reordered.unshift(promoted);
+          return {
+            ...avatar,
+            photos: reordered.map((photo, slotIdx) => ({
+              ...photo,
+              sortOrder: slotIdx,
+              isPrimary: slotIdx === 0,
+            })),
+          };
+        })
+      );
+    }
+
     try {
       const updatedPhoto = await updateAvatarPhoto(avatarId, photoId, patch);
       if (!mountedRef.current) return;
@@ -449,23 +672,36 @@ export const AvatarsPage: React.FC = () => {
       setAvatars(prev =>
         prev.map(avatar => {
           if (avatar.id !== avatarId) return avatar;
+          if (updatedPhoto.isPrimary) {
+            const others = avatar.photos
+              .filter(photo => photo.id !== updatedPhoto.id)
+              .map((photo, idx) => ({
+                ...photo,
+                isPrimary: false,
+                sortOrder: idx + 1,
+              }));
+            return {
+              ...avatar,
+              photos: [
+                { ...updatedPhoto, isPrimary: true, sortOrder: 0 },
+                ...others,
+              ],
+            };
+          }
           return {
             ...avatar,
-            photos: avatar.photos.map(photo => {
-              if (photo.id === updatedPhoto.id) {
-                return updatedPhoto;
-              }
-              if (updatedPhoto.isPrimary && photo.isPrimary) {
-                return { ...photo, isPrimary: false };
-              }
-              return photo;
-            }),
+            photos: avatar.photos.map(photo =>
+              photo.id === updatedPhoto.id ? updatedPhoto : photo
+            ),
           };
         })
       );
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(getErrorMessage(err, 'Failed to update avatar photo.'));
+      if (patch.isPrimary === true) {
+        void loadAvatars({ isRefresh: true, preserveError: true });
+      }
     } finally {
       if (mountedRef.current) {
         setPhotoBusy(photoId, false);
@@ -473,10 +709,112 @@ export const AvatarsPage: React.FC = () => {
     }
   };
 
+  const handlePhotoDragEnd: NonNullable<
+    React.ComponentProps<typeof DragDropProvider>['onDragEnd']
+  > = event => {
+    setIsSortingPhotos(false);
+    if (event.canceled) return;
+
+    const source = event.operation.source;
+    if (!source || !isSortable(source) || !('initialIndex' in source)) return;
+
+    const avatarId = selectedAvatar?.id;
+    if (!avatarId) return;
+
+    const currentAvatar = avatarsRef.current.find(a => a.id === avatarId);
+    const currentPhotos = currentAvatar?.photos ?? [];
+    const initialIndex = source.initialIndex;
+    const nextIndex = source.index;
+
+    if (
+      typeof initialIndex !== 'number' ||
+      typeof nextIndex !== 'number' ||
+      initialIndex === nextIndex ||
+      initialIndex < 0 ||
+      nextIndex < 0 ||
+      initialIndex >= currentPhotos.length ||
+      nextIndex >= currentPhotos.length
+    ) {
+      return;
+    }
+
+    const reordered = [...currentPhotos];
+    const [moved] = reordered.splice(initialIndex, 1);
+    reordered.splice(nextIndex, 0, moved);
+    const normalizedReordered = reordered.map((photo, idx) => ({
+      ...photo,
+      sortOrder: idx,
+      isPrimary: idx === 0,
+    }));
+    const photoIds = normalizedReordered.map(photo => photo.id);
+
+    invalidatePendingFetch();
+    setErrorMessage(null);
+    setAvatars(prev =>
+      prev.map(avatar =>
+        avatar.id === avatarId
+          ? { ...avatar, photos: normalizedReordered }
+          : avatar
+      )
+    );
+
+    const seq = (reorderSeqByAvatarRef.current.get(avatarId) ?? 0) + 1;
+    reorderSeqByAvatarRef.current.set(avatarId, seq);
+
+    const prevChain =
+      reorderChainByAvatarRef.current.get(avatarId) ?? Promise.resolve();
+    const nextChain = prevChain
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const canonicalPhotos = await reorderAvatarPhotos(avatarId, photoIds);
+          if (!mountedRef.current) return;
+          if (seq !== reorderSeqByAvatarRef.current.get(avatarId)) return;
+          invalidatePendingFetch();
+          setAvatars(prev =>
+            prev.map(avatar =>
+              avatar.id === avatarId
+                ? { ...avatar, photos: canonicalPhotos }
+                : avatar
+            )
+          );
+        } catch (err) {
+          if (!mountedRef.current) return;
+          if (seq !== reorderSeqByAvatarRef.current.get(avatarId)) return;
+          setErrorMessage(
+            getErrorMessage(err, 'Failed to reorder avatar photos.')
+          );
+          if (
+            err instanceof FaceAvatarApiError &&
+            err.status === 409 &&
+            Array.isArray(err.canonicalPhotos)
+          ) {
+            const canonical = err.canonicalPhotos;
+            invalidatePendingFetch();
+            setAvatars(prev =>
+              prev.map(avatar =>
+                avatar.id === avatarId
+                  ? { ...avatar, photos: canonical }
+                  : avatar
+              )
+            );
+          } else {
+            void loadAvatars({ isRefresh: true, preserveError: true });
+          }
+        }
+      });
+
+    reorderChainByAvatarRef.current.set(avatarId, nextChain);
+  };
+
   const handleDeletePhoto = async (avatarId: string, photoId: string) => {
     if (busyPhotoIdsRef.current.has(photoId)) return;
 
     invalidatePendingFetch();
+    reorderSeqByAvatarRef.current.set(
+      avatarId,
+      (reorderSeqByAvatarRef.current.get(avatarId) ?? 0) + 1
+    );
     setPhotoBusy(photoId, true);
     setErrorMessage(null);
     try {
@@ -528,6 +866,10 @@ export const AvatarsPage: React.FC = () => {
   const handlePhotoAdded = useCallback(
     (photo: FaceAvatarPhotoRecord) => {
       invalidatePendingFetch();
+      reorderSeqByAvatarRef.current.set(
+        photo.avatarId,
+        (reorderSeqByAvatarRef.current.get(photo.avatarId) ?? 0) + 1
+      );
       setAvatars(prev =>
         prev.map(avatar => {
           if (avatar.id !== photo.avatarId) return avatar;
@@ -938,16 +1280,22 @@ export const AvatarsPage: React.FC = () => {
                     GENEROUS_PHOTO_CAP - selectedAvatar.photos.length
                   )}
                   disabled={isDeletingAvatar}
+                  isInternalDragActive={isSortingPhotos}
                   onPhotoAdded={handlePhotoAdded}
                 />
               </div>
 
               {/* Photo Management Grid */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
                   <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
                     Avatar Photos ({selectedAvatar.photos.length})
                   </h2>
+                  {selectedAvatar.photos.length > 1 && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Drag the grip handle to reorder — the first photo is automatically your Primary.
+                    </p>
+                  )}
                 </div>
 
                 {selectedAvatar.photos.length === 0 ? (
@@ -955,142 +1303,32 @@ export const AvatarsPage: React.FC = () => {
                     No photos attached yet. Add at least one photo above to use this avatar in thumbnail generation.
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-                    {selectedAvatar.photos.map(photo => {
-                      const safeUrl = getSafePhotoUrl(photo);
-                      const isPhotoBusy = Boolean(busyPhotoIds[photo.id]);
-                      return (
-                        <div
+                  <DragDropProvider
+                    onDragStart={() => setIsSortingPhotos(true)}
+                    onDragEnd={handlePhotoDragEnd}
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                      {selectedAvatar.photos.map((photo, index) => (
+                        <SortableAvatarPhotoCard
                           key={photo.id}
-                          data-testid="avatar-photo-card"
-                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden flex flex-col"
-                        >
-                          <div className="relative aspect-square bg-slate-200 dark:bg-slate-900 overflow-hidden group">
-                            <button
-                              ref={node => {
-                                if (node) {
-                                  photoTriggerRefs.current.set(photo.id, node);
-                                } else {
-                                  photoTriggerRefs.current.delete(photo.id);
-                                }
-                              }}
-                              type="button"
-                              aria-label={`Inspect ${selectedAvatar.name} photo (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-                              onClick={() => setLightboxPhotoId(photo.id)}
-                              className="w-full h-full flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 cursor-zoom-in"
-                            >
-                              {safeUrl ? (
-                                <img
-                                  src={safeUrl}
-                                  alt={`${selectedAvatar.name} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-                                  className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
-                                  loading="lazy"
-                                />
-                              ) : (
-                                <UserCircle
-                                  className="w-12 h-12 text-slate-400 dark:text-slate-600"
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span
-                                aria-hidden="true"
-                                className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-black/70 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shadow"
-                              >
-                                <ZoomIn
-                                  className="w-3.5 h-3.5"
-                                  aria-hidden="true"
-                                />
-                                Inspect
-                              </span>
-                            </button>
-                            {photo.isPrimary && (
-                              <span className="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white shadow">
-                                Primary
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              aria-label="Delete photo"
-                              disabled={isPhotoBusy}
-                              onClick={() => {
-                                void handleDeletePhoto(
-                                  selectedAvatar.id,
-                                  photo.id
-                                );
-                              }}
-                              className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 hover:bg-red-600 text-white transition-colors disabled:opacity-50"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            </button>
-                          </div>
-
-                          <div className="p-3 space-y-2">
-                            <div className="grid grid-cols-2 gap-2">
-                              <select
-                                aria-label="Photo angle"
-                                value={photo.angle}
-                                disabled={isPhotoBusy}
-                                onChange={e => {
-                                  void handleUpdatePhoto(
-                                    selectedAvatar.id,
-                                    photo.id,
-                                    { angle: e.target.value as AvatarAngle }
-                                  );
-                                }}
-                                className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                              >
-                                {AVATAR_ANGLES.map(angle => (
-                                  <option key={angle} value={angle}>
-                                    {AVATAR_ANGLE_LABELS[angle]}
-                                  </option>
-                                ))}
-                              </select>
-
-                              <select
-                                aria-label="Photo expression"
-                                value={photo.expression}
-                                disabled={isPhotoBusy}
-                                onChange={e => {
-                                  void handleUpdatePhoto(
-                                    selectedAvatar.id,
-                                    photo.id,
-                                    {
-                                      expression: e.target
-                                        .value as ExpressionTag,
-                                    }
-                                  );
-                                }}
-                                className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-                              >
-                                {EXPRESSION_TAGS.map(expr => (
-                                  <option key={expr} value={expr}>
-                                    {EXPRESSION_LABELS[expr]}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-
-                            {!photo.isPrimary && (
-                              <button
-                                type="button"
-                                disabled={isPhotoBusy}
-                                onClick={() => {
-                                  void handleUpdatePhoto(
-                                    selectedAvatar.id,
-                                    photo.id,
-                                    { isPrimary: true }
-                                  );
-                                }}
-                                className="w-full py-1.5 rounded-lg text-xs font-medium bg-slate-200/80 hover:bg-slate-300/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 transition-colors disabled:opacity-50"
-                              >
-                                Set Primary
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                          avatarId={selectedAvatar.id}
+                          avatarName={selectedAvatar.name}
+                          photo={photo}
+                          index={index}
+                          totalPhotos={selectedAvatar.photos.length}
+                          isPhotoBusy={Boolean(busyPhotoIds[photo.id])}
+                          onInspect={setLightboxPhotoId}
+                          onRegisterInspectTrigger={registerInspectTrigger}
+                          onUpdatePhoto={(aid, pid, patch) => {
+                            void handleUpdatePhoto(aid, pid, patch);
+                          }}
+                          onDeletePhoto={(aid, pid) => {
+                            void handleDeletePhoto(aid, pid);
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </DragDropProvider>
                 )}
               </div>
             </>

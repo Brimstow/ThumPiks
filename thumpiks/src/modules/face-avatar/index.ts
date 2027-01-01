@@ -17,6 +17,7 @@ export {
   AVATAR_ANGLES,
   EXPRESSION_TAGS,
   FRAMING_PRESETS,
+  FaceAvatarConflictError,
   FaceAvatarError,
   FaceAvatarLimitError,
   FaceAvatarNotFoundError,

@@ -54,6 +54,7 @@ import {
   type UpdateFaceAvatarInput,
 } from './schemas';
 import {
+  FaceAvatarConflictError,
   FaceAvatarError,
   FaceAvatarLimitError,
   FaceAvatarNotFoundError,
@@ -1029,20 +1030,71 @@ export class FaceAvatarService {
         throw new FaceAvatarNotFoundError('Face avatar photo not found');
       }
 
+      const updateData = buildUpdatePhotoRecordData(input);
+
       if (input.isPrimary === true) {
         await repo.clearPrimaryPhoto(avatarId, photoId, tx);
+
+        if (input.sortOrder === undefined) {
+          const currentPhotos = await repo.listPhotosByAvatar(avatarId, tx);
+          const remaining = currentPhotos.filter(p => p.id !== photoId);
+          for (let index = 0; index < remaining.length; index += 1) {
+            await repo.updatePhoto(
+              remaining[index]!.id,
+              avatarId,
+              { sortOrder: index + 1 },
+              tx
+            );
+          }
+          updateData.sortOrder = 0;
+        }
       }
 
-      const updated = await repo.updatePhoto(
-        photoId,
-        avatarId,
-        buildUpdatePhotoRecordData(input),
-        tx
-      );
+      const updated = await repo.updatePhoto(photoId, avatarId, updateData, tx);
       if (!updated) {
         throw new FaceAvatarNotFoundError('Face avatar photo not found');
       }
       return updated;
+    });
+  }
+
+  async reorderAvatarPhotos(
+    userId: string,
+    avatarId: string,
+    photoIds: string[]
+  ): Promise<FaceAvatarPhoto[]> {
+    if (photoIds.length === 0) {
+      throw new FaceAvatarValidationError('At least one photo ID is required');
+    }
+    if (new Set(photoIds).size !== photoIds.length) {
+      throw new FaceAvatarValidationError(
+        'Duplicate photo IDs are not allowed'
+      );
+    }
+
+    const repo = this.getRepository();
+
+    return repo.withUserLock(userId, async tx => {
+      const avatar = await repo.findByIdForUser(avatarId, userId, tx);
+      if (!avatar) {
+        throw new FaceAvatarNotFoundError();
+      }
+
+      const existingPhotos = await repo.listPhotosByAvatar(avatarId, tx);
+      const existingIds = new Set(existingPhotos.map(p => p.id));
+      const isExactPermutation =
+        photoIds.length === existingPhotos.length &&
+        photoIds.every(id => existingIds.has(id));
+
+      if (!isExactPermutation) {
+        throw new FaceAvatarConflictError(
+          'Avatar photo list has changed. Please refresh and try again.',
+          'PHOTO_LIST_STALE',
+          existingPhotos
+        );
+      }
+
+      return repo.reorderPhotos(avatarId, photoIds, tx);
     });
   }
 

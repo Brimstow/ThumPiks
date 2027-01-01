@@ -10,12 +10,13 @@ import { getFaceAvatarService } from './face-avatar.service';
 import {
   AttachAvatarPhotoSchema,
   CreateFaceAvatarSchema,
+  ReorderAvatarPhotosSchema,
   UpdateAvatarPhotoSchema,
   UpdateFaceAvatarSchema,
   YouTubeCommitRequestSchema,
   YouTubePreviewRequestSchema,
 } from './schemas';
-import { FaceAvatarError } from './types';
+import { FaceAvatarConflictError, FaceAvatarError } from './types';
 import { getYouTubeImportService } from './youtube-import.service';
 
 const HTTP_OK = 200;
@@ -105,6 +106,17 @@ export function handleFaceAvatarError(
   context: string,
   res: Response
 ): Response {
+  if (err instanceof FaceAvatarConflictError) {
+    return res.status(err.statusCode).json({
+      success: false,
+      error: err.message,
+      code: err.code,
+      ...(err.photos !== undefined
+        ? { photos: err.photos.map(serializePhoto) }
+        : {}),
+    });
+  }
+
   if (err instanceof FaceAvatarError) {
     return res.status(err.statusCode).json({
       error: err.message,
@@ -269,6 +281,38 @@ export const updateFaceAvatarPhoto = async (
     return res.status(HTTP_OK).json({ photo: serializePhoto(photo) });
   } catch (err) {
     return handleFaceAvatarError(err, 'Error updating face avatar photo', res);
+  }
+};
+
+export const reorderFaceAvatarPhotos = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const input = parseBody(ReorderAvatarPhotosSchema, req.body, res);
+    if (!input) return;
+
+    const photos = await getFaceAvatarService().reorderAvatarPhotos(
+      user.id,
+      avatarId,
+      input.photoIds
+    );
+    return res.status(HTTP_OK).json({
+      success: true,
+      photos: photos.map(serializePhoto),
+    });
+  } catch (err) {
+    return handleFaceAvatarError(
+      err,
+      'Error reordering face avatar photos',
+      res
+    );
   }
 };
 

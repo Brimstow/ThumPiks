@@ -1,3 +1,5 @@
+import type { FaceAvatarPhoto } from '@prisma/client';
+
 export const FRAMING_PRESETS = [
   '85mm_portrait',
   '50mm_editorial',
@@ -51,6 +53,7 @@ export const MIN_CROP_PX = 64;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_FORBIDDEN = 403;
 const HTTP_NOT_FOUND = 404;
+const HTTP_CONFLICT = 409;
 
 const EXPRESSION_TAG_SET: ReadonlySet<string> = new Set(EXPRESSION_TAGS);
 const FRAMING_PRESET_SET: ReadonlySet<string> = new Set(FRAMING_PRESETS);
@@ -174,5 +177,18 @@ export class FaceAvatarLimitError extends FaceAvatarError {
     code: FaceAvatarLimitCode = 'AVATAR_LIMIT_REACHED'
   ) {
     super(message, HTTP_FORBIDDEN, code);
+  }
+}
+
+export class FaceAvatarConflictError extends FaceAvatarError {
+  readonly photos?: FaceAvatarPhoto[] | undefined;
+
+  constructor(
+    message = 'Avatar photo list has changed. Please refresh and try again.',
+    code = 'PHOTO_LIST_STALE',
+    photos?: FaceAvatarPhoto[]
+  ) {
+    super(message, HTTP_CONFLICT, code);
+    this.photos = photos;
   }
 }

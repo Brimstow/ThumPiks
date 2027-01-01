@@ -30,6 +30,51 @@ import * as assetImagePrep from '../../../utils/assetImagePrep';
 import * as quickEditService from '../../../services/quickEditService';
 import * as apiUtils from '../../../utils/api';
 
+const mockDragDropHandlers: {
+  onDragStart?: (event: unknown) => void;
+  onDragEnd?: (event: unknown) => void;
+} = {};
+
+jest.mock('@dnd-kit/react', () => ({
+  DragDropProvider: ({
+    children,
+    onDragStart,
+    onDragEnd,
+  }: {
+    children?: React.ReactNode;
+    onDragStart?: (event: unknown) => void;
+    onDragEnd?: (event: unknown) => void;
+  }) => {
+    mockDragDropHandlers.onDragStart = onDragStart;
+    mockDragDropHandlers.onDragEnd = onDragEnd;
+    return children ?? null;
+  },
+  DragOverlay: ({ children }: { children?: React.ReactNode }) =>
+    children ?? null,
+  useDroppable: () => ({ ref: () => {}, isDropTarget: false }),
+  useDraggable: () => ({
+    ref: () => {},
+    handleRef: () => {},
+    isDragging: false,
+  }),
+}));
+
+jest.mock('@dnd-kit/react/sortable', () => ({
+  useSortable: () => ({
+    ref: () => {},
+    handleRef: () => {},
+    isDragging: false,
+    isDragSource: false,
+    isDropTarget: false,
+  }),
+  isSortable: (source: unknown) =>
+    Boolean(
+      source &&
+        typeof source === 'object' &&
+        (source as { __sortable?: boolean }).__sortable === true
+    ),
+}));
+
 jest.mock('../services/faceAvatarApi', () => {
   const actual = jest.requireActual('../services/faceAvatarApi');
   return {
@@ -41,6 +86,7 @@ jest.mock('../services/faceAvatarApi', () => {
     updateAvatarPhoto: jest.fn(),
     deleteAvatarPhoto: jest.fn(),
     attachAvatarPhoto: jest.fn(),
+    reorderAvatarPhotos: jest.fn(),
   };
 });
 
@@ -108,6 +154,10 @@ const mockUpdateAvatarPhoto =
 const mockDeleteAvatarPhoto =
   faceAvatarApi.deleteAvatarPhoto as jest.MockedFunction<
     typeof faceAvatarApi.deleteAvatarPhoto
+  >;
+const mockReorderAvatarPhotos =
+  faceAvatarApi.reorderAvatarPhotos as jest.MockedFunction<
+    typeof faceAvatarApi.reorderAvatarPhotos
   >;
 const mockGetUserAssets =
   quickEditService.getUserAssets as jest.MockedFunction<
@@ -198,6 +248,9 @@ describe('AvatarsPage', () => {
     mockDeleteFaceAvatar.mockReset();
     mockUpdateAvatarPhoto.mockReset();
     mockDeleteAvatarPhoto.mockReset();
+    mockReorderAvatarPhotos.mockReset();
+    mockDragDropHandlers.onDragStart = undefined;
+    mockDragDropHandlers.onDragEnd = undefined;
   });
 
   it('loads and lists avatars, creates a new avatar, updates framing/traits/default, and deletes an avatar', async () => {
@@ -682,19 +735,23 @@ describe('AvatarsPage', () => {
     );
 
     const updatedCards = screen.getAllByTestId('avatar-photo-card');
-    const secondCardInspectBtn = within(updatedCards[1]).getByRole('button', {
-      name: /Inspect Host Main photo \(Profile\)/i,
-    });
-    await waitFor(() => expect(secondCardInspectBtn).toHaveFocus());
+    // Slot #1 = Primary invariant: photo-2 moved to index 0 when set as Primary
+    const promotedFirstCardInspectBtn = within(updatedCards[0]).getByRole(
+      'button',
+      {
+        name: /Inspect Host Main photo \(Profile\)/i,
+      }
+    );
+    await waitFor(() => expect(promotedFirstCardInspectBtn).toHaveFocus());
 
-    // Grid stayed in sync with lightbox edits
-    expect(within(updatedCards[1]).getByLabelText(/Photo angle/i)).toHaveValue(
+    // Grid stayed in sync with lightbox edits and moved photo-2 to Slot #1
+    expect(within(updatedCards[0]).getByLabelText(/Photo angle/i)).toHaveValue(
       'profile'
     );
     expect(
-      within(updatedCards[1]).getByLabelText(/Photo expression/i)
+      within(updatedCards[0]).getByLabelText(/Photo expression/i)
     ).toHaveValue('shocked');
-    expect(within(updatedCards[1]).getByText('Primary')).toBeInTheDocument();
+    expect(within(updatedCards[0]).getByText('Primary')).toBeInTheDocument();
   });
 
   it('clamps active index on inline lightbox delete and closes cleanly when the last photo is deleted', async () => {
@@ -746,6 +803,172 @@ describe('AvatarsPage', () => {
     );
     expect(screen.queryAllByTestId('avatar-photo-card')).toHaveLength(0);
   });
+
+  it('reorders photos via sortable drag-end, promotes Slot #1 to Primary, calls reorderAvatarPhotos with exact IDs, and disables native img drag', async () => {
+    const avatar = makeAvatar({
+      photos: [
+        makePhoto({ id: 'photo-1', angle: 'front', isPrimary: true, sortOrder: 0 }),
+        makePhoto({
+          id: 'photo-2',
+          angle: 'three_quarter_left',
+          isPrimary: false,
+          sortOrder: 1,
+        }),
+        makePhoto({
+          id: 'photo-3',
+          angle: 'profile',
+          isPrimary: false,
+          sortOrder: 2,
+        }),
+      ],
+    });
+    const canonicalAfterDrag: FaceAvatarPhotoRecord[] = [
+      { ...avatar.photos[2], isPrimary: true, sortOrder: 0 },
+      { ...avatar.photos[0], isPrimary: false, sortOrder: 1 },
+      { ...avatar.photos[1], isPrimary: false, sortOrder: 2 },
+    ];
+
+    mockListFaceAvatars.mockResolvedValueOnce([avatar]);
+    mockReorderAvatarPhotos.mockResolvedValueOnce(canonicalAfterDrag);
+
+    render(<AvatarsPage />);
+    expect(await screen.findByText('Host Main')).toBeInTheDocument();
+
+    // Hint text visible when photos.length > 1
+    expect(
+      screen.getByText(
+        /Drag the grip handle to reorder — the first photo is automatically your Primary\./i
+      )
+    ).toBeInTheDocument();
+
+    // Dedicated grip handles & draggable={false} on card images
+    const cardsBefore = screen.getAllByTestId('avatar-photo-card');
+    expect(cardsBefore).toHaveLength(3);
+    expect(
+      within(cardsBefore[0]).getByRole('button', {
+        name: /Drag to reorder Host Main photo 1/i,
+      })
+    ).toBeInTheDocument();
+    const firstImg = within(cardsBefore[0]).getByRole('img');
+    expect(firstImg).toHaveAttribute('draggable', 'false');
+
+    // Start internal sort -> intake dropzone ignores file drags during sort
+    act(() => {
+      mockDragDropHandlers.onDragStart?.({ operation: { source: null } });
+    });
+    const dropzone = screen.getByTestId('avatar-intake-dropzone');
+    fireEvent.dragEnter(dropzone, {
+      dataTransfer: { types: ['Files'], files: [] },
+    });
+    expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
+
+    // Complete drag: move index 2 (photo-3) to index 0 (Slot #1 = Primary)
+    act(() => {
+      mockDragDropHandlers.onDragEnd?.({
+        canceled: false,
+        operation: {
+          source: {
+            __sortable: true,
+            id: 'photo-3',
+            initialIndex: 2,
+            index: 0,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(mockReorderAvatarPhotos).toHaveBeenCalledWith('avatar-1', [
+        'photo-3',
+        'photo-1',
+        'photo-2',
+      ]);
+    });
+
+    const cardsAfter = screen.getAllByTestId('avatar-photo-card');
+    expect(within(cardsAfter[0]).getByLabelText(/Photo angle/i)).toHaveValue(
+      'profile'
+    );
+    expect(within(cardsAfter[0]).getByText('Primary')).toBeInTheDocument();
+    expect(
+      within(cardsAfter[1]).queryByText('Primary')
+    ).not.toBeInTheDocument();
+    expect(within(cardsAfter[1]).getByLabelText(/Photo angle/i)).toHaveValue(
+      'front'
+    );
+  });
+
+  it('reconciles with canonical photos on 409 PHOTO_LIST_STALE without extra GET, and refreshes on other reorder errors', async () => {
+    const avatar = makeAvatar();
+    const serverCanonical: FaceAvatarPhotoRecord[] = [
+      { ...avatar.photos[0], isPrimary: true, sortOrder: 0 },
+      { ...avatar.photos[1], isPrimary: false, sortOrder: 1 },
+    ];
+
+    mockListFaceAvatars
+      .mockResolvedValueOnce([avatar])
+      .mockResolvedValueOnce([avatar]);
+    mockReorderAvatarPhotos
+      .mockRejectedValueOnce(
+        new faceAvatarApi.FaceAvatarApiError(
+          'Photo list changed in another tab.',
+          409,
+          'PHOTO_LIST_STALE',
+          serverCanonical
+        )
+      )
+      .mockRejectedValueOnce(new Error('Network timeout while saving order'));
+
+    render(<AvatarsPage />);
+    expect(await screen.findByText('Host Main')).toBeInTheDocument();
+
+    // 1. 409 with canonicalPhotos reconciles directly without calling listFaceAvatars again
+    act(() => {
+      mockDragDropHandlers.onDragEnd?.({
+        canceled: false,
+        operation: {
+          source: {
+            __sortable: true,
+            id: 'photo-2',
+            initialIndex: 1,
+            index: 0,
+          },
+        },
+      });
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Photo list changed in another tab\./i
+    );
+    expect(mockListFaceAvatars).toHaveBeenCalledTimes(1);
+    const reconciledCards = screen.getAllByTestId('avatar-photo-card');
+    expect(within(reconciledCards[0]).getByLabelText(/Photo angle/i)).toHaveValue(
+      'front'
+    );
+    expect(within(reconciledCards[0]).getByText('Primary')).toBeInTheDocument();
+
+    // 2. Non-409 error triggers authoritative refresh via listFaceAvatars
+    act(() => {
+      mockDragDropHandlers.onDragEnd?.({
+        canceled: false,
+        operation: {
+          source: {
+            __sortable: true,
+            id: 'photo-2',
+            initialIndex: 1,
+            index: 0,
+          },
+        },
+      });
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Network timeout while saving order/i
+    );
+    await waitFor(() => {
+      expect(mockListFaceAvatars).toHaveBeenCalledTimes(2);
+    });
+  });
 });
 
 describe('AvatarSelectorModal', () => {
@@ -757,6 +980,9 @@ describe('AvatarSelectorModal', () => {
     mockDeleteFaceAvatar.mockReset();
     mockUpdateAvatarPhoto.mockReset();
     mockDeleteAvatarPhoto.mockReset();
+    mockReorderAvatarPhotos.mockReset();
+    mockDragDropHandlers.onDragStart = undefined;
+    mockDragDropHandlers.onDragEnd = undefined;
   });
 
   it('loads avatars, disables 0-photo avatars with hint + link, selects avatar + expression, and stops Escape propagation', async () => {
@@ -930,6 +1156,9 @@ describe('CreateThumbnail avatar wiring', () => {
     mockDeleteFaceAvatar.mockReset();
     mockUpdateAvatarPhoto.mockReset();
     mockDeleteAvatarPhoto.mockReset();
+    mockReorderAvatarPhotos.mockReset();
+    mockDragDropHandlers.onDragStart = undefined;
+    mockDragDropHandlers.onDragEnd = undefined;
   });
 
   it('selects Avatar + expression, enforces combined cap of 3 with explicit faces, and submits in Editable Layers AND Baked Flat modes', async () => {
@@ -1687,6 +1916,9 @@ describe('CreatePlusPage avatar forwarding', () => {
     mockDeleteFaceAvatar.mockReset();
     mockUpdateAvatarPhoto.mockReset();
     mockDeleteAvatarPhoto.mockReset();
+    mockReorderAvatarPhotos.mockReset();
+    mockDragDropHandlers.onDragStart = undefined;
+    mockDragDropHandlers.onDragEnd = undefined;
   });
 
   it('forwards assets.avatarId and assets.expression to POST /api/thumbnails/generate-variants', async () => {

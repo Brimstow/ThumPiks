@@ -12,6 +12,7 @@ const mockUpdateAvatar = jest.fn();
 const mockDeleteAvatar = jest.fn();
 const mockAttachPhoto = jest.fn();
 const mockUpdatePhoto = jest.fn();
+const mockReorderAvatarPhotos = jest.fn();
 const mockDeletePhoto = jest.fn();
 
 const mockPreviewChannelThumbnails = jest.fn();
@@ -52,6 +53,8 @@ jest.mock('../face-avatar.service', () => {
       deleteAvatar: (...args: unknown[]) => mockDeleteAvatar(...args),
       attachPhoto: (...args: unknown[]) => mockAttachPhoto(...args),
       updatePhoto: (...args: unknown[]) => mockUpdatePhoto(...args),
+      reorderAvatarPhotos: (...args: unknown[]) =>
+        mockReorderAvatarPhotos(...args),
       deletePhoto: (...args: unknown[]) => mockDeletePhoto(...args),
     })),
   };
@@ -89,6 +92,7 @@ jest.mock('../../../utils/logger', () => {
 import * as faceAvatarModule from '../index';
 import faceAvatarRoutes from '../face-avatar.routes';
 import {
+  FaceAvatarConflictError,
   FaceAvatarError,
   FaceAvatarLimitError,
   FaceAvatarNotFoundError,
@@ -226,6 +230,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
       warnings: [],
     });
     mockUpdatePhoto.mockResolvedValue(SAMPLE_PHOTO);
+    mockReorderAvatarPhotos.mockResolvedValue([SAMPLE_PHOTO]);
     mockDeletePhoto.mockResolvedValue({
       deleted: true,
       promotedPrimaryPhotoId: null,
@@ -268,6 +273,9 @@ describe('face-avatar routes, controller & auth isolation', () => {
       expect(faceAvatarModule.getYouTubeImportService).toBeDefined();
       expect(faceAvatarModule.setYouTubeImportServiceForTest).toBeDefined();
       expect(faceAvatarModule.FaceAvatarError).toBe(FaceAvatarError);
+      expect(faceAvatarModule.FaceAvatarConflictError).toBe(
+        FaceAvatarConflictError
+      );
       expect(faceAvatarModule.FaceAvatarNotFoundError).toBe(
         FaceAvatarNotFoundError
       );
@@ -395,6 +403,10 @@ describe('face-avatar routes, controller & auth isolation', () => {
       { method: 'post' as const, path: '/api/face-avatars/avatar-1/photos' },
       {
         method: 'patch' as const,
+        path: '/api/face-avatars/avatar-1/photos/reorder',
+      },
+      {
+        method: 'patch' as const,
         path: '/api/face-avatars/avatar-1/photos/photo-1',
       },
       {
@@ -431,6 +443,7 @@ describe('face-avatar routes, controller & auth isolation', () => {
         expect(mockUpdateAvatar).not.toHaveBeenCalled();
         expect(mockDeleteAvatar).not.toHaveBeenCalled();
         expect(mockAttachPhoto).not.toHaveBeenCalled();
+        expect(mockReorderAvatarPhotos).not.toHaveBeenCalled();
         expect(mockUpdatePhoto).not.toHaveBeenCalled();
         expect(mockDeletePhoto).not.toHaveBeenCalled();
         expect(mockPreviewChannelThumbnails).not.toHaveBeenCalled();
@@ -532,6 +545,120 @@ describe('face-avatar routes, controller & auth isolation', () => {
         'photo-1',
         { expression: 'excited', isPrimary: true, sortOrder: 2 }
       );
+    });
+
+    it('PATCH /api/face-avatars/:id/photos/reorder routes before :photoId and returns 200 { success: true, photos } without internal public IDs', async () => {
+      mockJwtSession('user-jwt');
+      const secondPhoto = {
+        ...SAMPLE_PHOTO,
+        id: 'photo-2',
+        isPrimary: false,
+        sortOrder: 1,
+      };
+      mockReorderAvatarPhotos.mockResolvedValueOnce([
+        { ...secondPhoto, isPrimary: true, sortOrder: 0 },
+        { ...SAMPLE_PHOTO, isPrimary: false, sortOrder: 1 },
+      ]);
+
+      const res = await request(app)
+        .patch('/api/face-avatars/avatar-1/photos/reorder')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({ photoIds: ['photo-2', 'photo-1'] });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        photos: [
+          {
+            ...PUBLIC_SAMPLE_PHOTO,
+            id: 'photo-2',
+            isPrimary: true,
+            sortOrder: 0,
+          },
+          {
+            ...PUBLIC_SAMPLE_PHOTO,
+            id: 'photo-1',
+            isPrimary: false,
+            sortOrder: 1,
+          },
+        ],
+      });
+      expect(res.body.photos[0]).not.toHaveProperty('rawPublicId');
+      expect(res.body.photos[0]).not.toHaveProperty('bakedPublicId');
+      expect(mockReorderAvatarPhotos).toHaveBeenCalledWith(
+        'user-jwt',
+        'avatar-1',
+        ['photo-2', 'photo-1']
+      );
+      expect(mockUpdatePhoto).not.toHaveBeenCalled();
+    });
+
+    it('PATCH /api/face-avatars/:id/photos/reorder returns 409 { success: false, error, code: PHOTO_LIST_STALE, photos } with serialized canonical photos', async () => {
+      mockJwtSession('user-jwt');
+      mockReorderAvatarPhotos.mockRejectedValueOnce(
+        new FaceAvatarConflictError(
+          'Avatar photo list has changed. Please refresh and try again.',
+          'PHOTO_LIST_STALE',
+          [SAMPLE_PHOTO as never]
+        )
+      );
+
+      const res = await request(app)
+        .patch('/api/face-avatars/avatar-1/photos/reorder')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({ photoIds: ['photo-1', 'stale-photo'] });
+
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual({
+        success: false,
+        error: 'Avatar photo list has changed. Please refresh and try again.',
+        code: 'PHOTO_LIST_STALE',
+        photos: [PUBLIC_SAMPLE_PHOTO],
+      });
+      expect(res.body.photos[0]).not.toHaveProperty('rawPublicId');
+      expect(res.body.photos[0]).not.toHaveProperty('bakedPublicId');
+    });
+
+    it('PATCH /api/face-avatars/:id/photos/reorder rejects duplicate, empty, or oversized photoIds with 400', async () => {
+      for (const payload of [
+        { photoIds: ['photo-1', 'photo-1'] },
+        { photoIds: ['photo-1', ' photo-1 '] },
+        { photoIds: [] },
+        { photoIds: ['   '] },
+        { photoIds: Array.from({ length: 21 }, (_, i) => `photo-${i}`) },
+        { photoIds: ['photo-1'], extra: true },
+      ]) {
+        mockJwtSession('user-jwt');
+        const res = await request(app)
+          .patch('/api/face-avatars/avatar-1/photos/reorder')
+          .set('Authorization', 'Bearer valid-jwt-token')
+          .send(payload);
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({
+          error: expect.any(String),
+          code: 'INVALID_FACE_AVATAR_INPUT',
+        });
+      }
+      expect(mockReorderAvatarPhotos).not.toHaveBeenCalled();
+    });
+
+    it('PATCH /api/face-avatars/:id/photos/reorder returns 404 when avatar is not owned', async () => {
+      mockJwtSession('user-jwt');
+      mockReorderAvatarPhotos.mockRejectedValueOnce(
+        new FaceAvatarNotFoundError()
+      );
+
+      const res = await request(app)
+        .patch('/api/face-avatars/other-avatar/photos/reorder')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({ photoIds: ['photo-1'] });
+
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({
+        error: 'Face avatar not found',
+        code: 'FACE_AVATAR_NOT_FOUND',
+      });
     });
 
     it('DELETE /api/face-avatars/:id/photos/:photoId deletes photo and returns 200 { deleted: true, promotedPrimaryPhotoId }', async () => {

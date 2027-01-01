@@ -14,6 +14,7 @@ import {
   getFaceAvatar,
   listFaceAvatars,
   previewYouTubeImport,
+  reorderFaceAvatarPhotos,
   updateFaceAvatar,
   updateFaceAvatarPhoto,
 } from './face-avatar.controller';
@@ -49,6 +50,9 @@ router.delete('/:id', (req, res) =>
 );
 router.post('/:id/photos', userUploadRateLimit, (req, res) =>
   attachFaceAvatarPhoto(req as unknown as AuthRequest, res)
+);
+router.patch('/:id/photos/reorder', (req, res) =>
+  reorderFaceAvatarPhotos(req as unknown as AuthRequest, res)
 );
 router.patch('/:id/photos/:photoId', (req, res) =>
   updateFaceAvatarPhoto(req as unknown as AuthRequest, res)

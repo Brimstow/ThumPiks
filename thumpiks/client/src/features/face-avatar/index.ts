@@ -1,5 +1,9 @@
 export { AvatarsPage } from './components/AvatarsPage';
 export {
+  AddAssetToAvatarModal,
+  type AddAssetToAvatarModalProps,
+} from './components/AddAssetToAvatarModal';
+export {
   AvatarAngleGuide,
   type AvatarAngleGuideProps,
 } from './components/AvatarAngleGuide';

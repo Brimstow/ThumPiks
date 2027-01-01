@@ -12,6 +12,8 @@ import {
 } from './types';
 
 const SOURCE_ASSET_ID_MAX_LEN = 128;
+const PHOTO_ID_MAX_LEN = 128;
+const MAX_REORDER_PHOTOS = 20;
 const PREVIEW_TOKEN_MAX_LEN = 4096;
 const SORT_ORDER_MAX = 1000;
 const CROP_ORIGIN_MAX = 0.95;
@@ -248,6 +250,19 @@ export const UpdateAvatarPhotoSchema = z
     'At least one field must be provided for update'
   );
 
+export const ReorderAvatarPhotosSchema = z
+  .object({
+    photoIds: z
+      .array(z.string().trim().min(1).max(PHOTO_ID_MAX_LEN))
+      .min(1)
+      .max(MAX_REORDER_PHOTOS)
+      .refine(
+        ids => new Set(ids).size === ids.length,
+        'Duplicate photo IDs are not allowed'
+      ),
+  })
+  .strict();
+
 export const NormalizedCropRectSchema = z
   .object({
     x: z.number().finite().min(0).max(CROP_ORIGIN_MAX),
@@ -279,5 +294,8 @@ export type CreateFaceAvatarInput = z.infer<typeof CreateFaceAvatarSchema>;
 export type UpdateFaceAvatarInput = z.infer<typeof UpdateFaceAvatarSchema>;
 export type AttachAvatarPhotoInput = z.infer<typeof AttachAvatarPhotoSchema>;
 export type UpdateAvatarPhotoInput = z.infer<typeof UpdateAvatarPhotoSchema>;
+export type ReorderAvatarPhotosInput = z.infer<
+  typeof ReorderAvatarPhotosSchema
+>;
 export type YouTubePreviewRequest = z.infer<typeof YouTubePreviewRequestSchema>;
 export type YouTubeCommitRequest = z.infer<typeof YouTubeCommitRequestSchema>;

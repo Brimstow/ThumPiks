@@ -8,6 +8,7 @@ import { FACE_UPLOAD_WARNINGS } from '../../user-asset';
 import type { FaceAvatarEntitlements } from '../../subscription/subscription.config';
 import * as subscriptionService from '../../subscription/subscription.service';
 import {
+  FaceAvatarConflictError,
   FaceAvatarError,
   FaceAvatarLimitError,
   FaceAvatarNotFoundError,
@@ -138,6 +139,7 @@ function createMockPrisma() {
       count: jest.fn(),
       create: jest.fn(),
       findFirst: jest.fn(),
+      findMany: jest.fn(),
       update: jest.fn(),
       updateMany: jest.fn(),
       delete: jest.fn(),
@@ -183,6 +185,8 @@ function createMockRepository() {
     createPhoto: jest.fn(),
     findPhotoTripleBound: jest.fn(),
     findNextPrimaryPhoto: jest.fn(),
+    listPhotosByAvatar: jest.fn(),
+    reorderPhotos: jest.fn(),
     updatePhoto: jest.fn(),
     deletePhoto: jest.fn(),
     findOwnedUserAsset: jest.fn(),
@@ -305,6 +309,43 @@ describe('FaceAvatarRepository', () => {
     expect(mocks.faceAvatarPhoto.deleteMany).toHaveBeenCalledWith({
       where: { id: 'photo-9', avatarId: 'avatar-3' },
     });
+  });
+
+  it('lists photos ordered by sortOrder asc, createdAt asc and atomically updates sortOrder + Slot #1 isPrimary on reorderPhotos', async () => {
+    const { prisma, mocks } = createMockPrisma();
+    const reordered = [
+      makePhotoRecord({
+        id: 'p2',
+        avatarId: 'av-1',
+        sortOrder: 0,
+        isPrimary: true,
+      }),
+      makePhotoRecord({
+        id: 'p1',
+        avatarId: 'av-1',
+        sortOrder: 1,
+        isPrimary: false,
+      }),
+    ];
+    mocks.faceAvatarPhoto.updateMany.mockResolvedValue({ count: 1 });
+    mocks.faceAvatarPhoto.findMany.mockResolvedValue(reordered);
+    const repo = new FaceAvatarRepository(prisma);
+
+    const result = await repo.reorderPhotos('av-1', ['p2', 'p1']);
+
+    expect(mocks.faceAvatarPhoto.updateMany).toHaveBeenNthCalledWith(1, {
+      where: { id: 'p2', avatarId: 'av-1' },
+      data: { sortOrder: 0, isPrimary: true },
+    });
+    expect(mocks.faceAvatarPhoto.updateMany).toHaveBeenNthCalledWith(2, {
+      where: { id: 'p1', avatarId: 'av-1' },
+      data: { sortOrder: 1, isPrimary: false },
+    });
+    expect(mocks.faceAvatarPhoto.findMany).toHaveBeenCalledWith({
+      where: { avatarId: 'av-1' },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+    expect(result).toEqual(reordered);
   });
 });
 
@@ -1280,6 +1321,170 @@ describe('FaceAvatarService', () => {
         },
         expect.anything()
       );
+    });
+
+    it('moves promoted photo to sortOrder=0 and shifts remaining photos to 1..N when updatePhoto sets isPrimary=true without sortOrder', async () => {
+      const { repository, mocks } = createMockRepository();
+      const p1 = makePhotoRecord({ id: 'p1', isPrimary: true, sortOrder: 0 });
+      const p2 = makePhotoRecord({ id: 'p2', isPrimary: false, sortOrder: 1 });
+      const p3 = makePhotoRecord({ id: 'p3', isPrimary: false, sortOrder: 2 });
+      const promoted = makePhotoRecord({
+        id: 'p3',
+        isPrimary: true,
+        sortOrder: 0,
+      });
+
+      mocks.findPhotoTripleBound.mockResolvedValue(p3);
+      mocks.listPhotosByAvatar.mockResolvedValue([p1, p2, p3]);
+      mocks.updatePhoto
+        .mockResolvedValueOnce({ ...p1, isPrimary: false, sortOrder: 1 })
+        .mockResolvedValueOnce({ ...p2, isPrimary: false, sortOrder: 2 })
+        .mockResolvedValueOnce(promoted);
+
+      const service = new FaceAvatarService({ repository });
+      const result = await service.updatePhoto('user-1', 'avatar-1', 'p3', {
+        isPrimary: true,
+      });
+
+      expect(result).toEqual(promoted);
+      expect(mocks.clearPrimaryPhoto).toHaveBeenCalledWith(
+        'avatar-1',
+        'p3',
+        expect.anything()
+      );
+      expect(mocks.listPhotosByAvatar).toHaveBeenCalledWith(
+        'avatar-1',
+        expect.anything()
+      );
+      expect(mocks.updatePhoto).toHaveBeenNthCalledWith(
+        1,
+        'p1',
+        'avatar-1',
+        { sortOrder: 1 },
+        expect.anything()
+      );
+      expect(mocks.updatePhoto).toHaveBeenNthCalledWith(
+        2,
+        'p2',
+        'avatar-1',
+        { sortOrder: 2 },
+        expect.anything()
+      );
+      expect(mocks.updatePhoto).toHaveBeenNthCalledWith(
+        3,
+        'p3',
+        'avatar-1',
+        { isPrimary: true, sortOrder: 0 },
+        expect.anything()
+      );
+    });
+
+    it('reorders avatar photos atomically inside withUserLock and promotes Slot #1 to primary', async () => {
+      const { repository, mocks } = createMockRepository();
+      const p1 = makePhotoRecord({ id: 'p1', isPrimary: true, sortOrder: 0 });
+      const p2 = makePhotoRecord({ id: 'p2', isPrimary: false, sortOrder: 1 });
+      const p3 = makePhotoRecord({ id: 'p3', isPrimary: false, sortOrder: 2 });
+      const reordered = [
+        makePhotoRecord({ id: 'p3', isPrimary: true, sortOrder: 0 }),
+        makePhotoRecord({ id: 'p1', isPrimary: false, sortOrder: 1 }),
+        makePhotoRecord({ id: 'p2', isPrimary: false, sortOrder: 2 }),
+      ];
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({ id: 'avatar-1', photos: [p1, p2, p3] })
+      );
+      mocks.listPhotosByAvatar.mockResolvedValue([p1, p2, p3]);
+      mocks.reorderPhotos.mockResolvedValue(reordered);
+
+      const service = new FaceAvatarService({ repository });
+      const result = await service.reorderAvatarPhotos('user-1', 'avatar-1', [
+        'p3',
+        'p1',
+        'p2',
+      ]);
+
+      expect(result).toEqual(reordered);
+      expect(mocks.withUserLock).toHaveBeenCalledWith(
+        'user-1',
+        expect.any(Function)
+      );
+      expect(mocks.findByIdForUser).toHaveBeenCalledWith(
+        'avatar-1',
+        'user-1',
+        expect.anything()
+      );
+      expect(mocks.listPhotosByAvatar).toHaveBeenCalledWith(
+        'avatar-1',
+        expect.anything()
+      );
+      expect(mocks.reorderPhotos).toHaveBeenCalledWith(
+        'avatar-1',
+        ['p3', 'p1', 'p2'],
+        expect.anything()
+      );
+    });
+
+    it('rejects duplicate or empty photoIds in reorderAvatarPhotos with 400 FaceAvatarValidationError', async () => {
+      const { repository, mocks } = createMockRepository();
+      const service = new FaceAvatarService({ repository });
+
+      await expect(
+        service.reorderAvatarPhotos('user-1', 'avatar-1', ['p1', 'p1'])
+      ).rejects.toBeInstanceOf(FaceAvatarValidationError);
+
+      await expect(
+        service.reorderAvatarPhotos('user-1', 'avatar-1', [])
+      ).rejects.toBeInstanceOf(FaceAvatarValidationError);
+
+      expect(mocks.withUserLock).not.toHaveBeenCalled();
+      expect(mocks.reorderPhotos).not.toHaveBeenCalled();
+    });
+
+    it('rejects stale, partial, or foreign photoIds in reorderAvatarPhotos with 409 PHOTO_LIST_STALE carrying canonical photos', async () => {
+      const { repository, mocks } = createMockRepository();
+      const canonical = [
+        makePhotoRecord({ id: 'p1', isPrimary: true, sortOrder: 0 }),
+        makePhotoRecord({ id: 'p2', isPrimary: false, sortOrder: 1 }),
+      ];
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({ id: 'avatar-1', photos: canonical })
+      );
+      mocks.listPhotosByAvatar.mockResolvedValue(canonical);
+
+      const service = new FaceAvatarService({ repository });
+
+      for (const badIds of [
+        ['p1'], // partial
+        ['p1', 'p2', 'p3'], // extra
+        ['p1', 'foreign-photo'], // foreign
+      ]) {
+        let caught: unknown;
+        try {
+          await service.reorderAvatarPhotos('user-1', 'avatar-1', badIds);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(FaceAvatarConflictError);
+        const conflict = caught as FaceAvatarConflictError;
+        expect(conflict.statusCode).toBe(409);
+        expect(conflict.code).toBe('PHOTO_LIST_STALE');
+        expect(conflict.photos).toEqual(canonical);
+      }
+
+      expect(mocks.reorderPhotos).not.toHaveBeenCalled();
+    });
+
+    it('rejects non-owned avatar in reorderAvatarPhotos with 404 FaceAvatarNotFoundError', async () => {
+      const { repository, mocks } = createMockRepository();
+      mocks.findByIdForUser.mockResolvedValue(null);
+
+      const service = new FaceAvatarService({ repository });
+
+      await expect(
+        service.reorderAvatarPhotos('attacker', 'victim-avatar', ['p1'])
+      ).rejects.toBeInstanceOf(FaceAvatarNotFoundError);
+      expect(mocks.reorderPhotos).not.toHaveBeenCalled();
     });
 
     it('rejects cross-avatar or cross-tenant updatePhoto and deletePhoto with 404', async () => {

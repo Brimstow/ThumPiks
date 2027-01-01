@@ -3,7 +3,10 @@ import { AuthRequest } from '../../types/auth';
 import { requireUser } from '../../middleware/auth.middleware';
 import {
   getUserAssetService,
+  ReorderUserAssetsSchema,
   UnsupportedImageFormatError,
+  UserAssetConflictError,
+  UserAssetValidationError,
 } from './user-asset.service';
 import { logger } from '../../utils/logger';
 import {
@@ -11,6 +14,11 @@ import {
   SafeUrlError,
 } from '../../utils/safe-fetch.util';
 import { validateBase64ImageUpload } from '../../utils/image-validation.util';
+
+const HTTP_OK = 200;
+const HTTP_BAD_REQUEST = 400;
+const HTTP_CONFLICT = 409;
+const HTTP_INTERNAL_SERVER_ERROR = 500;
 
 export const VALID_USER_ASSET_TYPES = [
   'face',
@@ -180,6 +188,51 @@ export const deleteAsset = async (req: AuthRequest, res: Response) => {
       error instanceof Error ? error : new Error(String(error))
     );
     return res.status(500).json({ error: 'Failed to delete asset' });
+  }
+};
+
+export const reorderAssets = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const parsed = ReorderUserAssetsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(HTTP_BAD_REQUEST).json({
+        success: false,
+        error: parsed.error.issues[0]?.message ?? 'Invalid assetIds',
+        code: 'INVALID_USER_ASSET_INPUT',
+      });
+    }
+
+    const assets = await getUserAssetService().reorderAssets(
+      user.id,
+      parsed.data.assetIds
+    );
+
+    return res.status(HTTP_OK).json({ success: true, assets });
+  } catch (error: unknown) {
+    if (error instanceof UserAssetValidationError) {
+      return res.status(HTTP_BAD_REQUEST).json({
+        success: false,
+        error: error.message,
+        code: error.code,
+      });
+    }
+    if (error instanceof UserAssetConflictError) {
+      return res.status(HTTP_CONFLICT).json({
+        success: false,
+        error: error.message,
+        code: error.code,
+      });
+    }
+    logger.error(
+      'Error reordering user assets',
+      error instanceof Error ? error : new Error(String(error))
+    );
+    return res
+      .status(HTTP_INTERNAL_SERVER_ERROR)
+      .json({ success: false, error: 'Failed to reorder assets' });
   }
 };
 

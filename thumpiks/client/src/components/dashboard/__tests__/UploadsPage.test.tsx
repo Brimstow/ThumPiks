@@ -1,14 +1,102 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { Provider as TooltipProvider } from '@radix-ui/react-tooltip';
 
+if (typeof global.DOMRect === 'undefined') {
+  global.DOMRect = class DOMRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      this.x = x;
+      this.y = y;
+      this.width = width;
+      this.height = height;
+      this.top = y;
+      this.left = x;
+      this.right = x + width;
+      this.bottom = y + height;
+    }
+    static fromRect(other?: DOMRectInit): DOMRect {
+      return new DOMRect(other?.x ?? 0, other?.y ?? 0, other?.width ?? 0, other?.height ?? 0);
+    }
+    toJSON() {
+      return {
+        x: this.x,
+        y: this.y,
+        width: this.width,
+        height: this.height,
+        top: this.top,
+        right: this.right,
+        bottom: this.bottom,
+        left: this.left,
+      };
+    }
+  } as unknown as typeof DOMRect;
+}
+
+let capturedDndHandlers: {
+  onDragStart?: (event: unknown) => void;
+  onDragEnd?: (event: unknown) => void;
+} = {};
+const mockUseDroppable = jest.fn(() => ({
+  ref: () => {},
+  isDropTarget: false,
+}));
+const mockUseDraggable = jest.fn(() => ({
+  ref: () => {},
+  handleRef: () => {},
+  isDragging: false,
+  isDragSource: false,
+}));
+const mockUseSortable = jest.fn(() => ({
+  ref: () => {},
+  handleRef: () => {},
+  isDragging: false,
+  isDragSource: false,
+  isDropTarget: false,
+}));
+const mockIsSortable = jest.fn(() => false);
+
+jest.mock('@dnd-kit/react', () => ({
+  DragDropProvider: ({
+    children,
+    onDragStart,
+    onDragEnd,
+  }: {
+    children?: React.ReactNode;
+    onDragStart?: (event: unknown) => void;
+    onDragEnd?: (event: unknown) => void;
+  }) => {
+    capturedDndHandlers = { onDragStart, onDragEnd };
+    return children ?? null;
+  },
+  DragOverlay: ({ children }: { children?: React.ReactNode }) => children ?? null,
+  useDroppable: (...args: unknown[]) => mockUseDroppable(...args),
+  useDraggable: (...args: unknown[]) => mockUseDraggable(...args),
+}));
+
+jest.mock('@dnd-kit/react/sortable', () => ({
+  useSortable: (...args: unknown[]) => mockUseSortable(...args),
+}));
+
+jest.mock('@dnd-kit/dom/sortable', () => ({
+  isSortable: (...args: unknown[]) => mockIsSortable(...args),
+}));
+
 const mockAuthPost = jest.fn();
+const mockAuthPatch = jest.fn();
 jest.mock('../../../utils/api', () => ({
   authGet: jest.fn(),
   authPost: (...args: unknown[]) => mockAuthPost(...args),
   authDelete: jest.fn(),
-  authPatch: jest.fn(),
+  authPatch: (...args: unknown[]) => mockAuthPatch(...args),
 }));
 
 const mockGetUserAssets = jest.fn();
@@ -17,6 +105,7 @@ const mockUploadAsset = jest.fn();
 const mockUploadAssetWithWarnings = jest.fn();
 const mockDeleteAsset = jest.fn();
 const mockRecategorizeAsset = jest.fn();
+const mockReorderUserAssets = jest.fn();
 
 jest.mock('../../../services/quickEditService', () => ({
   getUserAssets: (...args: unknown[]) => mockGetUserAssets(...args),
@@ -25,6 +114,16 @@ jest.mock('../../../services/quickEditService', () => ({
   uploadAssetWithWarnings: (...args: unknown[]) => mockUploadAssetWithWarnings(...args),
   deleteAsset: (...args: unknown[]) => mockDeleteAsset(...args),
   recategorizeAsset: (...args: unknown[]) => mockRecategorizeAsset(...args),
+  reorderUserAssets: (...args: unknown[]) => mockReorderUserAssets(...args),
+}));
+
+const mockListFaceAvatars = jest.fn();
+const mockCreateFaceAvatar = jest.fn();
+const mockAttachAvatarPhoto = jest.fn();
+jest.mock('../../../features/face-avatar/services/faceAvatarApi', () => ({
+  listFaceAvatars: (...args: unknown[]) => mockListFaceAvatars(...args),
+  createFaceAvatar: (...args: unknown[]) => mockCreateFaceAvatar(...args),
+  attachAvatarPhoto: (...args: unknown[]) => mockAttachAvatarPhoto(...args),
 }));
 
 jest.mock('../../account/AccountDropdown', () => ({
@@ -151,8 +250,15 @@ function renderUploadsPage() {
 describe('UploadsPage', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    capturedDndHandlers = {};
+    mockIsSortable.mockReset();
+    mockIsSortable.mockReturnValue(false);
     mockGetUserAssets.mockReset();
     mockGetStorageUsage.mockReset();
+    mockReorderUserAssets.mockReset();
+    mockListFaceAvatars.mockReset();
+    mockCreateFaceAvatar.mockReset();
+    mockAttachAvatarPhoto.mockReset();
     invalidateUploadsCache();
     sessionStorage.clear();
     mockGetUserAssets.mockResolvedValue([]);
@@ -737,5 +843,389 @@ describe('quickEditService uploadAssetWithWarnings', () => {
     });
 
     expect(asset).toEqual(SAMPLE_ASSET);
+  });
+
+  it('reorders user assets via PATCH /api/user-assets/reorder and surfaces 409 ASSET_LIST_STALE', async () => {
+    mockAuthPatch.mockReset();
+    const reorderedAssets: UserAsset[] = [
+      { ...SAMPLE_ASSET, id: 'asset-2', name: 'second.jpg' },
+      { ...SAMPLE_ASSET, id: 'asset-1', name: 'first.jpg' },
+    ];
+    mockAuthPatch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, assets: reorderedAssets }),
+    });
+
+    const result = await actualService.reorderUserAssets(['asset-2', 'asset-1']);
+    expect(mockAuthPatch).toHaveBeenCalledWith('/api/user-assets/reorder', {
+      assetIds: ['asset-2', 'asset-1'],
+    });
+    expect(result).toEqual(reorderedAssets);
+
+    mockAuthPatch.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        success: false,
+        error: 'Your upload list changed in another tab.',
+        code: 'ASSET_LIST_STALE',
+      }),
+    });
+
+    await expect(
+      actualService.reorderUserAssets(['asset-2', 'asset-1'])
+    ).rejects.toMatchObject({
+      message: 'Your upload list changed in another tab.',
+      code: 'ASSET_LIST_STALE',
+      status: 409,
+    });
+  });
+});
+
+describe('UploadsPage Shuffle, Add to Face Avatar, and Multi-File Desktop DnD', () => {
+  const ASSET_1: UserAsset = { ...SAMPLE_ASSET, id: 'asset-1', name: 'alpha.jpg' };
+  const ASSET_2: UserAsset = { ...SAMPLE_ASSET, id: 'asset-2', name: 'beta.jpg' };
+  const ASSET_3: UserAsset = { ...SAMPLE_ASSET, id: 'asset-3', name: 'gamma.jpg' };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    capturedDndHandlers = {};
+    mockIsSortable.mockReset();
+    mockIsSortable.mockReturnValue(false);
+    mockGetUserAssets.mockReset();
+    mockGetStorageUsage.mockReset();
+    mockReorderUserAssets.mockReset();
+    mockRecategorizeAsset.mockReset();
+    mockUploadAssetWithWarnings.mockReset();
+    mockListFaceAvatars.mockReset();
+    mockAttachAvatarPhoto.mockReset();
+    invalidateUploadsCache();
+    sessionStorage.clear();
+    mockGetUserAssets.mockResolvedValue([ASSET_1, ASSET_2, ASSET_3]);
+    mockGetStorageUsage.mockResolvedValue({
+      usage: { totalBytes: 6144, count: 3 },
+      counts: { face: 3 },
+    });
+  });
+
+  it('renders GripVertical drag handles, non-draggable images, and the Drop -> Add to Avatar droppable chip', async () => {
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    // Drag handles exist per card
+    const dragHandles = screen.getAllByRole('button', { name: /reorder or drag/i });
+    expect(dragHandles).toHaveLength(3);
+
+    // Asset images have draggable={false} so native image drag never hijacks @dnd-kit
+    const alphaImg = screen.getByAltText('alpha.jpg');
+    expect(alphaImg).toHaveAttribute('draggable', 'false');
+
+    // Droppable chip registered with action-add-to-avatar
+    expect(screen.getByText(/Drop → Add to Avatar/i)).toBeInTheDocument();
+    expect(mockUseDroppable).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'action-add-to-avatar',
+        data: { action: 'add-to-avatar' },
+      })
+    );
+  });
+
+  it('opens AddAssetToAvatarModal via right-click context menu and shows success banner + warnings on attach', async () => {
+    mockListFaceAvatars.mockResolvedValueOnce([
+      {
+        id: 'avatar-1',
+        userId: 'user-1',
+        name: 'Alex Host',
+        isDefault: true,
+        framingPreset: '85mm_portrait',
+        preserveTraitsJson: {},
+        bakedRecipeJson: {},
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        photos: [],
+      },
+    ]);
+    mockAttachAvatarPhoto.mockResolvedValueOnce({
+      photo: {
+        id: 'photo-1',
+        avatarId: 'avatar-1',
+        sourceType: 'user_asset',
+        sourceAssetRefId: 'asset-1',
+        rawUrl: ASSET_1.url,
+        bakedUrl: null,
+        angle: 'front',
+        expression: 'neutral',
+        isPrimary: true,
+        sortOrder: 0,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      warnings: ['Slightly dim lighting.'],
+    });
+
+    renderUploadsPage();
+    const alphaCard = await screen.findByText('alpha.jpg');
+    fireEvent.contextMenu(alphaCard);
+
+    const addMenuItem = await screen.findByRole('menuitem', {
+      name: /Add to Face Avatar…/i,
+    });
+    fireEvent.click(addMenuItem);
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(await screen.findByText('Alex Host')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
+
+    await waitFor(() => {
+      expect(mockAttachAvatarPhoto).toHaveBeenCalledWith('avatar-1', {
+        sourceType: 'user_asset',
+        sourceAssetId: 'asset-1',
+      });
+    });
+
+    // Close modal and verify UploadsPage success toast/banner is visible
+    const closeBtn = screen.getByRole('button', { name: /close/i });
+    fireEvent.click(closeBtn);
+
+    const banner = await screen.findByRole('status');
+    expect(banner).toHaveTextContent(/Alex Host/i);
+    expect(banner).toHaveTextContent('Slightly dim lighting.');
+  });
+
+  it('opens AddAssetToAvatarModal when an asset card is dropped onto action-add-to-avatar', async () => {
+    mockListFaceAvatars.mockResolvedValueOnce([]);
+    renderUploadsPage();
+    expect(await screen.findByText('beta.jpg')).toBeInTheDocument();
+
+    act(() => {
+      capturedDndHandlers.onDragStart?.({
+        operation: { source: { id: 'asset-2', data: { type: 'asset', assetId: 'asset-2' } } },
+      });
+      capturedDndHandlers.onDragEnd?.({
+        operation: {
+          source: { id: 'asset-2', data: { type: 'asset', assetId: 'asset-2' } },
+          target: { id: 'action-add-to-avatar', data: { action: 'add-to-avatar' } },
+        },
+      });
+    });
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByAltText('beta.jpg')).toBeInTheDocument();
+    expect(mockRecategorizeAsset).not.toHaveBeenCalled();
+    expect(mockReorderUserAssets).not.toHaveBeenCalled();
+  });
+
+  it('optimistically shuffles cards on sortable drag end and persists via reorderUserAssets', async () => {
+    mockIsSortable.mockReturnValue(true);
+    mockReorderUserAssets.mockResolvedValueOnce([ASSET_2, ASSET_3, ASSET_1]);
+
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    act(() => {
+      capturedDndHandlers.onDragStart?.({
+        operation: {
+          source: {
+            id: 'asset-1',
+            initialIndex: 0,
+            index: 0,
+            data: { type: 'asset', assetId: 'asset-1' },
+          },
+        },
+      });
+      capturedDndHandlers.onDragEnd?.({
+        operation: {
+          source: {
+            id: 'asset-1',
+            initialIndex: 0,
+            index: 2,
+            data: { type: 'asset', assetId: 'asset-1' },
+          },
+          target: {
+            id: 'asset-3',
+            data: { type: 'asset', assetId: 'asset-3' },
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(mockReorderUserAssets).toHaveBeenCalledWith([
+        'asset-2',
+        'asset-3',
+        'asset-1',
+      ]);
+    });
+
+    const headings = screen.getAllByRole('heading', { level: 3 });
+    expect(headings.map((h) => h.textContent)).toEqual([
+      'beta.jpg',
+      'gamma.jpg',
+      'alpha.jpg',
+    ]);
+  });
+
+  it('reconciles by refetching and shows a friendly error when reorderUserAssets fails with 409', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockIsSortable.mockReturnValue(true);
+    const staleErr = Object.assign(
+      new Error('Your uploads changed elsewhere. Refreshed order.'),
+      { code: 'ASSET_LIST_STALE', status: 409 }
+    );
+    mockReorderUserAssets.mockRejectedValueOnce(staleErr);
+    mockGetUserAssets
+      .mockReset()
+      .mockResolvedValueOnce([ASSET_1, ASSET_2, ASSET_3])
+      .mockResolvedValueOnce([ASSET_3, ASSET_1, ASSET_2]);
+
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    act(() => {
+      capturedDndHandlers.onDragEnd?.({
+        operation: {
+          source: {
+            id: 'asset-1',
+            initialIndex: 0,
+            index: 2,
+            data: { type: 'asset', assetId: 'asset-1' },
+          },
+          target: { id: 'asset-3', data: { type: 'asset', assetId: 'asset-3' } },
+        },
+      });
+    });
+
+    expect(
+      await screen.findByText(/Your uploads changed elsewhere/i)
+    ).toBeInTheDocument();
+    await waitFor(() => expect(mockGetUserAssets).toHaveBeenCalledTimes(2));
+
+    const headings = screen.getAllByRole('heading', { level: 3 });
+    expect(headings.map((h) => h.textContent)).toEqual([
+      'gamma.jpg',
+      'alpha.jpg',
+      'beta.jpg',
+    ]);
+    consoleErrorSpy.mockRestore();
+  });
+
+  it('disables grid shuffling while searchQuery is active but keeps tab recategorization working', async () => {
+    mockIsSortable.mockReturnValue(true);
+    mockRecategorizeAsset.mockResolvedValueOnce({ ...ASSET_1, type: 'background' });
+
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    const searchInput = screen.getByPlaceholderText('Search uploads...');
+    fireEvent.change(searchInput, { target: { value: 'a' } });
+
+    // Sortable drop while searching must NOT call reorderUserAssets
+    act(() => {
+      capturedDndHandlers.onDragEnd?.({
+        operation: {
+          source: {
+            id: 'asset-1',
+            initialIndex: 0,
+            index: 1,
+            data: { type: 'asset', assetId: 'asset-1' },
+          },
+          target: { id: 'asset-2', data: { type: 'asset', assetId: 'asset-2' } },
+        },
+      });
+    });
+    expect(mockReorderUserAssets).not.toHaveBeenCalled();
+
+    // Tab drop while searching STILL recategorizes
+    act(() => {
+      capturedDndHandlers.onDragEnd?.({
+        operation: {
+          source: { id: 'asset-1', data: { type: 'asset', assetId: 'asset-1' } },
+          target: { id: 'tab-background', data: { tabValue: 'background' } },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(mockRecategorizeAsset).toHaveBeenCalledWith('asset-1', 'background');
+    });
+  });
+
+  it('uploads multiple valid Desktop files sequentially and continues past invalid files in a mixed batch', async () => {
+    mockUploadAssetWithWarnings
+      .mockResolvedValueOnce({ asset: ASSET_1, warnings: ['Warn 1'] })
+      .mockResolvedValueOnce({ asset: ASSET_2, warnings: ['Warn 2'] });
+
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    const dropText = screen.getByText(/Drag and drop files here/i);
+    const dropZone = dropText.closest('div')?.parentElement?.parentElement as HTMLElement;
+
+    const jpgFile = createFileWithBytes(VALID_JPEG_BYTES, 'one.jpg', 'image/jpeg');
+    const heicFile = createFileWithBytes(HEIC_FTYP_BYTES, 'bad.heic', 'image/heic');
+    const pngFile = createFileWithBytes(VALID_PNG_BYTES, 'two.png', 'image/png');
+
+    fireEvent.drop(dropZone, {
+      dataTransfer: {
+        types: ['Files'],
+        files: [jpgFile, heicFile, pngFile],
+      },
+    });
+
+    await waitFor(() => {
+      expect(mockUploadAssetWithWarnings).toHaveBeenCalledTimes(2);
+    });
+    expect(mockUploadAssetWithWarnings).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ name: 'one.jpg' })
+    );
+    expect(mockUploadAssetWithWarnings).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ name: 'two.png' })
+    );
+
+    expect(
+      await screen.findByText(/Please upload a JPG, PNG, or WebP image/i)
+    ).toBeInTheDocument();
+    const statusBanner = await screen.findByRole('status');
+    expect(statusBanner).toHaveTextContent('Warn 1');
+    expect(statusBanner).toHaveTextContent('Warn 2');
+  });
+
+  it('ignores non-file drags and internal @dnd-kit card drags in Desktop dropzone and tracks dragDepthRef cleanly', async () => {
+    renderUploadsPage();
+    expect(await screen.findByText('alpha.jpg')).toBeInTheDocument();
+
+    const dropText = screen.getByText(/Drag and drop files here/i);
+    const dropZone = dropText.closest('div')?.parentElement?.parentElement as HTMLElement;
+
+    // Non-file drag must NOT activate dropzone
+    fireEvent.dragEnter(dropZone, { dataTransfer: { types: ['text/plain'] } });
+    fireEvent.dragOver(dropZone, { dataTransfer: { types: ['text/plain'] } });
+    expect(screen.queryByText(/^Drop files? to upload$/i)).not.toBeInTheDocument();
+
+    // Active internal @dnd-kit drag must NOT activate dropzone even if Files type appears
+    act(() => {
+      capturedDndHandlers.onDragStart?.({
+        operation: { source: { id: 'asset-1', data: { type: 'asset', assetId: 'asset-1' } } },
+      });
+    });
+    fireEvent.dragEnter(dropZone, { dataTransfer: { types: ['Files'] } });
+    expect(screen.queryByText(/^Drop files? to upload$/i)).not.toBeInTheDocument();
+    act(() => {
+      capturedDndHandlers.onDragEnd?.({
+        operation: { source: { id: 'asset-1', data: { type: 'asset', assetId: 'asset-1' } }, target: null },
+      });
+    });
+
+    // External Files drag with nested dragEnter / dragLeave stays active until depth returns to 0
+    fireEvent.dragEnter(dropZone, { dataTransfer: { types: ['Files'] } });
+    expect(screen.getByText(/^Drop files? to upload$/i)).toBeInTheDocument();
+    fireEvent.dragEnter(dropZone, { dataTransfer: { types: ['Files'] } });
+    fireEvent.dragLeave(dropZone, { dataTransfer: { types: ['Files'] } });
+    expect(screen.getByText(/^Drop files? to upload$/i)).toBeInTheDocument();
+    fireEvent.dragLeave(dropZone, { dataTransfer: { types: ['Files'] } });
+    expect(screen.getByText(/Drag and drop files here/i)).toBeInTheDocument();
   });
 });

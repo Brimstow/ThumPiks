@@ -22,12 +22,19 @@ const FACE_AVATAR_BASE = '/api/face-avatars';
 export class FaceAvatarApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly canonicalPhotos?: FaceAvatarPhotoRecord[];
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    canonicalPhotos?: FaceAvatarPhotoRecord[]
+  ) {
     super(message);
     this.name = 'FaceAvatarApiError';
     this.status = status;
     this.code = code;
+    this.canonicalPhotos = canonicalPhotos;
     Object.setPrototypeOf(this, FaceAvatarApiError.prototype);
   }
 }
@@ -92,7 +99,16 @@ function buildApiError(
     typeof body?.code === 'string' && body.code.trim().length > 0
       ? body.code.trim()
       : undefined;
-  return new FaceAvatarApiError(errorMessage, res.status, code);
+  const canonicalPhotos =
+    Array.isArray(body?.photos) && body.photos.every(isPhotoRecord)
+      ? body.photos
+      : undefined;
+  return new FaceAvatarApiError(
+    errorMessage,
+    res.status,
+    code,
+    canonicalPhotos
+  );
 }
 
 function parseWarnings(value: unknown): string[] {
@@ -241,6 +257,31 @@ export async function updateAvatarPhoto(
     );
   }
   return body.photo;
+}
+
+export async function reorderAvatarPhotos(
+  avatarId: string,
+  photoIds: string[]
+): Promise<FaceAvatarPhotoRecord[]> {
+  const res = await authPatch(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/photos/reorder`,
+    { photoIds }
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to reorder avatar photos.');
+  }
+  if (
+    !body ||
+    !Array.isArray(body.photos) ||
+    !body.photos.every(isPhotoRecord)
+  ) {
+    throw new FaceAvatarApiError(
+      'Received an invalid reordered avatar photos response.',
+      res.status
+    );
+  }
+  return body.photos;
 }
 
 export async function deleteAvatarPhoto(

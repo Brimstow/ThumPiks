@@ -643,6 +643,178 @@ describe('AvatarIntakePanel', () => {
     );
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
+
+  it('uploads multiple dropped desktop image files and clears drag highlight on drop or window blur', async () => {
+    const onPhotoAdded = jest.fn();
+    mockAttachAvatarPhoto
+      .mockResolvedValueOnce({
+        photo: makeMockPhoto({ id: 'p-drop-1', sourceType: 'upload' }),
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        photo: makeMockPhoto({ id: 'p-drop-2', sourceType: 'upload' }),
+        warnings: [],
+      });
+
+    render(
+      <AvatarIntakePanel
+        avatarId="avatar-1"
+        remainingSlots={5}
+        onPhotoAdded={onPhotoAdded}
+      />
+    );
+
+    const dropzone = screen.getByTestId('avatar-intake-dropzone');
+    expect(
+      screen.getByText(/Drop photos here from your desktop/i)
+    ).toBeInTheDocument();
+
+    // Drag enter -> highlight overlay appears
+    fireEvent.dragEnter(dropzone, {
+      dataTransfer: { types: ['Files'], files: [] },
+    });
+    expect(screen.getByText(/Drop photos to upload/i)).toBeInTheDocument();
+
+    // Nested child dragEnter + dragLeave must NOT prematurely clear highlight (depth counter)
+    const uploadBtn = screen.getByRole('button', { name: /Upload File/i });
+    fireEvent.dragEnter(uploadBtn, {
+      dataTransfer: { types: ['Files'], files: [] },
+    });
+    fireEvent.dragLeave(uploadBtn, {
+      dataTransfer: { types: ['Files'], files: [] },
+    });
+    expect(screen.getByText(/Drop photos to upload/i)).toBeInTheDocument();
+
+    // Window blur clears stuck highlight cleanly
+    fireEvent(window, new Event('blur'));
+    expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
+
+    // Re-enter and drop 2 valid files (PNG + JPEG)
+    const pngFile = makeBinaryFile(PNG_HEADER_BYTES, 'desk-1.png', 'image/png');
+    const jpgFile = makeBinaryFile(JPEG_HEADER_BYTES, 'desk-2.jpg', 'image/jpeg');
+    const dataTransfer = {
+      types: ['Files'],
+      files: [pngFile, jpgFile],
+      dropEffect: 'none',
+    };
+
+    fireEvent.dragEnter(dropzone, { dataTransfer });
+    fireEvent.dragOver(dropzone, { dataTransfer });
+    expect(dataTransfer.dropEffect).toBe('copy');
+
+    fireEvent.drop(dropzone, { dataTransfer });
+
+    await waitFor(() => {
+      expect(mockAttachAvatarPhoto).toHaveBeenCalledTimes(2);
+    });
+    expect(mockAttachAvatarPhoto).toHaveBeenNthCalledWith(
+      1,
+      'avatar-1',
+      expect.objectContaining({
+        sourceType: 'upload',
+        imageData: expect.stringMatching(/^data:image\/png;base64,/),
+      })
+    );
+    expect(mockAttachAvatarPhoto).toHaveBeenNthCalledWith(
+      2,
+      'avatar-1',
+      expect.objectContaining({
+        sourceType: 'upload',
+        imageData: expect.stringMatching(/^data:image\/jpeg;base64,/),
+      })
+    );
+    expect(onPhotoAdded).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
+  });
+
+  it('ignores non-file drags and ignores file drags while isInternalDragActive is true', async () => {
+    const onPhotoAdded = jest.fn();
+    const { rerender } = render(
+      <AvatarIntakePanel
+        avatarId="avatar-1"
+        remainingSlots={5}
+        onPhotoAdded={onPhotoAdded}
+        isInternalDragActive={false}
+      />
+    );
+
+    const dropzone = screen.getByTestId('avatar-intake-dropzone');
+    const pngFile = makeBinaryFile(PNG_HEADER_BYTES, 'desk.png', 'image/png');
+
+    // Non-file drag (e.g., text/plain) must NOT activate dropzone or upload
+    fireEvent.dragEnter(dropzone, {
+      dataTransfer: { types: ['text/plain'], files: [] },
+    });
+    expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
+    fireEvent.drop(dropzone, {
+      dataTransfer: { types: ['text/plain'], files: [pngFile] },
+    });
+    expect(mockAttachAvatarPhoto).not.toHaveBeenCalled();
+
+    // While internal photo card sort is active, OS file dropzone must NEVER activate
+    rerender(
+      <AvatarIntakePanel
+        avatarId="avatar-1"
+        remainingSlots={5}
+        onPhotoAdded={onPhotoAdded}
+        isInternalDragActive={true}
+      />
+    );
+
+    fireEvent.dragEnter(dropzone, {
+      dataTransfer: { types: ['Files'], files: [pngFile] },
+    });
+    expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
+    fireEvent.drop(dropzone, {
+      dataTransfer: { types: ['Files'], files: [pngFile] },
+    });
+    expect(mockAttachAvatarPhoto).not.toHaveBeenCalled();
+  });
+
+  it('enforces remainingSlots on multi-file desktop drop and shows a non-blocking cap warning', async () => {
+    const onPhotoAdded = jest.fn();
+    mockAttachAvatarPhoto
+      .mockResolvedValueOnce({
+        photo: makeMockPhoto({ id: 'p-cap-1', sourceType: 'upload' }),
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        photo: makeMockPhoto({ id: 'p-cap-2', sourceType: 'upload' }),
+        warnings: [],
+      });
+
+    const { container } = render(
+      <AvatarIntakePanel
+        avatarId="avatar-1"
+        remainingSlots={2}
+        onPhotoAdded={onPhotoAdded}
+      />
+    );
+
+    // File input also supports multiple selection
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toHaveAttribute('multiple');
+
+    const dropzone = screen.getByTestId('avatar-intake-dropzone');
+    const files = [
+      makeBinaryFile(PNG_HEADER_BYTES, 'f1.png', 'image/png'),
+      makeBinaryFile(JPEG_HEADER_BYTES, 'f2.jpg', 'image/jpeg'),
+      makeBinaryFile(WEBP_HEADER_BYTES, 'f3.webp', 'image/webp'),
+      makeBinaryFile(PNG_HEADER_BYTES, 'f4.png', 'image/png'),
+    ];
+
+    fireEvent.drop(dropzone, {
+      dataTransfer: { types: ['Files'], files },
+    });
+
+    await waitFor(() => {
+      expect(mockAttachAvatarPhoto).toHaveBeenCalledTimes(2);
+    });
+    expect(onPhotoAdded).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'Uploaded 2 of 4 dropped photos (avatar limit reached).'
+    );
+  });
 });
 
 describe('YouTubeImportModal', () => {
