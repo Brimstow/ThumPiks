@@ -1,4 +1,8 @@
-import type { FaceExpressionJob } from '@prisma/client';
+import type {
+  FaceAvatarPhoto,
+  FaceExpressionJob,
+  Prisma,
+} from '@prisma/client';
 import type { CreditDeductionReceipt } from '../../credit/credit.service';
 import {
   ExpressionPackService,
@@ -63,7 +67,7 @@ function makeAvatar() {
         modelLabel: null,
         createdAt: new Date(),
       },
-    ],
+    ] as FaceAvatarPhoto[],
   };
 }
 
@@ -127,6 +131,9 @@ function makeHarness(
           ? savedJob
           : null
     ),
+    findExpressionJobById: jest.fn(async (jobId: string) =>
+      savedJob?.id === jobId ? savedJob : null
+    ),
     lockExpressionJobForSettlement: jest.fn(async () => savedJob),
     updateExpressionJobState: jest.fn(
       async (_jobId: string, data: Partial<FaceExpressionJob>) => {
@@ -152,19 +159,43 @@ function makeHarness(
       _thumbId?: string,
       options?: {
         onBeforeCommit?: (
-          tx: unknown,
+          tx: Prisma.TransactionClient,
           receipt: CreditDeductionReceipt
         ) => Promise<void>;
       }
     ) => {
-      const tx = { $executeRaw: jest.fn(async () => 1) };
+      const tx = {
+        $executeRaw: jest.fn(async () => 1),
+      } as unknown as Prisma.TransactionClient;
       if (options?.onBeforeCommit) {
         await options.onBeforeCommit(tx, SAMPLE_RECEIPT);
       }
       return SAMPLE_RECEIPT;
     }
   );
-  const refundPartial = jest.fn(async () => true);
+  const refundPartial = jest.fn(
+    async (
+      _userId: string,
+      _refundAmount: number,
+      _reason: string,
+      _receipt: CreditDeductionReceipt,
+      options?: {
+        onBeforeCommit?: (tx: Prisma.TransactionClient) => Promise<void>;
+      }
+    ) => {
+      const tx = {
+        $executeRaw: jest.fn(async () => 1),
+      } as unknown as Prisma.TransactionClient;
+      if (options?.onBeforeCommit) {
+        try {
+          await options.onBeforeCommit(tx);
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+  );
 
   const service = new ExpressionPackService({
     repository: repo as unknown as FaceAvatarRepository,
@@ -273,7 +304,10 @@ describe('ExpressionPackService', () => {
       'user-1',
       expect.any(Number),
       expect.stringContaining('refunded'),
-      SAMPLE_RECEIPT
+      SAMPLE_RECEIPT,
+      expect.objectContaining({
+        onBeforeCommit: expect.any(Function),
+      })
     );
   });
 
@@ -428,5 +462,90 @@ describe('ExpressionPackService', () => {
       'deadpan sideways glance with subtle smirk'
     );
     expect(job.slots[0]?.customLabel).toBe('Side-Eye');
+  });
+
+  it('leaves job active and retryable when refundPartial fails or throws during settleJob', async () => {
+    const storedJob = {
+      id: 'job-retry',
+      avatarId: 'avatar-1',
+      userId: 'user-1',
+      idempotencyKey: null,
+      status: 'processing',
+      creditsReserved: 20,
+      creditsRefunded: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      slotsJson: {
+        tier: 'pro',
+        slotCreditCost: 10,
+        receipt: SAMPLE_RECEIPT,
+        slots: [
+          {
+            expression: 'confident',
+            status: 'failed',
+            photoId: null,
+            error: 'provider 503',
+          },
+          {
+            expression: 'excited',
+            status: 'failed',
+            photoId: null,
+            error: 'provider 503',
+          },
+        ],
+      },
+    } as unknown as FaceExpressionJob;
+
+    const h = makeHarness({ storedJob });
+    h.refundPartial.mockResolvedValueOnce(false);
+    const failedAttempt = await h.service.settleJob('job-retry');
+    expect(failedAttempt).toBeNull();
+    expect(h.repo.updateExpressionJobState).not.toHaveBeenCalled();
+
+    // Subsequent retry succeeds atomically and restores the owed credits
+    const retried = await h.service.settleJob('job-retry');
+    expect(retried?.status).toBe('failed');
+    expect(retried?.creditsRefunded).toBe(20);
+    expect(h.refundPartial).toHaveBeenCalledTimes(2);
+  });
+
+  it('rolls back refund when concurrent settlement won the lock', async () => {
+    const storedJob = {
+      id: 'job-race',
+      avatarId: 'avatar-1',
+      userId: 'user-1',
+      idempotencyKey: null,
+      status: 'processing',
+      creditsReserved: 20,
+      creditsRefunded: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      slotsJson: {
+        tier: 'pro',
+        slotCreditCost: 10,
+        receipt: SAMPLE_RECEIPT,
+        slots: [
+          {
+            expression: 'confident',
+            status: 'failed',
+            photoId: null,
+            error: 'err',
+          },
+        ],
+      },
+    } as unknown as FaceExpressionJob;
+
+    const h = makeHarness({ storedJob });
+    const settledCopy = {
+      ...storedJob,
+      status: 'failed',
+      creditsRefunded: 20,
+    };
+    // Snapshot saw processing, but locked row inside onBeforeCommit is already settled
+    h.repo.lockExpressionJobForSettlement.mockResolvedValueOnce(settledCopy);
+
+    const res = await h.service.settleJob('job-race');
+    expect(res?.status).toBe('failed');
+    expect(h.repo.updateExpressionJobState).not.toHaveBeenCalled();
   });
 });

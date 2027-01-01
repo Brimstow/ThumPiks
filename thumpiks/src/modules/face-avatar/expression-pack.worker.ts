@@ -34,7 +34,9 @@ import {
 } from './face-avatar.service';
 import { PreserveTraitsSchema, type ExpressionPackTier } from './schemas';
 import {
+  FaceAvatarLimitError,
   isValidFramingPreset,
+  MAX_GALLERY_PHOTOS_PER_AVATAR,
   type FramingPreset,
   type PreserveTraits,
 } from './types';
@@ -54,6 +56,19 @@ const SLOT_TIMEOUT_MS = 45_000;
 const MAX_CONSECUTIVE_FAILURES = 2;
 const SWEEPER_INTERVAL_MS = 2 * 60 * 1000;
 const STALE_JOB_AGE_MS = 10 * 60 * 1000;
+const HARD_ACTIVE_JOB_AGE_MS = 20 * 60 * 1000;
+const BULLMQ_QUEUED_STATES = new Set([
+  'waiting',
+  'prioritized',
+  'delayed',
+  'waiting-children',
+]);
+
+class ExternalSettlementAbortError extends Error {
+  constructor() {
+    super('Expression pack job was already settled externally');
+  }
+}
 
 export interface ExpressionPackJobPayload {
   jobId: string;
@@ -156,7 +171,10 @@ export async function processExpressionPackJob(
     return;
   }
 
-  await repo.updateExpressionJobState(jobId, { status: 'processing' });
+  const activated = await repo.updateActiveExpressionJobState(jobId, {
+    status: 'processing',
+  });
+  if (!activated) return;
 
   let refDataUris: string[] = [];
   let framingPreset: FramingPreset = '85mm_portrait';
@@ -196,25 +214,36 @@ export async function processExpressionPackJob(
   const slots: ExpressionPackSlot[] = stored.slots.map(s => ({ ...s }));
   let consecutiveFailures = 0;
   let aborted = false;
+  let settledExternally = false;
   let checkpointChain: Promise<void> = Promise.resolve();
 
-  const checkpoint = async () => {
+  const checkpoint = async (): Promise<boolean> => {
+    if (settledExternally) return false;
     const snapshotSlots = slots.map(s => ({ ...s }));
     const nextPayload: ExpressionJobStoredPayload = {
       ...stored,
       slots: snapshotSlots,
     };
+    let stillActive = true;
     const nextWrite = checkpointChain
       .catch(() => undefined)
-      .then(() =>
-        repo.updateExpressionJobState(jobId, {
+      .then(async () => {
+        if (settledExternally) {
+          stillActive = false;
+          return;
+        }
+        stillActive = await repo.updateActiveExpressionJobState(jobId, {
           status: 'processing',
           slotsJson: nextPayload as unknown as Prisma.InputJsonValue,
-        })
-      )
-      .then(() => undefined);
+        });
+        if (!stillActive) {
+          settledExternally = true;
+          aborted = true;
+        }
+      });
     checkpointChain = nextWrite;
     await nextWrite;
+    return stillActive;
   };
 
   await runWithConcurrency(slots, SLOT_CONCURRENCY, async (slot, idx) => {
@@ -222,17 +251,22 @@ export async function processExpressionPackJob(
     if (slot.status === 'completed' && slot.photoId) {
       return;
     }
-    if (aborted) {
-      slots[idx] = {
-        ...slot,
-        status: 'failed',
-        error: 'Aborted early due to upstream provider errors',
-      };
+    if (aborted || settledExternally) {
+      if (!settledExternally) {
+        slots[idx] = {
+          ...slot,
+          status: 'failed',
+          error: 'Aborted early due to upstream provider errors',
+        };
+      }
       return;
     }
 
     slots[idx] = { ...slot, status: 'processing', error: null };
-    await checkpoint();
+    const canContinue = await checkpoint();
+    if (!canContinue) {
+      return;
+    }
 
     try {
       const prompt = buildExpressionSlotPrompt(
@@ -249,6 +283,10 @@ export async function processExpressionPackJob(
       const firstUrl = urls[0];
       if (!firstUrl) {
         throw new Error('Provider returned no image');
+      }
+
+      if (settledExternally) {
+        return;
       }
 
       const rawBuf = await decodeGeneratedImageToBuffer(firstUrl);
@@ -269,8 +307,20 @@ export async function processExpressionPackJob(
         (tier === 'pro' ? 'Nano Banana 3' : 'Seedream 5.5');
 
       let savedPhotoId: string;
+      let committedSlotsSnapshot: ExpressionPackSlot[] = [];
       try {
         savedPhotoId = await repo.withUserLock(userId, async tx => {
+          const activeJob = await repo.findExpressionJobById(jobId, tx);
+          if (
+            !activeJob ||
+            (activeJob.status !== 'queued' && activeJob.status !== 'processing')
+          ) {
+            settledExternally = true;
+            aborted = true;
+            throw new ExternalSettlementAbortError();
+          }
+
+          let replacingExisting = false;
           if (stored.replacePhotoId && slots.length === 1) {
             const existing = await repo.findPhotoTripleBound(
               stored.replacePhotoId,
@@ -279,11 +329,26 @@ export async function processExpressionPackJob(
               tx
             );
             if (existing?.pool === 'gallery') {
+              replacingExisting = true;
               oldPublicIdsToDelete.push(existing.rawPublicId);
               if (existing.bakedPublicId) {
                 oldPublicIdsToDelete.push(existing.bakedPublicId);
               }
               await repo.deletePhoto(existing.id, avatarId, tx);
+            }
+          }
+
+          if (!replacingExisting) {
+            const currentGalleryCount = await repo.countPhotosByAvatar(
+              avatarId,
+              tx,
+              'gallery'
+            );
+            if (currentGalleryCount >= MAX_GALLERY_PHOTOS_PER_AVATAR) {
+              throw new FaceAvatarLimitError(
+                `Expression gallery limit reached (${MAX_GALLERY_PHOTOS_PER_AVATAR} photos per avatar).`,
+                'AVATAR_GALLERY_LIMIT_REACHED'
+              );
             }
           }
 
@@ -305,6 +370,43 @@ export async function processExpressionPackJob(
             },
             tx
           );
+
+          // Atomically checkpoint completed slot inside the same transaction as createPhoto,
+          // merging against DB state so concurrent slots cannot overwrite each other's photoId.
+          const dbPayload = parseStoredJobPayload(activeJob.slotsJson);
+          const baseSlots = dbPayload?.slots ?? slots;
+          const nextSlots = baseSlots.map((entry, slotIndex) => {
+            if (slotIndex === idx) {
+              return {
+                ...entry,
+                status: 'completed' as const,
+                photoId: created.id,
+                error: null,
+              };
+            }
+            return entry.status === 'completed'
+              ? entry
+              : (slots[slotIndex] ?? entry);
+          });
+          committedSlotsSnapshot = nextSlots;
+
+          const stillActive = await repo.updateActiveExpressionJobState(
+            jobId,
+            {
+              status: 'processing',
+              slotsJson: {
+                ...(dbPayload ?? stored),
+                slots: nextSlots,
+              } as unknown as Prisma.InputJsonValue,
+            },
+            tx
+          );
+          if (!stillActive) {
+            settledExternally = true;
+            aborted = true;
+            throw new ExternalSettlementAbortError();
+          }
+
           return created.id;
         });
       } catch (dbErr) {
@@ -321,14 +423,16 @@ export async function processExpressionPackJob(
       }
 
       consecutiveFailures = 0;
-      slots[idx] = {
+      slots[idx] = committedSlotsSnapshot[idx] ?? {
         ...slot,
         status: 'completed',
         photoId: savedPhotoId,
         error: null,
       };
-      await checkpoint();
     } catch (err) {
+      if (err instanceof ExternalSettlementAbortError || settledExternally) {
+        return;
+      }
       consecutiveFailures += 1;
       const errMsg =
         err instanceof Error ? err.message : 'Expression generation failed';
@@ -346,9 +450,13 @@ export async function processExpressionPackJob(
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         aborted = true;
       }
-      await checkpoint();
+      await checkpoint().catch(() => undefined);
     }
   });
+
+  if (settledExternally) {
+    return;
+  }
 
   await service.settleJob(
     jobId,
@@ -453,10 +561,26 @@ export class ExpressionPackQueueService implements ExpressionPackQueueLike {
   async sweepStaleJobs(): Promise<void> {
     try {
       const repo = new FaceAvatarRepository();
-      const staleBefore = new Date(Date.now() - STALE_JOB_AGE_MS);
+      const now = Date.now();
+      const staleBefore = new Date(now - STALE_JOB_AGE_MS);
       const stale = await repo.findStaleActiveExpressionJobs(staleBefore);
       const service = getExpressionPackService();
       for (const entry of stale) {
+        if (this.queue) {
+          const bullState = await this.queue
+            .getJobState(entry.id)
+            .catch(() => 'unknown');
+          if (BULLMQ_QUEUED_STATES.has(bullState)) {
+            // Legitimately waiting in BullMQ backlog — never falsely time out
+            continue;
+          }
+          if (
+            bullState === 'active' &&
+            now - entry.updatedAt.getTime() < HARD_ACTIVE_JOB_AGE_MS
+          ) {
+            continue;
+          }
+        }
         await service.settleJob(entry.id, 'Job timed out — credits refunded');
       }
     } catch (err) {

@@ -8,6 +8,7 @@ import {
   type NormalizedPoint,
 } from '../pure/uniforms';
 import { buildLandmarkMaskData, LANDMARK_MASK_SIZE } from './landmark-mask';
+import { fitDimensions, resolveWorkingMaxDim } from './image-loader';
 import {
   COPY_FRAGMENT_SHADER,
   FULLSCREEN_VERTEX_SHADER,
@@ -23,6 +24,7 @@ import { SPOT_HEAL_FRAGMENT_SHADER } from './shaders/spot-heal.shader';
 
 export interface BeautyEngineOptions {
   onContextFallback?: () => void;
+  onContextRestored?: () => void;
   onCropHintChange?: (showHint: boolean) => void;
 }
 
@@ -372,32 +374,37 @@ export class BeautyWebGLEngine {
     this.fallback2d = true;
     this.gl = null;
     this.programs = null;
+    // Note: per WHATWG HTML spec, calling getContext('2d') on a canvas that already
+    // acquired a WebGL2 context always returns null. UI renders an original <img> fallback.
     this.options.onContextFallback?.();
-    if (this.sourceBlob) {
-      void this.renderFallback2dFromBlob(this.sourceBlob);
-    }
   }
 
-  private async renderFallback2dFromBlob(blob: Blob): Promise<void> {
-    if (this.disposed) return;
-    const ctx = this.canvas.getContext('2d');
-    if (!ctx) return;
-    let bitmap: ImageBitmap | null = null;
+  private async decodeBlobCappedForRestore(
+    blob: Blob,
+    maxDim: number
+  ): Promise<ImageBitmap> {
+    const decoded = await createImageBitmap(blob, {
+      imageOrientation: 'from-image',
+    });
+    const target = fitDimensions(decoded.width, decoded.height, maxDim);
+    if (target.width === decoded.width && target.height === decoded.height) {
+      return decoded;
+    }
     try {
-      bitmap = await createImageBitmap(blob, {
+      const resized = await createImageBitmap(blob, {
         imageOrientation: 'from-image',
+        resizeWidth: target.width,
+        resizeHeight: target.height,
+        resizeQuality: 'high',
       });
-      this.canvas.width = bitmap.width;
-      this.canvas.height = bitmap.height;
-      ctx.drawImage(bitmap, 0, 0);
-    } catch {
-      // ignore fallback draw errors in headless/unmounted environments
-    } finally {
       try {
-        bitmap?.close();
+        decoded.close();
       } catch {
         // ignore
       }
+      return resized;
+    } catch {
+      return decoded;
     }
   }
 
@@ -415,19 +422,24 @@ export class BeautyWebGLEngine {
     this.vbo = null;
 
     this.initGL();
-    if (this.fallback2d || !this.sourceBlob) return;
+    if (this.fallback2d || !this.sourceBlob || !this.gl) return;
     let bitmap: ImageBitmap | null = null;
     try {
-      bitmap = await createImageBitmap(this.sourceBlob, {
-        imageOrientation: 'from-image',
-      });
+      const maxTex = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) as number;
+      const cap =
+        typeof maxTex === 'number' && Number.isFinite(maxTex) && maxTex > 0
+          ? Math.min(resolveWorkingMaxDim(), maxTex)
+          : resolveWorkingMaxDim();
+      bitmap = await this.decodeBlobCappedForRestore(this.sourceBlob, cap);
       this.uploadSourceBitmap(bitmap, this.sourceBlob);
+      if (this.fallback2d) return;
       if (this.landmarks.length > 0) {
         this.setLandmarks(this.landmarks);
       }
       if (this.lastRecipe) {
         this.renderImmediate(this.lastRecipe, this.lastPhotoId);
       }
+      this.options.onContextRestored?.();
     } catch {
       this.enterCanvas2DFallback();
     } finally {
@@ -488,7 +500,6 @@ export class BeautyWebGLEngine {
 
     try {
       if (this.fallback2d || !this.gl) {
-        void this.renderFallback2dFromBlob(sourceBlob);
         return;
       }
 
@@ -907,10 +918,9 @@ export class BeautyWebGLEngine {
       throw new Error('Beauty engine is disposed');
     }
     if (this.fallback2d) {
-      if (this.sourceBlob) {
-        return this.sourceBlob;
-      }
-      throw new Error('No image loaded to bake');
+      throw new Error(
+        'WebGL2 is unavailable on this browser/device — cannot save baked edits'
+      );
     }
 
     this.renderImmediate(recipe, photoId);

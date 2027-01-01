@@ -42,7 +42,7 @@ describe('Beauty WebGL Engine & Shaders', () => {
     expect(resolveWorkingMaxDim(1024)).toBe(1024);
   });
 
-  it('falls back cleanly to Canvas2D mode when WebGL2 is unavailable (jsdom)', () => {
+  it('falls back cleanly to fallback mode when WebGL2 is unavailable and refuses to export unedited raw blob', async () => {
     const canvas = document.createElement('canvas');
     const onFallback = jest.fn();
     const engine = new BeautyWebGLEngine(canvas, {
@@ -51,6 +51,9 @@ describe('Beauty WebGL Engine & Shaders', () => {
     expect(engine.isUsingFallback()).toBe(true);
     expect(onFallback).toHaveBeenCalledTimes(1);
     engine.scheduleRender(createDefaultBakedRecipe(), 'p1');
+    await expect(
+      engine.exportBakeBlob(createDefaultBakedRecipe(), 'p1')
+    ).rejects.toThrow(/WebGL2 is unavailable/i);
     engine.dispose();
   });
 

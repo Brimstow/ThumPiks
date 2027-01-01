@@ -512,6 +512,53 @@ export class ExpressionPackService {
    * Calling settleJob multiple times (e.g., worker completion + stale sweeper race)
    * is guaranteed to refund failed slots at most once.
    */
+  private computeSettlementPlan(
+    locked: FaceExpressionJob,
+    failureReason?: string
+  ): {
+    finalStatus: ExpressionPackJobStatus;
+    nextPayload: ExpressionJobStoredPayload | null;
+    refundAmount: number;
+    receipt: CreditDeductionReceipt | null;
+  } {
+    const stored = parseStoredJobPayload(locked.slotsJson);
+    if (!stored) {
+      return {
+        finalStatus: 'failed',
+        nextPayload: null,
+        refundAmount: 0,
+        receipt: null,
+      };
+    }
+
+    const finalSlots: ExpressionPackSlot[] = stored.slots.map(slot =>
+      slot.status === 'completed'
+        ? slot
+        : {
+            ...slot,
+            status: 'failed' as const,
+            error: slot.error || failureReason || 'Generation did not complete',
+          }
+    );
+
+    const finalStatus = computeFinalJobStatus(finalSlots);
+    const refundAmount = computeFailedSlotRefund(
+      finalSlots,
+      locked.creditsReserved,
+      stored.slotCreditCost
+    );
+
+    return {
+      finalStatus,
+      nextPayload: {
+        ...stored,
+        slots: finalSlots,
+      },
+      refundAmount,
+      receipt: stored.receipt,
+    };
+  }
+
   async settleJob(
     jobId: string,
     failureReason?: string
@@ -519,118 +566,212 @@ export class ExpressionPackService {
     const repo = this.getRepository();
     const prisma = getPrisma();
 
-    const outcome = await prisma.$transaction(async tx => {
-      const locked = await repo.lockExpressionJobForSettlement(jobId, tx);
-      if (!locked) return null;
-      if (locked.status !== 'queued' && locked.status !== 'processing') {
-        return {
-          job: locked,
-          refundAmount: 0,
-          receipt: null as CreditDeductionReceipt | null,
-          alreadySettled: true,
-        };
-      }
+    const snapshot = await repo.findExpressionJobById(jobId);
+    if (!snapshot) return null;
+    if (snapshot.status !== 'queued' && snapshot.status !== 'processing') {
+      return serializeExpressionJob(snapshot);
+    }
 
-      const stored = parseStoredJobPayload(locked.slotsJson);
-      if (!stored) {
-        const failedJob = await repo.updateExpressionJobState(
-          jobId,
-          { status: 'failed' },
-          tx
-        );
-        return {
-          job: failedJob,
-          refundAmount: 0,
-          receipt: null,
-          alreadySettled: false,
-        };
-      }
+    const initialPlan = this.computeSettlementPlan(snapshot, failureReason);
+    let targetRefundAmount = initialPlan.refundAmount;
+    let receipt: CreditDeductionReceipt | null = initialPlan.receipt;
 
-      const finalSlots: ExpressionPackSlot[] = stored.slots.map(slot =>
-        slot.status === 'completed'
-          ? slot
-          : {
-              ...slot,
-              status: 'failed' as const,
-              error:
-                slot.error || failureReason || 'Generation did not complete',
-            }
-      );
-
-      const finalStatus = computeFinalJobStatus(finalSlots);
-      const refundAmount = computeFailedSlotRefund(
-        finalSlots,
-        locked.creditsReserved,
-        stored.slotCreditCost
-      );
-
-      const nextPayload: ExpressionJobStoredPayload = {
-        ...stored,
-        slots: finalSlots,
-      };
-
-      const updated = await repo.updateExpressionJobState(
-        jobId,
-        {
-          status: finalStatus,
-          slotsJson: nextPayload as unknown as Prisma.InputJsonValue,
-          creditsRefunded: refundAmount,
-        },
-        tx
-      );
-
-      return {
-        job: updated,
-        refundAmount,
-        receipt: stored.receipt,
-        alreadySettled: false,
-      };
-    });
-
-    if (!outcome) return null;
-
-    if (
-      !outcome.alreadySettled &&
-      outcome.refundAmount > 0 &&
-      outcome.receipt
-    ) {
-      let refunded = false;
-      try {
-        refunded = await this.refundPartial(
-          outcome.job.userId,
-          outcome.refundAmount,
-          failureReason ?? `Expression pack partial refund (${jobId})`,
-          outcome.receipt
-        );
-      } catch (err) {
-        logger.error(
-          'Failed to refund expression pack credits after settlement',
-          err instanceof Error ? err : new Error(String(err)),
-          {
-            jobId,
-            userId: outcome.job.userId,
-            refundAmount: outcome.refundAmount,
-          }
-        );
-      }
-      if (!refunded) {
-        logger.error(
-          'Expression pack credit refund returned false after settlement',
-          undefined,
-          {
-            jobId,
-            userId: outcome.job.userId,
-            refundAmount: outcome.refundAmount,
-          }
-        );
-        await repo
-          .updateExpressionJobState(jobId, { creditsRefunded: 0 })
-          .catch(() => undefined);
-        return serializeExpressionJob({ ...outcome.job, creditsRefunded: 0 });
+    class AlreadySettledRollbackError extends Error {
+      constructor() {
+        super('Expression pack job already settled');
       }
     }
 
-    return serializeExpressionJob(outcome.job);
+    class RefundDriftRollbackError extends Error {
+      constructor(public readonly expectedAmount: number) {
+        super(`Refund amount drifted to ${expectedAmount}`);
+      }
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!receipt || targetRefundAmount <= 0) {
+        const txOutcome = await prisma.$transaction(async tx => {
+          const locked = await repo.lockExpressionJobForSettlement(jobId, tx);
+          if (!locked) return { kind: 'missing' as const };
+          if (locked.status !== 'queued' && locked.status !== 'processing') {
+            return { kind: 'done' as const, job: locked };
+          }
+          const plan = this.computeSettlementPlan(locked, failureReason);
+          if (plan.receipt && plan.refundAmount > 0) {
+            return {
+              kind: 'drift' as const,
+              refundAmount: plan.refundAmount,
+              receipt: plan.receipt,
+            };
+          }
+          const updated = await repo.updateExpressionJobState(
+            jobId,
+            {
+              status: plan.finalStatus,
+              ...(plan.nextPayload
+                ? {
+                    slotsJson:
+                      plan.nextPayload as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              creditsRefunded: 0,
+            },
+            tx
+          );
+          return { kind: 'done' as const, job: updated };
+        });
+
+        if (txOutcome.kind === 'missing') return null;
+        if (txOutcome.kind === 'done') {
+          return serializeExpressionJob(txOutcome.job);
+        }
+        targetRefundAmount = txOutcome.refundAmount;
+        receipt = txOutcome.receipt;
+        continue;
+      }
+
+      // Canonical lock ordering: Subscription (inside refundPartial) -> FaceExpressionJob (inside onBeforeCommit)
+      let settledJob: FaceExpressionJob | null = null;
+      let alreadySettledJob: FaceExpressionJob | null = null;
+      let sawAlreadySettled = false;
+      let driftPlan: {
+        refundAmount: number;
+        receipt: CreditDeductionReceipt | null;
+      } | null = null;
+      const attemptRefundAmount = targetRefundAmount;
+
+      let refunded = false;
+      try {
+        refunded = await this.refundPartial(
+          snapshot.userId,
+          attemptRefundAmount,
+          failureReason ?? `Expression pack partial refund (${jobId})`,
+          receipt,
+          {
+            onBeforeCommit: async tx => {
+              const locked = await repo.lockExpressionJobForSettlement(
+                jobId,
+                tx
+              );
+              if (
+                !locked ||
+                (locked.status !== 'queued' && locked.status !== 'processing')
+              ) {
+                sawAlreadySettled = true;
+                alreadySettledJob = locked;
+                throw new AlreadySettledRollbackError();
+              }
+
+              const plan = this.computeSettlementPlan(locked, failureReason);
+              if (!plan.receipt || plan.refundAmount !== attemptRefundAmount) {
+                driftPlan = {
+                  refundAmount: plan.refundAmount,
+                  receipt: plan.receipt,
+                };
+                throw new RefundDriftRollbackError(plan.refundAmount);
+              }
+
+              settledJob = await repo.updateExpressionJobState(
+                jobId,
+                {
+                  status: plan.finalStatus,
+                  ...(plan.nextPayload
+                    ? {
+                        slotsJson:
+                          plan.nextPayload as unknown as Prisma.InputJsonValue,
+                      }
+                    : {}),
+                  creditsRefunded: plan.refundAmount,
+                },
+                tx
+              );
+            },
+          }
+        );
+      } catch (err) {
+        if (
+          !(err instanceof AlreadySettledRollbackError) &&
+          !(err instanceof RefundDriftRollbackError)
+        ) {
+          logger.error(
+            'Failed to settle expression pack job with atomic refund; leaving job active for retry',
+            err instanceof Error ? err : new Error(String(err)),
+            {
+              jobId,
+              userId: snapshot.userId,
+              refundAmount: attemptRefundAmount,
+            }
+          );
+          return null;
+        }
+      }
+
+      if (settledJob) {
+        return serializeExpressionJob(settledJob);
+      }
+      if (sawAlreadySettled) {
+        return alreadySettledJob
+          ? serializeExpressionJob(alreadySettledJob)
+          : null;
+      }
+      if (driftPlan) {
+        const nextDrift = driftPlan as {
+          refundAmount: number;
+          receipt: CreditDeductionReceipt | null;
+        };
+        targetRefundAmount = nextDrift.refundAmount;
+        receipt = nextDrift.receipt;
+        continue;
+      }
+      if (refunded) {
+        // Idempotent duplicate refundOfTransactionId returned true without running onBeforeCommit.
+        // Reconcile job status atomically while recording the already-restored refund amount.
+        const reconciled = await prisma.$transaction(async tx => {
+          const locked = await repo.lockExpressionJobForSettlement(jobId, tx);
+          if (!locked) return null;
+          if (locked.status !== 'queued' && locked.status !== 'processing') {
+            return locked;
+          }
+          const plan = this.computeSettlementPlan(locked, failureReason);
+          return repo.updateExpressionJobState(
+            jobId,
+            {
+              status: plan.finalStatus,
+              ...(plan.nextPayload
+                ? {
+                    slotsJson:
+                      plan.nextPayload as unknown as Prisma.InputJsonValue,
+                  }
+                : {}),
+              creditsRefunded: Math.min(
+                attemptRefundAmount,
+                locked.creditsReserved
+              ),
+            },
+            tx
+          );
+        });
+        return reconciled ? serializeExpressionJob(reconciled) : null;
+      }
+
+      logger.error(
+        'Expression pack credit refund returned false; leaving job active for retry',
+        undefined,
+        {
+          jobId,
+          userId: snapshot.userId,
+          refundAmount: attemptRefundAmount,
+        }
+      );
+      return null;
+    }
+
+    logger.error(
+      'Expression pack settlement exhausted drift retries; leaving job active for retry',
+      undefined,
+      { jobId, userId: snapshot.userId }
+    );
+    return null;
   }
 }
 

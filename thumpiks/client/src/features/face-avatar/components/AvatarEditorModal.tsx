@@ -85,6 +85,10 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
   onRecipeSaved,
 }) => {
   const photos = avatar.photos;
+  const referencePhotos = useMemo(
+    () => photos.filter(p => (p.pool ?? 'reference') !== 'gallery'),
+    [photos]
+  );
   const resolvedInitialPhotoId = useMemo(() => {
     if (initialPhotoId && photos.some(p => p.id === initialPhotoId)) {
       return initialPhotoId;
@@ -214,6 +218,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     if (!open || !canvasEl) return;
     const engine = new BeautyWebGLEngine(canvasEl, {
       onContextFallback: () => setUsingFallback2d(true),
+      onContextRestored: () => setUsingFallback2d(false),
       onCropHintChange: hint => setShowCropHint(hint),
     });
     engineRef.current = engine;
@@ -280,54 +285,61 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
         const source = await loadCorsSafeImage(activePhoto.rawUrl, {
           signal: controller.signal,
         });
-        if (seq !== loadSeqRef.current) {
-          source.dispose();
-          return;
-        }
-
-        // 1. Run disposable MediaPipe worker first so WASM heap is freed before WebGL upload
-        setIsLoadingPhoto(false);
-        setIsDetectingFace(true);
-        let landmarks: NormalizedPoint[] = [];
+        let handedOff = false;
         try {
-          landmarks = await extractFaceLandmarks(source.landmarkBitmap);
-        } catch {
-          // Graceful YCbCr fallback if worker fails on restricted environments
-          landmarks = [];
-        }
-        if (seq !== loadSeqRef.current) {
-          try {
-            source.workingBitmap.close();
-          } catch {
-            // ignore
+          if (seq !== loadSeqRef.current) {
+            return;
           }
-          return;
-        }
-        setIsDetectingFace(false);
-        setHasFace(landmarks.length >= 468);
-        setWorkingDims({
-          width: source.workingWidth,
-          height: source.workingHeight,
-        });
-        loadedSourceRef.current = {
-          photoId: activePhoto.id,
-          blob: source.sourceBlob,
-          landmarks,
-        };
 
-        // 2. Upload working bitmap + landmarks to WebGL2 engine (or buffer until canvas mounts)
-        const engine = engineRef.current;
-        if (engine) {
-          engine.uploadSourceBitmap(source.workingBitmap, source.sourceBlob);
-          engine.setLandmarks(landmarks);
-          engine.renderImmediate(recipeRef.current, activePhoto.id);
-        } else {
-          pendingSourceRef.current = {
-            bitmap: source.workingBitmap,
+          // 1. Run disposable MediaPipe worker first so WASM heap is freed before WebGL upload
+          setIsLoadingPhoto(false);
+          setIsDetectingFace(true);
+          let landmarks: NormalizedPoint[] = [];
+          try {
+            landmarks = await extractFaceLandmarks(source.landmarkBitmap);
+          } catch {
+            // Graceful YCbCr fallback if worker fails on restricted environments
+            try {
+              source.landmarkBitmap.close();
+            } catch {
+              // ignore
+            }
+            landmarks = [];
+          }
+          if (seq !== loadSeqRef.current) {
+            return;
+          }
+          setIsDetectingFace(false);
+          setHasFace(landmarks.length >= 468);
+          setWorkingDims({
+            width: source.workingWidth,
+            height: source.workingHeight,
+          });
+          loadedSourceRef.current = {
+            photoId: activePhoto.id,
             blob: source.sourceBlob,
             landmarks,
-            photoId: activePhoto.id,
           };
+
+          // 2. Upload working bitmap + landmarks to WebGL2 engine (or buffer until canvas mounts)
+          const engine = engineRef.current;
+          handedOff = true;
+          if (engine) {
+            engine.uploadSourceBitmap(source.workingBitmap, source.sourceBlob);
+            engine.setLandmarks(landmarks);
+            engine.renderImmediate(recipeRef.current, activePhoto.id);
+          } else {
+            pendingSourceRef.current = {
+              bitmap: source.workingBitmap,
+              blob: source.sourceBlob,
+              landmarks,
+              photoId: activePhoto.id,
+            };
+          }
+        } finally {
+          if (!handedOff) {
+            source.dispose();
+          }
         }
       } catch (err) {
         if (controller.signal.aborted || seq !== loadSeqRef.current) return;
@@ -558,7 +570,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
   };
 
   const handleApplyToAllPhotos = async () => {
-    if (isSaving || photos.length <= 1) return;
+    if (isSaving || usingFallback2d || referencePhotos.length <= 1) return;
     setIsSaving(true);
     setSaveError(null);
     setSaveSuccess(null);
@@ -571,26 +583,40 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     try {
       offscreen = document.createElement('canvas');
       tempEngine = new BeautyWebGLEngine(offscreen);
-
-      for (let i = 0; i < photos.length; i += 1) {
-        const photo = photos[i];
-        setApplyAllProgress(`Baking ${i + 1} / ${photos.length}…`);
-        const source = await loadCorsSafeImage(photo.rawUrl);
-        let landmarks: NormalizedPoint[] = [];
-        try {
-          landmarks = await extractFaceLandmarks(source.landmarkBitmap);
-        } catch {
-          landmarks = [];
-        }
-        tempEngine.uploadSourceBitmap(source.workingBitmap, source.sourceBlob);
-        tempEngine.setLandmarks(landmarks);
-        const blob = await tempEngine.exportBakeBlob(
-          recipeRef.current,
-          photo.id
+      if (tempEngine.isUsingFallback()) {
+        throw new Error(
+          'WebGL2 is unavailable on this browser/device — cannot save baked edits.'
         );
-        const baked = await bakeAvatarPhoto(avatar.id, photo.id, blob);
-        onPhotoBaked(baked);
-        bakedCount += 1;
+      }
+
+      for (let i = 0; i < referencePhotos.length; i += 1) {
+        const photo = referencePhotos[i];
+        setApplyAllProgress(`Baking ${i + 1} / ${referencePhotos.length}…`);
+        const source = await loadCorsSafeImage(photo.rawUrl);
+        try {
+          let landmarks: NormalizedPoint[] = [];
+          try {
+            landmarks = await extractFaceLandmarks(source.landmarkBitmap);
+          } catch {
+            try {
+              source.landmarkBitmap.close();
+            } catch {
+              // ignore
+            }
+            landmarks = [];
+          }
+          tempEngine.uploadSourceBitmap(source.workingBitmap, source.sourceBlob);
+          tempEngine.setLandmarks(landmarks);
+          const blob = await tempEngine.exportBakeBlob(
+            recipeRef.current,
+            photo.id
+          );
+          const baked = await bakeAvatarPhoto(avatar.id, photo.id, blob);
+          onPhotoBaked(baked);
+          bakedCount += 1;
+        } finally {
+          source.dispose();
+        }
       }
 
       setApplyAllProgress(null);
@@ -628,7 +654,8 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     transition: isPanning ? 'none' : 'transform 120ms ease-out',
   };
 
-  const isHealInteractive = spotHealActive && !panMode && Boolean(activePhoto);
+  const isHealInteractive =
+    spotHealActive && !panMode && !usingFallback2d && Boolean(activePhoto);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -648,22 +675,25 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {photos.length > 1 && (
+              {referencePhotos.length > 1 && (
                 <button
                   type="button"
-                  disabled={isSaving || isLoadingPhoto}
+                  disabled={isSaving || isLoadingPhoto || usingFallback2d}
                   onClick={() => {
                     void handleApplyToAllPhotos();
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors disabled:opacity-50"
                 >
-                  {applyAllProgress ?? `Apply to All (${photos.length})`}
+                  {applyAllProgress ??
+                    `Apply to Reference Pool (${referencePhotos.length})`}
                 </button>
               )}
 
               <button
                 type="button"
-                disabled={isSaving || isLoadingPhoto || !activePhoto}
+                disabled={
+                  isSaving || isLoadingPhoto || usingFallback2d || !activePhoto
+                }
                 onClick={() => {
                   void handleSaveBake();
                 }}
@@ -837,7 +867,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
                 <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
                   <span>
-                    WebGL2 is unavailable on this browser/device — showing original preview fallback.
+                    WebGL2 is unavailable on this browser/device — showing original preview only. Saving baked edits requires WebGL2.
                   </span>
                 </div>
               )}
@@ -924,11 +954,21 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
                     className="relative inline-flex items-center justify-center max-w-full max-h-full"
                     style={mediaTransformStyle}
                   >
+                    {usingFallback2d && activeRawUrl && (
+                      <img
+                        src={activeRawUrl}
+                        alt={`${avatar.name} original preview`}
+                        data-testid="beauty-studio-fallback-img"
+                        draggable={false}
+                        style={mediaBoxStyle}
+                        className="w-auto h-auto max-w-full max-h-[62vh] object-contain select-none"
+                      />
+                    )}
                     <canvas
                       ref={setCanvasEl}
                       data-testid="beauty-studio-canvas"
                       style={mediaBoxStyle}
-                      className="w-auto h-auto max-w-full max-h-[62vh] object-contain block"
+                      className={`w-auto h-auto max-w-full max-h-[62vh] object-contain ${usingFallback2d ? 'hidden' : 'block'}`}
                     />
 
                     {/* Canvas-locked Tap-to-Heal overlay (exact 1:1 with pixels at any zoom/pan) */}
@@ -1039,7 +1079,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
                     engineRef.current?.renderImmediate(next, activePhoto.id);
                   }
                 }}
-                disabled={isSaving || isLoadingPhoto}
+                disabled={isSaving || isLoadingPhoto || usingFallback2d}
               />
             </aside>
           </div>

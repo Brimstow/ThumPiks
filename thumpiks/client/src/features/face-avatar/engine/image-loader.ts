@@ -23,7 +23,7 @@ function isLikelyMobileViewport(): boolean {
   return window.innerWidth <= 768 || (navigator.maxTouchPoints ?? 0) > 1;
 }
 
-function fitDimensions(
+export function fitDimensions(
   width: number,
   height: number,
   maxDim: number
@@ -162,26 +162,44 @@ export async function loadCorsSafeImage(
     maxLandmarkDim
   );
 
-  let workingBitmap: ImageBitmap;
-  let landmarkBitmap: ImageBitmap;
+  let workingBitmap: ImageBitmap | null = null;
+  let landmarkBitmap: ImageBitmap | null = null;
   try {
     workingBitmap =
       workSize.width === decoded.width && workSize.height === decoded.height
         ? decoded
         : await resizeBitmap(decoded, workSize.width, workSize.height);
-    landmarkBitmap = await resizeBitmap(
-      workingBitmap,
-      landmarkSize.width,
-      landmarkSize.height
-    );
-  } finally {
-    if (decoded !== undefined && workSize.width !== decoded.width) {
+    if (workingBitmap !== decoded) {
       try {
         decoded.close();
       } catch {
         // ignore already closed
       }
     }
+    landmarkBitmap = await resizeBitmap(
+      workingBitmap,
+      landmarkSize.width,
+      landmarkSize.height
+    );
+  } catch (err) {
+    try {
+      workingBitmap?.close();
+    } catch {
+      // ignore already closed
+    }
+    if (workingBitmap !== decoded) {
+      try {
+        decoded.close();
+      } catch {
+        // ignore already closed
+      }
+    }
+    try {
+      landmarkBitmap?.close();
+    } catch {
+      // ignore already closed
+    }
+    throw err;
   }
 
   return {

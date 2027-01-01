@@ -190,6 +190,11 @@ function makePhotoStub(
     qualityScore: overrides.qualityScore ?? 0.92,
     isPrimary: overrides.isPrimary ?? true,
     sortOrder: overrides.sortOrder ?? 0,
+    pool: overrides.pool ?? 'reference',
+    isActiveReference: overrides.isActiveReference ?? true,
+    customLabel: overrides.customLabel ?? null,
+    customPrompt: overrides.customPrompt ?? null,
+    modelLabel: overrides.modelLabel ?? null,
     createdAt: overrides.createdAt ?? new Date('2026-06-01T00:00:00.000Z'),
   };
 }

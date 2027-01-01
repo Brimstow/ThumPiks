@@ -336,15 +336,8 @@ export class FaceAvatarRepository {
     avatarId: string,
     tx?: Prisma.TransactionClient
   ): Promise<FaceAvatarPhoto | null> {
-    const active = await this.getClient(tx).faceAvatarPhoto.findFirst({
-      where: { avatarId, pool: 'reference', isActiveReference: true },
-      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-    });
-    if (active) {
-      return active;
-    }
     return this.getClient(tx).faceAvatarPhoto.findFirst({
-      where: { avatarId, pool: 'reference' },
+      where: { avatarId, pool: 'reference', isActiveReference: true },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
   }
@@ -540,6 +533,22 @@ export class FaceAvatarRepository {
     });
   }
 
+  async updateActiveExpressionJobState(
+    jobId: string,
+    data: {
+      status?: string;
+      slotsJson?: Prisma.InputJsonValue;
+      creditsRefunded?: number;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<boolean> {
+    const res = await this.getClient(tx).faceExpressionJob.updateMany({
+      where: { id: jobId, status: { in: ['queued', 'processing'] } },
+      data,
+    });
+    return res.count > 0;
+  }
+
   async lockExpressionJobForSettlement(
     jobId: string,
     tx: Prisma.TransactionClient
@@ -555,13 +564,13 @@ export class FaceAvatarRepository {
   async findStaleActiveExpressionJobs(
     olderThan: Date,
     tx?: Prisma.TransactionClient
-  ): Promise<Array<{ id: string }>> {
+  ): Promise<Array<{ id: string; status: string; updatedAt: Date }>> {
     return this.getClient(tx).faceExpressionJob.findMany({
       where: {
         status: { in: ['queued', 'processing'] },
         updatedAt: { lt: olderThan },
       },
-      select: { id: true },
+      select: { id: true, status: true, updatedAt: true },
       take: 50,
     });
   }

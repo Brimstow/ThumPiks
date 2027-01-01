@@ -28,6 +28,11 @@ function makePhoto(overrides: Partial<FaceAvatarPhoto> = {}): FaceAvatarPhoto {
     qualityScore: 0.9,
     isPrimary: true,
     sortOrder: 0,
+    pool: 'reference',
+    isActiveReference: true,
+    customLabel: null,
+    customPrompt: null,
+    modelLabel: null,
     createdAt: new Date('2027-01-01T00:00:00.000Z'),
     ...overrides,
   };
@@ -57,10 +62,21 @@ function makeDeps(photo: FaceAvatarPhoto | null) {
 
   const cloudinary = {
     uploadFromBuffer: jest.fn(async () => ({
+      url: 'https://res.cloudinary.com/demo/image/upload/v2/baked.jpg',
       secureUrl: 'https://res.cloudinary.com/demo/image/upload/v2/baked.jpg',
       publicId: 'face-avatars/user-1/avatar-1/baked-new',
+      format: 'jpg',
+      width: 1024,
+      height: 1024,
+      bytes: 12345,
+      provider: 'cloudinary' as const,
+      createdAt: new Date('2027-01-01T00:00:00.000Z'),
     })),
-    delete: jest.fn(async () => ({ success: true })),
+    delete: jest.fn(async () => ({
+      success: true,
+      publicId: 'face-avatars/user-1/avatar-1/baked-old',
+      provider: 'cloudinary' as const,
+    })),
   };
 
   const service = new FaceAvatarService({

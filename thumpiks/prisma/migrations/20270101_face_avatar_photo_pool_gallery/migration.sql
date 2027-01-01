@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '5s';
+
 -- Idempotent migration for FaceAvatarPhoto pool separation, active reference toggle,
 -- custom expression labels, and model provenance badges (Slices A + B).
 ALTER TABLE "FaceAvatarPhoto" ADD COLUMN IF NOT EXISTS "pool" TEXT NOT NULL DEFAULT 'reference';

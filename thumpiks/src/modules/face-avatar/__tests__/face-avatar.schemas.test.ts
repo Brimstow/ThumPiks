@@ -36,7 +36,10 @@ function makeValidRecipe() {
     },
     spotHealsByPhotoId: {
       'photo-1': [{ id: 'spot-1', x: 0.45, y: 0.52, radius: 0.02 }],
-    },
+    } as Record<
+      string,
+      Array<{ id: string; x: number; y: number; radius: number }>
+    >,
   };
 }
 

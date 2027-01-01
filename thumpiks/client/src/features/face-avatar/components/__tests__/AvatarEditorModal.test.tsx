@@ -275,4 +275,98 @@ describe('AvatarEditorModal', () => {
       'true'
     );
   });
+
+  it('shows original image fallback and disables Save & Bake when WebGL2 is unavailable', async () => {
+    const { BeautyWebGLEngine } = jest.requireMock(
+      '../../engine/beauty-webgl-engine'
+    ) as { BeautyWebGLEngine: jest.Mock };
+    BeautyWebGLEngine.mockImplementationOnce(
+      (_canvas: HTMLCanvasElement, opts?: { onContextFallback?: () => void }) => {
+        opts?.onContextFallback?.();
+        return {
+          isUsingFallback: () => true,
+          uploadSourceBitmap: jest.fn(),
+          setLandmarks: jest.fn(),
+          renderImmediate: jest.fn(),
+          scheduleRender: jest.fn(),
+          exportBakeBlob: jest.fn(),
+          dispose: jest.fn(),
+        };
+      }
+    );
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={SAMPLE_AVATAR}
+        initialPhotoId="photo-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId('beauty-studio-fallback-img')).toBeInTheDocument()
+    );
+    expect(
+      screen.getByText(/Saving baked edits requires WebGL2/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Save & Bake Photo/i })
+    ).toBeDisabled();
+  });
+
+  it('scopes Apply to Reference Pool to reference-pool photos only (skips gallery expression shots)', async () => {
+    const multiPoolAvatar: FaceAvatarRecord = {
+      ...SAMPLE_AVATAR,
+      photos: [
+        { ...SAMPLE_AVATAR.photos[0], id: 'ref-1', pool: 'reference', isPrimary: true },
+        { ...SAMPLE_AVATAR.photos[0], id: 'ref-2', pool: 'reference', isPrimary: false },
+        { ...SAMPLE_AVATAR.photos[0], id: 'gal-1', pool: 'gallery', isPrimary: false },
+      ],
+    };
+    mockBakeAvatarPhoto.mockImplementation(async (_avatarId: string, photoId: string) => ({
+      ...multiPoolAvatar.photos.find(p => p.id === photoId)!,
+      bakedUrl: `https://res.cloudinary.com/demo/image/upload/v2/${photoId}.jpg`,
+    }));
+    mockUpdateFaceAvatar.mockResolvedValueOnce(multiPoolAvatar);
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={multiPoolAvatar}
+        initialPhotoId="ref-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/No clear face landmarks detected/i)).toBeInTheDocument()
+    );
+
+    const applyBtn = screen.getByRole('button', {
+      name: /Apply to Reference Pool \(2\)/i,
+    });
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => expect(mockBakeAvatarPhoto).toHaveBeenCalledTimes(2));
+    expect(mockBakeAvatarPhoto).toHaveBeenCalledWith(
+      'avatar-1',
+      'ref-1',
+      expect.any(Blob)
+    );
+    expect(mockBakeAvatarPhoto).toHaveBeenCalledWith(
+      'avatar-1',
+      'ref-2',
+      expect.any(Blob)
+    );
+    expect(mockBakeAvatarPhoto).not.toHaveBeenCalledWith(
+      'avatar-1',
+      'gal-1',
+      expect.any(Blob)
+    );
+  });
 });
