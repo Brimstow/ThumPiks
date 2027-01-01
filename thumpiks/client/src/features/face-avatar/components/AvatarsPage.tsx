@@ -977,7 +977,7 @@ export const AvatarsPage: React.FC = () => {
                                 <img
                                   src={safeUrl}
                                   alt={`${selectedAvatar.name} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-                                  className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                                  className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
                                   loading="lazy"
                                 />
                               ) : (

@@ -109,12 +109,18 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
   const [zoomMode, setZoomMode] = useState<LightboxZoomMode>('fit');
   const [pan, setPan] = useState<PanOffset>({ x: 0, y: 0 });
   const [naturalSize, setNaturalSize] = useState<NaturalSize | null>(null);
+  const [stageInnerSize, setStageInnerSize] = useState<NaturalSize | null>(null);
   const [imgError, setImgError] = useState(false);
   const [imgRetryNonce, setImgRetryNonce] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
+  const setStageNode = useCallback((node: HTMLDivElement | null) => {
+    stageRef.current = node;
+    setStageEl(node);
+  }, []);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -160,6 +166,40 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
     dragRef.current = null;
     suppressNextClickRef.current = false;
   }, [activePhotoId, open]);
+
+  // Measure stage inner dimensions so Fit mode always constrains tall portraits
+  // cleanly within the visible stage (avoiding CSS max-height: 100% inside an
+  // auto-height <button> resolving to unconstrained natural height).
+  useEffect(() => {
+    if (!isDialogOpen || !stageEl) {
+      setStageInnerSize(null);
+      return;
+    }
+
+    const measure = () => {
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      // Leave horizontal room for prev/next chevrons and clean vertical breathing room
+      const usableWidth = Math.max(160, Math.floor(rect.width - 112));
+      const usableHeight = Math.max(160, Math.floor(rect.height - 48));
+      setStageInnerSize(prev =>
+        prev && prev.width === usableWidth && prev.height === usableHeight
+          ? prev
+          : { width: usableWidth, height: usableHeight }
+      );
+    };
+
+    measure();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(stageEl);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [isDialogOpen, stageEl]);
 
   // Capture natural dimensions if image was already complete from browser cache
   useEffect(() => {
@@ -370,13 +410,27 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
   const zoomMeta =
     ZOOM_OPTIONS.find(option => option.mode === zoomMode) ?? ZOOM_OPTIONS[0];
 
+  const fitMaxWidth = stageInnerSize
+    ? naturalSize
+      ? `${Math.min(stageInnerSize.width, naturalSize.width)}px`
+      : `${stageInnerSize.width}px`
+    : naturalSize
+      ? `min(calc(100vw - 128px), ${naturalSize.width}px)`
+      : 'calc(100vw - 128px)';
+
+  const fitMaxHeight = stageInnerSize
+    ? naturalSize
+      ? `${Math.min(stageInnerSize.height, naturalSize.height)}px`
+      : `${stageInnerSize.height}px`
+    : naturalSize
+      ? `min(calc(100dvh - 196px), ${naturalSize.height}px)`
+      : 'calc(100dvh - 196px)';
+
   const imageStyle: React.CSSProperties =
     zoomMode === 'fit'
       ? {
-          maxWidth: naturalSize ? `min(100%, ${naturalSize.width}px)` : '100%',
-          maxHeight: naturalSize
-            ? `min(100%, ${naturalSize.height}px)`
-            : '100%',
+          maxWidth: fitMaxWidth,
+          maxHeight: fitMaxHeight,
           width: 'auto',
           height: 'auto',
         }
@@ -394,7 +448,7 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
   return (
     <Dialog.Root open={isDialogOpen} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm" />
+        <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/90 backdrop-blur-sm" />
         <Dialog.Content
           aria-modal="true"
           onEscapeKeyDown={handleEscapeKeyDown}
@@ -409,7 +463,7 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
             event.preventDefault();
             onCloseRestoreFocus?.(lastViewedPhotoIdRef.current ?? null);
           }}
-          className="fixed inset-0 z-50 flex flex-col bg-black/90 text-slate-100 outline-none"
+          className="fixed inset-0 z-[100] flex flex-col bg-black/90 text-slate-100 outline-none"
         >
           <Dialog.Title className="sr-only">
             {avatarName} photo preview
@@ -485,7 +539,7 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
 
           {/* Dark Inspection Stage */}
           <div
-            ref={stageRef}
+            ref={setStageNode}
             data-testid="lightbox-stage"
             data-zoom-mode={zoomMode}
             onPointerDown={handleStagePointerDown}

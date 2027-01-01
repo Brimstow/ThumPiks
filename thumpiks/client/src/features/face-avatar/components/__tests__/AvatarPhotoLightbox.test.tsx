@@ -131,11 +131,12 @@ describe('AvatarPhotoLightbox', () => {
     expect(img).toHaveAttribute('src', 'https://cdn.example.com/photo-1.png');
     expect(img.className).toContain('object-contain');
 
-    // Simulate natural dimensions load — small photo never upscaled in Fit mode
+    // Simulate natural dimensions load — Fit mode constrains with definite
+    // viewport bounds (never percentage-against-auto-button) and never upscales small photos
     fireImageLoadWithDimensions(img, 1500, 2000);
     expect(within(dialog).getByText('1500 × 2000 px')).toBeInTheDocument();
-    expect(img.style.maxWidth).toBe('min(100%, 1500px)');
-    expect(img.style.maxHeight).toBe('min(100%, 2000px)');
+    expect(img.style.maxWidth).toBe('min(calc(100vw - 128px), 1500px)');
+    expect(img.style.maxHeight).toBe('min(calc(100dvh - 196px), 2000px)');
 
     // Zoom controls with aria-pressed
     const fitBtn = within(dialog).getByRole('button', { name: /^Fit$/i });
