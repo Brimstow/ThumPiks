@@ -22,8 +22,12 @@ export interface GenerateOptions {
   outDir?: string;
   idempotencyKey?: string;
   faces?: string[];
+  faceAssets?: string[];
+  brandPhotos?: string[];
   logo?: string;
+  logoAsset?: string;
   screenshot?: string;
+  screenshotAsset?: string;
   inspire?: string;
   headline?: string;
   noText?: boolean;
@@ -159,11 +163,23 @@ export async function runGenerate(
     }
     assets.faces = faceUris;
   }
+  if (options.faceAssets && options.faceAssets.length > 0) {
+    assets.faceAssetIds = options.faceAssets;
+  }
+  if (options.brandPhotos && options.brandPhotos.length > 0) {
+    assets.brandPhotoIds = options.brandPhotos;
+  }
   if (options.logo) {
     assets.logo = await resolveAssetInput(options.logo, 'logo');
   }
+  if (options.logoAsset) {
+    assets.logoAssetId = options.logoAsset;
+  }
   if (options.screenshot) {
     assets.screenshot = await resolveAssetInput(options.screenshot, 'screenshot');
+  }
+  if (options.screenshotAsset) {
+    assets.screenshotAssetId = options.screenshotAsset;
   }
   if (options.inspire) {
     assets.inspire = await resolveAssetInput(options.inspire, 'inspire');

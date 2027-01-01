@@ -251,8 +251,8 @@ export async function authFetch(
 /**
  * Convenience method for GET requests
  */
-export async function authGet(endpoint: string): Promise<Response> {
-  return authFetch(endpoint, { method: 'GET' });
+export async function authGet(endpoint: string, extraOptions?: RequestInit): Promise<Response> {
+  return authFetch(endpoint, { ...extraOptions, method: 'GET' });
 }
 
 /**

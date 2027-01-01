@@ -7,16 +7,21 @@ import {
   recategorizeAsset,
   getStorageUsage,
 } from './user-asset.controller';
-import { authenticateToken } from '../../middleware/auth.middleware';
+import {
+  authenticateToken,
+  authenticateWithScope,
+} from '../../middleware/auth.middleware';
 import { userUploadRateLimit } from '../../middleware/security.middleware';
 
 const router = Router();
 
-// All routes require authentication
-router.use(authenticateToken);
+// GET /api/user-assets — list user's assets (opt-in API key read scope + session)
+router.get('/', authenticateWithScope('thumbnails:read'), (req, res) =>
+  getAssets(req as AuthRequest, res)
+);
 
-// GET /api/user-assets — list user's assets (optional ?type=face|background|logo|other)
-router.get('/', (req, res) => getAssets(req as AuthRequest, res));
+// All remaining user-asset routes are strictly session-only
+router.use(authenticateToken);
 
 // POST /api/user-assets — upload a new asset (base64 imageData or imageUrl)
 router.post('/', userUploadRateLimit, (req, res) =>

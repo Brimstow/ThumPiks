@@ -215,8 +215,12 @@ const CreatePlusPage: React.FC = () => {
         layered: options?.layered ?? true,
         headline: options?.headline ?? '',
         faces: options?.assets?.faces?.map(f => `${f.length}:${f.slice(-16)}`) ?? [],
+        faceAssetIds: options?.assets?.faceAssetIds ?? [],
+        brandPhotoIds: options?.assets?.brandPhotoIds ?? [],
         logo: options?.assets?.logo ? `${options.assets.logo.length}:${options.assets.logo.slice(-16)}` : '',
+        logoAssetId: options?.assets?.logoAssetId ?? '',
         screenshot: options?.assets?.screenshot ? `${options.assets.screenshot.length}:${options.assets.screenshot.slice(-16)}` : '',
+        screenshotAssetId: options?.assets?.screenshotAssetId ?? '',
         inspire: options?.assets?.inspire ? `${options.assets.inspire.length}:${options.assets.inspire.slice(-16)}` : '',
       });
       if (!pendingGenKeyRef.current || pendingGenKeyRef.current.sig !== sig) {

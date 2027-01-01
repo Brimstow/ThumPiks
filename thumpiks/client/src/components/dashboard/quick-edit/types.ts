@@ -52,4 +52,6 @@ export interface PersistedState {
   videoFrames: import('../../../services/quickEditService').VideoFrame[];
   aiPrompt: string;
   selectedStyle: string | null;
+  savedFaces?: import('../../../features/user-assets').SavedAssetSelection[];
+  savedLogo?: import('../../../features/user-assets').SavedAssetSelection | null;
 }

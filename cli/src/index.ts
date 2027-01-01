@@ -15,6 +15,7 @@ import {
   runAuthStatus,
 } from './commands/auth.js';
 import { runBrandKitsList } from './commands/brand-kits.js';
+import { runAssetsList } from './commands/assets.js';
 import { runGenerate } from './commands/generate.js';
 import {
   runProjectsCreate,
@@ -163,6 +164,8 @@ export async function runCli(
     switch (parsed.command) {
       case 'brand-kits list':
         return await runBrandKitsList(client, output);
+      case 'assets list':
+        return await runAssetsList(client, output, parsed.options);
       case 'generate':
         return await runGenerate(client, output, parsed.options);
       case 'projects list':

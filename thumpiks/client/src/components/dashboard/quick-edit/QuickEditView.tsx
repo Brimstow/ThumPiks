@@ -12,6 +12,7 @@ import {
   FrameRateLimitInfo,
 } from '../../../services/quickEditService';
 import { authPost, createAIToolAbortController } from '../../../utils/api';
+import type { SavedAssetSelection } from '../../../features/user-assets';
 import RecreateBetterModal from '../../ui/RecreateBetterModal';
 import { useSaveThumbnail } from '../../../hooks/useSaveThumbnail';
 import { useAITextGenerator } from '../../../hooks/useAITextGenerator';
@@ -56,6 +57,9 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [urlInput, setUrlInput] = useState(persisted.urlInput || '');
   const [aiPrompt, setAiPrompt] = useState(persisted.aiPrompt || '');
   const [selectedStyle, setSelectedStyle] = useState<string | null>(persisted.selectedStyle ?? null);
+  const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>(persisted.savedFaces ?? []);
+  const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(persisted.savedLogo ?? null);
+  const pendingAiGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Result state
@@ -83,7 +87,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const aiText = useAITextGenerator();
 
   // Save thumbnail
-  const { triggerSave, SaveModal, isSaving: _isSaving } = useSaveThumbnail();
+  const { triggerSave, SaveModal } = useSaveThumbnail();
 
   // Frame state cleanup
   const clearFrameState = useCallback(() => {
@@ -98,10 +102,31 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   // Persist state on changes
   useEffect(() => {
     savePersistedState({
-      view, urlInput, videoTitle, selectedFrameIdx,
-      resultImageUrl, originalImageUrl, videoFrames, aiPrompt, selectedStyle,
+      view,
+      urlInput,
+      videoTitle,
+      selectedFrameIdx,
+      resultImageUrl,
+      originalImageUrl,
+      videoFrames,
+      aiPrompt,
+      selectedStyle,
+      savedFaces,
+      savedLogo,
     });
-  }, [view, urlInput, videoTitle, selectedFrameIdx, resultImageUrl, originalImageUrl, videoFrames, aiPrompt, selectedStyle]);
+  }, [
+    view,
+    urlInput,
+    videoTitle,
+    selectedFrameIdx,
+    resultImageUrl,
+    originalImageUrl,
+    videoFrames,
+    aiPrompt,
+    selectedStyle,
+    savedFaces,
+    savedLogo,
+  ]);
 
   // ============================================
   // HANDLERS
@@ -217,32 +242,101 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     setLoading(true);
     setLoadingMessage('Creating your thumbnail with AI...');
 
-    const { controller, timeoutId } = createAIToolAbortController('generate');
+    const hasSavedAssets = savedFaces.length > 0 || savedLogo !== null;
+    const { controller, timeoutId } = createAIToolAbortController(
+      hasSavedAssets ? 'generate-variants' : 'generate'
+    );
     try {
       const stylePreset = STYLE_PRESETS.find(s => s.id === selectedStyle);
       const fullPrompt = stylePreset ? `${aiPrompt}, ${stylePreset.prompt}` : aiPrompt;
-      const res = await authPost('/api/thumbnails/ai/generate', {
-        prompt: fullPrompt, count: 1,
-      }, { signal: controller.signal });
-      clearTimeout(timeoutId);
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Generation failed' }));
-        throw new Error(err.error || 'AI generation failed');
-      }
-      const data = await res.json();
-      if (data.images?.length > 0) {
-        clearFrameState();
-        setResultImageUrl(data.images[0]);
-        setOriginalImageUrl(data.images[0]);
-        aiText.clearVisionAnalysis();
-        aiText.clearSuggestions();
-        setView('result');
+
+      if (hasSavedAssets) {
+        const faceAssetIds = savedFaces
+          .filter(sf => sf.source === 'user_asset')
+          .map(sf => sf.id);
+        const brandPhotoIds = savedFaces
+          .filter(sf => sf.source === 'brand_photo')
+          .map(sf => sf.id);
+        const assets: {
+          faceAssetIds?: string[];
+          brandPhotoIds?: string[];
+          logoAssetId?: string;
+        } = {};
+        if (faceAssetIds.length > 0) assets.faceAssetIds = faceAssetIds;
+        if (brandPhotoIds.length > 0) assets.brandPhotoIds = brandPhotoIds;
+        if (savedLogo) assets.logoAssetId = savedLogo.id;
+
+        const sig = JSON.stringify({
+          prompt: fullPrompt,
+          faceAssetIds,
+          brandPhotoIds,
+          logoAssetId: savedLogo?.id ?? '',
+        });
+        if (!pendingAiGenKeyRef.current || pendingAiGenKeyRef.current.sig !== sig) {
+          const key =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `qe-gen-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          pendingAiGenKeyRef.current = { sig, key };
+        }
+        const idempotencyKey = pendingAiGenKeyRef.current.key;
+
+        const res = await authPost(
+          '/api/thumbnails/generate-variants',
+          {
+            prompt: fullPrompt,
+            variants: 1,
+            tier: 'standard',
+            layered: true,
+            persist: false,
+            assets,
+          },
+          {
+            signal: controller.signal,
+            headers: { 'Idempotency-Key': idempotencyKey },
+          }
+        );
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: 'Generation failed' }));
+          throw new Error(err.error || 'AI generation failed');
+        }
+        const data = await res.json();
+        const variantUrl = data.variants?.[0]?.imageUrl;
+        if (typeof variantUrl === 'string' && variantUrl.length > 0) {
+          pendingAiGenKeyRef.current = null;
+          clearFrameState();
+          setResultImageUrl(variantUrl);
+          setOriginalImageUrl(variantUrl);
+          aiText.clearVisionAnalysis();
+          aiText.clearSuggestions();
+          setView('result');
+        } else {
+          throw new Error('No image returned from AI');
+        }
       } else {
-        throw new Error('No image returned from AI');
+        const res = await authPost('/api/thumbnails/ai/generate', {
+          prompt: fullPrompt, count: 1,
+        }, { signal: controller.signal });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: 'Generation failed' }));
+          throw new Error(err.error || 'AI generation failed');
+        }
+        const data = await res.json();
+        if (data.images?.length > 0) {
+          clearFrameState();
+          setResultImageUrl(data.images[0]);
+          setOriginalImageUrl(data.images[0]);
+          aiText.clearVisionAnalysis();
+          aiText.clearSuggestions();
+          setView('result');
+        } else {
+          throw new Error('No image returned from AI');
+        }
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'AI generation failed. Try again.');
     } finally {
+      clearTimeout(timeoutId);
       setLoading(false);
       setLoadingMessage('');
     }
@@ -403,6 +497,10 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           setAiPrompt={setAiPrompt}
           selectedStyle={selectedStyle}
           setSelectedStyle={setSelectedStyle}
+          savedFaces={savedFaces}
+          onSavedFacesChange={setSavedFaces}
+          savedLogo={savedLogo}
+          onSavedLogoChange={setSavedLogo}
           loading={loading}
           onGenerate={handleAiGenerate}
           onBack={() => { setView('start'); setError(null); }}

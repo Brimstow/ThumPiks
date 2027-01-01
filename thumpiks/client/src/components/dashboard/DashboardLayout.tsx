@@ -209,12 +209,12 @@ const DashboardLayout: React.FC = () => {
 
   return (
     <div
-      className={`min-h-screen transition-all duration-300 ${
+      className={`min-h-screen flex flex-col transition-[padding] duration-300 ${
         sidebarExpanded ? 'md:pl-[200px]' : 'md:pl-16'
       } text-slate-100 bg-[#020817]`}
     >
       {/* Header */}
-      <header className="sticky z-40 bg-[#020817]/95 border-b border-slate-800 top-0 backdrop-blur safe-area-top">
+      <header className="sticky top-0 z-40 shrink-0 w-full bg-[#020817]/95 border-b border-slate-800 backdrop-blur safe-area-top">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="flex h-16 items-center justify-between">
             {/* Mobile menu button */}
@@ -582,8 +582,8 @@ const DashboardLayout: React.FC = () => {
       {/* Main Content */}
       <main className={
         location.pathname === '/dashboard/video-editor'
-          ? 'overflow-hidden'
-          : 'mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8'
+          ? 'flex-1 w-full overflow-hidden'
+          : 'flex-1 w-full mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8'
       }>
         <Outlet />
       </main>
@@ -591,8 +591,10 @@ const DashboardLayout: React.FC = () => {
       {/* Mobile Menu Overlay */}
       {mobileMenuOpen && (
         <>
-          <div
-            className="fixed inset-0 bg-black/60 z-40 md:hidden"
+          <button
+            type="button"
+            aria-label="Close menu"
+            className="fixed inset-0 bg-black/60 z-40 md:hidden cursor-default"
             onClick={() => setMobileMenuOpen(false)}
           />
           <nav className="fixed top-16 left-0 bottom-0 w-64 bg-slate-900 border-r border-slate-800 z-50 md:hidden overflow-y-auto animate-in slide-in-from-left duration-200">
