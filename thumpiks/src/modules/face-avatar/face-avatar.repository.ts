@@ -1,9 +1,15 @@
-import type { FaceAvatarPhoto, Prisma, PrismaClient } from '@prisma/client';
+import type {
+  FaceAvatarPhoto,
+  FaceExpressionJob,
+  Prisma,
+  PrismaClient,
+} from '@prisma/client';
 import { getPrisma } from '../../utils/prisma-factory';
 import type {
   AvatarAngle,
   ExpressionTag,
   FramingPreset,
+  PhotoPool,
   PhotoSourceType,
 } from './types';
 
@@ -40,6 +46,11 @@ export interface CreateFaceAvatarPhotoRecordData {
   qualityScore?: number | null | undefined;
   isPrimary: boolean;
   sortOrder?: number | undefined;
+  pool?: PhotoPool | undefined;
+  isActiveReference?: boolean | undefined;
+  customLabel?: string | null | undefined;
+  customPrompt?: string | null | undefined;
+  modelLabel?: string | null | undefined;
 }
 
 export interface UpdateFaceAvatarPhotoRecordData {
@@ -47,6 +58,11 @@ export interface UpdateFaceAvatarPhotoRecordData {
   expression?: ExpressionTag | undefined;
   isPrimary?: boolean | undefined;
   sortOrder?: number | undefined;
+  pool?: PhotoPool | undefined;
+  isActiveReference?: boolean | undefined;
+  customLabel?: string | null | undefined;
+  customPrompt?: string | null | undefined;
+  modelLabel?: string | null | undefined;
 }
 
 export interface OwnedSourceAssetRecord {
@@ -123,6 +139,17 @@ function toPhotoCreateData(
       ? { qualityScore: data.qualityScore }
       : {}),
     ...(data.sortOrder !== undefined ? { sortOrder: data.sortOrder } : {}),
+    ...(data.pool !== undefined ? { pool: data.pool } : {}),
+    ...(data.isActiveReference !== undefined
+      ? { isActiveReference: data.isActiveReference }
+      : {}),
+    ...(data.customLabel !== undefined
+      ? { customLabel: data.customLabel }
+      : {}),
+    ...(data.customPrompt !== undefined
+      ? { customPrompt: data.customPrompt }
+      : {}),
+    ...(data.modelLabel !== undefined ? { modelLabel: data.modelLabel } : {}),
   };
 }
 
@@ -134,6 +161,17 @@ function toPhotoUpdateData(
     ...(data.expression !== undefined ? { expression: data.expression } : {}),
     ...(data.isPrimary !== undefined ? { isPrimary: data.isPrimary } : {}),
     ...(data.sortOrder !== undefined ? { sortOrder: data.sortOrder } : {}),
+    ...(data.pool !== undefined ? { pool: data.pool } : {}),
+    ...(data.isActiveReference !== undefined
+      ? { isActiveReference: data.isActiveReference }
+      : {}),
+    ...(data.customLabel !== undefined
+      ? { customLabel: data.customLabel }
+      : {}),
+    ...(data.customPrompt !== undefined
+      ? { customPrompt: data.customPrompt }
+      : {}),
+    ...(data.modelLabel !== undefined ? { modelLabel: data.modelLabel } : {}),
   };
 }
 
@@ -189,9 +227,15 @@ export class FaceAvatarRepository {
 
   async countPhotosByAvatar(
     avatarId: string,
-    tx?: Prisma.TransactionClient
+    tx?: Prisma.TransactionClient,
+    pool?: PhotoPool
   ): Promise<number> {
-    return this.getClient(tx).faceAvatarPhoto.count({ where: { avatarId } });
+    return this.getClient(tx).faceAvatarPhoto.count({
+      where: {
+        avatarId,
+        ...(pool !== undefined ? { pool } : {}),
+      },
+    });
   }
 
   async clearDefaultForUser(
@@ -292,18 +336,29 @@ export class FaceAvatarRepository {
     avatarId: string,
     tx?: Prisma.TransactionClient
   ): Promise<FaceAvatarPhoto | null> {
+    const active = await this.getClient(tx).faceAvatarPhoto.findFirst({
+      where: { avatarId, pool: 'reference', isActiveReference: true },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+    if (active) {
+      return active;
+    }
     return this.getClient(tx).faceAvatarPhoto.findFirst({
-      where: { avatarId },
+      where: { avatarId, pool: 'reference' },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
   }
 
   async listPhotosByAvatar(
     avatarId: string,
-    tx?: Prisma.TransactionClient
+    tx?: Prisma.TransactionClient,
+    pool?: PhotoPool
   ): Promise<FaceAvatarPhoto[]> {
     return this.getClient(tx).faceAvatarPhoto.findMany({
-      where: { avatarId },
+      where: {
+        avatarId,
+        ...(pool !== undefined ? { pool } : {}),
+      },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
   }
@@ -321,6 +376,7 @@ export class FaceAvatarRepository {
         data: {
           sortOrder: index,
           isPrimary: index === 0,
+          ...(index === 0 ? { isActiveReference: true } : {}),
         },
       });
     }
@@ -336,6 +392,27 @@ export class FaceAvatarRepository {
     const updated = await this.getClient(tx).faceAvatarPhoto.updateMany({
       where: { id: photoId, avatarId },
       data: toPhotoUpdateData(data),
+    });
+    if (updated.count === 0) {
+      return null;
+    }
+    return this.getClient(tx).faceAvatarPhoto.findFirst({
+      where: { id: photoId, avatarId },
+    });
+  }
+
+  async updatePhotoBake(
+    photoId: string,
+    avatarId: string,
+    bake: { bakedUrl: string; bakedPublicId: string },
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceAvatarPhoto | null> {
+    const updated = await this.getClient(tx).faceAvatarPhoto.updateMany({
+      where: { id: photoId, avatarId },
+      data: {
+        bakedUrl: bake.bakedUrl,
+        bakedPublicId: bake.bakedPublicId,
+      },
     });
     if (updated.count === 0) {
       return null;
@@ -375,6 +452,117 @@ export class FaceAvatarRepository {
     return this.getClient(tx).brandPhoto.findFirst({
       where: { id: photoId, userId },
       select: { id: true, url: true },
+    });
+  }
+
+  async findActiveExpressionJobForUser(
+    userId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob | null> {
+    return this.getClient(tx).faceExpressionJob.findFirst({
+      where: {
+        userId,
+        status: { in: ['queued', 'processing'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async findExpressionJobByIdempotencyKey(
+    userId: string,
+    idempotencyKey: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob | null> {
+    return this.getClient(tx).faceExpressionJob.findUnique({
+      where: {
+        userId_idempotencyKey: { userId, idempotencyKey },
+      },
+    });
+  }
+
+  async createExpressionJob(
+    data: {
+      id: string;
+      avatarId: string;
+      userId: string;
+      idempotencyKey?: string | null;
+      status: string;
+      slotsJson: Prisma.InputJsonValue;
+      creditsReserved: number;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob> {
+    return this.getClient(tx).faceExpressionJob.create({
+      data: {
+        id: data.id,
+        avatarId: data.avatarId,
+        userId: data.userId,
+        idempotencyKey: data.idempotencyKey ?? null,
+        status: data.status,
+        slotsJson: data.slotsJson,
+        creditsReserved: data.creditsReserved,
+      },
+    });
+  }
+
+  async findExpressionJobTripleBound(
+    jobId: string,
+    avatarId: string,
+    userId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob | null> {
+    return this.getClient(tx).faceExpressionJob.findFirst({
+      where: { id: jobId, avatarId, userId },
+    });
+  }
+
+  async findExpressionJobById(
+    jobId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob | null> {
+    return this.getClient(tx).faceExpressionJob.findUnique({
+      where: { id: jobId },
+    });
+  }
+
+  async updateExpressionJobState(
+    jobId: string,
+    data: {
+      status?: string;
+      slotsJson?: Prisma.InputJsonValue;
+      creditsRefunded?: number;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob> {
+    return this.getClient(tx).faceExpressionJob.update({
+      where: { id: jobId },
+      data,
+    });
+  }
+
+  async lockExpressionJobForSettlement(
+    jobId: string,
+    tx: Prisma.TransactionClient
+  ): Promise<FaceExpressionJob | null> {
+    const rows = await tx.$queryRaw<FaceExpressionJob[]>`
+      SELECT * FROM "FaceExpressionJob"
+      WHERE "id" = ${jobId}
+      FOR UPDATE
+    `;
+    return rows[0] ?? null;
+  }
+
+  async findStaleActiveExpressionJobs(
+    olderThan: Date,
+    tx?: Prisma.TransactionClient
+  ): Promise<Array<{ id: string }>> {
+    return this.getClient(tx).faceExpressionJob.findMany({
+      where: {
+        status: { in: ['queued', 'processing'] },
+        updatedAt: { lt: olderThan },
+      },
+      select: { id: true },
+      take: 50,
     });
   }
 }

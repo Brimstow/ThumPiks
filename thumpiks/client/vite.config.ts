@@ -29,7 +29,13 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
-    plugins: () => []
+    plugins: () => [],
+    rollupOptions: {
+      output: {
+        entryFileNames: 'workers/[name]-[hash].js',
+        chunkFileNames: 'workers/[name]-[hash].js',
+      },
+    },
   },
   server: {
     port: 8556,

@@ -17,8 +17,7 @@ export const AVATAR_ANGLES = [
 
 export type AvatarAngle = (typeof AVATAR_ANGLES)[number];
 
-export const EXPRESSION_TAGS = [
-  'neutral',
+export const EXPRESSION_PACK_REACTIONS = [
   'confident',
   'excited',
   'shocked',
@@ -27,7 +26,28 @@ export const EXPRESSION_TAGS = [
   'frustrated',
 ] as const;
 
+export type ExpressionPackReaction = (typeof EXPRESSION_PACK_REACTIONS)[number];
+
+export const EXPRESSION_TAGS = [
+  'neutral',
+  'confident',
+  'excited',
+  'shocked',
+  'skeptical',
+  'serious',
+  'frustrated',
+  'custom',
+] as const;
+
 export type ExpressionTag = (typeof EXPRESSION_TAGS)[number];
+
+export const PHOTO_POOLS = ['reference', 'gallery'] as const;
+
+export type PhotoPool = (typeof PHOTO_POOLS)[number];
+
+export const TRAIT_MODES = ['auto', 'keep', 'remove'] as const;
+
+export type TraitMode = (typeof TRAIT_MODES)[number];
 
 export const PHOTO_SOURCE_TYPES = [
   'upload',
@@ -42,6 +62,9 @@ export const PHOTO_SOURCE_TYPES = [
 export type PhotoSourceType = (typeof PHOTO_SOURCE_TYPES)[number];
 
 export const AVATAR_NAME_MAX_LEN = 60;
+export const MAX_GALLERY_PHOTOS_PER_AVATAR = 50;
+export const CUSTOM_EXPRESSION_MAX_LEN = 120;
+export const CUSTOM_LABEL_MAX_LEN = 48;
 export const MAX_BAKED_RECIPE_JSON_BYTES = 16_384;
 // 7 MiB binary × 4/3 base64 (9,786,712 chars) + data-URI header fits safely inside Express's 10 MiB JSON limit
 export const MAX_AVATAR_IMAGE_DATA_CHARS = 9_850_000;
@@ -67,11 +90,12 @@ export function isValidFramingPreset(value: unknown): value is FramingPreset {
 }
 
 export interface PreserveTraits {
-  keepGlasses?: boolean | undefined;
-  keepFreckles?: boolean | undefined;
-  keepFacialHair?: boolean | undefined;
-  keepTattoos?: boolean | undefined;
-  keepNaturalAge?: boolean | undefined;
+  keepGlasses?: boolean | TraitMode | undefined;
+  keepFreckles?: boolean | TraitMode | undefined;
+  keepFacialHair?: boolean | TraitMode | undefined;
+  keepTattoos?: boolean | TraitMode | undefined;
+  keepNaturalAge?: boolean | TraitMode | undefined;
+  keepPiercings?: boolean | TraitMode | undefined;
 }
 
 export interface NormalizedCropRect {
@@ -97,6 +121,9 @@ export interface AvatarPhotoCandidate {
   isPrimary: boolean;
   sortOrder: number;
   qualityScore?: number | null | undefined;
+  pool?: string | undefined;
+  isActiveReference?: boolean | undefined;
+  sourceType?: string | undefined;
 }
 
 export interface SelectedAvatarPhoto {
@@ -144,7 +171,9 @@ export interface ResolvedAvatarForGeneration {
 
 export type FaceAvatarLimitCode =
   | 'AVATAR_LIMIT_REACHED'
-  | 'AVATAR_PHOTO_LIMIT_REACHED';
+  | 'AVATAR_PHOTO_LIMIT_REACHED'
+  | 'AVATAR_GALLERY_LIMIT_REACHED'
+  | 'EXPRESSION_PACK_UPGRADE_REQUIRED';
 
 export class FaceAvatarError extends Error {
   readonly statusCode: number;

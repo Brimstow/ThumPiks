@@ -2,9 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertCircle,
+  ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
   RefreshCw,
+  Sparkles,
   Star,
   Trash2,
   X,
@@ -16,7 +20,10 @@ import {
 import {
   AVATAR_ANGLE_LABELS,
   EXPRESSION_LABELS,
+  getPhotoExpressionLabel,
   getSafePhotoUrl,
+  isPhotoActiveForGeneration,
+  isReferencePoolPhoto,
 } from '../pure/display';
 import {
   AVATAR_ANGLES,
@@ -24,6 +31,7 @@ import {
   type AvatarAngle,
   type ExpressionTag,
   type FaceAvatarPhotoRecord,
+  type UpdateAvatarPhotoInput,
 } from '../types';
 
 export type LightboxZoomMode = 'fit' | 'actual' | '2x';
@@ -38,13 +46,10 @@ export interface AvatarPhotoLightboxProps {
   onNavigate: (index: number) => void;
   onUpdatePhoto: (
     photoId: string,
-    input: {
-      angle?: AvatarAngle;
-      expression?: ExpressionTag;
-      isPrimary?: boolean;
-    }
+    input: UpdateAvatarPhotoInput
   ) => Promise<void> | void;
   onDeletePhoto: (photoId: string) => Promise<void> | void;
+  onOpenBeautyStudio?: (photoId: string) => void;
   onCloseRestoreFocus?: (photoId: string | null) => void;
 }
 
@@ -99,6 +104,7 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
   onNavigate,
   onUpdatePhoto,
   onDeletePhoto,
+  onOpenBeautyStudio,
   onCloseRestoreFocus,
 }) => {
   const safeIndex =
@@ -477,20 +483,35 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
           <div role="status" aria-live="polite" className="sr-only">
             {`Photo ${safeIndex + 1} of ${photos.length}: ${
               AVATAR_ANGLE_LABELS[activePhoto.angle]
-            }, ${EXPRESSION_LABELS[activePhoto.expression]}, zoom ${
+            }, ${getPhotoExpressionLabel(activePhoto)}, zoom ${
               zoomMeta.announcement
             }`}
           </div>
 
           {/* Top Bar */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800/90 bg-slate-950/90">
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
               <span className="text-sm font-semibold text-white truncate">
                 {avatarName}
               </span>
               <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-800 text-slate-200 tabular-nums">
                 {`${safeIndex + 1} / ${photos.length}`}
               </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-800/90 border border-slate-700 text-slate-300">
+                {isReferencePoolPhoto(activePhoto)
+                  ? 'Reference Pool'
+                  : 'Expression Gallery'}
+              </span>
+              {activePhoto.sourceType === 'expression_pack' && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-violet-500/20 border border-violet-500/40 text-violet-200">
+                  AI
+                </span>
+              )}
+              {activePhoto.modelLabel && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/15 border border-indigo-500/35 text-indigo-200">
+                  {activePhoto.modelLabel}
+                </span>
+              )}
               {naturalSize && (
                 <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-800/90 border border-slate-700 text-slate-300 tabular-nums">
                   {`${naturalSize.width} × ${naturalSize.height} px`}
@@ -731,22 +752,93 @@ export const AvatarPhotoLightbox: React.FC<AvatarPhotoLightboxProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activePhoto.isPrimary ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600/25 border border-indigo-500/50 text-indigo-200">
-                    <Star className="w-3.5 h-3.5" aria-hidden="true" />
-                    Primary
-                  </span>
+                {onOpenBeautyStudio && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenBeautyStudio(activePhoto.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                    Polish in Beauty Studio
+                  </button>
+                )}
+
+                {isReferencePoolPhoto(activePhoto) ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      aria-pressed={isPhotoActiveForGeneration(activePhoto)}
+                      onClick={() => {
+                        void onUpdatePhoto(activePhoto.id, {
+                          isActiveReference:
+                            !isPhotoActiveForGeneration(activePhoto),
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 ${
+                        isPhotoActiveForGeneration(activePhoto)
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25'
+                          : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {isPhotoActiveForGeneration(activePhoto) ? (
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      {isPhotoActiveForGeneration(activePhoto)
+                        ? 'Active'
+                        : 'Muted'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        void onUpdatePhoto(activePhoto.id, { pool: 'gallery' });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 transition-colors disabled:opacity-50"
+                    >
+                      <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      Move to Gallery
+                    </button>
+
+                    {activePhoto.isPrimary ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600/25 border border-indigo-500/50 text-indigo-200">
+                        <Star className="w-3.5 h-3.5" aria-hidden="true" />
+                        Primary
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          void onUpdatePhoto(activePhoto.id, {
+                            isPrimary: true,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 transition-colors disabled:opacity-50"
+                      >
+                        <Star className="w-3.5 h-3.5" aria-hidden="true" />
+                        Set Primary
+                      </button>
+                    )}
+                  </>
                 ) : (
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() => {
-                      void onUpdatePhoto(activePhoto.id, { isPrimary: true });
+                      void onUpdatePhoto(activePhoto.id, { pool: 'reference' });
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 transition-colors disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 transition-colors disabled:opacity-50"
                   >
-                    <Star className="w-3.5 h-3.5" aria-hidden="true" />
-                    Set Primary
+                    <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    Move to Reference Pool
                   </button>
                 )}
 

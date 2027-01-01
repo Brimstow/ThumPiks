@@ -40,6 +40,20 @@
     Cross-Origin-Opener-Policy = "same-origin"
     Cross-Origin-Embedder-Policy = "credentialless"
 
+# Least-privilege scoped CSP for self-hosted MediaPipe Face Landmarker worker ONLY
+# Leaves src/workers/ai-worker.ts (AI Tools jsdelivr + data: fetch) unaffected
+# Keeps 'wasm-unsafe-eval' OFF main HTML page and /assets/*.js
+[[headers]]
+  for = "/workers/face-landmarker*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
+
+# Immutable long-lived cache for self-hosted MediaPipe WASM + model (~3.8 MB)
+[[headers]]
+  for = "/mediapipe/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
 # ═══════════════════════════════════════════════════════════════════
 # PRE-LAUNCH CLOAK (thumpiks.com) — REMOVE AT PRIMETIME
 # ═══════════════════════════════════════════════════════════════════

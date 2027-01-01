@@ -1,19 +1,28 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import * as Popover from '@radix-ui/react-popover';
+import * as Tabs from '@radix-ui/react-tabs';
 import { DragDropProvider } from '@dnd-kit/react';
 import { isSortable, useSortable } from '@dnd-kit/react/sortable';
 import {
   AlertCircle,
-  Check,
+  ArrowLeftRight,
+  ChevronDown,
+  Eye,
+  EyeOff,
   GripVertical,
   Loader2,
+  MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
-  Sliders,
+  SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
   UserCircle,
   X,
-  ZoomIn,
 } from 'lucide-react';
 import {
   AVATAR_ANGLE_LABELS,
@@ -22,6 +31,9 @@ import {
   FRAMING_PRESET_LABELS,
   getSafeAvatarPreviewUrl,
   getSafePhotoUrl,
+  isPhotoActiveForGeneration,
+  isReferencePoolPhoto,
+  normalizeTraitMode,
 } from '../pure/display';
 import { getErrorMessage, isAbortError } from '../pure/intake';
 import {
@@ -35,20 +47,24 @@ import {
   updateFaceAvatar,
 } from '../services/faceAvatarApi';
 import {
-  AVATAR_ANGLES,
-  EXPRESSION_TAGS,
   FRAMING_PRESETS,
-  type AvatarAngle,
-  type ExpressionTag,
+  TRAIT_MODES,
   type FaceAvatarPhotoRecord,
   type FaceAvatarRecord,
   type FramingPreset,
   type PreserveTraits,
+  type TraitMode,
+  type UpdateAvatarPhotoInput,
   type UpdateFaceAvatarInput,
 } from '../types';
 import { AvatarIntakePanel } from './AvatarIntakePanel';
 import { AvatarAngleGuide } from './AvatarAngleGuide';
+import { AvatarEditorModal } from './AvatarEditorModal';
 import { AvatarPhotoLightbox } from './AvatarPhotoLightbox';
+import {
+  ExpressionPackGrid,
+  type ExpressionJobProgressState,
+} from './ExpressionPackGrid';
 
 const MAX_AVATAR_NAME_LENGTH = 60;
 const GENEROUS_PHOTO_CAP = 20;
@@ -57,12 +73,19 @@ const PRESERVE_TRAIT_OPTIONS: ReadonlyArray<{
   key: keyof PreserveTraits;
   label: string;
 }> = [
-  { key: 'keepGlasses', label: 'Keep glasses' },
-  { key: 'keepFreckles', label: 'Keep freckles' },
-  { key: 'keepFacialHair', label: 'Keep facial hair' },
-  { key: 'keepTattoos', label: 'Keep tattoos' },
-  { key: 'keepNaturalAge', label: 'Keep natural age' },
+  { key: 'keepFacialHair', label: 'Facial hair' },
+  { key: 'keepGlasses', label: 'Glasses' },
+  { key: 'keepPiercings', label: 'Piercings' },
+  { key: 'keepFreckles', label: 'Freckles' },
+  { key: 'keepTattoos', label: 'Tattoos' },
+  { key: 'keepNaturalAge', label: 'Natural age' },
 ];
+
+const TRAIT_MODE_LABELS: Readonly<Record<TraitMode, string>> = {
+  auto: 'Auto',
+  keep: 'Keep',
+  remove: 'Remove',
+};
 
 interface SortableAvatarPhotoCardProps {
   avatarId: string;
@@ -72,6 +95,7 @@ interface SortableAvatarPhotoCardProps {
   totalPhotos: number;
   isPhotoBusy: boolean;
   onInspect: (photoId: string) => void;
+  onBeautyStudio: (photoId: string) => void;
   onRegisterInspectTrigger: (
     photoId: string,
     node: HTMLButtonElement | null
@@ -79,11 +103,7 @@ interface SortableAvatarPhotoCardProps {
   onUpdatePhoto: (
     avatarId: string,
     photoId: string,
-    patch: {
-      angle?: AvatarAngle;
-      expression?: ExpressionTag;
-      isPrimary?: boolean;
-    }
+    patch: UpdateAvatarPhotoInput
   ) => void;
   onDeletePhoto: (avatarId: string, photoId: string) => void;
 }
@@ -96,6 +116,7 @@ const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
   totalPhotos,
   isPhotoBusy,
   onInspect,
+  onBeautyStudio,
   onRegisterInspectTrigger,
   onUpdatePhoto,
   onDeletePhoto,
@@ -106,132 +127,214 @@ const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
     index,
     disabled: isDragDisabled,
   });
+  const openingDialogRef = useRef(false);
   const safeUrl = getSafePhotoUrl(photo);
+  const isActive = isPhotoActiveForGeneration(photo);
 
   return (
     <div
       ref={ref}
       data-testid="avatar-photo-card"
       data-photo-id={photo.id}
-      className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden flex flex-col transition-shadow ${
+      data-active-ref={isActive ? 'true' : 'false'}
+      className={`relative aspect-square rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 overflow-hidden group transition-shadow ${
         isDragSource ? 'opacity-60 ring-2 ring-indigo-500 shadow-lg' : ''
       }`}
     >
-      <div className="relative aspect-square bg-slate-200 dark:bg-slate-900 overflow-hidden group">
-        <button
-          ref={node => onRegisterInspectTrigger(photo.id, node)}
-          type="button"
-          aria-label={`Inspect ${avatarName} photo (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-          onClick={() => onInspect(photo.id)}
-          className="w-full h-full flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 cursor-zoom-in"
-        >
-          {safeUrl ? (
-            <img
-              src={safeUrl}
-              alt={`${avatarName} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-              draggable={false}
-              className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
-              loading="lazy"
-            />
-          ) : (
+      {/* Full-bleed inspect trigger (sibling to corner controls — never nested) */}
+      <button
+        ref={node => onRegisterInspectTrigger(photo.id, node)}
+        type="button"
+        aria-label={`Inspect ${avatarName} photo (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+        onClick={() => onInspect(photo.id)}
+        className={`w-full h-full block relative focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 cursor-zoom-in transition-all ${
+          !isActive ? 'opacity-50 grayscale-[35%]' : ''
+        }`}
+      >
+        {safeUrl ? (
+          <img
+            src={safeUrl}
+            alt={`${avatarName} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+            draggable={false}
+            className="w-full h-full object-cover object-top transition-transform duration-200 group-hover:scale-[1.02]"
+            loading="lazy"
+          />
+        ) : (
+          <span className="w-full h-full flex items-center justify-center">
             <UserCircle
               className="w-12 h-12 text-slate-400 dark:text-slate-600"
               aria-hidden="true"
             />
-          )}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-black/70 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shadow"
-          >
-            <ZoomIn className="w-3.5 h-3.5" aria-hidden="true" />
-            Inspect
           </span>
-        </button>
-
-        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1.5">
-          <button
-            ref={handleRef}
-            type="button"
-            disabled={isDragDisabled}
-            aria-label={`Drag to reorder ${avatarName} photo ${index + 1}`}
-            title={
-              totalPhotos <= 1
-                ? 'Add another photo to reorder'
-                : 'Drag to reorder'
-            }
-            className="pointer-events-auto p-1.5 rounded-lg bg-black/60 hover:bg-indigo-600 text-white cursor-grab active:cursor-grabbing transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-          {photo.isPrimary && (
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white shadow">
-              Primary
-            </span>
-          )}
+        )}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2.5 pb-2 pt-8 text-left">
+          <span className="text-xs font-medium text-white truncate block">
+            {`${AVATAR_ANGLE_LABELS[photo.angle]} · ${EXPRESSION_LABELS[photo.expression]}`}
+          </span>
         </div>
+      </button>
 
+      {/* Top-left sibling controls: drag grip + compact Primary / Active / Muted pill + AI tag */}
+      <div className="pointer-events-none absolute top-2 left-2 right-20 flex flex-wrap items-center gap-1">
         <button
+          ref={handleRef}
           type="button"
-          aria-label="Delete photo"
-          disabled={isPhotoBusy}
-          onClick={() => onDeletePhoto(avatarId, photo.id)}
-          className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 hover:bg-red-600 text-white transition-colors disabled:opacity-50"
+          disabled={isDragDisabled}
+          aria-label={`Drag to reorder ${avatarName} photo ${index + 1}`}
+          title={
+            totalPhotos <= 1
+              ? 'Add another photo to reorder'
+              : 'Drag to reorder'
+          }
+          className="pointer-events-auto min-w-7 min-h-7 [@media(pointer:coarse)]:min-w-9 [@media(pointer:coarse)]:min-h-9 rounded-full bg-black/60 hover:bg-indigo-600 text-white inline-flex items-center justify-center cursor-grab active:cursor-grabbing transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         >
-          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+          <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
-      </div>
 
-      <div className="p-3 space-y-2">
-        <div className="grid grid-cols-2 gap-2">
-          <select
-            aria-label="Photo angle"
-            value={photo.angle}
-            disabled={isPhotoBusy}
-            onChange={e =>
-              onUpdatePhoto(avatarId, photo.id, {
-                angle: e.target.value as AvatarAngle,
-              })
-            }
-            className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-          >
-            {AVATAR_ANGLES.map(angle => (
-              <option key={angle} value={angle}>
-                {AVATAR_ANGLE_LABELS[angle]}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Photo expression"
-            value={photo.expression}
-            disabled={isPhotoBusy}
-            onChange={e =>
-              onUpdatePhoto(avatarId, photo.id, {
-                expression: e.target.value as ExpressionTag,
-              })
-            }
-            className="w-full px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200"
-          >
-            {EXPRESSION_TAGS.map(expr => (
-              <option key={expr} value={expr}>
-                {EXPRESSION_LABELS[expr]}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {!photo.isPrimary && (
+        {photo.isPrimary ? (
+          <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-600 text-white shadow">
+            Primary
+          </span>
+        ) : (
           <button
             type="button"
             disabled={isPhotoBusy}
+            aria-pressed={isActive}
             onClick={() =>
-              onUpdatePhoto(avatarId, photo.id, { isPrimary: true })
+              onUpdatePhoto(avatarId, photo.id, {
+                isActiveReference: !isActive,
+              })
             }
-            className="w-full py-1.5 rounded-lg text-xs font-medium bg-slate-200/80 hover:bg-slate-300/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 transition-colors disabled:opacity-50"
+            className={`pointer-events-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border backdrop-blur-sm transition-colors disabled:opacity-50 ${
+              isActive
+                ? 'bg-black/65 border-emerald-400/50 text-emerald-200 hover:bg-black/80'
+                : 'bg-black/75 border-amber-300/50 text-amber-200 hover:bg-black/90'
+            }`}
           >
-            Set Primary
+            {isActive ? (
+              <Eye className="w-3 h-3" aria-hidden="true" />
+            ) : (
+              <EyeOff className="w-3 h-3" aria-hidden="true" />
+            )}
+            <span>{isActive ? 'Active' : 'Muted'}</span>
           </button>
         )}
+
+        {photo.sourceType === 'expression_pack' && (
+          <span className="px-1.5 py-0.5 rounded-full text-[11px] font-semibold bg-violet-600/90 text-white shadow">
+            AI
+          </span>
+        )}
+      </div>
+
+      {/* Top-right sibling actions: Hover ✨ Beauty + always-visible ⋯ menu */}
+      <div className="absolute top-2 right-2 flex items-center gap-1">
+        <button
+          type="button"
+          disabled={isPhotoBusy}
+          aria-label="Polish in Beauty Studio"
+          title="Open in Beauty Studio"
+          onClick={() => onBeautyStudio(photo.id)}
+          className="min-w-8 min-h-8 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-full bg-black/65 hover:bg-indigo-600 text-white border border-white/15 inline-flex items-center justify-center transition-all opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 disabled:opacity-40"
+        >
+          <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button
+              type="button"
+              disabled={isPhotoBusy}
+              aria-label="Photo actions"
+              className="min-w-8 min-h-8 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-full bg-black/65 hover:bg-black/85 text-white border border-white/15 inline-flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 disabled:opacity-40"
+            >
+              <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="end"
+              sideOffset={6}
+              onCloseAutoFocus={event => {
+                if (openingDialogRef.current) {
+                  event.preventDefault();
+                  openingDialogRef.current = false;
+                }
+              }}
+              className="z-[60] min-w-[208px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-xl text-xs text-slate-800 dark:text-slate-100"
+            >
+              {!photo.isPrimary && (
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    onUpdatePhoto(avatarId, photo.id, { isPrimary: true })
+                  }
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+                >
+                  <Star className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+                  Set as Primary
+                </DropdownMenu.Item>
+              )}
+
+              <DropdownMenu.Item
+                onSelect={() =>
+                  onUpdatePhoto(avatarId, photo.id, {
+                    isActiveReference: !isActive,
+                  })
+                }
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+              >
+                {isActive ? (
+                  <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                {isActive ? 'Mute in generation' : 'Activate in generation'}
+              </DropdownMenu.Item>
+
+              <DropdownMenu.Item
+                onSelect={() => {
+                  openingDialogRef.current = true;
+                  onBeautyStudio(photo.id);
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                Polish in Beauty Studio
+              </DropdownMenu.Item>
+
+              <DropdownMenu.Item
+                onSelect={() =>
+                  onUpdatePhoto(avatarId, photo.id, { pool: 'gallery' })
+                }
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
+                Move to Expression Gallery
+              </DropdownMenu.Item>
+
+              <DropdownMenu.Item
+                onSelect={() => {
+                  openingDialogRef.current = true;
+                  onInspect(photo.id);
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+              >
+                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                Edit angle &amp; expression
+              </DropdownMenu.Item>
+
+              <DropdownMenu.Separator className="my-1 h-px bg-slate-200 dark:bg-slate-800" />
+
+              <DropdownMenu.Item
+                onSelect={() => onDeletePhoto(avatarId, photo.id)}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none text-red-600 dark:text-red-400 data-[highlighted]:bg-red-500/10"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                Delete photo
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
       </div>
     </div>
   );
@@ -240,27 +343,43 @@ const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
 export const AvatarsPage: React.FC = () => {
   const [avatars, setAvatars] = useState<FaceAvatarRecord[]>([]);
   const [selectedAvatarId, setSelectedAvatarId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'references' | 'expressions'>(
+    'references'
+  );
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [newAvatarName, setNewAvatarName] = useState('');
   const [isCreating, setIsCreating] = useState(false);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
 
   const [editName, setEditName] = useState('');
-  const [savingSettingsCount, setSavingSettingsCount] = useState(0);
-  const [confirmDeleteAvatar, setConfirmDeleteAvatar] = useState(false);
+  const [renameDialogOpen, setRenameDialogOpen] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [addPhotosDialogOpen, setAddPhotosDialogOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+
+  const [, setSavingSettingsCount] = useState(0);
   const [isDeletingAvatar, setIsDeletingAvatar] = useState(false);
   const [busyPhotoIds, setBusyPhotoIds] = useState<Record<string, boolean>>({});
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [beautyStudioPhotoId, setBeautyStudioPhotoId] = useState<string | null>(
+    null
+  );
   const [isSortingPhotos, setIsSortingPhotos] = useState(false);
-  const isSavingSettings = savingSettingsCount > 0;
+  const [exprJobState, setExprJobState] = useState<ExpressionJobProgressState>({
+    running: false,
+    completed: 0,
+    total: 0,
+  });
 
   const newAvatarInputId = useId();
   const editNameInputId = useId();
   const framingSelectId = useId();
 
   const mountedRef = useRef(true);
+  const openingAvatarDialogRef = useRef(false);
   const fetchSeqRef = useRef(0);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const settingsSeqByAvatarRef = useRef<Map<string, number>>(new Map());
@@ -307,6 +426,9 @@ export const AvatarsPage: React.FC = () => {
       try {
         const list = await listFaceAvatars({ signal: controller.signal });
         if (!mountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+        if (!Array.isArray(list)) {
           return;
         }
 
@@ -357,7 +479,6 @@ export const AvatarsPage: React.FC = () => {
     return avatars.find(avatar => avatar.isDefault) ?? avatars[0];
   }, [avatars, selectedAvatarId]);
 
-  // Keep selectedAvatarId normalized whenever selectedAvatar changes due to load/delete
   useEffect(() => {
     const resolvedId = selectedAvatar?.id ?? null;
     if (resolvedId !== selectedAvatarId) {
@@ -367,13 +488,14 @@ export const AvatarsPage: React.FC = () => {
 
   useEffect(() => {
     setEditName(selectedAvatar?.name ?? '');
-    setConfirmDeleteAvatar(false);
+    setDeleteDialogOpen(false);
   }, [selectedAvatar?.id, selectedAvatar?.name]);
 
-  // Close lightbox and clear sort flag cleanly whenever selected avatar changes
   useEffect(() => {
     setLightboxPhotoId(null);
+    setBeautyStudioPhotoId(null);
     setIsSortingPhotos(false);
+    setAppearanceOpen(false);
   }, [selectedAvatar?.id]);
 
   const registerInspectTrigger = useCallback(
@@ -387,14 +509,50 @@ export const AvatarsPage: React.FC = () => {
     []
   );
 
-  const lightboxIndex = useMemo(() => {
-    if (!lightboxPhotoId || !selectedAvatar) return -1;
-    return selectedAvatar.photos.findIndex(
-      photo => photo.id === lightboxPhotoId
-    );
-  }, [lightboxPhotoId, selectedAvatar]);
+  const referencePhotos = useMemo(
+    () =>
+      selectedAvatar ? selectedAvatar.photos.filter(isReferencePoolPhoto) : [],
+    [selectedAvatar]
+  );
 
-  // Close cleanly if the open photo disappears (e.g. refresh or deletion)
+  const galleryPhotos = useMemo(
+    () =>
+      selectedAvatar
+        ? selectedAvatar.photos.filter(p => !isReferencePoolPhoto(p))
+        : [],
+    [selectedAvatar]
+  );
+
+  const activeReferenceCount = useMemo(
+    () => referencePhotos.filter(isPhotoActiveForGeneration).length,
+    [referencePhotos]
+  );
+
+  const remainingRefSlots = Math.max(
+    0,
+    GENEROUS_PHOTO_CAP - referencePhotos.length
+  );
+
+  const activeTraitOverrides = useMemo(() => {
+    if (!selectedAvatar) return [];
+    return PRESERVE_TRAIT_OPTIONS.map(opt => ({
+      ...opt,
+      mode: normalizeTraitMode(selectedAvatar.preserveTraitsJson?.[opt.key]),
+    })).filter(item => item.mode !== 'auto');
+  }, [selectedAvatar]);
+
+  const lightboxPhotos = useMemo(() => {
+    if (!lightboxPhotoId || !selectedAvatar) return [];
+    const target = selectedAvatar.photos.find(p => p.id === lightboxPhotoId);
+    if (!target) return [];
+    return isReferencePoolPhoto(target) ? referencePhotos : galleryPhotos;
+  }, [lightboxPhotoId, selectedAvatar, referencePhotos, galleryPhotos]);
+
+  const lightboxIndex = useMemo(() => {
+    if (!lightboxPhotoId || lightboxPhotos.length === 0) return -1;
+    return lightboxPhotos.findIndex(photo => photo.id === lightboxPhotoId);
+  }, [lightboxPhotoId, lightboxPhotos]);
+
   useEffect(() => {
     if (lightboxPhotoId !== null && lightboxIndex === -1) {
       setLightboxPhotoId(null);
@@ -462,6 +620,7 @@ export const AvatarsPage: React.FC = () => {
       });
       setSelectedAvatarId(created.id);
       setNewAvatarName('');
+      setCreateDialogOpen(false);
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(getErrorMessage(err, 'Failed to create face avatar.'));
@@ -494,14 +653,15 @@ export const AvatarsPage: React.FC = () => {
     setSavingSettingsCount(prev => prev + 1);
     setErrorMessage(null);
 
-    // Optimistically reflect setting edits so rapid toggles never clobber one another
     setAvatars(prev =>
       prev.map(item => {
         if (item.id === targetId) {
           return {
             ...item,
             ...(patch.name !== undefined ? { name: patch.name } : {}),
-            ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
+            ...(patch.isDefault !== undefined
+              ? { isDefault: patch.isDefault }
+              : {}),
             ...(patch.framingPreset !== undefined
               ? { framingPreset: patch.framingPreset }
               : {}),
@@ -529,7 +689,6 @@ export const AvatarsPage: React.FC = () => {
       const isLatestForAvatar =
         seq === settingsSeqByAvatarRef.current.get(targetId);
       if (isLatestForAvatar) {
-        // Scoped rollback: restore ONLY patched settings fields while preserving live item.photos
         setAvatars(prev =>
           prev.map(item => {
             if (item.id === targetId) {
@@ -559,7 +718,6 @@ export const AvatarsPage: React.FC = () => {
           })
         );
       } else {
-        // Overlapping patch on the same avatar failed; reconcile with authoritative server state
         void loadAvatars({ isRefresh: true, preserveError: true });
       }
     } finally {
@@ -574,7 +732,11 @@ export const AvatarsPage: React.FC = () => {
     if (!selectedAvatar) return;
     const trimmed = editName.trim();
     if (!trimmed || trimmed.length > MAX_AVATAR_NAME_LENGTH) return;
-    if (trimmed === selectedAvatar.name) return;
+    if (trimmed === selectedAvatar.name) {
+      setRenameDialogOpen(false);
+      return;
+    }
+    setRenameDialogOpen(false);
     await handlePatchSelectedAvatar({ name: trimmed });
   };
 
@@ -598,7 +760,7 @@ export const AvatarsPage: React.FC = () => {
       if (!mountedRef.current) return;
       invalidatePendingFetch();
       setAvatars(prev => prev.filter(item => item.id !== targetId));
-      setConfirmDeleteAvatar(false);
+      setDeleteDialogOpen(false);
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(getErrorMessage(err, 'Failed to delete face avatar.'));
@@ -628,17 +790,18 @@ export const AvatarsPage: React.FC = () => {
   const handleUpdatePhoto = async (
     avatarId: string,
     photoId: string,
-    patch: {
-      angle?: AvatarAngle;
-      expression?: ExpressionTag;
-      isPrimary?: boolean;
-    }
+    patch: UpdateAvatarPhotoInput
   ) => {
     if (busyPhotoIdsRef.current.has(photoId)) return;
 
     invalidatePendingFetch();
     setPhotoBusy(photoId, true);
     setErrorMessage(null);
+
+    const needsServerSync =
+      patch.pool !== undefined ||
+      patch.isPrimary === true ||
+      patch.isActiveReference !== undefined;
 
     if (patch.isPrimary === true) {
       reorderSeqByAvatarRef.current.set(
@@ -648,18 +811,25 @@ export const AvatarsPage: React.FC = () => {
       setAvatars(prev =>
         prev.map(avatar => {
           if (avatar.id !== avatarId) return avatar;
-          const idx = avatar.photos.findIndex(p => p.id === photoId);
+          const refs = avatar.photos.filter(isReferencePoolPhoto);
+          const gallery = avatar.photos.filter(p => !isReferencePoolPhoto(p));
+          const idx = refs.findIndex(p => p.id === photoId);
           if (idx === -1) return avatar;
-          const reordered = [...avatar.photos];
+          const reordered = [...refs];
           const [promoted] = reordered.splice(idx, 1);
           reordered.unshift(promoted);
           return {
             ...avatar,
-            photos: reordered.map((photo, slotIdx) => ({
-              ...photo,
-              sortOrder: slotIdx,
-              isPrimary: slotIdx === 0,
-            })),
+            photos: [
+              ...reordered.map((photo, slotIdx) => ({
+                ...photo,
+                sortOrder: slotIdx,
+                isPrimary: slotIdx === 0,
+                isActiveReference:
+                  slotIdx === 0 ? true : photo.isActiveReference,
+              })),
+              ...gallery,
+            ],
           };
         })
       );
@@ -672,22 +842,6 @@ export const AvatarsPage: React.FC = () => {
       setAvatars(prev =>
         prev.map(avatar => {
           if (avatar.id !== avatarId) return avatar;
-          if (updatedPhoto.isPrimary) {
-            const others = avatar.photos
-              .filter(photo => photo.id !== updatedPhoto.id)
-              .map((photo, idx) => ({
-                ...photo,
-                isPrimary: false,
-                sortOrder: idx + 1,
-              }));
-            return {
-              ...avatar,
-              photos: [
-                { ...updatedPhoto, isPrimary: true, sortOrder: 0 },
-                ...others,
-              ],
-            };
-          }
           return {
             ...avatar,
             photos: avatar.photos.map(photo =>
@@ -696,10 +850,13 @@ export const AvatarsPage: React.FC = () => {
           };
         })
       );
+      if (needsServerSync) {
+        void loadAvatars({ isRefresh: true, preserveError: true });
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(getErrorMessage(err, 'Failed to update avatar photo.'));
-      if (patch.isPrimary === true) {
+      if (needsServerSync) {
         void loadAvatars({ isRefresh: true, preserveError: true });
       }
     } finally {
@@ -722,7 +879,12 @@ export const AvatarsPage: React.FC = () => {
     if (!avatarId) return;
 
     const currentAvatar = avatarsRef.current.find(a => a.id === avatarId);
-    const currentPhotos = currentAvatar?.photos ?? [];
+    const currentRefPhotos = (currentAvatar?.photos ?? []).filter(
+      isReferencePoolPhoto
+    );
+    const currentGalleryPhotos = (currentAvatar?.photos ?? []).filter(
+      p => !isReferencePoolPhoto(p)
+    );
     const initialIndex = source.initialIndex;
     const nextIndex = source.index;
 
@@ -732,13 +894,13 @@ export const AvatarsPage: React.FC = () => {
       initialIndex === nextIndex ||
       initialIndex < 0 ||
       nextIndex < 0 ||
-      initialIndex >= currentPhotos.length ||
-      nextIndex >= currentPhotos.length
+      initialIndex >= currentRefPhotos.length ||
+      nextIndex >= currentRefPhotos.length
     ) {
       return;
     }
 
-    const reordered = [...currentPhotos];
+    const reordered = [...currentRefPhotos];
     const [moved] = reordered.splice(initialIndex, 1);
     reordered.splice(nextIndex, 0, moved);
     const normalizedReordered = reordered.map((photo, idx) => ({
@@ -753,7 +915,10 @@ export const AvatarsPage: React.FC = () => {
     setAvatars(prev =>
       prev.map(avatar =>
         avatar.id === avatarId
-          ? { ...avatar, photos: normalizedReordered }
+          ? {
+              ...avatar,
+              photos: [...normalizedReordered, ...currentGalleryPhotos],
+            }
           : avatar
       )
     );
@@ -897,16 +1062,28 @@ export const AvatarsPage: React.FC = () => {
     [invalidatePendingFetch]
   );
 
+  const openBeautyForSelected = () => {
+    if (!selectedAvatar) return;
+    const target =
+      referencePhotos.find(p => p.isPrimary && isPhotoActiveForGeneration(p)) ??
+      referencePhotos.find(isPhotoActiveForGeneration) ??
+      referencePhotos[0] ??
+      galleryPhotos[0];
+    if (target) {
+      setBeautyStudioPhotoId(target.id);
+    }
+  };
+
   return (
-    <div className="space-y-6 text-slate-900 dark:text-slate-100">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div className="w-full space-y-5 text-slate-900 dark:text-slate-100">
+      {/* Compact Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
             Face Avatars
           </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Save multi-angle face profiles with consistent lighting and framing for every thumbnail.
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5">
+            Manage reference anchors, appearance traits, and multi-model expression galleries.
           </p>
         </div>
 
@@ -917,10 +1094,10 @@ export const AvatarsPage: React.FC = () => {
           }}
           disabled={isRefreshing}
           aria-label="Refresh avatars"
-          className="inline-flex items-center gap-2 self-start sm:self-auto px-3.5 py-2 rounded-xl text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 transition-colors disabled:opacity-50"
+          className="inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700/80 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 transition-colors disabled:opacity-50"
         >
           <RefreshCw
-            className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`}
+            className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
           Refresh
@@ -951,373 +1128,514 @@ export const AvatarsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Main Split Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left Rail: Create Form + Avatar List */}
-        <aside className="lg:col-span-4 space-y-4">
-          {/* New Avatar Creation Form */}
-          <form
-            onSubmit={handleCreateAvatar}
-            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3"
-          >
-            <label
-              htmlFor={newAvatarInputId}
-              className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400"
-            >
-              New avatar name
-            </label>
-            <div className="flex gap-2">
-              <input
-                id={newAvatarInputId}
-                type="text"
-                value={newAvatarName}
-                onChange={e => setNewAvatarName(e.target.value)}
-                placeholder="e.g. Main Host"
-                maxLength={MAX_AVATAR_NAME_LENGTH}
-                disabled={isCreating}
-                className="flex-1 min-w-0 px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-              <button
-                type="submit"
-                disabled={isCreating || newAvatarName.trim().length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-50"
-              >
-                {isCreating ? (
-                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Plus className="w-4 h-4" aria-hidden="true" />
-                )}
-                Create Avatar
-              </button>
-            </div>
-          </form>
-
-          {/* Avatar List */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3 space-y-2">
-            <div className="flex items-center justify-between px-1">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Your Avatars ({avatars.length})
-              </h2>
-            </div>
-
-            {isLoading ? (
-              <div
-                role="status"
-                aria-busy="true"
-                className="py-10 flex flex-col items-center justify-center gap-2 text-slate-500 dark:text-slate-400"
-              >
-                <Loader2
-                  className="w-6 h-6 animate-spin text-indigo-400"
-                  aria-hidden="true"
-                />
-                <span className="text-xs">Loading avatars...</span>
-              </div>
-            ) : avatars.length === 0 ? (
-              <div className="py-8 px-4 text-center space-y-2">
-                <UserCircle
-                  className="w-10 h-10 mx-auto text-slate-400 dark:text-slate-600"
-                  aria-hidden="true"
-                />
-                <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                  No avatars yet
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Create your first Face Avatar above, then add 1–5 clear photos.
-                </p>
-              </div>
-            ) : (
-              <ul className="space-y-1.5" aria-label="Face avatars list">
-                {avatars.map(avatar => {
-                  const previewUrl = getSafeAvatarPreviewUrl(avatar);
-                  const isSelected = avatar.id === selectedAvatar?.id;
-                  return (
-                    <li key={avatar.id}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedAvatarId(avatar.id)}
-                        aria-current={isSelected ? 'true' : undefined}
-                        className={`w-full flex items-center gap-3 p-2.5 rounded-xl border text-left transition-all ${
-                          isSelected
-                            ? 'bg-indigo-600/15 border-indigo-500/60 text-slate-900 dark:text-white'
-                            : 'bg-slate-50 dark:bg-slate-950/50 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 text-slate-800 dark:text-slate-200'
-                        }`}
-                      >
-                        <div className="w-11 h-11 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 flex items-center justify-center flex-shrink-0">
-                          {previewUrl ? (
-                            <img
-                              src={previewUrl}
-                              alt={avatar.name}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <UserCircle
-                              className="w-6 h-6 text-slate-400 dark:text-slate-500"
-                              aria-hidden="true"
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-sm font-semibold truncate">
-                              {avatar.name}
-                            </span>
-                            {avatar.isDefault && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 flex-shrink-0">
-                                Default
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                            {formatPhotoCount(avatar.photos.length)}
-                          </p>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        </aside>
-
-        {/* Right Workspace: Selected Avatar Detail */}
-        <section className="lg:col-span-8 space-y-6">
-          {!selectedAvatar ? (
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-10 text-center space-y-3">
-              <UserCircle
-                className="w-12 h-12 mx-auto text-slate-400 dark:text-slate-600"
-                aria-hidden="true"
-              />
-              <h2 className="text-lg font-semibold text-slate-800 dark:text-slate-200">
-                Select or create a Face Avatar
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Upload reference photos, tune framing presets, and preserve facial traits for consistent AI thumbnails.
-              </p>
+      {/* Horizontal Avatar Switcher Strip + Primary Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-2 overflow-x-auto py-0.5 min-w-0 max-w-full">
+          {isLoading && avatars.length === 0 ? (
+            <div className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 py-1.5">
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              Loading avatars…
             </div>
           ) : (
             <>
-              {/* Profile & Settings Card */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                  <form
-                    onSubmit={handleRenameSubmit}
-                    className="flex-1 flex flex-col sm:flex-row sm:items-end gap-2"
-                  >
-                    <div className="flex-1 min-w-0">
-                      <label
-                        htmlFor={editNameInputId}
-                        className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                      >
-                        Avatar name
-                      </label>
-                      <input
-                        id={editNameInputId}
-                        type="text"
-                        value={editName}
-                        onChange={e => setEditName(e.target.value)}
-                        maxLength={MAX_AVATAR_NAME_LENGTH}
-                        disabled={isSavingSettings}
-                        className="w-full px-3 py-2 rounded-xl text-sm font-medium bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={
-                        isSavingSettings ||
-                        editName.trim().length === 0 ||
-                        editName.trim() === selectedAvatar.name
-                      }
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-50"
-                    >
-                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                      Save Name
-                    </button>
-                  </form>
+              {avatars.length > 0 && (
+                <ul
+                  aria-label="Face avatars list"
+                  className="flex items-center gap-2"
+                >
+                  {avatars.map(avatar => {
+                    const isSelected = selectedAvatar?.id === avatar.id;
+                    const previewUrl = getSafeAvatarPreviewUrl(avatar);
+                    const refCount = avatar.photos.filter(
+                      isReferencePoolPhoto
+                    ).length;
+                    const galCount = avatar.photos.length - refCount;
 
-                  <div className="flex flex-wrap items-center gap-2">
+                    return (
+                      <li key={avatar.id} className="flex-shrink-0">
+                        <button
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedAvatarId(avatar.id)}
+                          className={`inline-flex items-center gap-2.5 pl-2 pr-3.5 py-1.5 rounded-xl border text-left transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-600/15 border-indigo-500 text-slate-900 dark:text-white shadow-sm'
+                              : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <span
+                            className={`w-11 h-11 rounded-lg overflow-hidden bg-slate-200 dark:bg-slate-800 border flex items-center justify-center flex-shrink-0 ${
+                              isSelected
+                                ? 'border-indigo-400/70 ring-1 ring-indigo-500/40'
+                                : 'border-slate-300 dark:border-slate-700'
+                            }`}
+                          >
+                            {previewUrl ? (
+                              <img
+                                src={previewUrl}
+                                alt=""
+                                className="w-full h-full object-cover object-top"
+                              />
+                            ) : (
+                              <UserCircle
+                                className="w-6 h-6 text-slate-400"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </span>
+                          <span className="min-w-0 flex flex-col">
+                            <span className="flex items-center gap-1">
+                              <span className="max-w-[140px] truncate text-sm font-semibold leading-tight">
+                                {avatar.name}
+                              </span>
+                              {avatar.isDefault && (
+                                <span
+                                  title="Default avatar"
+                                  className="inline-flex items-center text-amber-600 dark:text-amber-300 flex-shrink-0"
+                                >
+                                  <Star
+                                    className="w-3.5 h-3.5 fill-current"
+                                    aria-hidden="true"
+                                  />
+                                  <span className="sr-only">Default</span>
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums leading-tight mt-0.5 whitespace-nowrap">
+                              {`${refCount} ${refCount === 1 ? 'ref' : 'refs'}${galCount > 0 ? ` · ${galCount} expr` : ''}`}
+                            </span>
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setCreateDialogOpen(true)}
+                className="inline-flex items-center gap-1.5 h-[58px] px-3.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-600 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:border-indigo-500 transition-colors flex-shrink-0"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                New Avatar
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Right Actions for Selected Avatar (Q3: Inline Default Pill + Avatar ⋯ Menu) */}
+        {selectedAvatar && (
+          <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void handlePatchSelectedAvatar({
+                  isDefault: !selectedAvatar.isDefault,
+                });
+              }}
+              aria-pressed={selectedAvatar.isDefault}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                selectedAvatar.isDefault
+                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-700 dark:text-amber-200 hover:bg-amber-500/25'
+                  : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Star
+                className={`w-3.5 h-3.5 ${selectedAvatar.isDefault ? 'fill-current' : ''}`}
+                aria-hidden="true"
+              />
+              {selectedAvatar.isDefault ? 'Default' : 'Set Default'}
+            </button>
+
+            {selectedAvatar.photos.length > 0 && (
+              <button
+                type="button"
+                onClick={openBeautyForSelected}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-500" aria-hidden="true" />
+                Beauty Studio
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={remainingRefSlots === 0 || isDeletingAvatar}
+              onClick={() => setAddPhotosDialogOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              Add Photos
+            </button>
+
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  aria-label="Avatar options"
+                  className="min-w-8 min-h-8 [@media(pointer:coarse)]:min-w-10 [@media(pointer:coarse)]:min-h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center justify-center transition-colors"
+                >
+                  <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={6}
+                  onCloseAutoFocus={event => {
+                    if (openingAvatarDialogRef.current) {
+                      event.preventDefault();
+                      openingAvatarDialogRef.current = false;
+                    }
+                  }}
+                  className="z-[60] min-w-[180px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 shadow-xl text-xs text-slate-800 dark:text-slate-100"
+                >
+                  <DropdownMenu.Item
+                    onSelect={() => {
+                      openingAvatarDialogRef.current = true;
+                      setEditName(selectedAvatar.name);
+                      setRenameDialogOpen(true);
+                    }}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    Rename avatar
+                  </DropdownMenu.Item>
+
+                  <DropdownMenu.Item
+                    onSelect={() => {
+                      void handlePatchSelectedAvatar({
+                        isDefault: !selectedAvatar.isDefault,
+                      });
+                    }}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+                  >
+                    <Star className="w-3.5 h-3.5" aria-hidden="true" />
+                    {selectedAvatar.isDefault
+                      ? 'Remove default'
+                      : 'Set as Default'}
+                  </DropdownMenu.Item>
+
+                  <DropdownMenu.Separator className="my-1 h-px bg-slate-200 dark:bg-slate-800" />
+
+                  <DropdownMenu.Item
+                    onSelect={() => {
+                      openingAvatarDialogRef.current = true;
+                      setDeleteDialogOpen(true);
+                    }}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none text-red-600 dark:text-red-400 data-[highlighted]:bg-red-500/10"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    Delete avatar
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+        )}
+      </div>
+
+      {/* Empty State vs Active Tabbed Workspace */}
+      {!selectedAvatar ? (
+        !isLoading && (
+          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/50 p-10 text-center space-y-4">
+            <UserCircle
+              className="w-12 h-12 mx-auto text-slate-400 dark:text-slate-600"
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-slate-800 dark:text-slate-200">
+                Create your first Face Avatar
+              </h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                Save reference photos, tune appearance traits, and build a reusable expression gallery for consistent AI thumbnails.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCreateDialogOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              Create Avatar
+            </button>
+          </div>
+        )
+      ) : (
+        <Tabs.Root
+          value={activeTab}
+          onValueChange={next =>
+            setActiveTab(next === 'expressions' ? 'expressions' : 'references')
+          }
+          className="space-y-4"
+        >
+          {/* Above-the-Fold Workspace Tabs + Compact Appearance Override Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800">
+            <Tabs.List
+              aria-label="Avatar workspace views"
+              className="flex items-center gap-5 overflow-x-auto whitespace-nowrap"
+            >
+              <Tabs.Trigger
+                value="references"
+                className="relative py-3 text-xs font-semibold inline-flex items-center gap-2 border-b-2 border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white data-[state=active]:border-indigo-500 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-t"
+              >
+                <span>Reference Pool</span>
+                <span className="px-1.5 py-0.5 rounded-full text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  {referencePhotos.length}
+                </span>
+              </Tabs.Trigger>
+
+              <Tabs.Trigger
+                value="expressions"
+                className="relative py-3 text-xs font-semibold inline-flex items-center gap-2 border-b-2 border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white data-[state=active]:border-indigo-500 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-t"
+              >
+                <span>Expression Studio</span>
+                <span className="px-1.5 py-0.5 rounded-full text-xs tabular-nums bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  {galleryPhotos.length}
+                </span>
+                {exprJobState.running && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 tabular-nums">
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    {exprJobState.total > 0
+                      ? `${exprJobState.completed}/${exprJobState.total}`
+                      : 'Running'}
+                  </span>
+                )}
+              </Tabs.Trigger>
+            </Tabs.List>
+
+            {/* Right: Active Override Chips + Appearance Popover */}
+            <div className="py-2 flex flex-wrap items-center gap-1.5">
+              <div className="hidden sm:flex flex-wrap items-center gap-1.5">
+                <span className="px-2 py-0.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-400">
+                  {FRAMING_PRESET_LABELS[selectedAvatar.framingPreset]}
+                </span>
+                {activeTraitOverrides.map(override => (
+                  <span
+                    key={override.key}
+                    className={`inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full border text-xs font-medium ${
+                      override.mode === 'remove'
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+                        : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+                    }`}
+                  >
+                    <span>
+                      {override.label}: {TRAIT_MODE_LABELS[override.mode]}
+                    </span>
                     <button
                       type="button"
+                      aria-label={`Reset ${override.label} to Auto`}
                       onClick={() => {
                         void handlePatchSelectedAvatar({
-                          isDefault: !selectedAvatar.isDefault,
+                          preserveTraitsJson: {
+                            ...selectedAvatar.preserveTraitsJson,
+                            [override.key]: 'auto',
+                          },
                         });
                       }}
-                      className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition-colors ${
-                        selectedAvatar.isDefault
-                          ? 'bg-amber-500/20 border-amber-500/40 text-amber-700 dark:text-amber-200 hover:bg-amber-500/30'
-                          : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
-                      }`}
+                      className="p-0.5 rounded-full hover:bg-black/10 dark:hover:bg-white/10"
                     >
-                      <Star className="w-3.5 h-3.5" aria-hidden="true" />
-                      {selectedAvatar.isDefault
-                        ? 'Default Avatar'
-                        : 'Set as Default'}
+                      <X className="w-3 h-3" aria-hidden="true" />
                     </button>
+                  </span>
+                ))}
+              </div>
 
-                    {!confirmDeleteAvatar ? (
+              <Popover.Root
+                open={appearanceOpen}
+                onOpenChange={setAppearanceOpen}
+              >
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-100 transition-colors"
+                  >
+                    <SlidersHorizontal
+                      className="w-3.5 h-3.5 text-indigo-500"
+                      aria-hidden="true"
+                    />
+                    <span>Appearance</span>
+                    {activeTraitOverrides.length > 0 && (
+                      <span className="px-1.5 rounded-full text-[11px] font-semibold bg-indigo-600 text-white tabular-nums">
+                        {activeTraitOverrides.length}
+                      </span>
+                    )}
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content
+                    align="end"
+                    sideOffset={8}
+                    className="z-[60] w-80 sm:w-96 max-h-[75vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 shadow-xl space-y-4 text-slate-900 dark:text-slate-100"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                        Appearance &amp; Traits
+                      </h3>
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteAvatar(true)}
-                        disabled={isDeletingAvatar}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-600 dark:text-red-300 transition-colors disabled:opacity-50"
+                        onClick={() => {
+                          void handlePatchSelectedAvatar({
+                            framingPreset: '85mm_portrait',
+                            preserveTraitsJson: {
+                              keepFacialHair: 'auto',
+                              keepGlasses: 'auto',
+                              keepPiercings: 'auto',
+                              keepFreckles: 'auto',
+                              keepTattoos: 'auto',
+                              keepNaturalAge: 'auto',
+                            },
+                          });
+                        }}
+                        className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
                       >
-                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        Delete Avatar
+                        Reset all
                       </button>
-                    ) : (
-                      <div className="inline-flex items-center gap-1.5 rounded-xl bg-red-500/15 border border-red-500/40 px-2.5 py-1.5">
-                        <span className="text-xs text-red-700 dark:text-red-200 font-medium">
-                          Delete?
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void handleDeleteSelectedAvatar();
-                          }}
-                          disabled={isDeletingAvatar}
-                          className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50"
-                        >
-                          Confirm Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteAvatar(false)}
-                          disabled={isDeletingAvatar}
-                          className="px-2 py-1 rounded-lg text-xs font-medium bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-slate-700"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
+                    </div>
 
-                {/* Framing Preset & Preserve Traits */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-                  <div>
-                    <label
-                      htmlFor={framingSelectId}
-                      className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-2"
-                    >
-                      <Sliders className="w-3.5 h-3.5 text-indigo-400" aria-hidden="true" />
-                      Framing preset
-                    </label>
-                    <select
-                      id={framingSelectId}
-                      value={selectedAvatar.framingPreset}
-                      onChange={e => {
-                        void handlePatchSelectedAvatar({
-                          framingPreset: e.target.value as FramingPreset,
-                        });
-                      }}
-                      className="w-full px-3 py-2 rounded-xl text-sm bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    >
-                      {FRAMING_PRESETS.map(preset => (
-                        <option key={preset} value={preset}>
-                          {FRAMING_PRESET_LABELS[preset]}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={framingSelectId}
+                        className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+                      >
+                        Framing preset
+                      </label>
+                      <select
+                        id={framingSelectId}
+                        value={selectedAvatar.framingPreset}
+                        onChange={e => {
+                          void handlePatchSelectedAvatar({
+                            framingPreset: e.target.value as FramingPreset,
+                          });
+                        }}
+                        className="w-full px-3 py-2 rounded-lg text-xs bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        {FRAMING_PRESETS.map(preset => (
+                          <option key={preset} value={preset}>
+                            {FRAMING_PRESET_LABELS[preset]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
-                  <div>
-                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-2">
-                      Preserve identity traits
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
                       {PRESERVE_TRAIT_OPTIONS.map(option => {
-                        const checked = Boolean(
+                        const mode = normalizeTraitMode(
                           selectedAvatar.preserveTraitsJson?.[option.key]
                         );
                         return (
-                          <label
+                          <div
                             key={option.key}
-                            className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none"
+                            className="flex items-center justify-between gap-2"
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={e => {
-                                void handlePatchSelectedAvatar({
-                                  preserveTraitsJson: {
-                                    ...selectedAvatar.preserveTraitsJson,
-                                    [option.key]: e.target.checked,
-                                  },
-                                });
-                              }}
-                              className="rounded border-slate-400 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 text-indigo-600 focus:ring-indigo-500"
-                            />
-                            <span>{option.label}</span>
-                          </label>
+                            <span className="text-xs text-slate-700 dark:text-slate-300">
+                              {option.label}
+                            </span>
+                            <div
+                              role="group"
+                              aria-label={`${option.label} trait mode`}
+                              className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 p-0.5"
+                            >
+                              {TRAIT_MODES.map(optionMode => {
+                                const selected = mode === optionMode;
+                                return (
+                                  <button
+                                    key={optionMode}
+                                    type="button"
+                                    aria-pressed={selected}
+                                    onClick={() => {
+                                      void handlePatchSelectedAvatar({
+                                        preserveTraitsJson: {
+                                          ...selectedAvatar.preserveTraitsJson,
+                                          [option.key]: optionMode,
+                                        },
+                                      });
+                                    }}
+                                    className={`px-2 py-1 rounded-md text-xs font-medium transition-colors ${
+                                      selected
+                                        ? optionMode === 'remove'
+                                          ? 'bg-rose-600 text-white shadow-sm'
+                                          : optionMode === 'keep'
+                                            ? 'bg-emerald-600 text-white shadow-sm'
+                                            : 'bg-slate-700 text-white shadow-sm'
+                                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                                    }`}
+                                  >
+                                    {TRAIT_MODE_LABELS[optionMode]}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
                         );
                       })}
                     </div>
-                  </div>
-                </div>
-              </div>
 
-              {/* Add Photos (5-Path Intake Panel) */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Traits on <strong>Auto</strong> stay quiet. Only overrides appear above the grid.
+                    </p>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            </div>
+          </div>
+
+          {/* Reference Pool Tab */}
+          <Tabs.Content value="references" className="space-y-4 outline-none">
+            {referencePhotos.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-5 space-y-4">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
                     Add Reference Photos
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Add 1–3 clear photos (straight-on and slight head turns) from uploads, clipboard paste, webcam, or your YouTube channel.
+                    Add 1–3 clear photos (straight-on and slight head turns) to anchor identity in thumbnails and expressions.
                   </p>
                 </div>
-
-                <AvatarAngleGuide
-                  coveredAngles={selectedAvatar.photos.map(p => p.angle)}
-                  defaultOpen={selectedAvatar.photos.length === 0}
-                />
-
+                <AvatarAngleGuide coveredAngles={[]} defaultOpen={true} />
                 <AvatarIntakePanel
                   avatarId={selectedAvatar.id}
-                  remainingSlots={Math.max(
-                    0,
-                    GENEROUS_PHOTO_CAP - selectedAvatar.photos.length
-                  )}
+                  remainingSlots={remainingRefSlots}
                   disabled={isDeletingAvatar}
                   isInternalDragActive={isSortingPhotos}
                   onPhotoAdded={handlePhotoAdded}
                 />
               </div>
-
-              {/* Photo Management Grid */}
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                    Avatar Photos ({selectedAvatar.photos.length})
-                  </h2>
-                  {selectedAvatar.photos.length > 1 && (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Drag the grip handle to reorder — the first photo is automatically your Primary.
-                    </p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span>
+                    <strong className="text-slate-800 dark:text-slate-200 tabular-nums">
+                      {activeReferenceCount} of {referencePhotos.length}
+                    </strong>{' '}
+                    active in generation · Click any photo to inspect or edit Angle &amp; Expression.
+                  </span>
+                  {referencePhotos.length > 1 && (
+                    <span>
+                      Drag to reorder — first photo is Image 1 (Primary anchor).
+                    </span>
                   )}
                 </div>
 
-                {selectedAvatar.photos.length === 0 ? (
-                  <div className="py-8 text-center rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-sm text-slate-500 dark:text-slate-400">
-                    No photos attached yet. Add at least one photo above to use this avatar in thumbnail generation.
-                  </div>
-                ) : (
-                  <DragDropProvider
-                    onDragStart={() => setIsSortingPhotos(true)}
-                    onDragEnd={handlePhotoDragEnd}
-                  >
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-                      {selectedAvatar.photos.map((photo, index) => (
+                <DragDropProvider
+                  onDragStart={() => setIsSortingPhotos(true)}
+                  onDragEnd={handlePhotoDragEnd}
+                >
+                  <div className="@container/avatars">
+                    <div className="grid grid-cols-2 @xl/avatars:grid-cols-3 @3xl/avatars:grid-cols-4 @5xl/avatars:grid-cols-5 gap-3 @md/avatars:gap-4">
+                      {referencePhotos.map((photo, index) => (
                         <SortableAvatarPhotoCard
                           key={photo.id}
                           avatarId={selectedAvatar.id}
                           avatarName={selectedAvatar.name}
                           photo={photo}
                           index={index}
-                          totalPhotos={selectedAvatar.photos.length}
+                          totalPhotos={referencePhotos.length}
                           isPhotoBusy={Boolean(busyPhotoIds[photo.id])}
                           onInspect={setLightboxPhotoId}
+                          onBeautyStudio={setBeautyStudioPhotoId}
                           onRegisterInspectTrigger={registerInspectTrigger}
                           onUpdatePhoto={(aid, pid, patch) => {
                             void handleUpdatePhoto(aid, pid, patch);
@@ -1327,20 +1645,293 @@ export const AvatarsPage: React.FC = () => {
                           }}
                         />
                       ))}
-                    </div>
-                  </DragDropProvider>
-                )}
-              </div>
-            </>
-          )}
-        </section>
-      </div>
 
+                      {/* Trailing + Add Photos tile (Q1: Button + Tile) */}
+                      {remainingRefSlots > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAddPhotosDialogOpen(true)}
+                          disabled={isDeletingAvatar}
+                          className="aspect-square rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 bg-slate-50/60 dark:bg-slate-900/40 hover:bg-indigo-500/5 flex flex-col items-center justify-center gap-1.5 text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors disabled:opacity-50"
+                        >
+                          <Plus className="w-6 h-6" aria-hidden="true" />
+                          <span className="text-xs font-medium">Add Photos</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </DragDropProvider>
+              </>
+            )}
+          </Tabs.Content>
+
+          {/* Expression Studio Tab (forceMount keeps polling alive across tab switches) */}
+          <Tabs.Content
+            value="expressions"
+            forceMount
+            className="outline-none data-[state=inactive]:hidden"
+          >
+            <ExpressionPackGrid
+              avatarId={selectedAvatar.id}
+              photos={galleryPhotos}
+              hasSourcePhotos={activeReferenceCount > 0}
+              activeReferenceCount={activeReferenceCount}
+              onPhotosRefresh={() => {
+                void loadAvatars({ isRefresh: true, preserveError: true });
+              }}
+              onInspectPhoto={setLightboxPhotoId}
+              onOpenBeautyStudio={setBeautyStudioPhotoId}
+              onMoveToReference={photoId => {
+                void handleUpdatePhoto(selectedAvatar.id, photoId, {
+                  pool: 'reference',
+                });
+              }}
+              onDeletePhoto={photoId => {
+                void handleDeletePhoto(selectedAvatar.id, photoId);
+              }}
+              onJobStateChange={setExprJobState}
+            />
+          </Tabs.Content>
+        </Tabs.Root>
+      )}
+
+      {/* Create Avatar Dialog */}
+      <Dialog.Root open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[100] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <Dialog.Title className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                New Face Avatar
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="Close create avatar dialog"
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <Dialog.Description className="sr-only">
+              Create a new face avatar profile to store reference photos and expression galleries.
+            </Dialog.Description>
+            <form onSubmit={handleCreateAvatar} className="space-y-4">
+              <div>
+                <label
+                  htmlFor={newAvatarInputId}
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                >
+                  New avatar name
+                </label>
+                <input
+                  id={newAvatarInputId}
+                  type="text"
+                  value={newAvatarName}
+                  onChange={e => setNewAvatarName(e.target.value)}
+                  maxLength={MAX_AVATAR_NAME_LENGTH}
+                  placeholder="e.g. Main Host"
+                  className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+                  >
+                    Cancel
+                  </button>
+                </Dialog.Close>
+                <button
+                  type="submit"
+                  disabled={newAvatarName.trim().length === 0 || isCreating}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                >
+                  {isCreating && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  )}
+                  Create Avatar
+                </button>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Add Photos Dialog */}
+      {selectedAvatar && (
+        <Dialog.Root
+          open={addPhotosDialogOpen}
+          onOpenChange={setAddPhotosDialogOpen}
+        >
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[100] w-[calc(100%-2rem)] max-w-2xl max-h-[85vh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <Dialog.Title className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                    Add Reference Photos
+                  </Dialog.Title>
+                  <Dialog.Description className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {`${formatPhotoCount(referencePhotos.length)} saved · ${remainingRefSlots} slots remaining for ${selectedAvatar.name}.`}
+                  </Dialog.Description>
+                </div>
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    aria-label="Close add photos dialog"
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </Dialog.Close>
+              </div>
+              <AvatarAngleGuide
+                coveredAngles={referencePhotos.map(p => p.angle)}
+                defaultOpen={false}
+              />
+              <AvatarIntakePanel
+                avatarId={selectedAvatar.id}
+                remainingSlots={remainingRefSlots}
+                disabled={isDeletingAvatar}
+                isInternalDragActive={false}
+                onPhotoAdded={photo => {
+                  handlePhotoAdded(photo);
+                }}
+              />
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      )}
+
+      {/* Rename Avatar Dialog */}
+      {selectedAvatar && (
+        <Dialog.Root open={renameDialogOpen} onOpenChange={setRenameDialogOpen}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[100] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <Dialog.Title className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                  Rename Avatar
+                </Dialog.Title>
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    aria-label="Close rename avatar dialog"
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </Dialog.Close>
+              </div>
+              <Dialog.Description className="sr-only">
+                Change the display name for this face avatar.
+              </Dialog.Description>
+              <form onSubmit={handleRenameSubmit} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor={editNameInputId}
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5"
+                  >
+                    Avatar name
+                  </label>
+                  <input
+                    id={editNameInputId}
+                    type="text"
+                    value={editName}
+                    onChange={e => setEditName(e.target.value)}
+                    maxLength={MAX_AVATAR_NAME_LENGTH}
+                    className="w-full px-3 py-2 rounded-lg text-sm bg-slate-50 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Dialog.Close asChild>
+                    <button
+                      type="button"
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  </Dialog.Close>
+                  <button
+                    type="submit"
+                    disabled={editName.trim().length === 0}
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                  >
+                    Save Name
+                  </button>
+                </div>
+              </form>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      )}
+
+      {/* Delete Avatar Confirmation Dialog */}
+      {selectedAvatar && (
+        <Dialog.Root open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[100] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
+              <Dialog.Title className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Delete &ldquo;{selectedAvatar.name}&rdquo;?
+              </Dialog.Title>
+              <Dialog.Description className="text-sm text-slate-600 dark:text-slate-400">
+                This permanently removes this avatar along with its reference photos and expression gallery.
+              </Dialog.Description>
+              <div className="flex justify-end gap-2">
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    disabled={isDeletingAvatar}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                </Dialog.Close>
+                <button
+                  type="button"
+                  disabled={isDeletingAvatar}
+                  onClick={() => {
+                    void handleDeleteSelectedAvatar();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
+                >
+                  {isDeletingAvatar && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  )}
+                  Confirm Delete
+                </button>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      )}
+
+      {/* Beauty Studio Modal */}
+      {selectedAvatar && (
+        <AvatarEditorModal
+          open={beautyStudioPhotoId !== null}
+          avatar={selectedAvatar}
+          initialPhotoId={beautyStudioPhotoId}
+          onOpenChange={nextOpen => {
+            if (!nextOpen) {
+              setBeautyStudioPhotoId(null);
+            }
+          }}
+          onPhotoBaked={handlePhotoAdded}
+          onRecipeSaved={applyUpdatedAvatarSettings}
+        />
+      )}
+
+      {/* Pool-Scoped Lightbox Inspector */}
       {selectedAvatar && (
         <AvatarPhotoLightbox
           open={lightboxIndex >= 0}
           avatarName={selectedAvatar.name}
-          photos={selectedAvatar.photos}
+          photos={lightboxPhotos}
           currentIndex={Math.max(0, lightboxIndex)}
           busyPhotoIds={busyPhotoIds}
           onOpenChange={nextOpen => {
@@ -1349,7 +1940,7 @@ export const AvatarsPage: React.FC = () => {
             }
           }}
           onNavigate={nextIndex => {
-            const target = selectedAvatar.photos[nextIndex];
+            const target = lightboxPhotos[nextIndex];
             if (target) {
               setLightboxPhotoId(target.id);
             }
@@ -1358,6 +1949,7 @@ export const AvatarsPage: React.FC = () => {
             handleUpdatePhoto(selectedAvatar.id, photoId, input)
           }
           onDeletePhoto={photoId => handleDeletePhoto(selectedAvatar.id, photoId)}
+          onOpenBeautyStudio={photoId => setBeautyStudioPhotoId(photoId)}
           onCloseRestoreFocus={handleLightboxCloseRestoreFocus}
         />
       )}

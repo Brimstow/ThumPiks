@@ -100,6 +100,11 @@ function makePhotoRecord(
     qualityScore: overrides.qualityScore ?? 0.9,
     isPrimary: overrides.isPrimary ?? true,
     sortOrder: overrides.sortOrder ?? 0,
+    pool: overrides.pool ?? 'reference',
+    isActiveReference: overrides.isActiveReference ?? true,
+    customLabel: overrides.customLabel ?? null,
+    customPrompt: overrides.customPrompt ?? null,
+    modelLabel: overrides.modelLabel ?? null,
     createdAt: overrides.createdAt ?? new Date('2026-01-01T00:00:00.000Z'),
   };
 }
@@ -335,7 +340,7 @@ describe('FaceAvatarRepository', () => {
 
     expect(mocks.faceAvatarPhoto.updateMany).toHaveBeenNthCalledWith(1, {
       where: { id: 'p2', avatarId: 'av-1' },
-      data: { sortOrder: 0, isPrimary: true },
+      data: { sortOrder: 0, isPrimary: true, isActiveReference: true },
     });
     expect(mocks.faceAvatarPhoto.updateMany).toHaveBeenNthCalledWith(2, {
       where: { id: 'p1', avatarId: 'av-1' },
@@ -1317,6 +1322,7 @@ describe('FaceAvatarService', () => {
           angle: 'three_quarter_left',
           expression: 'excited',
           isPrimary: true,
+          isActiveReference: true,
           sortOrder: 1,
         },
         expect.anything()
@@ -1354,7 +1360,8 @@ describe('FaceAvatarService', () => {
       );
       expect(mocks.listPhotosByAvatar).toHaveBeenCalledWith(
         'avatar-1',
-        expect.anything()
+        expect.anything(),
+        'reference'
       );
       expect(mocks.updatePhoto).toHaveBeenNthCalledWith(
         1,
@@ -1374,7 +1381,7 @@ describe('FaceAvatarService', () => {
         3,
         'p3',
         'avatar-1',
-        { isPrimary: true, sortOrder: 0 },
+        { isPrimary: true, isActiveReference: true, sortOrder: 0 },
         expect.anything()
       );
     });
@@ -1415,7 +1422,8 @@ describe('FaceAvatarService', () => {
       );
       expect(mocks.listPhotosByAvatar).toHaveBeenCalledWith(
         'avatar-1',
-        expect.anything()
+        expect.anything(),
+        'reference'
       );
       expect(mocks.reorderPhotos).toHaveBeenCalledWith(
         'avatar-1',

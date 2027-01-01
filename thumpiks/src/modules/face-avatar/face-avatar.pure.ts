@@ -1,4 +1,6 @@
 import {
+  CUSTOM_EXPRESSION_MAX_LEN,
+  CUSTOM_LABEL_MAX_LEN,
   FaceAvatarValidationError,
   MAX_IMAGE_DIMENSION_PX,
   MIN_CROP_PX,
@@ -11,6 +13,7 @@ import {
   type PreserveTraits,
   type SelectedAvatarPhoto,
   type SharpCropRegion,
+  type TraitMode,
 } from './types';
 
 const C0_CONTROL_MAX = 0x1f;
@@ -58,26 +61,61 @@ const FRAMING_DIRECTIVES: Readonly<Record<FramingPreset, string>> = {
     'Frame subject with 35mm creator vlog perspective, energetic close-to-camera presence.',
 };
 
-const TRAIT_DIRECTIVES: ReadonlyArray<readonly [keyof PreserveTraits, string]> =
+const ZERO_WIDTH_AND_BIDI_RE =
+  /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+const UNICODE_TAG_RE = /[\u{E0000}-\u{E007F}]/gu;
+
+const TRAIT_DIRECTIVES: ReadonlyArray<
+  readonly [keyof PreserveTraits, { keep: string; remove: string }]
+> = [
   [
-    [
-      'keepGlasses',
-      'Preserve the subject wearing their exact glasses without removing or distorting frames.',
-    ],
-    [
-      'keepFreckles',
-      'Preserve the subject natural freckles and skin character.',
-    ],
-    [
-      'keepFacialHair',
-      'Preserve the subject exact facial hair style and beard texture.',
-    ],
-    ['keepTattoos', 'Preserve any visible tattoos accurately.'],
-    [
-      'keepNaturalAge',
-      'Preserve natural skin texture, pores, and authentic age features without plastic airbrushing.',
-    ],
-  ];
+    'keepGlasses',
+    {
+      keep: 'Preserve the subject wearing their exact glasses without removing or distorting frames.',
+      remove:
+        'Clear, unobstructed bare eyes, eyebrows, and smooth bare nose bridge without eyewear.',
+    },
+  ],
+  [
+    'keepFreckles',
+    {
+      keep: 'Preserve the subject natural freckles and skin character.',
+      remove:
+        'Even, clear complexion with smooth natural skin tone across cheeks and nose.',
+    },
+  ],
+  [
+    'keepFacialHair',
+    {
+      keep: 'Preserve the subject exact facial hair style and beard texture from the primary reference.',
+      remove:
+        'Completely clean-shaven face with smooth, bare natural skin across the upper lip, chin, cheeks, and jawline.',
+    },
+  ],
+  [
+    'keepPiercings',
+    {
+      keep: 'Preserve the subject visible piercings and jewelry accurately.',
+      remove:
+        'Smooth, unpierced bare skin across ears, nose, lips, and eyebrows with natural skin contours.',
+    },
+  ],
+  [
+    'keepTattoos',
+    {
+      keep: 'Preserve any visible tattoos accurately.',
+      remove: 'Clear, unadorned natural skin without visible ink markings.',
+    },
+  ],
+  [
+    'keepNaturalAge',
+    {
+      keep: 'Preserve natural skin texture, pores, and authentic age features without plastic airbrushing.',
+      remove:
+        'Fresh, rested, gently smoothed youthful studio complexion while keeping authentic facial structure.',
+    },
+  ],
+];
 
 interface ResolvedPhotoCandidate {
   candidate: AvatarPhotoCandidate;
@@ -111,6 +149,53 @@ export function stripControlChars(value: string): string {
 
 export function sanitizeAvatarName(raw: string): string {
   return stripControlChars(raw).replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeShortText(raw: string, maxLen: number): string {
+  const normalized = raw
+    .normalize('NFKC')
+    .replace(ZERO_WIDTH_AND_BIDI_RE, '')
+    .replace(UNICODE_TAG_RE, '');
+  return stripControlChars(normalized)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
+
+export function sanitizeExpressionCue(raw: string): string {
+  return sanitizeShortText(raw, CUSTOM_EXPRESSION_MAX_LEN);
+}
+
+export function sanitizeCustomLabel(raw: string): string {
+  return sanitizeShortText(raw, CUSTOM_LABEL_MAX_LEN);
+}
+
+export function normalizeTraitMode(
+  value: boolean | TraitMode | undefined
+): TraitMode {
+  if (value === true || value === 'keep') {
+    return 'keep';
+  }
+  if (value === 'remove') {
+    return 'remove';
+  }
+  return 'auto';
+}
+
+export function isPhotoInReferencePool(
+  photo: Pick<AvatarPhotoCandidate, 'pool' | 'sourceType'>
+): boolean {
+  if (photo.pool !== undefined) {
+    return photo.pool === 'reference';
+  }
+  return photo.sourceType !== 'expression_pack';
+}
+
+export function isPhotoActiveReference(
+  photo: Pick<AvatarPhotoCandidate, 'pool' | 'sourceType' | 'isActiveReference'>
+): boolean {
+  return isPhotoInReferencePool(photo) && photo.isActiveReference !== false;
 }
 
 function resolvePhotoUrl(photo: AvatarPhotoCandidate): string | null {
@@ -219,6 +304,9 @@ function toValidCandidates(
 ): ResolvedPhotoCandidate[] {
   const valid: ResolvedPhotoCandidate[] = [];
   for (const candidate of photos) {
+    if (!isPhotoActiveReference(candidate)) {
+      continue;
+    }
     const url = resolvePhotoUrl(candidate);
     if (url !== null) {
       valid.push({ candidate, url });
@@ -336,12 +424,15 @@ export function recipeToPromptDirectives(
     directives.push(FRAMING_DIRECTIVES[framingPreset]);
   }
 
-  for (const [traitKey, directive] of TRAIT_DIRECTIVES) {
-    if (
-      Object.prototype.hasOwnProperty.call(preserveTraits, traitKey) &&
-      preserveTraits[traitKey] === true
-    ) {
-      directives.push(directive);
+  for (const [traitKey, directivesByMode] of TRAIT_DIRECTIVES) {
+    if (!Object.prototype.hasOwnProperty.call(preserveTraits, traitKey)) {
+      continue;
+    }
+    const mode = normalizeTraitMode(preserveTraits[traitKey]);
+    if (mode === 'keep') {
+      directives.push(directivesByMode.keep);
+    } else if (mode === 'remove') {
+      directives.push(directivesByMode.remove);
     }
   }
 

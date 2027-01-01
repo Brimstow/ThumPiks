@@ -1086,23 +1086,29 @@ model FaceAvatar {
 }
 
 model FaceAvatarPhoto {
-  id               String     @id @default(uuid())
-  avatarId         String
-  sourceType       String
-  sourceAssetRefId String?
-  rawUrl           String
-  rawPublicId      String
-  bakedUrl         String?
-  bakedPublicId    String?
-  angle            String     @default("front")
-  expression       String     @default("neutral")
-  qualityScore     Float?
-  isPrimary        Boolean    @default(false)
-  sortOrder        Int        @default(0)
-  createdAt        DateTime   @default(now())
-  Avatar           FaceAvatar @relation(fields: [avatarId], references: [id], onDelete: Cascade)
+  id                String     @id @default(uuid())
+  avatarId          String
+  sourceType        String
+  sourceAssetRefId  String?
+  rawUrl            String
+  rawPublicId       String
+  bakedUrl          String?
+  bakedPublicId     String?
+  angle             String     @default("front")
+  expression        String     @default("neutral")
+  qualityScore      Float?
+  isPrimary         Boolean    @default(false)
+  sortOrder         Int        @default(0)
+  pool              String     @default("reference")
+  isActiveReference Boolean    @default(true)
+  customLabel       String?
+  customPrompt      String?
+  modelLabel        String?
+  createdAt         DateTime   @default(now())
+  Avatar            FaceAvatar @relation(fields: [avatarId], references: [id], onDelete: Cascade)
 
   @@index([avatarId, expression])
+  @@index([avatarId, pool])
 }
 
 model FaceExpressionJob {

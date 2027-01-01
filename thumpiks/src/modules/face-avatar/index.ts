@@ -14,6 +14,18 @@ export {
 } from './youtube-import.service';
 
 export {
+  ExpressionPackService,
+  getExpressionPackService,
+  setExpressionPackServiceForTest,
+  type PublicExpressionPackJob,
+} from './expression-pack.service';
+
+export {
+  ExpressionPackQueueService,
+  getExpressionPackQueue,
+} from './expression-pack.worker';
+
+export {
   AVATAR_ANGLES,
   EXPRESSION_TAGS,
   FRAMING_PRESETS,

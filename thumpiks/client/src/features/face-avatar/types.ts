@@ -23,9 +23,22 @@ export const EXPRESSION_TAGS = [
   'skeptical',
   'serious',
   'frustrated',
+  'custom',
 ] as const;
 
 export type ExpressionTag = (typeof EXPRESSION_TAGS)[number];
+
+export const PHOTO_POOLS = ['reference', 'gallery'] as const;
+
+export type PhotoPool = (typeof PHOTO_POOLS)[number];
+
+export const TRAIT_MODES = ['auto', 'keep', 'remove'] as const;
+
+export type TraitMode = (typeof TRAIT_MODES)[number];
+
+export const MAX_GALLERY_PHOTOS_PER_AVATAR = 50;
+export const CUSTOM_EXPRESSION_MAX_LEN = 120;
+export const CUSTOM_LABEL_MAX_LEN = 48;
 
 export const PHOTO_SOURCE_TYPES = [
   'upload',
@@ -40,11 +53,12 @@ export const PHOTO_SOURCE_TYPES = [
 export type PhotoSourceType = (typeof PHOTO_SOURCE_TYPES)[number];
 
 export interface PreserveTraits {
-  keepGlasses?: boolean;
-  keepFreckles?: boolean;
-  keepFacialHair?: boolean;
-  keepTattoos?: boolean;
-  keepNaturalAge?: boolean;
+  keepGlasses?: boolean | TraitMode;
+  keepFreckles?: boolean | TraitMode;
+  keepFacialHair?: boolean | TraitMode;
+  keepTattoos?: boolean | TraitMode;
+  keepNaturalAge?: boolean | TraitMode;
+  keepPiercings?: boolean | TraitMode;
 }
 
 export interface FaceAvatarPhotoRecord {
@@ -59,6 +73,10 @@ export interface FaceAvatarPhotoRecord {
   qualityScore?: number | null;
   isPrimary: boolean;
   sortOrder: number;
+  pool?: PhotoPool;
+  isActiveReference?: boolean;
+  customLabel?: string | null;
+  modelLabel?: string | null;
   createdAt: string;
 }
 
@@ -141,6 +159,9 @@ export interface UpdateAvatarPhotoInput {
   expression?: ExpressionTag;
   isPrimary?: boolean;
   sortOrder?: number;
+  pool?: PhotoPool;
+  isActiveReference?: boolean;
+  customLabel?: string | null;
 }
 
 export interface CommitYouTubeVideoInput {
@@ -152,4 +173,117 @@ export interface CommitYouTubeVideoInput {
 export interface AttachAvatarPhotoResponse {
   photo: FaceAvatarPhotoRecord;
   warnings: string[];
+}
+
+export const STUDIO_LOOK_IDS = [
+  'raw_pore_true',
+  'clean_studio',
+  'male_crisp',
+  'high_ctr_pop',
+  'soft_glam',
+] as const;
+
+export type StudioLookId = (typeof STUDIO_LOOK_IDS)[number];
+
+export interface SpotHealPoint {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface BakedBeautySkinControls {
+  smooth: number;
+  textureClarity: number;
+  deShine: number;
+  rednessBlemish: number;
+  darkCircles: number;
+  nasolabial: number;
+  warmth: number;
+  radiance: number;
+}
+
+export interface BakedBeautyEyesTeethControls {
+  eyeSparkle: number;
+  eyeBrighten: number;
+  teethWhiten: number;
+}
+
+export interface BakedBeautySculptControls {
+  jawlineSlim: number;
+  eyeEnlarge: number;
+  smileLift: number;
+  highCrown: number;
+}
+
+export interface BakedBeautyRecipe {
+  version: 1;
+  lookId: StudioLookId;
+  masterIntensity: number;
+  skin: BakedBeautySkinControls;
+  eyesAndTeeth: BakedBeautyEyesTeethControls;
+  sculpt: BakedBeautySculptControls;
+  spotHealsByPhotoId: Record<string, SpotHealPoint[]>;
+}
+
+export type ExpressionPackTier = 'standard' | 'pro';
+
+export const EXPRESSION_PACK_REACTIONS = [
+  'confident',
+  'excited',
+  'shocked',
+  'skeptical',
+  'serious',
+  'frustrated',
+] as const;
+
+export type ExpressionPackReaction = (typeof EXPRESSION_PACK_REACTIONS)[number];
+
+export type ExpressionSlotStatus =
+  | 'pending'
+  | 'processing'
+  | 'completed'
+  | 'failed';
+
+export type ExpressionSlotExpression = ExpressionPackReaction | 'custom';
+
+export interface ExpressionPackSlot {
+  expression: ExpressionSlotExpression;
+  status: ExpressionSlotStatus;
+  photoId?: string | null;
+  error?: string | null;
+  customLabel?: string | null;
+}
+
+export interface StartExpressionPackOptions {
+  tier?: ExpressionPackTier;
+  reactions?: ExpressionPackReaction[];
+  customPrompt?: string;
+  customLabel?: string;
+}
+
+export type ExpressionPackJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'partial'
+  | 'failed';
+
+export interface ExpressionPackJobRecord {
+  id: string;
+  avatarId: string;
+  status: ExpressionPackJobStatus;
+  slots: ExpressionPackSlot[];
+  creditsReserved: number;
+  creditsRefunded: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExpressionPackTierPricing {
+  tier: ExpressionPackTier;
+  label: string;
+  modelLabel: string;
+  creditsPerReaction: number;
+  totalCredits: number;
 }

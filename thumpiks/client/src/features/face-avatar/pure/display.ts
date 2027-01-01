@@ -5,6 +5,7 @@ import type {
   FaceAvatarPhotoRecord,
   FaceAvatarRecord,
   FramingPreset,
+  TraitMode,
 } from '../types';
 
 export const FRAMING_PRESET_LABELS: Record<FramingPreset, string> = {
@@ -28,7 +29,45 @@ export const EXPRESSION_LABELS: Record<ExpressionTag, string> = {
   skeptical: 'Skeptical',
   serious: 'Serious',
   frustrated: 'Frustrated',
+  custom: 'Custom',
 };
+
+export function isReferencePoolPhoto(
+  photo: Pick<FaceAvatarPhotoRecord, 'pool' | 'sourceType'>
+): boolean {
+  if (photo.pool !== undefined) {
+    return photo.pool === 'reference';
+  }
+  return photo.sourceType !== 'expression_pack';
+}
+
+export function isPhotoActiveForGeneration(
+  photo: Pick<FaceAvatarPhotoRecord, 'pool' | 'sourceType' | 'isActiveReference'>
+): boolean {
+  return isReferencePoolPhoto(photo) && photo.isActiveReference !== false;
+}
+
+export function normalizeTraitMode(
+  value: boolean | TraitMode | undefined
+): TraitMode {
+  if (value === true || value === 'keep') {
+    return 'keep';
+  }
+  if (value === 'remove') {
+    return 'remove';
+  }
+  return 'auto';
+}
+
+export function getPhotoExpressionLabel(
+  photo: Pick<FaceAvatarPhotoRecord, 'expression' | 'customLabel'>
+): string {
+  if (photo.expression === 'custom') {
+    const label = photo.customLabel?.trim();
+    return label && label.length > 0 ? label : 'Custom';
+  }
+  return EXPRESSION_LABELS[photo.expression];
+}
 
 export function getSafePhotoUrl(photo: FaceAvatarPhotoRecord): string | null {
   if (isSafeAssetUrl(photo.bakedUrl)) {
@@ -43,8 +82,14 @@ export function getSafePhotoUrl(photo: FaceAvatarPhotoRecord): string | null {
 export function getSafeAvatarPreviewUrl(
   avatar: FaceAvatarRecord
 ): string | null {
+  const refPhotos = avatar.photos.filter(isReferencePoolPhoto);
+  const pool = refPhotos.length > 0 ? refPhotos : avatar.photos;
   const primary =
-    avatar.photos.find(photo => photo.isPrimary) ?? avatar.photos[0] ?? null;
+    pool.find(photo => photo.isPrimary && isPhotoActiveForGeneration(photo)) ??
+    pool.find(photo => photo.isPrimary) ??
+    pool.find(isPhotoActiveForGeneration) ??
+    pool[0] ??
+    null;
   return primary ? getSafePhotoUrl(primary) : null;
 }
 
