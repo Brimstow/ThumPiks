@@ -1,20 +1,21 @@
 import { getPrisma } from '../../utils/prisma-factory';
-import { safeFetchBuffer, SafeUrlError } from '../../utils/safe-fetch.util';
+import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
+import {
+  ALLOWED_CLOUDINARY_HOST,
+  CLOUDINARY_ALLOWED_HOSTS,
+  classifyUpstreamFetchError,
+  hasNonStandardRasterExtension,
+  isUnsupportedFormatError,
+  resolveCloudinaryCloudNameFromEnv,
+  type ClassifyUpstreamFetchOptions,
+} from '../../utils/cloudinary-fetch.util';
 import { logger } from '../../utils/logger';
 
 export const MAX_COMBINED_FACE_REFS = 3;
 
-const HTTP_STATUS_MIN = 100;
 const HTTP_BAD_REQUEST = 400;
 const HTTP_NOT_FOUND = 404;
-const HTTP_TOO_MANY_REQUESTS = 429;
-const HTTP_SERVER_ERROR_MIN = 500;
-const HTTP_BAD_GATEWAY = 502;
-const HTTP_SERVICE_UNAVAILABLE = 503;
-const HTTP_GATEWAY_TIMEOUT = 504;
-const HTTP_STATUS_MAX = 599;
-const MAX_ERROR_CAUSE_DEPTH = 2;
 const MAX_ASSET_FETCH_BYTES = 10_485_760; // 10 MiB
 const ASSET_FETCH_TIMEOUT_MS = 10_000;
 const MIN_SAVED_OVERLAY_DIM = 16;
@@ -22,27 +23,40 @@ const MAX_DECODE_PASSES = 2;
 const SCHEME_DELIMITER_LEN = 3;
 const ASCII_PRINTABLE_MIN = 0x20;
 const ASCII_DEL = 0x7f;
-const ALLOWED_CLOUDINARY_HOST = 'res.cloudinary.com';
 const CLOUDINARY_IMAGE_UPLOAD_PATH_RE = /^\/[^/]+\/image\/upload\//;
 const CLOUDINARY_UPLOAD_SPLIT_RE = /^(\/[^/]+\/image\/upload\/)(.+)$/;
 const CLOUDINARY_SIGNED_DELIVERY_RE = /^s--[^/]+--\//;
 const CLOUDINARY_PNG_NORMALIZE_TRANSFORM = 'pg_1,f_png';
-const STANDARD_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
-  'jpg',
-  'jpeg',
-  'png',
-  'webp',
-]);
-const TIMEOUT_ERROR_CODES: ReadonlySet<string> = new Set([
-  'ETIMEDOUT',
-  'ECONNABORTED',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_HEADERS_TIMEOUT',
-  'UND_ERR_BODY_TIMEOUT',
-]);
-const CLOUDINARY_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
-  ALLOWED_CLOUDINARY_HOST,
-]);
+
+const ASSET_FETCH_ERROR_OPTIONS: ClassifyUpstreamFetchOptions = {
+  oversize: {
+    code: 'INVALID_ASSETS',
+    message:
+      'One or more saved reference assets exceed the maximum allowed file size.',
+  },
+  notFound: {
+    code: 'ASSET_NOT_FOUND',
+    message:
+      'One or more saved reference assets could not be found in storage.',
+  },
+  badRequest: {
+    code: 'INVALID_ASSETS',
+    message: 'Unable to load one or more saved reference assets.',
+  },
+  timeout: {
+    code: 'UPSTREAM_TIMEOUT',
+    message: 'Timed out loading a saved reference asset. Please try again.',
+  },
+  rateLimited: {
+    code: 'UPSTREAM_RATE_LIMITED',
+    message:
+      'Asset storage is temporarily rate limited. Please try again shortly.',
+  },
+  storageUnavailable: {
+    code: 'UPSTREAM_STORAGE_ERROR',
+    message: 'Asset storage is temporarily unavailable. Please try again.',
+  },
+};
 
 export class AssetReferenceError extends Error {
   readonly statusCode: number;
@@ -384,189 +398,15 @@ export function buildCloudinaryPngNormalizeUrl(
   return parsed.toString();
 }
 
-function hasNonStandardRasterExtension(validatedUrl: string): boolean {
-  try {
-    const { pathname } = new URL(validatedUrl);
-    const lastSegment = pathname.split('/').pop() ?? '';
-    const extMatch = /\.([a-z0-9]+)$/i.exec(lastSegment);
-    if (!extMatch?.[1]) {
-      return false;
-    }
-    return !STANDARD_RASTER_EXTENSIONS.has(extMatch[1].toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function isUnsupportedFormatError(err: unknown): boolean {
-  if (!(err instanceof Error)) {
-    return false;
-  }
-  return (
-    err.name === 'UnsupportedImageFormatError' ||
-    /^Unsupported image format\b/i.test(err.message)
-  );
-}
-
-interface ErrorLikeShape {
-  name?: unknown;
-  message?: unknown;
-  code?: unknown;
-  status?: unknown;
-  statusCode?: unknown;
-  cause?: unknown;
-}
-
-const TIMEOUT_ERROR_NAMES: ReadonlySet<string> = new Set([
-  'AbortError',
-  'TimeoutError',
-]);
-
-function matchesTimeoutFields(shape: ErrorLikeShape): boolean {
-  if (typeof shape.name === 'string' && TIMEOUT_ERROR_NAMES.has(shape.name)) {
-    return true;
-  }
-  if (typeof shape.code === 'string' && TIMEOUT_ERROR_CODES.has(shape.code)) {
-    return true;
-  }
-  return (
-    typeof shape.message === 'string' &&
-    /\b(?:timed?\s*out|timeout)\b/i.test(shape.message)
-  );
-}
-
-function isTimeoutError(err: unknown, depth = 0): boolean {
-  if (!err || typeof err !== 'object' || depth > MAX_ERROR_CAUSE_DEPTH) {
-    return false;
-  }
-  const shape = err as ErrorLikeShape;
-  if (matchesTimeoutFields(shape)) {
-    return true;
-  }
-  return shape.cause !== undefined && isTimeoutError(shape.cause, depth + 1);
-}
-
-function isValidHttpStatus(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= HTTP_STATUS_MIN &&
-    value <= HTTP_STATUS_MAX
-  );
-}
-
-function extractUpstreamHttpStatus(err: unknown): number | null {
-  if (!err || typeof err !== 'object' || err instanceof SafeUrlError) {
-    return null;
-  }
-  const shape = err as ErrorLikeShape;
-  if (isValidHttpStatus(shape.status)) {
-    return shape.status;
-  }
-  if (isValidHttpStatus(shape.statusCode)) {
-    return shape.statusCode;
-  }
-  if (typeof shape.message === 'string') {
-    const match =
-      /\b(?:failed to fetch url|http|status(?:\s+code)?)\s*[:(]?\s*([1-5]\d{2})\b/i.exec(
-        shape.message
-      );
-    if (match?.[1]) {
-      return Number(match[1]);
-    }
-  }
-  return null;
-}
-
-function classifySafeUrlFetchError(err: SafeUrlError): AssetReferenceError {
-  if (/exceeds maximum allowed size/i.test(err.message)) {
-    return new AssetReferenceError(
-      'One or more saved reference assets exceed the maximum allowed file size.',
-      HTTP_BAD_REQUEST,
-      'INVALID_ASSETS'
-    );
-  }
-  if (/unable to resolve|unable to reach/i.test(err.message)) {
-    return new AssetReferenceError(
-      'Asset storage is temporarily unavailable. Please try again.',
-      HTTP_BAD_GATEWAY,
-      'UPSTREAM_STORAGE_ERROR'
-    );
-  }
-  return new AssetReferenceError(
-    'Unable to load one or more saved reference assets.',
-    HTTP_BAD_REQUEST,
-    'INVALID_ASSETS'
-  );
-}
-
-function classifyUpstreamHttpStatus(
-  upstreamStatus: number
-): AssetReferenceError {
-  if (upstreamStatus === HTTP_TOO_MANY_REQUESTS) {
-    return new AssetReferenceError(
-      'Asset storage is temporarily rate limited. Please try again shortly.',
-      HTTP_SERVICE_UNAVAILABLE,
-      'UPSTREAM_RATE_LIMITED'
-    );
-  }
-  if (upstreamStatus === HTTP_NOT_FOUND) {
-    return new AssetReferenceError(
-      'One or more saved reference assets could not be found in storage.',
-      HTTP_NOT_FOUND,
-      'ASSET_NOT_FOUND'
-    );
-  }
-  if (
-    upstreamStatus >= HTTP_BAD_REQUEST &&
-    upstreamStatus < HTTP_SERVER_ERROR_MIN
-  ) {
-    return new AssetReferenceError(
-      'Unable to load one or more saved reference assets.',
-      HTTP_BAD_REQUEST,
-      'INVALID_ASSETS'
-    );
-  }
-  return new AssetReferenceError(
-    'Asset storage is temporarily unavailable. Please try again.',
-    HTTP_BAD_GATEWAY,
-    'UPSTREAM_STORAGE_ERROR'
-  );
-}
-
 function classifyAssetFetchError(err: unknown): AssetReferenceError {
   if (err instanceof AssetReferenceError) {
     return err;
   }
-  if (isTimeoutError(err)) {
-    return new AssetReferenceError(
-      'Timed out loading a saved reference asset. Please try again.',
-      HTTP_GATEWAY_TIMEOUT,
-      'UPSTREAM_TIMEOUT'
-    );
-  }
-  if (err instanceof SafeUrlError) {
-    return classifySafeUrlFetchError(err);
-  }
-
-  const message = err instanceof Error ? err.message : String(err);
-  if (/exceeds maximum allowed size|payload too large/i.test(message)) {
-    return new AssetReferenceError(
-      'One or more saved reference assets exceed the maximum allowed file size.',
-      HTTP_BAD_REQUEST,
-      'INVALID_ASSETS'
-    );
-  }
-
-  const upstreamStatus = extractUpstreamHttpStatus(err);
-  if (upstreamStatus !== null) {
-    return classifyUpstreamHttpStatus(upstreamStatus);
-  }
-
+  const classified = classifyUpstreamFetchError(err, ASSET_FETCH_ERROR_OPTIONS);
   return new AssetReferenceError(
-    'Asset storage is temporarily unavailable. Please try again.',
-    HTTP_BAD_GATEWAY,
-    'UPSTREAM_STORAGE_ERROR'
+    classified.message,
+    classified.statusCode,
+    classified.code
   );
 }
 
@@ -584,25 +424,6 @@ function assertMinimumOverlayDimensions(
       'INVALID_ASSET_IMAGE'
     );
   }
-}
-
-function nonEmptyOrNull(value: string | undefined): string | null {
-  const trimmed = value?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : null;
-}
-
-function resolveCloudinaryCloudNameFromEnv(
-  env: NodeJS.ProcessEnv = process.env
-): string | null {
-  const cloudinaryUrl = nonEmptyOrNull(env.CLOUDINARY_URL);
-  if (cloudinaryUrl) {
-    const match = /^cloudinary:\/\/[^:]+:[^@]+@([^/?#]+)/.exec(cloudinaryUrl);
-    const fromUrl = nonEmptyOrNull(match?.[1]);
-    if (fromUrl) {
-      return fromUrl;
-    }
-  }
-  return nonEmptyOrNull(env.CLOUDINARY_CLOUD_NAME);
 }
 
 function defaultFetchBuffer(url: string): Promise<Buffer> {

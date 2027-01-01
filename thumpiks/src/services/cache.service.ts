@@ -157,6 +157,13 @@ export class CacheService {
     );
   }
 
+  /**
+   * Public read-only readiness check for shared Redis quota/rate-limit stores.
+   */
+  isRedisReady(): boolean {
+    return this.canUseRedis();
+  }
+
   static getInstance(): CacheService {
     if (!CacheService.instance) {
       CacheService.instance = new CacheService();

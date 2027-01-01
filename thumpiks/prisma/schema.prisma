@@ -387,6 +387,9 @@ model User {
   // Review relations
   Review                                        Review?
   UserNotification                              UserNotification[]
+  // Face Avatar profiles (PR 1B)
+  FaceAvatar                                    FaceAvatar[]
+  FaceExpressionJob                             FaceExpressionJob[]
 }
 
 model VisionAnalysis {
@@ -469,12 +472,14 @@ model UserAsset {
   mimeType        String?
   width           Int?
   height          Int?
+  sortOrder       Int      @default(0)
   createdAt       DateTime @default(now())
   User            User     @relation(fields: [userId], references: [id])
 
   @@index([userId])
   @@index([type])
   @@index([createdAt])
+  @@index([userId, sortOrder])
 }
 
 model UserUrlHistory {
@@ -1057,4 +1062,65 @@ model AnalyticsEvent {
   @@index([timestamp(sort: Desc)])
   @@index([userId, timestamp(sort: Desc)])
   @@map("analytics_events")
+}
+
+// ============================================
+// FACE AVATAR PROFILES (PR 1B)
+// ============================================
+
+model FaceAvatar {
+  id                 String              @id @default(uuid())
+  userId             String
+  name               String
+  isDefault          Boolean             @default(false)
+  bakedRecipeJson    Json                @default("{}")
+  preserveTraitsJson Json                @default("{}")
+  framingPreset      String              @default("85mm_portrait")
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  User               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  photos             FaceAvatarPhoto[]
+  expressionJobs     FaceExpressionJob[]
+
+  @@index([userId, isDefault])
+}
+
+model FaceAvatarPhoto {
+  id               String     @id @default(uuid())
+  avatarId         String
+  sourceType       String
+  sourceAssetRefId String?
+  rawUrl           String
+  rawPublicId      String
+  bakedUrl         String?
+  bakedPublicId    String?
+  angle            String     @default("front")
+  expression       String     @default("neutral")
+  qualityScore     Float?
+  isPrimary        Boolean    @default(false)
+  sortOrder        Int        @default(0)
+  createdAt        DateTime   @default(now())
+  Avatar           FaceAvatar @relation(fields: [avatarId], references: [id], onDelete: Cascade)
+
+  @@index([avatarId, expression])
+}
+
+model FaceExpressionJob {
+  id              String     @id @default(uuid())
+  avatarId        String
+  userId          String
+  idempotencyKey  String?
+  status          String     @default("queued")
+  slotsJson       Json       @default("[]")
+  creditsReserved Int        @default(0)
+  creditsRefunded Int        @default(0)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  Avatar          FaceAvatar @relation(fields: [avatarId], references: [id], onDelete: Cascade)
+  User            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([avatarId])
+  @@index([userId, status])
+  @@index([userId, createdAt(sort: Desc)])
+  @@unique([userId, idempotencyKey])
 }

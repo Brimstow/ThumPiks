@@ -615,6 +615,63 @@ describe('SavedAssetPickerDrawer', () => {
     expect(uploadsTab).toHaveFocus();
     expect(await screen.findByRole('button', { name: /Host Smile/i })).toBeInTheDocument();
   });
+
+  it('calls onConfirm on Done when provided while Escape/X/backdrop call onClose, and falls back to onClose when onConfirm is omitted', async () => {
+    const onClose = jest.fn();
+    const onConfirm = jest.fn();
+    const faceRole = 'face' as const;
+
+    const { rerender } = render(
+      <SavedAssetPickerDrawer
+        isOpen
+        role={faceRole}
+        maxSelect={3}
+        selected={[]}
+        onSelect={jest.fn()}
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />
+    );
+    await screen.findByRole('button', { name: /Host Smile/i });
+
+    // Done invokes onConfirm, not onClose
+    fireEvent.click(screen.getByRole('button', { name: /^Done$/i }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // X button invokes onClose, not onConfirm
+    fireEvent.click(screen.getByRole('button', { name: /Close saved asset picker/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    // Escape invokes onClose, not onConfirm
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    // Backdrop click invokes onClose, not onConfirm
+    const backdrop = screen.getByRole('dialog').parentElement;
+    expect(backdrop).not.toBeNull();
+    fireEvent.mouseDown(backdrop!);
+    fireEvent.click(backdrop!);
+    expect(onClose).toHaveBeenCalledTimes(3);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    // Without onConfirm, Done falls back to onClose (backward-compatible)
+    onClose.mockClear();
+    rerender(
+      <SavedAssetPickerDrawer
+        isOpen
+        role={faceRole}
+        maxSelect={3}
+        selected={[]}
+        onSelect={jest.fn()}
+        onClose={onClose}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /^Done$/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('CreateThumbnail saved asset integration', () => {

@@ -3,6 +3,7 @@ import { AuthRequest } from '../../types/auth';
 import {
   getAssets,
   uploadAsset,
+  reorderAssets,
   deleteAsset,
   recategorizeAsset,
   getStorageUsage,
@@ -27,6 +28,9 @@ router.use(authenticateToken);
 router.post('/', userUploadRateLimit, (req, res) =>
   uploadAsset(req as AuthRequest, res)
 );
+
+// PATCH /api/user-assets/reorder — atomically reorder user assets (registered before /:id)
+router.patch('/reorder', (req, res) => reorderAssets(req as AuthRequest, res));
 
 // PATCH /api/user-assets/:id/recategorize — recategorize an asset
 router.patch('/:id/recategorize', (req, res) =>

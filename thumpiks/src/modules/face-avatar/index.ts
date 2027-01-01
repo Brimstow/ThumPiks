@@ -1,0 +1,32 @@
+export { default as faceAvatarRoutes } from './face-avatar.routes';
+
+export {
+  FaceAvatarService,
+  getFaceAvatarService,
+  setFaceAvatarServiceForTest,
+} from './face-avatar.service';
+
+export {
+  YouTubeImportService,
+  getYouTubeImportService,
+  setYouTubeImportServiceForTest,
+  type YouTubeChannelPreviewResult,
+} from './youtube-import.service';
+
+export {
+  AVATAR_ANGLES,
+  EXPRESSION_TAGS,
+  FRAMING_PRESETS,
+  FaceAvatarConflictError,
+  FaceAvatarError,
+  FaceAvatarLimitError,
+  FaceAvatarNotFoundError,
+  FaceAvatarValidationError,
+  isValidExpressionTag,
+  isValidFramingPreset,
+  type AvatarAngle,
+  type ExpressionTag,
+  type FramingPreset,
+  type PreserveTraits,
+  type ResolvedAvatarForGeneration,
+} from './types';

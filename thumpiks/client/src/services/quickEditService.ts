@@ -117,6 +117,55 @@ export async function recategorizeAsset(
   return data.asset;
 }
 
+export interface ReorderUserAssetsError extends Error {
+  code?: string;
+  status?: number;
+}
+
+export async function reorderUserAssets(
+  assetIds: string[]
+): Promise<UserAsset[]> {
+  const res = await authPatch('/api/user-assets/reorder', { assetIds });
+  if (!res.ok) {
+    const body: unknown = await res.json().catch(() => null);
+    const message =
+      typeof body === 'object' &&
+      body !== null &&
+      'error' in body &&
+      typeof (body as { error?: unknown }).error === 'string' &&
+      (body as { error: string }).error.trim().length > 0
+        ? (body as { error: string }).error.trim()
+        : 'Failed to reorder uploads. Please try again.';
+    const code =
+      typeof body === 'object' &&
+      body !== null &&
+      'code' in body &&
+      typeof (body as { code?: unknown }).code === 'string' &&
+      (body as { code: string }).code.trim().length > 0
+        ? (body as { code: string }).code.trim()
+        : undefined;
+    const error: ReorderUserAssetsError = new Error(message);
+    error.status = res.status;
+    if (code) {
+      error.code = code;
+    }
+    throw error;
+  }
+
+  const data: unknown = await res.json().catch(() => {
+    throw new Error('Failed to reorder uploads. Please try again.');
+  });
+  if (
+    typeof data !== 'object' ||
+    data === null ||
+    !('assets' in data) ||
+    !Array.isArray((data as { assets?: unknown }).assets)
+  ) {
+    throw new Error('Failed to reorder uploads. Please try again.');
+  }
+  return (data as { assets: UserAsset[] }).assets;
+}
+
 export async function recategorizeThumbnail(
   id: string,
   platform: 'youtube' | 'tiktok' | 'instagram' | 'twitter'

@@ -1243,5 +1243,26 @@ describe('CacheService', () => {
         expect(fakeRedis.get).toHaveBeenCalledWith('rl:fallback');
       });
     });
+
+    it('exposes accurate isRedisReady() status across disabled, connecting, ready, and closed states', async () => {
+      await withProductionEnv('false', async ({ isolatedCache }) => {
+        expect(isolatedCache.isRedisReady()).toBe(false);
+      });
+
+      await withProductionEnv('true', async ({ fakeRedis, isolatedCache }) => {
+        // Connecting initially -> false
+        expect(isolatedCache.isRedisReady()).toBe(false);
+
+        // Ready -> true
+        fakeRedis.status = 'ready';
+        fakeRedis.emit('ready');
+        expect(isolatedCache.isRedisReady()).toBe(true);
+
+        // Closed -> false
+        fakeRedis.status = 'close';
+        fakeRedis.emit('close');
+        expect(isolatedCache.isRedisReady()).toBe(false);
+      });
+    });
   });
 });

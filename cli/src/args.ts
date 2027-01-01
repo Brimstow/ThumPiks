@@ -8,10 +8,15 @@ import {
   type ThumbnailStyle,
 } from './constants.js';
 import { CliError } from './errors.js';
+import { sanitizeTerminalText } from './sanitize.js';
 import {
   VALID_ASSET_TYPES,
   type CliAssetType,
 } from './commands/assets.js';
+import {
+  EXPRESSION_TAGS,
+  type CliExpressionTag,
+} from './commands/avatars.js';
 
 export interface GlobalFlags {
   json: boolean;
@@ -54,6 +59,12 @@ export type ParsedCommand =
     }
   | {
       kind: 'command';
+      command: 'avatars list';
+      global: GlobalFlags;
+      options: Record<string, never>;
+    }
+  | {
+      kind: 'command';
       command: 'generate';
       global: GlobalFlags;
       options: {
@@ -68,6 +79,8 @@ export type ParsedCommand =
         faces?: string[];
         faceAssets?: string[];
         brandPhotos?: string[];
+        avatar?: string;
+        expression?: CliExpressionTag;
         logo?: string;
         logoAsset?: string;
         screenshot?: string;
@@ -174,6 +187,7 @@ Commands:
   brand-kits list                        List your brand kit settings
   assets list [--type face|background|logo|other]
                                          List saved user assets (optionally filtered by type)
+  avatars list                           List saved face avatars
   generate --prompt <text> [options]     Generate 1..4 thumbnail variants (layered by default)
     --prompt <text>                      1..1000 character concept or video brief
     --variants <1-4>                     Number of variants (default: 1)
@@ -184,6 +198,8 @@ Commands:
     --face <path>                        Subject face reference (repeatable, max 3 combined)
     --face-asset <id>                    Saved face asset ID (repeatable, max 3 combined)
     --brand-photo <id>                   Saved brand photo asset ID (repeatable, max 3 combined)
+    --avatar <id|name>                   Saved face avatar ID or display name
+    --expression <tag>                   Avatar expression (${EXPRESSION_TAGS.join('|')}; requires --avatar)
     --logo <path>                        Crisp brand logo PNG/JPG/WebP/SVG (max 5 MiB)
     --logo-asset <id>                    Saved logo asset ID (mutually exclusive with --logo)
     --screenshot <path>                  Crisp UI screenshot PNG/JPG/WebP (max 5 MiB)
@@ -310,6 +326,44 @@ function normalizeAssetId(raw: string, flagName: string): string {
   if (/\s/.test(trimmed)) {
     throw new CliError(
       `\`${flagName}\` asset ID must not contain whitespace.`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  return trimmed;
+}
+
+function normalizeAvatarRef(raw: string): string {
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new CliError(
+      '`--avatar` value must not contain control characters.',
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliError('`--avatar` requires a non-empty avatar ID or name.', {
+      code: 'INVALID_ASSETS',
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  if (trimmed.length > MAX_ASSET_ID_LENGTH) {
+    throw new CliError(
+      `\`--avatar\` value must be at most ${MAX_ASSET_ID_LENGTH} characters.`,
+      {
+        code: 'INVALID_ASSETS',
+        exitCode: EXIT_CODES.USAGE,
+      }
+    );
+  }
+  if (trimmed.startsWith('-')) {
+    throw new CliError(
+      `\`--avatar\` value cannot start with "-" (got "${trimmed}").`,
       {
         code: 'INVALID_ASSETS',
         exitCode: EXIT_CODES.USAGE,
@@ -833,6 +887,28 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     };
   }
 
+  if (primary === 'avatars') {
+    if (secondary !== 'list') {
+      throw new CliError(
+        `Unknown avatars subcommand: "${secondary ?? ''}". Expected list.`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    const sub = parseStrict(dropLeadingPositionals(restAfterGlobal, 2), {});
+    if (sub.positionals.length > 0) {
+      throw new CliError(
+        `Unexpected argument for \`avatars list\`: "${sub.positionals[0]}"`,
+        { code: 'INVALID_ARGUMENTS', exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    return {
+      kind: 'command',
+      command: 'avatars list',
+      global,
+      options: {},
+    };
+  }
+
   if (primary === 'generate') {
     const rawSubArgs = dropLeadingPositionals(restAfterGlobal, 1);
     const { brandKit, remaining: afterBrand } = extractBrandKitFlag(rawSubArgs);
@@ -847,6 +923,8 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       'idempotency-key': { type: 'string' },
       'face-asset': { type: 'string', multiple: true },
       'brand-photo': { type: 'string', multiple: true },
+      avatar: { type: 'string' },
+      expression: { type: 'string' },
       logo: { type: 'string' },
       'logo-asset': { type: 'string' },
       screenshot: { type: 'string' },
@@ -909,10 +987,48 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
       getStringArrayFlag(sub.values, 'brand-photo'),
       '--brand-photo'
     );
+    const rawAvatar = getStringFlag(sub.values, 'avatar');
+    const avatar =
+      rawAvatar !== undefined ? normalizeAvatarRef(rawAvatar) : undefined;
+
+    const rawExpression = getStringFlag(sub.values, 'expression');
+    let expression: CliExpressionTag | undefined;
+    if (rawExpression !== undefined) {
+      const normalizedExpr = rawExpression.trim().toLowerCase();
+      if (!(EXPRESSION_TAGS as readonly string[]).includes(normalizedExpr)) {
+        throw new CliError(
+          `Invalid --expression "${sanitizeTerminalText(rawExpression)}". Expected one of: ${EXPRESSION_TAGS.join(', ')}.`,
+          {
+            code: 'INVALID_ASSETS',
+            exitCode: EXIT_CODES.USAGE,
+          }
+        );
+      }
+      if (!avatar) {
+        throw new CliError(
+          '`--expression` requires `--avatar <id|name>`.',
+          {
+            code: 'INVALID_ASSETS',
+            exitCode: EXIT_CODES.USAGE,
+          }
+        );
+      }
+      expression = normalizedExpr as CliExpressionTag;
+    }
+
     const totalFaceRefs = faces.length + faceAssets.length + brandPhotos.length;
     if (totalFaceRefs > 3) {
       throw new CliError(
         `At most 3 total face references are allowed across --face, --face-asset, and --brand-photo (got ${totalFaceRefs}).`,
+        {
+          code: 'INVALID_ASSETS',
+          exitCode: EXIT_CODES.USAGE,
+        }
+      );
+    }
+    if (avatar && totalFaceRefs >= 3) {
+      throw new CliError(
+        `Cannot combine \`--avatar\` with ${totalFaceRefs} explicit face references (--face / --face-asset / --brand-photo). At most 2 explicit face references are allowed alongside \`--avatar\`.`,
         {
           code: 'INVALID_ASSETS',
           exitCode: EXIT_CODES.USAGE,
@@ -981,6 +1097,8 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ...(faces.length > 0 ? { faces } : {}),
         ...(faceAssets.length > 0 ? { faceAssets } : {}),
         ...(brandPhotos.length > 0 ? { brandPhotos } : {}),
+        ...(avatar ? { avatar } : {}),
+        ...(expression ? { expression } : {}),
         ...(logo ? { logo } : {}),
         ...(logoAsset ? { logoAsset } : {}),
         ...(screenshot ? { screenshot } : {}),

@@ -102,6 +102,15 @@ import {
   type ResolvedSavedAssets,
   type SavedAssetIdsInput,
 } from '../user-asset';
+import {
+  EXPRESSION_TAGS,
+  FaceAvatarError,
+  FaceAvatarValidationError,
+  getFaceAvatarService,
+  isValidExpressionTag,
+  type ExpressionTag,
+  type ResolvedAvatarForGeneration,
+} from '../face-avatar';
 
 export interface BrandPromptContext {
   channelName?: string | null;
@@ -116,6 +125,8 @@ export interface GenerateVariantAssetsInput {
   faces?: unknown;
   faceAssetIds?: unknown;
   brandPhotoIds?: unknown;
+  avatarId?: unknown;
+  expression?: unknown;
   logo?: unknown;
   logoAssetId?: unknown;
   screenshot?: unknown;
@@ -127,6 +138,8 @@ export interface ValidatedVariantAssets {
   faces: string[];
   faceAssetIds?: string[];
   brandPhotoIds?: string[];
+  avatarId?: string;
+  expression?: ExpressionTag;
   logo?: string;
   logoAssetId?: string;
   screenshot?: string;
@@ -245,6 +258,12 @@ export interface GenerateVariantsDeps {
     userId: string,
     input: SavedAssetIdsInput
   ) => Promise<ResolvedSavedAssets>;
+  resolveAvatar?: (
+    userId: string,
+    avatarId: string,
+    expression?: ExpressionTag,
+    maxPhotos?: number
+  ) => Promise<ResolvedAvatarForGeneration>;
   unitCost?: number;
   idempotencyKey?: string;
   idempotencyKeyPresent?: boolean;
@@ -256,6 +275,9 @@ const MIN_VARIANTS = 1;
 const MAX_VARIANTS = 4;
 const MAX_CONCURRENT_VARIANTS = 2;
 const MAX_BRAND_BLOCK_LENGTH = 350;
+const MAX_AVATAR_DIRECTIVES_BLOCK_LENGTH = 600;
+const AVATAR_DIRECTIVES_PREFIX = '\n\n[Subject framing & identity traits: ';
+const AVATAR_DIRECTIVES_SUFFIX = ']';
 const MAX_PROVIDER_FETCH_BYTES = 25 * 1024 * 1024;
 const PROVIDER_FETCH_TIMEOUT_MS = 20_000;
 const DEFAULT_PROJECT_NAME = 'AI Generated';
@@ -273,53 +295,127 @@ function sanitizeBrandField(
     .slice(0, maxLen);
 }
 
-/**
- * Pure Functional Core: enrich user prompt with optional Brand Kit context.
- * Places user prompt FIRST, strips control characters/newlines, caps total
- * appended block at <= 350 characters, and includes non-override guidance.
- */
-export function buildEnrichedPrompt(
-  userPrompt: string,
-  brandContext?: BrandPromptContext | null
+function sanitizeAvatarDirective(value: string): string {
+  return value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildAvatarDirectivesBlock(
+  avatarDirectives?: readonly string[] | null
 ): string {
-  if (!brandContext) {
-    return userPrompt;
+  if (!avatarDirectives || avatarDirectives.length === 0) {
+    return '';
   }
 
-  const parts: string[] = [];
-  const channel = sanitizeBrandField(brandContext.channelName, 60);
-  const primary = sanitizeBrandField(brandContext.primaryColor, 20);
-  const secondary = sanitizeBrandField(brandContext.secondaryColor, 20);
-  const font = sanitizeBrandField(brandContext.fontFamily, 40);
-  const tone = sanitizeBrandField(brandContext.tone, 40);
-  const notes = sanitizeBrandField(brandContext.styleNotes, 80);
-
-  if (channel) parts.push(`brand=${channel}`);
-  if (primary) parts.push(`primary=${primary}`);
-  if (secondary) parts.push(`secondary=${secondary}`);
-  if (font) parts.push(`font=${font}`);
-  if (tone) parts.push(`tone=${tone}`);
-  if (notes) parts.push(`notes=${notes}`);
-
-  if (parts.length === 0) {
-    return userPrompt;
+  const sanitized = Array.from(
+    new Set(
+      avatarDirectives
+        .map(sanitizeAvatarDirective)
+        .filter(directive => directive.length > 0)
+    )
+  );
+  if (sanitized.length === 0) {
+    return '';
   }
 
-  const prefix = '\n\n[Brand styling — do not override the user prompt: ';
-  const suffix = ']';
-  const budget = MAX_BRAND_BLOCK_LENGTH - prefix.length - suffix.length;
-  const joined = parts.join('; ');
+  const budget =
+    MAX_AVATAR_DIRECTIVES_BLOCK_LENGTH -
+    AVATAR_DIRECTIVES_PREFIX.length -
+    AVATAR_DIRECTIVES_SUFFIX.length;
+  const joined = sanitized.join(' ');
   const body =
     joined.length > budget
       ? joined.slice(0, Math.max(0, budget)).trim()
       : joined;
-
   if (!body) {
-    return userPrompt;
+    return '';
   }
 
-  const block = `${prefix}${body}${suffix}`;
-  return `${userPrompt}${block}`;
+  return `${AVATAR_DIRECTIVES_PREFIX}${body}${AVATAR_DIRECTIVES_SUFFIX}`;
+}
+
+function appendMissingAvatarDirectives(
+  scenePrompt: string,
+  avatarDirectives?: readonly string[]
+): string {
+  if (!avatarDirectives || avatarDirectives.length === 0) {
+    return scenePrompt;
+  }
+  const fullBlock = buildAvatarDirectivesBlock(avatarDirectives);
+  if (!fullBlock) {
+    return scenePrompt;
+  }
+  const normalizedScene = sanitizeAvatarDirective(scenePrompt);
+  if (normalizedScene.includes(sanitizeAvatarDirective(fullBlock))) {
+    return scenePrompt;
+  }
+  const deduplicated = Array.from(
+    new Set(
+      avatarDirectives
+        .map(sanitizeAvatarDirective)
+        .filter(directive => directive.length > 0)
+    )
+  );
+  const missing = deduplicated.filter(
+    directive => !normalizedScene.includes(directive)
+  );
+  const block = buildAvatarDirectivesBlock(missing);
+  return block ? `${scenePrompt}${block}` : scenePrompt;
+}
+
+/**
+ * Pure Functional Core: enrich user prompt with optional Brand Kit context
+ * and server-owned face-avatar framing/preserve-traits directives.
+ * Places user prompt FIRST, strips control characters/newlines, caps total
+ * appended brand block at <= 350 characters, and includes non-override guidance.
+ */
+export function buildEnrichedPrompt(
+  userPrompt: string,
+  brandContext?: BrandPromptContext | null,
+  avatarDirectives?: readonly string[] | null
+): string {
+  let enriched = userPrompt;
+
+  if (brandContext) {
+    const parts: string[] = [];
+    const channel = sanitizeBrandField(brandContext.channelName, 60);
+    const primary = sanitizeBrandField(brandContext.primaryColor, 20);
+    const secondary = sanitizeBrandField(brandContext.secondaryColor, 20);
+    const font = sanitizeBrandField(brandContext.fontFamily, 40);
+    const tone = sanitizeBrandField(brandContext.tone, 40);
+    const notes = sanitizeBrandField(brandContext.styleNotes, 80);
+
+    if (channel) parts.push(`brand=${channel}`);
+    if (primary) parts.push(`primary=${primary}`);
+    if (secondary) parts.push(`secondary=${secondary}`);
+    if (font) parts.push(`font=${font}`);
+    if (tone) parts.push(`tone=${tone}`);
+    if (notes) parts.push(`notes=${notes}`);
+
+    if (parts.length > 0) {
+      const prefix = '\n\n[Brand styling — do not override the user prompt: ';
+      const suffix = ']';
+      const budget = MAX_BRAND_BLOCK_LENGTH - prefix.length - suffix.length;
+      const joined = parts.join('; ');
+      const body =
+        joined.length > budget
+          ? joined.slice(0, Math.max(0, budget)).trim()
+          : joined;
+
+      if (body) {
+        enriched = `${enriched}${prefix}${body}${suffix}`;
+      }
+    }
+  }
+
+  const avatarBlock = buildAvatarDirectivesBlock(avatarDirectives);
+  if (avatarBlock) {
+    enriched = `${enriched}${avatarBlock}`;
+  }
+
+  return enriched;
 }
 
 function errorResult(
@@ -343,6 +439,62 @@ const MAX_HEADLINE_LENGTH = 80;
 const MAX_RAW_ASSET_ID_ARRAY_LEN = 20;
 const MAX_ASSET_ID_LENGTH = 128;
 const HTTP_BAD_REQUEST = 400;
+const C0_CONTROL_MAX = 0x1f;
+const C1_CONTROL_MIN = 0x7f;
+const C1_CONTROL_MAX = 0x9f;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= C0_CONTROL_MAX ||
+      (code >= C1_CONTROL_MIN && code <= C1_CONTROL_MAX)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseOptionalAvatarId(
+  raw: unknown
+): string | undefined | GenerateVariantsResult {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== 'string') {
+    return invalidAssetsError('assets.avatarId must be a non-empty string');
+  }
+  if (
+    raw.length === 0 ||
+    raw.length > MAX_ASSET_ID_LENGTH ||
+    raw.trim() !== raw ||
+    hasControlChars(raw)
+  ) {
+    return invalidAssetsError(
+      `assets.avatarId must be a trimmed string of 1 to ${MAX_ASSET_ID_LENGTH} characters without control characters`
+    );
+  }
+  return raw;
+}
+
+function parseOptionalExpression(
+  raw: unknown,
+  avatarId: string | undefined
+): ExpressionTag | undefined | GenerateVariantsResult {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!isValidExpressionTag(raw)) {
+    return invalidAssetsError(
+      `assets.expression must be one of: ${EXPRESSION_TAGS.join(', ')}`
+    );
+  }
+  if (!avatarId) {
+    return invalidAssetsError('assets.expression requires assets.avatarId');
+  }
+  return raw;
+}
 
 function invalidAssetsError(
   message: string,
@@ -495,6 +647,8 @@ function assembleValidatedAssets(params: {
   faces: string[];
   faceAssetIds: string[];
   brandPhotoIds: string[];
+  avatarId?: string;
+  expression?: ExpressionTag;
   logo?: string;
   logoAssetId?: string;
   screenshot?: string;
@@ -509,6 +663,8 @@ function assembleValidatedAssets(params: {
     ...(params.brandPhotoIds.length > 0
       ? { brandPhotoIds: params.brandPhotoIds }
       : {}),
+    ...(params.avatarId ? { avatarId: params.avatarId } : {}),
+    ...(params.expression ? { expression: params.expression } : {}),
     ...(params.logo ? { logo: params.logo } : {}),
     ...(params.logoAssetId ? { logoAssetId: params.logoAssetId } : {}),
     ...(params.screenshot ? { screenshot: params.screenshot } : {}),
@@ -536,6 +692,12 @@ function validateVariantAssets(
   const savedRefs = parseSavedAssetRefs(input);
   if (isErrorResult(savedRefs)) return savedRefs;
 
+  const avatarId = parseOptionalAvatarId(input.avatarId);
+  if (isErrorResult(avatarId)) return avatarId;
+
+  const expression = parseOptionalExpression(input.expression, avatarId);
+  if (isErrorResult(expression)) return expression;
+
   const logo = trimOptionalString(input.logo);
   const screenshot = trimOptionalString(input.screenshot);
   const inspire = trimOptionalString(input.inspire);
@@ -559,6 +721,16 @@ function validateVariantAssets(
     return invalidAssetsError(savedCheck.error, savedCheck.code);
   }
 
+  const explicitFaceCount =
+    faces.length +
+    savedCheck.faceAssetIds.length +
+    savedCheck.brandPhotoIds.length;
+  if (avatarId && explicitFaceCount >= MAX_COMBINED_FACE_REFS) {
+    return invalidAssetsError(
+      `Cannot combine a face avatar when ${MAX_COMBINED_FACE_REFS} face references are already attached.`
+    );
+  }
+
   const hasLayeredOnlyAsset = Boolean(
     logo ??
       savedCheck.logoAssetId ??
@@ -576,6 +748,7 @@ function validateVariantAssets(
     faces.length > 0 ||
     savedCheck.faceAssetIds.length > 0 ||
     savedCheck.brandPhotoIds.length > 0 ||
+    Boolean(avatarId) ||
     hasLayeredOnlyAsset;
   if (!hasAnyAsset) {
     return undefined;
@@ -585,6 +758,8 @@ function validateVariantAssets(
     faces,
     faceAssetIds: savedCheck.faceAssetIds,
     brandPhotoIds: savedCheck.brandPhotoIds,
+    ...(avatarId ? { avatarId } : {}),
+    ...(expression ? { expression } : {}),
     ...(logo ? { logo } : {}),
     ...(savedCheck.logoAssetId ? { logoAssetId: savedCheck.logoAssetId } : {}),
     ...(screenshot ? { screenshot } : {}),
@@ -839,6 +1014,8 @@ function buildAssetFingerprint(
     ...(assets.brandPhotoIds?.length
       ? { brandPhotoIds: assets.brandPhotoIds }
       : {}),
+    ...(assets.avatarId ? { avatarId: assets.avatarId } : {}),
+    ...(assets.expression ? { expression: assets.expression } : {}),
     logo: assets.logo ? sha256Short(assets.logo) : null,
     ...(assets.logoAssetId ? { logoAssetId: assets.logoAssetId } : {}),
     screenshot: assets.screenshot ? sha256Short(assets.screenshot) : null,
@@ -1130,6 +1307,7 @@ async function resolveBufferFromRawImage(
 
 interface ResolvedBatchAssets {
   faceDataUris: string[];
+  avatarPromptDirectives?: string[];
   logo?: NormalizedUploadedAsset;
   screenshot?: NormalizedUploadedAsset;
   inspireDataUri?: string;
@@ -1204,6 +1382,49 @@ async function applySavedAssets(
   }
 }
 
+async function applyAvatarAsset(
+  userId: string,
+  assets: ValidatedVariantAssets,
+  deps: GenerateVariantsDeps,
+  out: ResolvedBatchAssets
+): Promise<void> {
+  if (!assets.avatarId) {
+    return;
+  }
+  const remainingAvatarSlots = MAX_COMBINED_FACE_REFS - out.faceDataUris.length;
+  if (remainingAvatarSlots <= 0) {
+    throw new FaceAvatarValidationError(
+      `Cannot combine a face avatar when ${MAX_COMBINED_FACE_REFS} face references are already attached.`,
+      'INVALID_ASSETS'
+    );
+  }
+  const resolveAvatar =
+    deps.resolveAvatar ??
+    ((uid: string, aid: string, expr?: ExpressionTag, max?: number) =>
+      getFaceAvatarService().resolveAvatarForGeneration(uid, aid, expr, max));
+  const resolvedAvatar = await resolveAvatar(
+    userId,
+    assets.avatarId,
+    assets.expression,
+    remainingAvatarSlots
+  );
+  const usableFaceUris = resolvedAvatar.faceDataUris
+    .filter(uri => typeof uri === 'string' && uri.trim().length > 0)
+    .slice(0, remainingAvatarSlots);
+  if (usableFaceUris.length === 0) {
+    throw new FaceAvatarValidationError(
+      'Selected face avatar has no photos. Add at least one photo first.',
+      'AVATAR_EMPTY'
+    );
+  }
+  for (const faceUri of usableFaceUris) {
+    out.faceDataUris.push(faceUri);
+  }
+  if (resolvedAvatar.promptDirectives.length > 0) {
+    out.avatarPromptDirectives = resolvedAvatar.promptDirectives;
+  }
+}
+
 async function resolveTypedAssets(
   userId: string,
   assets: ValidatedVariantAssets | undefined,
@@ -1220,6 +1441,10 @@ async function resolveTypedAssets(
   const savedInput = buildSavedAssetIdsInput(assets);
   if (savedInput) {
     await applySavedAssets(userId, savedInput, deps, out);
+  }
+
+  if (assets.avatarId) {
+    await applyAvatarAsset(userId, assets, deps, out);
   }
 
   if (assets.logo) {
@@ -1868,6 +2093,14 @@ export async function generateThumbnailVariants(
           deps
         );
       } catch (assetErr) {
+        if (assetErr instanceof FaceAvatarError) {
+          await releaseClaim();
+          return errorResult(
+            assetErr.statusCode,
+            assetErr.code,
+            assetErr.message
+          );
+        }
         if (assetErr instanceof AssetReferenceError) {
           await releaseClaim();
           return errorResult(
@@ -1928,7 +2161,11 @@ export async function generateThumbnailVariants(
       });
     }
 
-    enrichedPrompt = buildEnrichedPrompt(validated.prompt, brandContext);
+    enrichedPrompt = buildEnrichedPrompt(
+      validated.prompt,
+      brandContext,
+      resolvedAssets.avatarPromptDirectives
+    );
   } catch (preExecError) {
     if (!receipt) {
       await releaseClaim();
@@ -2086,7 +2323,12 @@ export async function generateThumbnailVariants(
       async (_item, index) => {
         const bet = plannedBets?.[index];
         const renderPrompt =
-          validated.layered && bet ? bet.scenePrompt : enrichedPrompt;
+          validated.layered && bet
+            ? appendMissingAvatarDirectives(
+                bet.scenePrompt,
+                resolvedAssets.avatarPromptDirectives
+              )
+            : enrichedPrompt;
         const rawImageUrl = await generateFn({
           prompt: renderPrompt,
           style: validated.style,

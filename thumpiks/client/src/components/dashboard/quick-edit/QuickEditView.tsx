@@ -13,6 +13,12 @@ import {
 } from '../../../services/quickEditService';
 import { authPost, createAIToolAbortController } from '../../../utils/api';
 import type { SavedAssetSelection } from '../../../features/user-assets';
+import {
+  getSafeAvatarPreviewUrl,
+  listFaceAvatars,
+  type AvatarSelectionSummary,
+  type ExpressionTag,
+} from '../../../features/face-avatar';
 import RecreateBetterModal from '../../ui/RecreateBetterModal';
 import { useSaveThumbnail } from '../../../hooks/useSaveThumbnail';
 import { useAITextGenerator } from '../../../hooks/useAITextGenerator';
@@ -59,8 +65,64 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [selectedStyle, setSelectedStyle] = useState<string | null>(persisted.selectedStyle ?? null);
   const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>(persisted.savedFaces ?? []);
   const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(persisted.savedLogo ?? null);
+  const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(
+    persisted.selectedAvatar ?? null
+  );
+  const selectedAvatarRef = useRef<AvatarSelectionSummary | null>(selectedAvatar);
+  selectedAvatarRef.current = selectedAvatar;
+  const avatarSelectionSeqRef = useRef(0);
   const pendingAiGenKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Reconcile any sessionStorage-restored selectedAvatar against the server
+  useEffect(() => {
+    const initialAvatar = persisted.selectedAvatar ?? null;
+    if (!initialAvatar) return;
+
+    const mountSeq = avatarSelectionSeqRef.current;
+    const controller = new AbortController();
+
+    listFaceAvatars({ signal: controller.signal })
+      .then(avatars => {
+        if (
+          controller.signal.aborted ||
+          avatarSelectionSeqRef.current !== mountSeq
+        ) {
+          return;
+        }
+        const match = avatars.find(avatar => avatar.id === initialAvatar.id);
+        if (!match || match.photos.length === 0) {
+          pendingAiGenKeyRef.current = null;
+          selectedAvatarRef.current = null;
+          setSelectedAvatar(null);
+          return;
+        }
+        const previewUrl = getSafeAvatarPreviewUrl(match);
+        setSelectedAvatar(prev => {
+          if (!prev || prev.id !== match.id) return prev;
+          if (
+            prev.name === match.name &&
+            prev.previewUrl === previewUrl &&
+            prev.photoCount === match.photos.length
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            name: match.name,
+            previewUrl,
+            photoCount: match.photos.length,
+          };
+        });
+      })
+      .catch(() => {
+        // Network or abort error — leave restored selection intact
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [persisted.selectedAvatar]);
 
   // Result state
   const [resultImageUrl, setResultImageUrl] = useState<string | null>(persisted.resultImageUrl ?? null);
@@ -113,6 +175,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
       selectedStyle,
       savedFaces,
       savedLogo,
+      selectedAvatar,
     });
   }, [
     view,
@@ -126,6 +189,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     selectedStyle,
     savedFaces,
     savedLogo,
+    selectedAvatar,
   ]);
 
   // ============================================
@@ -236,13 +300,36 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     setView('result');
   };
 
+  const handleSavedFacesChange = useCallback(
+    (next: SavedAssetSelection[]) => {
+      const cap = selectedAvatar ? 2 : 3;
+      setSavedFaces(next.slice(0, cap));
+    },
+    [selectedAvatar]
+  );
+
+  const handleSelectedAvatarChange = useCallback(
+    (next: AvatarSelectionSummary | null) => {
+      if (next !== null && savedFaces.length >= 3) {
+        return;
+      }
+      if (next?.id !== selectedAvatarRef.current?.id) {
+        avatarSelectionSeqRef.current += 1;
+      }
+      selectedAvatarRef.current = next;
+      setSelectedAvatar(next);
+    },
+    [savedFaces.length]
+  );
+
   const handleAiGenerate = async () => {
     if (!aiPrompt.trim()) return;
     setError(null);
     setLoading(true);
     setLoadingMessage('Creating your thumbnail with AI...');
 
-    const hasSavedAssets = savedFaces.length > 0 || savedLogo !== null;
+    const hasSavedAssets =
+      savedFaces.length > 0 || savedLogo !== null || selectedAvatar !== null;
     const { controller, timeoutId } = createAIToolAbortController(
       hasSavedAssets ? 'generate-variants' : 'generate'
     );
@@ -261,16 +348,26 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           faceAssetIds?: string[];
           brandPhotoIds?: string[];
           logoAssetId?: string;
+          avatarId?: string;
+          expression?: ExpressionTag;
         } = {};
         if (faceAssetIds.length > 0) assets.faceAssetIds = faceAssetIds;
         if (brandPhotoIds.length > 0) assets.brandPhotoIds = brandPhotoIds;
         if (savedLogo) assets.logoAssetId = savedLogo.id;
+        if (selectedAvatar) {
+          assets.avatarId = selectedAvatar.id;
+          if (selectedAvatar.expression) {
+            assets.expression = selectedAvatar.expression;
+          }
+        }
 
         const sig = JSON.stringify({
           prompt: fullPrompt,
           faceAssetIds,
           brandPhotoIds,
           logoAssetId: savedLogo?.id ?? '',
+          avatarId: selectedAvatar?.id ?? '',
+          expression: selectedAvatar?.expression ?? '',
         });
         if (!pendingAiGenKeyRef.current || pendingAiGenKeyRef.current.sig !== sig) {
           const key =
@@ -297,8 +394,31 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           }
         );
         if (!res.ok) {
-          const err = await res.json().catch(() => ({ error: 'Generation failed' }));
-          throw new Error(err.error || 'AI generation failed');
+          const rawErr: unknown = await res
+            .json()
+            .catch(() => ({ error: 'Generation failed' }));
+          const errObj =
+            typeof rawErr === 'object' && rawErr !== null
+              ? (rawErr as { error?: unknown; code?: unknown })
+              : {};
+          const errCode =
+            typeof errObj.code === 'string' ? errObj.code : undefined;
+          if (
+            selectedAvatar !== null &&
+            selectedAvatarRef.current?.id === selectedAvatar.id &&
+            ((res.status === 404 && errCode === 'FACE_AVATAR_NOT_FOUND') ||
+              errCode === 'AVATAR_EMPTY')
+          ) {
+            pendingAiGenKeyRef.current = null;
+            avatarSelectionSeqRef.current += 1;
+            selectedAvatarRef.current = null;
+            setSelectedAvatar(null);
+          }
+          const errMessage =
+            typeof errObj.error === 'string' && errObj.error.trim().length > 0
+              ? errObj.error
+              : 'AI generation failed';
+          throw new Error(errMessage);
         }
         const data = await res.json();
         const variantUrl = data.variants?.[0]?.imageUrl;
@@ -498,9 +618,11 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           selectedStyle={selectedStyle}
           setSelectedStyle={setSelectedStyle}
           savedFaces={savedFaces}
-          onSavedFacesChange={setSavedFaces}
+          onSavedFacesChange={handleSavedFacesChange}
           savedLogo={savedLogo}
           onSavedLogoChange={setSavedLogo}
+          selectedAvatar={selectedAvatar}
+          onSelectedAvatarChange={handleSelectedAvatarChange}
           loading={loading}
           onGenerate={handleAiGenerate}
           onBack={() => { setView('start'); setError(null); }}

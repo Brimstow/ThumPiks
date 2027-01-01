@@ -54,4 +54,5 @@ export interface PersistedState {
   selectedStyle: string | null;
   savedFaces?: import('../../../features/user-assets').SavedAssetSelection[];
   savedLogo?: import('../../../features/user-assets').SavedAssetSelection | null;
+  selectedAvatar?: import('../../../features/face-avatar').AvatarSelectionSummary | null;
 }

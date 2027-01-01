@@ -102,7 +102,7 @@ describe('buildFaceUploadWarnings', () => {
     });
 
     expect(warnings).toEqual([
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -115,7 +115,7 @@ describe('buildFaceUploadWarnings', () => {
 
     expect(warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -174,6 +174,63 @@ describe('buildFaceUploadWarnings', () => {
         })
       ).toEqual([]);
     }
+  });
+
+  it('suppresses BLURRY warning when localSharpness.isBlurry is false even if Cloudinary qualityScore is 0.25', () => {
+    const warnings = buildFaceUploadWarnings({
+      type: 'face',
+      faces: [[10, 20, 100, 120]],
+      qualityScore: 0.25,
+      localSharpness: { isBlurry: false },
+    });
+
+    expect(warnings).toEqual([]);
+  });
+
+  it('emits BLURRY warning when localSharpness.isBlurry is true even if Cloudinary qualityScore is 0.95', () => {
+    const warnings = buildFaceUploadWarnings({
+      type: 'face',
+      faces: [[10, 20, 100, 120]],
+      qualityScore: 0.95,
+      localSharpness: { isBlurry: true },
+    });
+
+    expect(warnings).toEqual([
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
+    ]);
+  });
+
+  it('falls back to Cloudinary qualityScore < 0.45 when localSharpness is null or undefined', () => {
+    expect(
+      buildFaceUploadWarnings({
+        type: 'face',
+        faces: [[10, 20, 100, 120]],
+        qualityScore: 0.25,
+        localSharpness: null,
+      })
+    ).toEqual([
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
+    ]);
+
+    expect(
+      buildFaceUploadWarnings({
+        type: 'face',
+        faces: [[10, 20, 100, 120]],
+        qualityScore: 0.25,
+        localSharpness: undefined,
+      })
+    ).toEqual([
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
+    ]);
+
+    expect(
+      buildFaceUploadWarnings({
+        type: 'face',
+        faces: [[10, 20, 100, 120]],
+        qualityScore: 0.8,
+        localSharpness: null,
+      })
+    ).toEqual([]);
   });
 });
 
@@ -275,7 +332,7 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     expect(asset.type).toBe('face');
     expect(warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -566,7 +623,7 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     expect(faceUploaded.asset.type).toBe('face');
     expect(faceUploaded.warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
 
     // Backwards-compatible uploadAssetFromUrl delegates and returns the asset
@@ -653,6 +710,41 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     expect(uploadFromBufferMock).not.toHaveBeenCalled();
     expect(uploadFromUrlMock).not.toHaveBeenCalled();
     expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it('uses local portrait-ROI sharpness to suppress false Cloudinary BLURRY warning on sharp portrait with plain studio background', async () => {
+    const width = 320;
+    const height = 320;
+    const raw = Buffer.alloc(width * height, 215);
+    for (let y = 80; y < 180; y += 1) {
+      for (let x = 110; x < 210; x += 1) {
+        const cx = Math.floor((x - 110) / 4);
+        const cy = Math.floor((y - 80) / 4);
+        raw[y * width + x] = (cx + cy) % 2 === 0 ? 225 : 40;
+      }
+    }
+    const sharpStudioPortrait = await sharp(raw, {
+      raw: { width, height, channels: 1 },
+    })
+      .jpeg({ quality: 92 })
+      .toBuffer();
+
+    uploadFromBufferMock.mockResolvedValue(
+      createMockUploadResult({
+        faces: [[110, 80, 100, 100]],
+        qualityScore: 0.25,
+      })
+    );
+
+    const { warnings } = await service.uploadAssetWithWarnings({
+      userId: 'user-1',
+      type: 'face',
+      buffer: sharpStudioPortrait,
+      name: 'studio-portrait.jpg',
+      mimeType: 'image/jpeg',
+    });
+
+    expect(warnings).toEqual([]);
   });
 });
 

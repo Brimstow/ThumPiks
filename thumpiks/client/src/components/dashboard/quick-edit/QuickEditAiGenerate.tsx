@@ -1,10 +1,18 @@
 import React, { useState } from 'react';
-import { ArrowLeft, ImagePlus, Loader2, Sparkles, User, X } from 'lucide-react';
+import { ArrowLeft, ImagePlus, Loader2, Sparkles, User, UserCircle, X } from 'lucide-react';
 import Tooltip from '../../ui/Tooltip';
 import {
+  isSafeAssetUrl,
   SavedAssetPickerDrawer,
   type SavedAssetSelection,
 } from '../../../features/user-assets';
+import {
+  AvatarSelectorModal,
+  EXPRESSION_LABELS,
+  EXPRESSION_TAGS,
+  type AvatarSelectionSummary,
+  type ExpressionTag,
+} from '../../../features/face-avatar';
 import { STYLE_PRESETS } from './constants';
 
 const MAX_SAVED_FACES = 3;
@@ -18,6 +26,8 @@ export interface QuickEditAiGenerateProps {
   onSavedFacesChange?: (next: SavedAssetSelection[]) => void;
   savedLogo?: SavedAssetSelection | null;
   onSavedLogoChange?: (next: SavedAssetSelection | null) => void;
+  selectedAvatar?: AvatarSelectionSummary | null;
+  onSelectedAvatarChange?: (next: AvatarSelectionSummary | null) => void;
   loading: boolean;
   onGenerate: () => void;
   onBack: () => void;
@@ -32,19 +42,29 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   onSavedFacesChange,
   savedLogo,
   onSavedLogoChange,
+  selectedAvatar,
+  onSelectedAvatarChange,
   loading,
   onGenerate,
   onBack,
 }) => {
   const [internalFaces, setInternalFaces] = useState<SavedAssetSelection[]>([]);
   const [internalLogo, setInternalLogo] = useState<SavedAssetSelection | null>(null);
+  const [internalAvatar, setInternalAvatar] = useState<AvatarSelectionSummary | null>(null);
   const [pickerRole, setPickerRole] = useState<'face' | 'logo' | null>(null);
+  const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
 
   const activeFaces = onSavedFacesChange ? (savedFaces ?? []) : internalFaces;
   const activeLogo = onSavedLogoChange ? (savedLogo ?? null) : internalLogo;
+  const activeAvatar = onSelectedAvatarChange
+    ? (selectedAvatar ?? null)
+    : internalAvatar;
+
+  const maxSavedFaces = activeAvatar ? MAX_SAVED_FACES - 1 : MAX_SAVED_FACES;
+  const isAvatarDisabled = !activeAvatar && activeFaces.length >= MAX_SAVED_FACES;
 
   const updateFaces = (next: SavedAssetSelection[]) => {
-    const capped = next.slice(0, MAX_SAVED_FACES);
+    const capped = next.slice(0, maxSavedFaces);
     if (onSavedFacesChange) {
       onSavedFacesChange(capped);
     } else {
@@ -57,6 +77,17 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
       onSavedLogoChange(next);
     } else {
       setInternalLogo(next);
+    }
+  };
+
+  const updateAvatar = (next: AvatarSelectionSummary | null) => {
+    if (next !== null && activeFaces.length >= MAX_SAVED_FACES) {
+      return;
+    }
+    if (onSelectedAvatarChange) {
+      onSelectedAvatarChange(next);
+    } else {
+      setInternalAvatar(next);
     }
   };
 
@@ -113,7 +144,25 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:border-amber-500/70 transition-colors"
           >
             <User className="w-3.5 h-3.5" aria-hidden="true" />
-            Saved Face ({activeFaces.length}/{MAX_SAVED_FACES})
+            Saved Face ({activeFaces.length}/{maxSavedFaces})
+          </button>
+          <button
+            type="button"
+            disabled={isAvatarDisabled}
+            title={
+              isAvatarDisabled
+                ? 'Remove a saved face to select an avatar (max 3 faces total)'
+                : undefined
+            }
+            onClick={() => setIsAvatarModalOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+              activeAvatar
+                ? 'bg-indigo-500/20 border-indigo-400 text-indigo-100'
+                : 'bg-gray-800 border-gray-700 text-gray-200 hover:border-amber-500/70'
+            }`}
+          >
+            <UserCircle className="w-3.5 h-3.5" aria-hidden="true" />
+            My Avatar
           </button>
           <button
             type="button"
@@ -125,8 +174,50 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
           </button>
         </div>
 
-        {(activeFaces.length > 0 || activeLogo) && (
+        {(activeFaces.length > 0 || activeLogo || activeAvatar) && (
           <div className="mt-2.5 flex flex-wrap gap-2" aria-label="Selected saved assets">
+            {activeAvatar && (
+              <span className="inline-flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full text-xs bg-gray-800 border border-indigo-500/60 text-gray-100">
+                {activeAvatar.previewUrl &&
+                isSafeAssetUrl(activeAvatar.previewUrl) ? (
+                  <img
+                    src={activeAvatar.previewUrl}
+                    alt={activeAvatar.name}
+                    className="w-5 h-5 rounded-full object-cover"
+                  />
+                ) : (
+                  <UserCircle className="w-4 h-4 text-indigo-400" aria-hidden="true" />
+                )}
+                <span className="max-w-[120px] truncate">{activeAvatar.name}</span>
+                <select
+                  aria-label="Avatar expression"
+                  value={activeAvatar.expression ?? ''}
+                  onChange={e => {
+                    const val = e.target.value as ExpressionTag | '';
+                    updateAvatar({
+                      ...activeAvatar,
+                      ...(val ? { expression: val } : { expression: undefined }),
+                    });
+                  }}
+                  className="text-[11px] rounded px-1 py-0.5 bg-gray-900 border border-gray-700 text-gray-200"
+                >
+                  <option value="">Auto</option>
+                  {EXPRESSION_TAGS.map(tag => (
+                    <option key={tag} value={tag}>
+                      {EXPRESSION_LABELS[tag]}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  aria-label={`Remove avatar ${activeAvatar.name}`}
+                  onClick={() => updateAvatar(null)}
+                  className="text-gray-400 hover:text-red-400 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
             {activeFaces.map(face => (
               <span
                 key={`${face.source}:${face.id}`}
@@ -230,7 +321,7 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
       <SavedAssetPickerDrawer
         isOpen={pickerRole !== null}
         role={pickerRole ?? 'face'}
-        maxSelect={pickerRole === 'face' ? MAX_SAVED_FACES : 1}
+        maxSelect={pickerRole === 'face' ? maxSavedFaces : 1}
         selected={
           pickerRole === 'face'
             ? activeFaces
@@ -246,6 +337,13 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
           }
         }}
         onClose={() => setPickerRole(null)}
+      />
+
+      <AvatarSelectorModal
+        isOpen={isAvatarModalOpen}
+        selectedAvatar={activeAvatar}
+        onSelect={updateAvatar}
+        onClose={() => setIsAvatarModalOpen(false)}
       />
     </div>
   );

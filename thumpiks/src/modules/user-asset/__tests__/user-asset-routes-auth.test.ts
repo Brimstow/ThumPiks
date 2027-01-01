@@ -8,6 +8,7 @@ const mockGetAssetsByUser = jest.fn();
 const mockGetStorageUsage = jest.fn();
 const mockUploadAssetWithWarnings = jest.fn();
 const mockRecategorizeAsset = jest.fn();
+const mockReorderAssets = jest.fn();
 const mockDeleteAsset = jest.fn();
 
 jest.mock('../../../utils/prisma-factory', () => ({
@@ -43,6 +44,7 @@ jest.mock('../user-asset.service', () => {
       uploadAssetWithWarnings: (...args: unknown[]) =>
         mockUploadAssetWithWarnings(...args),
       recategorizeAsset: (...args: unknown[]) => mockRecategorizeAsset(...args),
+      reorderAssets: (...args: unknown[]) => mockReorderAssets(...args),
       deleteAsset: (...args: unknown[]) => mockDeleteAsset(...args),
     })),
   };
@@ -63,6 +65,7 @@ jest.mock('../../../utils/logger', () => {
 });
 
 import userAssetRoutes from '../user-asset.routes';
+import { UserAssetConflictError } from '../user-asset.service';
 import { EnhancedJWTService } from '../../../services/jwt.enhanced.service';
 import { resetApiKeyBreakerCachesForTest } from '../../../middleware/security.middleware';
 
@@ -282,6 +285,7 @@ describe('user-asset routes auth isolation', () => {
   describe('session-only routes reject API keys with 403 API_KEY_NOT_ALLOWED', () => {
     it.each([
       { method: 'post' as const, path: '/api/user-assets' },
+      { method: 'patch' as const, path: '/api/user-assets/reorder' },
       {
         method: 'patch' as const,
         path: '/api/user-assets/asset-1/recategorize',
@@ -307,10 +311,108 @@ describe('user-asset routes auth isolation', () => {
         );
         expect(mockVerifyApiKey).not.toHaveBeenCalled();
         expect(mockUploadAssetWithWarnings).not.toHaveBeenCalled();
+        expect(mockReorderAssets).not.toHaveBeenCalled();
         expect(mockRecategorizeAsset).not.toHaveBeenCalled();
         expect(mockDeleteAsset).not.toHaveBeenCalled();
         expect(mockGetStorageUsage).not.toHaveBeenCalled();
       }
     );
+  });
+
+  describe('PATCH /api/user-assets/reorder', () => {
+    function mockJwtSession(userId = 'user-jwt'): void {
+      (EnhancedJWTService.verifyAccessToken as jest.Mock).mockReturnValueOnce({
+        userId,
+        sessionId: 'sess-1',
+      });
+      mockFindUserUnique.mockResolvedValueOnce({
+        id: userId,
+        email: `${userId}@example.com`,
+        name: 'JWT User',
+        isVerified: true,
+        isActive: true,
+      });
+    }
+
+    it('reorders assets for an authenticated session and returns 200 { success: true, assets }', async () => {
+      mockJwtSession('user-jwt');
+      const reordered = [
+        { id: 'asset-2', sortOrder: 0, type: 'face' },
+        { id: 'asset-1', sortOrder: 1, type: 'face' },
+      ];
+      mockReorderAssets.mockResolvedValueOnce(reordered);
+
+      const res = await request(app)
+        .patch('/api/user-assets/reorder')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({ assetIds: ['asset-2', 'asset-1'] });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ success: true, assets: reordered });
+      expect(mockReorderAssets).toHaveBeenCalledWith('user-jwt', [
+        'asset-2',
+        'asset-1',
+      ]);
+      expect(mockRecategorizeAsset).not.toHaveBeenCalled();
+    });
+
+    it('rejects empty, duplicate, whitespace-only, oversized, or extra-field payloads with 400', async () => {
+      for (const payload of [
+        { assetIds: [] },
+        { assetIds: ['asset-1', 'asset-1'] },
+        { assetIds: ['asset-1', ' asset-1 '] },
+        { assetIds: ['   '] },
+        { assetIds: Array.from({ length: 201 }, (_, i) => `asset-${i}`) },
+        { assetIds: ['asset-1'], extra: 'nope' },
+        {},
+      ]) {
+        mockJwtSession('user-jwt');
+        const res = await request(app)
+          .patch('/api/user-assets/reorder')
+          .set('Authorization', 'Bearer valid-jwt-token')
+          .send(payload);
+
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.any(String),
+          })
+        );
+      }
+      expect(mockReorderAssets).not.toHaveBeenCalled();
+    });
+
+    it('returns 409 { success: false, error, code: ASSET_LIST_STALE } on stale or foreign assetIds', async () => {
+      mockJwtSession('user-jwt');
+      mockReorderAssets.mockRejectedValueOnce(
+        new UserAssetConflictError(
+          'One or more assets no longer exist or do not belong to your account.',
+          'ASSET_LIST_STALE'
+        )
+      );
+
+      const res = await request(app)
+        .patch('/api/user-assets/reorder')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({ assetIds: ['asset-1', 'foreign-asset'] });
+
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual({
+        success: false,
+        error:
+          'One or more assets no longer exist or do not belong to your account.',
+        code: 'ASSET_LIST_STALE',
+      });
+    });
+
+    it('rejects unauthenticated PATCH /api/user-assets/reorder with 401', async () => {
+      const res = await request(app)
+        .patch('/api/user-assets/reorder')
+        .send({ assetIds: ['asset-1'] });
+
+      expect(res.status).toBe(401);
+      expect(mockReorderAssets).not.toHaveBeenCalled();
+    });
   });
 });
