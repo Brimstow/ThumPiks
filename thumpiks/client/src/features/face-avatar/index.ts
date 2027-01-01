@@ -1,5 +1,10 @@
 export { AvatarsPage } from './components/AvatarsPage';
 export {
+  AvatarPhotoLightbox,
+  type AvatarPhotoLightboxProps,
+  type LightboxZoomMode,
+} from './components/AvatarPhotoLightbox';
+export {
   AvatarSelectorModal,
   type AvatarSelectorModalProps,
 } from './components/AvatarSelectorModal';

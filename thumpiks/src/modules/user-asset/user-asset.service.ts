@@ -8,6 +8,10 @@ import type {
   StorageUploadResult,
 } from '../storage/storage.types';
 import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
+import {
+  analyzeImageSharpness,
+  type PortraitSharpnessResult,
+} from '../../utils/image-sharpness.util';
 import { safeFetchBuffer, SafeUrlError } from '../../utils/safe-fetch.util';
 import { v4 as uuidv4 } from 'uuid';
 import { logger } from '../../utils/logger';
@@ -61,6 +65,7 @@ export interface FaceUploadWarningInput {
   type: string;
   faces?: number[][] | undefined;
   qualityScore?: number | undefined;
+  localSharpness?: Pick<PortraitSharpnessResult, 'isBlurry'> | null | undefined;
 }
 
 export const FACE_UPLOAD_WARNINGS = {
@@ -103,7 +108,11 @@ export function buildFaceUploadWarnings(
     }
   }
 
-  if (
+  if (typeof input.localSharpness?.isBlurry === 'boolean') {
+    if (input.localSharpness.isBlurry) {
+      warnings.push(FACE_UPLOAD_WARNINGS.BLURRY);
+    }
+  } else if (
     typeof input.qualityScore === 'number' &&
     Number.isFinite(input.qualityScore) &&
     input.qualityScore < MIN_SHARP_FOCUS_SCORE
@@ -222,11 +231,13 @@ export class UserAssetService {
 
     let uploadBuffer = data.buffer;
     let effectiveMimeType = data.mimeType;
+    let localSharpness: PortraitSharpnessResult | null | undefined;
 
     if (data.type === 'face') {
       const sanitized = await this.sanitizeFaceBuffer(data.buffer);
       uploadBuffer = sanitized.buffer;
       effectiveMimeType = sanitized.mimeType;
+      localSharpness = await analyzeImageSharpness(uploadBuffer);
       uploadOptions.faces = true;
       uploadOptions.qualityAnalysis = true;
       uploadOptions.allowedFormats = [...FACE_ALLOWED_FORMATS];
@@ -244,6 +255,7 @@ export class UserAssetService {
       type: data.type,
       faces: result.faces,
       qualityScore: result.qualityScore,
+      localSharpness,
     });
 
     logger.info('User asset uploaded', {

@@ -10,6 +10,7 @@ import {
   Trash2,
   UserCircle,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   AVATAR_ANGLE_LABELS,
@@ -41,6 +42,7 @@ import {
   type UpdateFaceAvatarInput,
 } from '../types';
 import { AvatarIntakePanel } from './AvatarIntakePanel';
+import { AvatarPhotoLightbox } from './AvatarPhotoLightbox';
 
 const MAX_AVATAR_NAME_LENGTH = 60;
 const GENEROUS_PHOTO_CAP = 20;
@@ -71,6 +73,7 @@ export const AvatarsPage: React.FC = () => {
   const [confirmDeleteAvatar, setConfirmDeleteAvatar] = useState(false);
   const [isDeletingAvatar, setIsDeletingAvatar] = useState(false);
   const [busyPhotoIds, setBusyPhotoIds] = useState<Record<string, boolean>>({});
+  const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
   const isSavingSettings = savingSettingsCount > 0;
 
   const newAvatarInputId = useId();
@@ -82,6 +85,9 @@ export const AvatarsPage: React.FC = () => {
   const fetchAbortRef = useRef<AbortController | null>(null);
   const settingsSeqByAvatarRef = useRef<Map<string, number>>(new Map());
   const busyPhotoIdsRef = useRef<Set<string>>(new Set());
+  const avatarsRef = useRef<FaceAvatarRecord[]>(avatars);
+  avatarsRef.current = avatars;
+  const photoTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const invalidatePendingFetch = useCallback(() => {
     fetchSeqRef.current += 1;
@@ -181,6 +187,36 @@ export const AvatarsPage: React.FC = () => {
     setEditName(selectedAvatar?.name ?? '');
     setConfirmDeleteAvatar(false);
   }, [selectedAvatar?.id, selectedAvatar?.name]);
+
+  // Close lightbox cleanly whenever selected avatar changes
+  useEffect(() => {
+    setLightboxPhotoId(null);
+  }, [selectedAvatar?.id]);
+
+  const lightboxIndex = useMemo(() => {
+    if (!lightboxPhotoId || !selectedAvatar) return -1;
+    return selectedAvatar.photos.findIndex(
+      photo => photo.id === lightboxPhotoId
+    );
+  }, [lightboxPhotoId, selectedAvatar]);
+
+  // Close cleanly if the open photo disappears (e.g. refresh or deletion)
+  useEffect(() => {
+    if (lightboxPhotoId !== null && lightboxIndex === -1) {
+      setLightboxPhotoId(null);
+    }
+  }, [lightboxPhotoId, lightboxIndex]);
+
+  const handleLightboxCloseRestoreFocus = useCallback(
+    (photoId: string | null) => {
+      if (!photoId) return;
+      const trigger = photoTriggerRefs.current.get(photoId);
+      if (trigger?.isConnected) {
+        trigger.focus();
+      }
+    },
+    []
+  );
 
   const applyUpdatedAvatarSettings = useCallback(
     (updated: FaceAvatarRecord) => {
@@ -449,6 +485,16 @@ export const AvatarsPage: React.FC = () => {
       );
       if (!mountedRef.current) return;
       invalidatePendingFetch();
+
+      const targetAvatar = avatarsRef.current.find(a => a.id === avatarId);
+      const currentPhotos = targetAvatar?.photos ?? [];
+      const deletedIdx = currentPhotos.findIndex(p => p.id === photoId);
+      const remainingPhotos = currentPhotos.filter(p => p.id !== photoId);
+      const nextLightboxPhotoId =
+        remainingPhotos.length > 0 && deletedIdx >= 0
+          ? remainingPhotos[Math.min(deletedIdx, remainingPhotos.length - 1)].id
+          : null;
+
       setAvatars(prev =>
         prev.map(avatar => {
           if (avatar.id !== avatarId) return avatar;
@@ -464,6 +510,9 @@ export const AvatarsPage: React.FC = () => {
               ),
           };
         })
+      );
+      setLightboxPhotoId(prev =>
+        prev === photoId ? nextLightboxPhotoId : prev
       );
     } catch (err) {
       if (!mountedRef.current) return;
@@ -910,22 +959,46 @@ export const AvatarsPage: React.FC = () => {
                           data-testid="avatar-photo-card"
                           className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden flex flex-col"
                         >
-                          <div className="relative aspect-square bg-slate-200 dark:bg-slate-900 flex items-center justify-center overflow-hidden">
-                            {safeUrl ? (
-                              <img
-                                src={safeUrl}
-                                alt={`${selectedAvatar.name} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
-                                className="w-full h-full object-cover"
-                                loading="lazy"
-                              />
-                            ) : (
-                              <UserCircle
-                                className="w-12 h-12 text-slate-400 dark:text-slate-600"
+                          <div className="relative aspect-square bg-slate-200 dark:bg-slate-900 overflow-hidden group">
+                            <button
+                              ref={node => {
+                                if (node) {
+                                  photoTriggerRefs.current.set(photo.id, node);
+                                } else {
+                                  photoTriggerRefs.current.delete(photo.id);
+                                }
+                              }}
+                              type="button"
+                              aria-label={`Inspect ${selectedAvatar.name} photo (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+                              onClick={() => setLightboxPhotoId(photo.id)}
+                              className="w-full h-full flex items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500 cursor-zoom-in"
+                            >
+                              {safeUrl ? (
+                                <img
+                                  src={safeUrl}
+                                  alt={`${selectedAvatar.name} (${AVATAR_ANGLE_LABELS[photo.angle]})`}
+                                  className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <UserCircle
+                                  className="w-12 h-12 text-slate-400 dark:text-slate-600"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span
                                 aria-hidden="true"
-                              />
-                            )}
+                                className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-black/70 text-white opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shadow"
+                              >
+                                <ZoomIn
+                                  className="w-3.5 h-3.5"
+                                  aria-hidden="true"
+                                />
+                                Inspect
+                              </span>
+                            </button>
                             {photo.isPrimary && (
-                              <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white shadow">
+                              <span className="pointer-events-none absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600 text-white shadow">
                                 Primary
                               </span>
                             )}
@@ -1018,6 +1091,32 @@ export const AvatarsPage: React.FC = () => {
           )}
         </section>
       </div>
+
+      {selectedAvatar && (
+        <AvatarPhotoLightbox
+          open={lightboxIndex >= 0}
+          avatarName={selectedAvatar.name}
+          photos={selectedAvatar.photos}
+          currentIndex={Math.max(0, lightboxIndex)}
+          busyPhotoIds={busyPhotoIds}
+          onOpenChange={nextOpen => {
+            if (!nextOpen) {
+              setLightboxPhotoId(null);
+            }
+          }}
+          onNavigate={nextIndex => {
+            const target = selectedAvatar.photos[nextIndex];
+            if (target) {
+              setLightboxPhotoId(target.id);
+            }
+          }}
+          onUpdatePhoto={(photoId, input) =>
+            handleUpdatePhoto(selectedAvatar.id, photoId, input)
+          }
+          onDeletePhoto={photoId => handleDeletePhoto(selectedAvatar.id, photoId)}
+          onCloseRestoreFocus={handleLightboxCloseRestoreFocus}
+        />
+      )}
     </div>
   );
 };

@@ -601,6 +601,151 @@ describe('AvatarsPage', () => {
     // Intake upload button must be disabled when remainingSlots === 0
     expect(screen.getByRole('button', { name: /Upload File/i })).toBeDisabled();
   });
+
+  it('opens AvatarPhotoLightbox when clicking a photo card, syncs inline edits with the grid, and restores focus to last-viewed photo', async () => {
+    const avatar = makeAvatar();
+    mockListFaceAvatars.mockResolvedValueOnce([avatar]);
+    mockUpdateAvatarPhoto
+      .mockResolvedValueOnce({
+        ...avatar.photos[1],
+        angle: 'profile',
+      })
+      .mockResolvedValueOnce({
+        ...avatar.photos[1],
+        angle: 'profile',
+        expression: 'shocked',
+      })
+      .mockResolvedValueOnce({
+        ...avatar.photos[1],
+        angle: 'profile',
+        expression: 'shocked',
+        isPrimary: true,
+      });
+
+    render(<AvatarsPage />);
+    expect(await screen.findByText('Host Main')).toBeInTheDocument();
+
+    const cards = screen.getAllByTestId('avatar-photo-card');
+    const firstInspectBtn = within(cards[0]).getByRole('button', {
+      name: /Inspect Host Main photo \(Front\)/i,
+    });
+    const firstDeleteBtn = within(cards[0]).getByRole('button', {
+      name: /Delete photo/i,
+    });
+    // Valid HTML semantics: delete button must NOT be nested inside inspect button
+    expect(firstInspectBtn.contains(firstDeleteBtn)).toBe(false);
+
+    // Open lightbox from photo 1
+    fireEvent.click(firstInspectBtn);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('1 / 2')).toBeInTheDocument();
+
+    // Navigate to photo 2
+    fireEvent.click(within(dialog).getByRole('button', { name: /Next photo/i }));
+    expect(within(dialog).getByText('2 / 2')).toBeInTheDocument();
+
+    // Inline angle, expression, and Set Primary updates inside lightbox
+    fireEvent.change(within(dialog).getByLabelText('Lightbox photo angle'), {
+      target: { value: 'profile' },
+    });
+    await waitFor(() =>
+      expect(mockUpdateAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2', {
+        angle: 'profile',
+      })
+    );
+
+    fireEvent.change(
+      within(dialog).getByLabelText('Lightbox photo expression'),
+      { target: { value: 'shocked' } }
+    );
+    await waitFor(() =>
+      expect(mockUpdateAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2', {
+        expression: 'shocked',
+      })
+    );
+
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: /Set Primary/i })
+    );
+    await waitFor(() =>
+      expect(mockUpdateAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2', {
+        isPrimary: true,
+      })
+    );
+
+    // Close lightbox -> focus returns to photo 2's inspect trigger (last-viewed)
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: /Close photo preview/i })
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+
+    const updatedCards = screen.getAllByTestId('avatar-photo-card');
+    const secondCardInspectBtn = within(updatedCards[1]).getByRole('button', {
+      name: /Inspect Host Main photo \(Profile\)/i,
+    });
+    await waitFor(() => expect(secondCardInspectBtn).toHaveFocus());
+
+    // Grid stayed in sync with lightbox edits
+    expect(within(updatedCards[1]).getByLabelText(/Photo angle/i)).toHaveValue(
+      'profile'
+    );
+    expect(
+      within(updatedCards[1]).getByLabelText(/Photo expression/i)
+    ).toHaveValue('shocked');
+    expect(within(updatedCards[1]).getByText('Primary')).toBeInTheDocument();
+  });
+
+  it('clamps active index on inline lightbox delete and closes cleanly when the last photo is deleted', async () => {
+    const avatar = makeAvatar();
+    mockListFaceAvatars.mockResolvedValueOnce([avatar]);
+    mockDeleteAvatarPhoto
+      .mockResolvedValueOnce({ promotedPrimaryPhotoId: null })
+      .mockResolvedValueOnce({ promotedPrimaryPhotoId: null });
+
+    render(<AvatarsPage />);
+    expect(await screen.findByText('Host Main')).toBeInTheDocument();
+
+    // Open lightbox directly on photo 2 (the last photo)
+    const cards = screen.getAllByTestId('avatar-photo-card');
+    fireEvent.click(
+      within(cards[1]).getByRole('button', {
+        name: /Inspect Host Main photo \(3\/4 Left\)/i,
+      })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('2 / 2')).toBeInTheDocument();
+
+    // Delete photo 2 via inline 2-click confirm -> clamps to remaining photo 1 (1 / 1)
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Delete$/i }));
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: /Confirm Delete/i })
+    );
+
+    await waitFor(() =>
+      expect(mockDeleteAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2')
+    );
+    await waitFor(() =>
+      expect(within(dialog).getByText('1 / 1')).toBeInTheDocument()
+    );
+    expect(screen.getAllByTestId('avatar-photo-card')).toHaveLength(1);
+
+    // Delete the final remaining photo -> lightbox closes cleanly
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Delete$/i }));
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: /Confirm Delete/i })
+    );
+
+    await waitFor(() =>
+      expect(mockDeleteAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-1')
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+    expect(screen.queryAllByTestId('avatar-photo-card')).toHaveLength(0);
+  });
 });
 
 describe('AvatarSelectorModal', () => {
