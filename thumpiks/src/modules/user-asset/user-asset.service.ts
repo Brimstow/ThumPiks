@@ -74,7 +74,7 @@ export const FACE_UPLOAD_WARNINGS = {
   MULTIPLE_FACES:
     'Multiple faces were detected. Crop to a single clear face for best likeness.',
   BLURRY:
-    'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+    'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
 } as const;
 
 const MIN_SHARP_FOCUS_SCORE = 0.45;

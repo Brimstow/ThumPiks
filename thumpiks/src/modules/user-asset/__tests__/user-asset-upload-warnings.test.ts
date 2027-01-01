@@ -102,7 +102,7 @@ describe('buildFaceUploadWarnings', () => {
     });
 
     expect(warnings).toEqual([
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -115,7 +115,7 @@ describe('buildFaceUploadWarnings', () => {
 
     expect(warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -196,7 +196,7 @@ describe('buildFaceUploadWarnings', () => {
     });
 
     expect(warnings).toEqual([
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -209,7 +209,7 @@ describe('buildFaceUploadWarnings', () => {
         localSharpness: null,
       })
     ).toEqual([
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
 
     expect(
@@ -220,7 +220,7 @@ describe('buildFaceUploadWarnings', () => {
         localSharpness: undefined,
       })
     ).toEqual([
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
 
     expect(
@@ -332,7 +332,7 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     expect(asset.type).toBe('face');
     expect(warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
   });
 
@@ -623,7 +623,7 @@ describe('UserAssetService.uploadAssetWithWarnings', () => {
     expect(faceUploaded.asset.type).toBe('face');
     expect(faceUploaded.warnings).toEqual([
       'No face was detected in this photo. Choose a clear, front-facing headshot for best likeness.',
-      'This photo looks slightly blurry. A sharper photo will produce cleaner thumbnail likeness.',
+      'Advisory: This photo looks slightly blurry. You can still use it, but soft or out-of-focus photos may cause likeness drift, overly smooth skin, or weaker expressions — click the photo to inspect at 1:1 and avoid setting it as Primary if you have a sharper shot.',
     ]);
 
     // Backwards-compatible uploadAssetFromUrl delegates and returns the asset
