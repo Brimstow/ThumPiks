@@ -516,6 +516,12 @@ export class ExpressionPackService {
         'INVALID_EXPRESSION_SLOT'
       );
     }
+    if (photo.sourceType === 'photo_variant') {
+      throw new FaceAvatarValidationError(
+        'Photo variants cannot be retried as expressions. Use Create Variant on the source photo instead.',
+        'INVALID_EXPRESSION_SLOT'
+      );
+    }
     const avatar = await repo.findByIdForUser(avatarId, userId);
     if (!avatar || !avatar.photos.some(p => isPhotoActiveReference(p))) {
       throw new FaceAvatarValidationError(

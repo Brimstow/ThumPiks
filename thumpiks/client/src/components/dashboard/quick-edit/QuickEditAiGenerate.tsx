@@ -36,6 +36,7 @@ export interface QuickEditAiGenerateProps {
   onSavedLogoChange?: (next: SavedAssetSelection | null) => void;
   selectedAvatar?: AvatarSelectionSummary | null;
   onSelectedAvatarChange?: (next: AvatarSelectionSummary | null) => void;
+  onAvailableAvatarsChange?: (avatars: FaceAvatarRecord[]) => void;
   loading: boolean;
   onGenerate: () => void;
   onBack: () => void;
@@ -52,6 +53,7 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   onSavedLogoChange,
   selectedAvatar,
   onSelectedAvatarChange,
+  onAvailableAvatarsChange,
   loading,
   onGenerate,
   onBack,
@@ -65,6 +67,7 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
 
   const avatarsLoadedRef = useRef(false);
+  const avatarsFetchingRef = useRef(false);
   const avatarsAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -74,18 +77,32 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!aiPrompt.includes('@') || avatarsLoadedRef.current) return;
-    avatarsLoadedRef.current = true;
+    if (
+      !aiPrompt.includes('@') ||
+      avatarsLoadedRef.current ||
+      avatarsFetchingRef.current
+    ) {
+      return;
+    }
+    avatarsFetchingRef.current = true;
     const controller = new AbortController();
     avatarsAbortRef.current = controller;
     void Promise.resolve(listFaceAvatars({ signal: controller.signal }))
       .then(list => {
+        if (controller.signal.aborted) return;
         if (Array.isArray(list)) {
           setAvailableAvatars(list);
+          onAvailableAvatarsChange?.(list);
+          avatarsLoadedRef.current = true;
         }
       })
-      .catch(() => undefined);
-  }, [aiPrompt]);
+      .catch(() => {
+        // Leave avatarsLoadedRef false so a later prompt edit can retry after transient errors
+      })
+      .finally(() => {
+        avatarsFetchingRef.current = false;
+      });
+  }, [aiPrompt, onAvailableAvatarsChange]);
 
   const avatarChain = useAvatarPromptChain({
     prompt: aiPrompt,
@@ -202,8 +219,33 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
           defaultAvatarSlug={avatarChain.defaultAvatarSlug}
           theme="dark"
           onApplyOption={avatarChain.applyOption}
-          onRemoveModifier={avatarChain.removeModifier}
-          onClearChain={avatarChain.clearChain}
+          onRemoveModifier={mod => {
+            avatarChain.removeModifier(mod);
+            if (!activeAvatar) return;
+            const nextMods = activeAvatar.modifiers?.filter(m => m !== mod);
+            const nextAvatar: AvatarSelectionSummary = {
+              ...activeAvatar,
+              ...(nextMods && nextMods.length > 0
+                ? { modifiers: nextMods }
+                : { modifiers: undefined }),
+              ...(activeAvatar.expression === mod
+                ? { expression: undefined }
+                : {}),
+            };
+            if (onSelectedAvatarChange) {
+              onSelectedAvatarChange(nextAvatar);
+            } else {
+              setInternalAvatar(nextAvatar);
+            }
+          }}
+          onClearChain={() => {
+            avatarChain.clearChain();
+            if (onSelectedAvatarChange) {
+              onSelectedAvatarChange(null);
+            } else {
+              setInternalAvatar(null);
+            }
+          }}
           onApplyTypoFix={avatarChain.applyTypoFix}
           onHoverIndex={avatarChain.setActiveIndex}
         />

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { trapFocusKeyDown } from '../../../utils/focusTrap';
 import { isImeComposing } from '../../../utils/keyboardGuards';
+import { toggleModifierExclusiveByAxis } from '../pure/avatarChain';
 import {
   EXPRESSION_LABELS,
   formatPhotoCount,
@@ -361,8 +362,11 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
                         disabled={hasNoPhotos}
                         aria-pressed={isSelected}
                         onClick={() => {
+                          if (avatar.id !== pickedAvatarId) {
+                            setSelectedPhotoId(null);
+                            setSelectedModifiers([]);
+                          }
                           setPickedAvatarId(avatar.id);
-                          setSelectedPhotoId(null);
                         }}
                         className="flex-1 flex flex-col text-left focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 disabled:cursor-not-allowed"
                       >
@@ -495,9 +499,7 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
                           aria-pressed={active}
                           onClick={() =>
                             setSelectedModifiers(prev =>
-                              prev.includes(item.token)
-                                ? prev.filter(m => m !== item.token)
-                                : [...prev, item.token]
+                              toggleModifierExclusiveByAxis(prev, item.token)
                             )
                           }
                           className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${

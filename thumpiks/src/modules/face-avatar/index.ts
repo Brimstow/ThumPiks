@@ -29,6 +29,7 @@ export {
   AVATAR_MODIFIER_TOKENS,
   isValidAvatarModifier,
   parseAvatarChainInPrompt,
+  reduceModifierTokens,
   spliceAvatarChainForGeneration,
   toAvatarSlug,
   type AvatarModifierToken,

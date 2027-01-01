@@ -767,21 +767,23 @@ const ExpressionPackGridInner: React.FC<ExpressionPackGridProps> = ({
                             </DropdownMenu.Item>
                           )}
 
-                          <DropdownMenu.Item
-                            disabled={isJobRunning || isRetrying || !canUseRefs}
-                            onSelect={() => {
-                              void handleRegeneratePhoto(photo);
-                            }}
-                            className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800 data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
-                          >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`}
-                              aria-hidden="true"
-                            />
-                            {selectedPricing
-                              ? `Retry take (${selectedPricing.creditsPerReaction} cr)`
-                              : 'Retry take'}
-                          </DropdownMenu.Item>
+                          {photo.sourceType !== 'photo_variant' && (
+                            <DropdownMenu.Item
+                              disabled={isJobRunning || isRetrying || !canUseRefs}
+                              onSelect={() => {
+                                void handleRegeneratePhoto(photo);
+                              }}
+                              className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800 data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`}
+                                aria-hidden="true"
+                              />
+                              {selectedPricing
+                                ? `Retry take (${selectedPricing.creditsPerReaction} cr)`
+                                : 'Retry take'}
+                            </DropdownMenu.Item>
+                          )}
 
                           {onDeletePhoto && (
                             <>

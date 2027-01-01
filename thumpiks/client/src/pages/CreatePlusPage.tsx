@@ -218,6 +218,8 @@ const CreatePlusPage: React.FC = () => {
         faceAssetIds: options?.assets?.faceAssetIds ?? [],
         brandPhotoIds: options?.assets?.brandPhotoIds ?? [],
         avatarId: options?.assets?.avatarId ?? '',
+        avatarPhotoId: options?.assets?.avatarPhotoId ?? '',
+        avatarModifiers: options?.assets?.avatarModifiers ?? [],
         expression: options?.assets?.expression ?? '',
         logo: options?.assets?.logo ? `${options.assets.logo.length}:${options.assets.logo.slice(-16)}` : '',
         logoAssetId: options?.assets?.logoAssetId ?? '',

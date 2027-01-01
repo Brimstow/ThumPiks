@@ -74,7 +74,7 @@ const MODIFIER_ALIASES: Readonly<Record<string, AvatarModifierToken>> = {
 };
 
 const EXPRESSION_SET: ReadonlySet<string> = new Set(EXPRESSION_PACK_REACTIONS);
-const AVATAR_CHAIN_REGEX = /(^|[^a-zA-Z0-9])(@([a-z][a-z0-9-]*)(?:\(([^)]*)\))?)/g;
+const AVATAR_CHAIN_REGEX = /(^|[^a-zA-Z0-9])(@([a-zA-Z][a-zA-Z0-9-]*)(?:\(([^)]*)\))?)/g;
 const MAX_TYPO_DISTANCE = 2;
 
 export function toAvatarSlug(name: string): string {
@@ -91,13 +91,17 @@ export function toAvatarSlug(name: string): string {
 export function buildAvatarSlugMap<T extends { id: string; name: string }>(
   avatars: readonly T[]
 ): Array<T & { slug: string }> {
-  const used = new Map<string, number>();
+  const reserved = new Set<string>();
   return avatars.map(avatar => {
     const base = toAvatarSlug(avatar.name);
-    const count = used.get(base) ?? 0;
-    used.set(base, count + 1);
-    const slug = count === 0 ? base : `${base}-${count + 1}`;
-    return { ...avatar, slug };
+    let candidate = base;
+    let suffix = 2;
+    while (reserved.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    reserved.add(candidate);
+    return { ...avatar, slug: candidate };
   });
 }
 
@@ -289,11 +293,11 @@ export function detectActivePromptTrigger(
   const before = prompt.slice(0, safeCaret);
 
   // 1. Check if cursor is inside an open `@slug(...)` parameter list
-  const openParamMatch = /(^|[^a-zA-Z0-9])@([a-z][a-z0-9-]*)\(([^)]*)$/.exec(
+  const openParamMatch = /(^|[^a-zA-Z0-9])@([a-zA-Z][a-zA-Z0-9-]*)\(([^)]*)$/.exec(
     before
   );
   if (openParamMatch) {
-    const slug = openParamMatch[2] ?? '';
+    const slug = (openParamMatch[2] ?? '').toLowerCase();
     const inside = openParamMatch[3] ?? '';
     const lastCommaIdx = inside.lastIndexOf(',');
     const currentSeg = lastCommaIdx >= 0 ? inside.slice(lastCommaIdx + 1) : inside;
@@ -334,6 +338,17 @@ export function detectActivePromptTrigger(
   return { kind: 'idle' };
 }
 
+export function toggleModifierExclusiveByAxis(
+  prev: readonly AvatarModifierToken[],
+  token: AvatarModifierToken
+): AvatarModifierToken[] {
+  if (prev.includes(token)) {
+    return prev.filter(m => m !== token);
+  }
+  const axis = MODIFIER_AXIS_MAP[token];
+  return [...prev.filter(m => MODIFIER_AXIS_MAP[m] !== axis), token];
+}
+
 export function formatAvatarChainToken(
   slug: string,
   modifiers: readonly AvatarModifierToken[]
@@ -355,7 +370,7 @@ export function patchPromptAvatarToken(
   const formatted = formatAvatarChainToken(avatarSlug, nextModifiers);
   const existing = parseAvatarChainInPrompt(prompt, avatars);
 
-  if (existing && (existing.avatarSlug === avatarSlug || existing.avatarId !== null)) {
+  if (existing) {
     const before = prompt.slice(0, existing.start);
     const after = prompt.slice(existing.end);
     const nextPrompt = `${before}${formatted}${after}`;

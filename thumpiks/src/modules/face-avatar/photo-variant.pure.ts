@@ -151,8 +151,21 @@ export function screenCustomVariantCue(raw: string): string {
     );
   }
 
-  // Screen an NFKC-normalized copy against phrase-level prompt-injection overrides
-  const nfkcCopy = raw.normalize('NFKC').replace(/\s+/g, ' ');
+  // Sanitize FIRST (NFKC, strip zero-width/bidi/Unicode-tag/control chars) so
+  // invisible characters cannot split override keywords before screening.
+  const sanitized = sanitizeExpressionCue(raw)
+    .replace(/[\p{Cf}\p{Cc}]/gu, '')
+    .replace(/["\\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (sanitized.length === 0) {
+    throw new FaceAvatarValidationError(
+      'Custom edit description cannot be empty.',
+      'INVALID_VARIANT_CUE'
+    );
+  }
+
+  const nfkcCopy = sanitized.normalize('NFKC').replace(/\s+/g, ' ');
   if (OVERRIDE_PHRASE_PATTERNS.some(pattern => pattern.test(nfkcCopy))) {
     throw new FaceAvatarValidationError(
       'Custom edit must describe a visual appearance tweak only (no meta or identity-replacement instructions).',
@@ -160,13 +173,6 @@ export function screenCustomVariantCue(raw: string): string {
     );
   }
 
-  const sanitized = sanitizeExpressionCue(raw);
-  if (sanitized.length === 0) {
-    throw new FaceAvatarValidationError(
-      'Custom edit description cannot be empty.',
-      'INVALID_VARIANT_CUE'
-    );
-  }
   return sanitized;
 }
 

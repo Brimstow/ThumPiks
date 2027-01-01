@@ -132,4 +132,108 @@ describe('avatar-chain.pure', () => {
       matchKind: 'expression',
     });
   });
+
+  it('parses and splices @Slug(...) case-insensitively and honors custom reference index', () => {
+    const parsed = parseAvatarChainInPrompt(
+      '@Kells(glasses) dramatic studio light',
+      AVATARS
+    );
+    expect(parsed?.avatarId).toBe('av-1');
+    expect(parsed?.avatarSlug).toBe('kells');
+    expect(parsed?.modifiers).toEqual(['glasses']);
+
+    const spliced = spliceAvatarChainForGeneration(
+      '@Kells(glasses) dramatic studio light',
+      parsed,
+      'the person from Reference Image 2'
+    );
+    expect(spliced).toBe(
+      'the person from Reference Image 2 dramatic studio light'
+    );
+
+    expect(
+      spliceAvatarChainForGeneration('@Unknown(foo) kept prose', null)
+    ).toBe('kept prose');
+  });
+
+  it('reserves generated slugs so Sam, Sam, Sam-2 never collide', () => {
+    const mapped = buildAvatarSlugMap([
+      { id: '1', name: 'Sam' },
+      { id: '2', name: 'Sam' },
+      { id: '3', name: 'Sam-2' },
+    ]);
+    expect(mapped.map(a => a.slug)).toEqual(['sam', 'sam-2', 'sam-2-2']);
+  });
+
+  it('requires exact full-match active variants and rejects Remove Glasses for glasses', () => {
+    const photos = [
+      {
+        id: 'p-remove-glasses',
+        rawUrl: 'https://res.cloudinary.com/demo/no-glasses.jpg',
+        angle: 'front',
+        expression: 'custom',
+        isPrimary: false,
+        sortOrder: 100,
+        sourceType: 'photo_variant',
+        pool: 'gallery',
+        customLabel: 'Remove Glasses',
+      },
+      {
+        id: 'p-clean-muted',
+        rawUrl: 'https://res.cloudinary.com/demo/clean-muted.jpg',
+        angle: 'front',
+        expression: 'custom',
+        isPrimary: false,
+        sortOrder: 101,
+        sourceType: 'photo_variant',
+        pool: 'reference',
+        isActiveReference: false,
+        customLabel: 'Clean-Shaven',
+      },
+      {
+        id: 'p-clean-active',
+        rawUrl: 'https://res.cloudinary.com/demo/clean-active.jpg',
+        angle: 'front',
+        expression: 'custom',
+        isPrimary: false,
+        sortOrder: 102,
+        sourceType: 'photo_variant',
+        pool: 'gallery',
+        customLabel: 'Clean-Shaven',
+      },
+    ];
+
+    expect(findMatchingSavedPhotoForModifiers(photos, ['glasses'])).toBeNull();
+    expect(findMatchingSavedPhotoForModifiers(photos, ['no-glasses'])).toEqual({
+      photo: photos[0],
+      matchKind: 'variant',
+    });
+    expect(
+      findMatchingSavedPhotoForModifiers(photos, ['clean-shaven', 'glasses'])
+    ).toBeNull();
+    expect(
+      findMatchingSavedPhotoForModifiers(photos, ['clean-shaven'])
+    ).toEqual({
+      photo: photos[2],
+      matchKind: 'variant',
+    });
+  });
+
+  it('emits expression directive when unsaved and reduces same-axis conflicts in resolveAvatarModifierOverrides', () => {
+    const res = resolveAvatarModifierOverrides({}, [
+      'clean-shaven',
+      'full-beard',
+      'shocked',
+    ]);
+    expect(res.effectiveTraits.keepFacialHair).toBe('auto');
+    expect(res.expressionOverride).toBe('shocked');
+    expect(
+      res.modifierDirectives.some(d => d.toLowerCase().includes('full beard'))
+    ).toBe(true);
+    expect(
+      res.modifierDirectives.some(d =>
+        d.toLowerCase().includes('surprised expression')
+      )
+    ).toBe(true);
+  });
 });

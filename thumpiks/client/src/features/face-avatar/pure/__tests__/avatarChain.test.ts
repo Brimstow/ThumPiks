@@ -1,9 +1,11 @@
 import {
   applyModifierSuggestionFix,
+  buildAvatarSlugMap,
   detectActivePromptTrigger,
   parseAvatarChainInPrompt,
   patchPromptAvatarToken,
   removeAvatarTokenFromPrompt,
+  toggleModifierExclusiveByAxis,
 } from '../avatarChain';
 
 const AVATARS = [
@@ -66,5 +68,37 @@ describe('avatarChain pure helpers', () => {
     expect(parsed?.unknownTokens[0]?.suggestion).toBe('glasses');
     const fixed = applyModifierSuggestionFix(prompt, parsed!.unknownTokens[0]!);
     expect(fixed?.prompt).toBe('@kells(glasses) neon studio');
+  });
+
+  it('handles capitalized @Kells(glasses), unique Sam slugs, unmatched replacement, and per-axis toggling', () => {
+    const parsed = parseAvatarChainInPrompt('@Kells(glasses) neon', AVATARS);
+    expect(parsed?.avatarId).toBe('av-1');
+    expect(parsed?.modifiers).toEqual(['glasses']);
+
+    expect(
+      detectActivePromptTrigger('@Kells(gla', 10)
+    ).toMatchObject({ kind: 'param', avatarSlug: 'kells', query: 'gla' });
+
+    const mapped = buildAvatarSlugMap([
+      { id: '1', name: 'Sam' },
+      { id: '2', name: 'Sam' },
+      { id: '3', name: 'Sam-2' },
+    ]);
+    expect(mapped.map(a => a.slug)).toEqual(['sam', 'sam-2', 'sam-2-2']);
+
+    const replaced = patchPromptAvatarToken(
+      '@typo(glasses) red hoodie',
+      'kells',
+      ['clean-shaven'],
+      AVATARS
+    );
+    expect(replaced.prompt).toBe('@kells(clean-shaven) red hoodie');
+
+    expect(
+      toggleModifierExclusiveByAxis(['clean-shaven', 'glasses'], 'full-beard')
+    ).toEqual(['glasses', 'full-beard']);
+    expect(
+      toggleModifierExclusiveByAxis(['glasses', 'full-beard'], 'full-beard')
+    ).toEqual(['glasses']);
   });
 });

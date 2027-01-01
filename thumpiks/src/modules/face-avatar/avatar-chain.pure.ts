@@ -94,22 +94,46 @@ const MODIFIER_ALIASES: Readonly<Record<string, AvatarModifierToken>> = {
   blue: 'blue-hair',
 };
 
-const MODIFIER_VARIANT_LABEL_HINTS: Readonly<
+const MODIFIER_EXACT_VARIANT_LABELS: Readonly<
   Partial<Record<AvatarModifierToken, readonly string[]>>
 > = {
-  'clean-shaven': ['clean-shaven', 'clean shaven'],
-  stubble: ['stubble'],
+  'clean-shaven': ['clean shaven'],
+  stubble: ['light stubble', 'stubble'],
   goatee: ['goatee'],
-  'full-beard': ['full beard', 'beard'],
+  'full-beard': ['full beard'],
   glasses: ['add glasses', 'glasses'],
   'no-glasses': ['remove glasses', 'no glasses'],
-  'no-piercings': ['no piercings', 'remove piercings'],
-  'blonde-hair': ['blonde'],
+  'no-piercings': ['remove piercings', 'no piercings'],
+  'blonde-hair': ['golden blonde', 'blonde', 'blonde hair'],
   'black-hair': ['jet black', 'black hair'],
-  'chestnut-hair': ['chestnut'],
-  'copper-hair': ['copper'],
-  'silver-hair': ['silver'],
-  'blue-hair': ['blue hair'],
+  'chestnut-hair': ['chestnut brown', 'chestnut', 'chestnut hair'],
+  'copper-hair': ['copper red', 'copper', 'copper hair'],
+  'silver-hair': ['silver gray', 'silver', 'silver hair'],
+  'blue-hair': ['electric blue', 'blue hair'],
+};
+
+function normalizeVariantLabel(label: string): string {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ');
+}
+
+const EXPRESSION_MODIFIER_DIRECTIVES: Readonly<
+  Record<ExpressionPackReaction, string>
+> = {
+  confident:
+    'Expression: subtle confident half-smile, poised direct eye contact, relaxed shoulders.',
+  excited:
+    'Expression: bright genuine excitement, raised eyebrows, open enthusiastic smile, energetic wide eyes.',
+  shocked:
+    'Expression: dramatic surprised expression, wide alert eyes, raised eyebrows, mouth slightly open in disbelief.',
+  skeptical:
+    'Expression: skeptical questioning expression, one eyebrow slightly raised, slight head tilt, knowing gaze.',
+  serious:
+    'Expression: focused serious expression, calm direct stare, steady jaw, composed intensity.',
+  frustrated:
+    'Expression: relatable frustrated expression, slightly furrowed brow, tense lips.',
 };
 
 const MODIFIER_PROMPT_DIRECTIVES: Readonly<
@@ -143,7 +167,7 @@ const EXPRESSION_REACTION_SET: ReadonlySet<string> = new Set(
 
 // Email-safe trigger: must be preceded by start-of-string or non-alphanumeric char
 const AVATAR_CHAIN_REGEX =
-  /(^|[^a-zA-Z0-9])(@([a-z][a-z0-9-]*)(?:\(([^)]*)\))?)/g;
+  /(^|[^a-zA-Z0-9])(@([a-zA-Z][a-zA-Z0-9-]*)(?:\(([^)]*)\))?)/g;
 const MAX_TYPO_DISTANCE = 2;
 
 export function isValidAvatarModifier(
@@ -186,13 +210,17 @@ export interface AvatarSlugEntry {
 export function buildAvatarSlugMap<T extends { id: string; name: string }>(
   avatars: readonly T[]
 ): Array<T & { slug: string }> {
-  const used = new Map<string, number>();
+  const reserved = new Set<string>();
   return avatars.map(avatar => {
     const base = toAvatarSlug(avatar.name);
-    const count = used.get(base) ?? 0;
-    used.set(base, count + 1);
-    const slug = count === 0 ? base : `${base}-${count + 1}`;
-    return { ...avatar, slug };
+    let candidate = base;
+    let suffix = 2;
+    while (reserved.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    reserved.add(candidate);
+    return { ...avatar, slug: candidate };
   });
 }
 
@@ -378,7 +406,10 @@ export function spliceAvatarChainForGeneration(
   }
 
   // Defensive strip of any remaining unresolved @slug(...) tokens so syntax never leaks into renders
-  result = result.replace(/(^|[^a-zA-Z0-9])@[a-z][a-z0-9-]*\([^)]*\)/g, '$1');
+  result = result.replace(
+    /(^|[^a-zA-Z0-9])@[a-zA-Z][a-zA-Z0-9-]*\([^)]*\)/g,
+    '$1'
+  );
   return result.replace(/(?<=\S)[^\S\r\n]{2,}/g, ' ').trim();
 }
 
@@ -393,15 +424,18 @@ export function resolveAvatarModifierOverrides(
   baseTraits: PreserveTraits,
   modifiers: readonly AvatarModifierToken[]
 ): ResolvedModifierOverrides {
+  const reduced = reduceModifierTokens(modifiers);
   const effectiveTraits: PreserveTraits = { ...baseTraits };
   const modifierDirectives: string[] = [];
   let expressionOverride: ExpressionTag | undefined;
   let hasAppearanceOverride = false;
 
-  for (const mod of modifiers) {
+  for (const mod of reduced.modifiers) {
     const axis = MODIFIER_AXIS_MAP[mod];
     if (axis === 'expression') {
-      expressionOverride = mod as ExpressionPackReaction;
+      const expr = mod as ExpressionPackReaction;
+      expressionOverride = expr;
+      modifierDirectives.push(EXPRESSION_MODIFIER_DIRECTIVES[expr]);
       continue;
     }
 
@@ -455,27 +489,27 @@ export function findMatchingSavedPhotoForModifiers<
   );
 
   if (appearanceMods.length > 0) {
-    const variantPhotos = photos.filter(p => p.sourceType === 'photo_variant');
-    // Score saved variants by how many requested appearance modifiers match their customLabel
-    let bestVariant: T | null = null;
-    let bestHits = 0;
+    const variantPhotos = photos.filter(
+      p =>
+        p.sourceType === 'photo_variant' &&
+        !(p.pool === 'reference' && p.isActiveReference === false)
+    );
+    // Require exact normalized label segment equality and full coverage of all requested appearance modifiers
     for (const candidate of variantPhotos) {
-      const labelLower = (candidate.customLabel ?? '').toLowerCase();
-      if (!labelLower) continue;
-      let hits = 0;
-      for (const mod of appearanceMods) {
-        const hints = MODIFIER_VARIANT_LABEL_HINTS[mod] ?? [];
-        if (hints.some(hint => labelLower.includes(hint))) {
-          hits += 1;
-        }
+      const rawLabel = candidate.customLabel ?? '';
+      if (!rawLabel.trim()) continue;
+      const segments = rawLabel
+        .split(/[,+/]/)
+        .map(normalizeVariantLabel)
+        .filter(Boolean);
+      if (segments.length === 0) continue;
+      const matchesAll = appearanceMods.every(mod => {
+        const exactLabels = MODIFIER_EXACT_VARIANT_LABELS[mod] ?? [];
+        return exactLabels.some(expected => segments.includes(expected));
+      });
+      if (matchesAll) {
+        return { photo: candidate, matchKind: 'variant' };
       }
-      if (hits > bestHits) {
-        bestHits = hits;
-        bestVariant = candidate;
-      }
-    }
-    if (bestVariant && bestHits > 0) {
-      return { photo: bestVariant, matchKind: 'variant' };
     }
   }
 

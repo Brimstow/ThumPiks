@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertCircle,
@@ -94,9 +94,13 @@ export const CreatePhotoVariantDialog: React.FC<
   const [error, setError] = useState<string | null>(null);
 
   const customInputId = useId();
+  const pendingKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pendingKeyRef.current = null;
+      return;
+    }
     setError(null);
     setIsSubmitting(false);
     const controller = new AbortController();
@@ -108,7 +112,7 @@ export const CreatePhotoVariantDialog: React.FC<
       })
       .catch(() => undefined);
     return () => controller.abort();
-  }, [open]);
+  }, [open, photo?.id]);
 
   if (!photo) return null;
 
@@ -181,16 +185,26 @@ export const CreatePhotoVariantDialog: React.FC<
     setIsSubmitting(true);
     setError(null);
     try {
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `var-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const sig = JSON.stringify({
+        avatarId,
+        photoId: photo.id,
+        input: resolved.input,
+      });
+      if (!pendingKeyRef.current || pendingKeyRef.current.sig !== sig) {
+        const key =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `var-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        pendingKeyRef.current = { sig, key };
+      }
+      const idempotencyKey = pendingKeyRef.current.key;
       const job = await createPhotoVariant(
         avatarId,
         photo.id,
         resolved.input,
         idempotencyKey
       );
+      pendingKeyRef.current = null;
       onVariantJobStarted(job, resolved.label);
       setCustomPrompt('');
       onOpenChange(false);
@@ -223,10 +237,10 @@ export const CreatePhotoVariantDialog: React.FC<
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[160] bg-black/75 backdrop-blur-sm" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-[160] w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-700 bg-slate-950 text-slate-100 shadow-2xl overflow-hidden focus:outline-none">
-          <form onSubmit={e => void handleSubmit(e)}>
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[160] w-[calc(100vw-2rem)] max-w-lg max-h-[90dvh] flex flex-col -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-700 bg-slate-950 text-slate-100 shadow-2xl overflow-hidden focus:outline-none">
+          <form onSubmit={e => void handleSubmit(e)} className="flex flex-col flex-1 min-h-0">
             {/* Header */}
-            <div className="flex items-start gap-3 px-5 py-4 border-b border-slate-800 bg-slate-900/80">
+            <div className="shrink-0 flex items-start gap-3 px-5 py-4 border-b border-slate-800 bg-slate-900/80">
               {previewUrl && (
                 <img
                   src={previewUrl}
@@ -255,7 +269,7 @@ export const CreatePhotoVariantDialog: React.FC<
             </div>
 
             {/* Body */}
-            <div className="p-5 space-y-4">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
               {isAiDerived && (
                 <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-1.5">
                   Tip: branching from an original uploaded photo keeps identity sharpest.
@@ -485,7 +499,7 @@ export const CreatePhotoVariantDialog: React.FC<
             </div>
 
             {/* Footer */}
-            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-900/60">
+            <div className="shrink-0 flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-900/60">
               <Dialog.Close asChild>
                 <button
                   type="button"

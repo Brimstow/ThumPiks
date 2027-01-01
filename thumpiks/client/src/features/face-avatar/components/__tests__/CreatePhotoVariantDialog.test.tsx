@@ -129,4 +129,42 @@ describe('CreatePhotoVariantDialog', () => {
       screen.getByRole('button', { name: /Create Variant/i })
     ).toBeEnabled();
   });
+
+  it('reuses the exact same Idempotency-Key when retrying after a failed submit', async () => {
+    mockCreatePhotoVariant
+      .mockRejectedValueOnce(new Error('Network timeout'))
+      .mockResolvedValueOnce({
+        id: 'job-var-2',
+        avatarId: 'avatar-1',
+        status: 'queued',
+        slots: [],
+        creditsReserved: 20,
+        creditsRefunded: 0,
+        createdAt: '2027-01-01T00:00:00.000Z',
+        updatedAt: '2027-01-01T00:00:00.000Z',
+      });
+
+    render(
+      <CreatePhotoVariantDialog
+        open={true}
+        avatarId="avatar-1"
+        photo={SAMPLE_PHOTO}
+        onOpenChange={jest.fn()}
+        onVariantJobStarted={jest.fn()}
+      />
+    );
+
+    const submitBtn = screen.getByRole('button', { name: /Create Variant/i });
+    fireEvent.click(submitBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/Network timeout/i)
+    );
+
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(mockCreatePhotoVariant).toHaveBeenCalledTimes(2));
+    const firstKey = mockCreatePhotoVariant.mock.calls[0]?.[3];
+    const secondKey = mockCreatePhotoVariant.mock.calls[1]?.[3];
+    expect(typeof firstKey).toBe('string');
+    expect(secondKey).toBe(firstKey);
+  });
 });

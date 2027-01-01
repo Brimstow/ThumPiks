@@ -127,6 +127,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   }, [selectedAvatar]);
 
   const avatarsLoadedRef = useRef(false);
+  const avatarsFetchingRef = useRef(false);
   const avatarsAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -136,17 +137,30 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!prompt.includes('@') || avatarsLoadedRef.current) return;
-    avatarsLoadedRef.current = true;
+    if (
+      !prompt.includes('@') ||
+      avatarsLoadedRef.current ||
+      avatarsFetchingRef.current
+    ) {
+      return;
+    }
+    avatarsFetchingRef.current = true;
     const controller = new AbortController();
     avatarsAbortRef.current = controller;
     void Promise.resolve(listFaceAvatars({ signal: controller.signal }))
       .then(list => {
+        if (controller.signal.aborted) return;
         if (Array.isArray(list)) {
           setAvailableAvatars(list);
+          avatarsLoadedRef.current = true;
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        // Leave avatarsLoadedRef false so a later prompt edit can retry after transient errors
+      })
+      .finally(() => {
+        avatarsFetchingRef.current = false;
+      });
   }, [prompt]);
 
   const avatarChain = useAvatarPromptChain({
@@ -325,11 +339,23 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
         if (selectedAvatar.photoId) {
           assetsPayload.avatarPhotoId = selectedAvatar.photoId;
         }
-        if (selectedAvatar.expression) {
-          assetsPayload.expression = selectedAvatar.expression;
-        }
-        if (selectedAvatar.modifiers && selectedAvatar.modifiers.length > 0) {
-          assetsPayload.avatarModifiers = selectedAvatar.modifiers;
+        const inlineOwnsParams =
+          avatarChain.parsedChain?.avatarId === selectedAvatar.id &&
+          avatarChain.parsedChain.rawToken.includes('(');
+        if (inlineOwnsParams && avatarChain.parsedChain) {
+          if (avatarChain.parsedChain.expression) {
+            assetsPayload.expression = avatarChain.parsedChain.expression;
+          }
+          if (avatarChain.parsedChain.modifiers.length > 0) {
+            assetsPayload.avatarModifiers = avatarChain.parsedChain.modifiers;
+          }
+        } else {
+          if (selectedAvatar.expression) {
+            assetsPayload.expression = selectedAvatar.expression;
+          }
+          if (selectedAvatar.modifiers && selectedAvatar.modifiers.length > 0) {
+            assetsPayload.avatarModifiers = selectedAvatar.modifiers;
+          }
         }
       } else if (avatarChain.parsedChain?.avatarId) {
         assetsPayload.avatarId = avatarChain.parsedChain.avatarId;
@@ -548,8 +574,26 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 defaultAvatarSlug={avatarChain.defaultAvatarSlug}
                 theme={theme}
                 onApplyOption={avatarChain.applyOption}
-                onRemoveModifier={avatarChain.removeModifier}
-                onClearChain={avatarChain.clearChain}
+                onRemoveModifier={mod => {
+                  avatarChain.removeModifier(mod);
+                  setSelectedAvatar(prev => {
+                    if (!prev) return null;
+                    const nextMods = prev.modifiers?.filter(m => m !== mod);
+                    return {
+                      ...prev,
+                      ...(nextMods && nextMods.length > 0
+                        ? { modifiers: nextMods }
+                        : { modifiers: undefined }),
+                      ...(prev.expression === mod
+                        ? { expression: undefined }
+                        : {}),
+                    };
+                  });
+                }}
+                onClearChain={() => {
+                  avatarChain.clearChain();
+                  handleSelectAvatar(null);
+                }}
                 onApplyTypoFix={avatarChain.applyTypoFix}
                 onHoverIndex={avatarChain.setActiveIndex}
               />
@@ -665,10 +709,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove avatar ${selectedAvatar.name}`}
-                      onClick={() => {
-                        hasAvatarRef.current = false;
-                        setSelectedAvatar(null);
-                      }}
+                      onClick={() => handleSelectAvatar(null)}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />

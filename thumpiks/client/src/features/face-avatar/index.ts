@@ -56,6 +56,7 @@ export {
   patchPromptAvatarToken,
   removeAvatarTokenFromPrompt,
   toAvatarSlug,
+  toggleModifierExclusiveByAxis,
   type ActivePromptTrigger,
   type ModifierCatalogEntry,
   type ParsedAvatarChain,

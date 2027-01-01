@@ -110,6 +110,7 @@ import {
   isValidAvatarModifier,
   isValidExpressionTag,
   parseAvatarChainInPrompt,
+  reduceModifierTokens,
   spliceAvatarChainForGeneration,
   type AvatarModifierToken,
   type ExpressionTag,
@@ -510,16 +511,15 @@ function parseOptionalAvatarModifiers(
     if (!isValidAvatarModifier(entry)) {
       return invalidAssetsError(`Invalid avatar modifier: ${String(entry)}`);
     }
-    if (!mods.includes(entry)) {
-      mods.push(entry);
-    }
+    mods.push(entry);
   }
-  if (mods.length > 0 && !avatarId) {
+  const reducedMods = reduceModifierTokens(mods).modifiers;
+  if (reducedMods.length > 0 && !avatarId) {
     return invalidAssetsError(
       'assets.avatarModifiers requires assets.avatarId'
     );
   }
-  return mods.length > 0 ? mods : undefined;
+  return reducedMods.length > 0 ? reducedMods : undefined;
 }
 
 function parseOptionalExpression(
@@ -1378,6 +1378,7 @@ async function resolveBufferFromRawImage(
 
 interface ResolvedBatchAssets {
   faceDataUris: string[];
+  avatarStartIndex?: number;
   avatarPromptDirectives?: string[];
   logo?: NormalizedUploadedAsset;
   screenshot?: NormalizedUploadedAsset;
@@ -1517,6 +1518,7 @@ async function applyAvatarAsset(
       'AVATAR_EMPTY'
     );
   }
+  out.avatarStartIndex = out.faceDataUris.length + 1;
   for (const faceUri of usableFaceUris) {
     out.faceDataUris.push(faceUri);
   }
@@ -2187,6 +2189,7 @@ export async function generateThumbnailVariants(
     // 3a. Parse optional inline `@slug(param1, param2)` chain from prompt
     let promptForGeneration = validated.prompt;
     let effectiveAssets = validated.assets;
+    let matchedInlineChain: ReturnType<typeof parseAvatarChainInPrompt> = null;
     const rawInlineChain = parseAvatarChainInPrompt(validated.prompt);
     if (rawInlineChain) {
       let resolvedChain = rawInlineChain;
@@ -2207,34 +2210,20 @@ export async function generateThumbnailVariants(
       }
 
       if (resolvedChain.avatarId) {
-        const mergedMods = new Set<AvatarModifierToken>(
-          effectiveAssets?.avatarModifiers ?? []
-        );
-        for (const mod of resolvedChain.modifiers) {
-          mergedMods.add(mod);
-        }
+        matchedInlineChain = resolvedChain;
+        // Merge explicit picker modifiers + inline chain modifiers with last-wins per-axis reduction
+        const mergedMods = reduceModifierTokens([
+          ...(effectiveAssets?.avatarModifiers ?? []),
+          ...resolvedChain.modifiers,
+        ]).modifiers;
+        const nextExpression =
+          resolvedChain.expression ?? effectiveAssets?.expression;
         effectiveAssets = {
           ...(effectiveAssets ?? { faces: [] }),
           avatarId: resolvedChain.avatarId,
-          ...(resolvedChain.expression && !effectiveAssets?.expression
-            ? { expression: resolvedChain.expression }
-            : {}),
-          ...(mergedMods.size > 0
-            ? { avatarModifiers: Array.from(mergedMods) }
-            : {}),
+          ...(nextExpression ? { expression: nextExpression } : {}),
+          ...(mergedMods.length > 0 ? { avatarModifiers: mergedMods } : {}),
         };
-        promptForGeneration = spliceAvatarChainForGeneration(
-          validated.prompt,
-          resolvedChain
-        );
-      } else {
-        promptForGeneration = spliceAvatarChainForGeneration(
-          validated.prompt,
-          null
-        );
-      }
-      if (promptForGeneration.trim().length === 0) {
-        promptForGeneration = 'Eye-catching YouTube creator thumbnail portrait';
       }
     }
 
@@ -2268,6 +2257,25 @@ export async function generateThumbnailVariants(
           return errorResult(HTTP_BAD_REQUEST, assetErr.code, assetErr.message);
         }
         throw assetErr;
+      }
+    }
+
+    if (rawInlineChain) {
+      if (matchedInlineChain) {
+        const avatarRefIndex = resolvedAssets.avatarStartIndex ?? 1;
+        promptForGeneration = spliceAvatarChainForGeneration(
+          validated.prompt,
+          matchedInlineChain,
+          `the person from Reference Image ${avatarRefIndex}`
+        );
+      } else {
+        promptForGeneration = spliceAvatarChainForGeneration(
+          validated.prompt,
+          null
+        );
+      }
+      if (promptForGeneration.trim().length === 0) {
+        promptForGeneration = 'Eye-catching YouTube creator thumbnail portrait';
       }
     }
 

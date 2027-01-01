@@ -266,15 +266,6 @@ export class OpenRouterAIService {
   }
 
   /**
-   * Generate images using OpenRouter API
-   *
-   * @param prompt Text prompt for image generation
-   * @param model Specific model to use (must support image output)
-   * @param style Style of the image (bold, minimalist, dramatic, cinematic, professional, creative, gaming)
-   * @param options Optional generation overrides (reference images, text-free plate mode, aspect/size)
-   * @returns Array of image URLs (base64 data URLs)
-   */
-  /**
    * Single-reference surgical image editing bypassing applyStyle() so models
    * perform pixel-faithful attribute edits instead of full stylized re-renders.
    */
@@ -308,6 +299,15 @@ export class OpenRouterAIService {
     );
   }
 
+  /**
+   * Generate images using OpenRouter API
+   *
+   * @param prompt Text prompt for image generation
+   * @param model Specific model to use (must support image output)
+   * @param style Style of the image (bold, minimalist, dramatic, cinematic, professional, creative, gaming)
+   * @param options Optional generation overrides (reference images, text-free plate mode, aspect/size)
+   * @returns Array of image URLs (base64 data URLs)
+   */
   async generateImages(
     prompt: string,
     model: string = this.defaultImageModel,

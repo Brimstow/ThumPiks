@@ -462,6 +462,21 @@ describe('ExpressionPackService', () => {
       'deadpan sideways glance with subtle smirk'
     );
     expect(job.slots[0]?.customLabel).toBe('Side-Eye');
+
+    const h3 = makeHarness();
+    h3.repo.findPhotoTripleBound.mockResolvedValueOnce({
+      ...makeAvatar().photos[0]!,
+      pool: 'gallery',
+      sourceType: 'photo_variant',
+      expression: 'custom',
+      customLabel: 'Clean-Shaven',
+    });
+    await expect(
+      h3.service.regenerateExpressionSlot('user-1', 'avatar-1', 'photo-1')
+    ).rejects.toMatchObject({
+      code: 'INVALID_EXPRESSION_SLOT',
+      statusCode: 400,
+    });
   });
 
   it('leaves job active and retryable when refundPartial fails or throws during settleJob', async () => {
