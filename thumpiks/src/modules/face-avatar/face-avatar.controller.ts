@@ -11,6 +11,7 @@ import { getExpressionPackService } from './expression-pack.service';
 import {
   AttachAvatarPhotoSchema,
   CreateFaceAvatarSchema,
+  CreatePhotoVariantSchema,
   RegenerateExpressionSlotSchema,
   ReorderAvatarPhotosSchema,
   StartExpressionPackSchema,
@@ -494,6 +495,56 @@ export const getExpressionPackJob = async (
     return handleFaceAvatarError(
       err,
       'Error fetching expression pack job status',
+      res
+    );
+  }
+};
+
+export const createPhotoVariant = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const photoId = parsePathId(req.params.photoId, 'photo ID', res);
+    if (!photoId) return;
+
+    const input = parseBody(CreatePhotoVariantSchema, req.body ?? {}, res);
+    if (!input) return;
+
+    const rawKey = req.header('Idempotency-Key');
+    const idempotencyKey =
+      typeof rawKey === 'string' && rawKey.trim().length > 0
+        ? rawKey.trim().slice(0, 128)
+        : null;
+
+    const job = await getExpressionPackService().startPhotoVariant(
+      user.id,
+      avatarId,
+      photoId,
+      {
+        preset: input.preset,
+        hairColor: input.hairColor,
+        customPrompt: input.customPrompt,
+        customLabel: input.customLabel,
+        tier: input.tier,
+        targetPool: input.targetPool,
+      },
+      idempotencyKey
+    );
+    return res.status(202).json({ job });
+  } catch (err) {
+    if (err instanceof FaceAvatarError && err.code === 'QUEUE_OVERLOADED') {
+      res.set('Retry-After', '15');
+    }
+    return handleFaceAvatarError(
+      err,
+      'Error creating avatar photo variant',
       res
     );
   }

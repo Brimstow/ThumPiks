@@ -10,6 +10,10 @@ import { logger } from '../../utils/logger';
 import { safeFetchBuffer } from '../../utils/safe-fetch.util';
 import { sanitizeRasterImageBuffer } from '../../utils/sharp-semaphore.util';
 import { getCloudinaryProvider } from '../storage/cloudinary.provider';
+import {
+  getFaceAvatarEntitlements,
+  isPaidSubscriptionActive,
+} from '../subscription/subscription.config';
 import { getCurrentSubscription } from '../subscription/subscription.service';
 import { resolveModelFromTier } from '../thumbnail/model-tiers.config';
 import { openRouterService } from '../thumbnail/thumbnail.shared';
@@ -33,11 +37,14 @@ import {
   getFaceAvatarService,
 } from './face-avatar.service';
 import { PreserveTraitsSchema, type ExpressionPackTier } from './schemas';
+import { assertPhotoCapNotReached } from './face-avatar.pure';
 import {
   FaceAvatarLimitError,
   isValidFramingPreset,
   MAX_GALLERY_PHOTOS_PER_AVATAR,
   type FramingPreset,
+  type PhotoPool,
+  type PhotoSourceType,
   type PreserveTraits,
 } from './types';
 import type { Prisma } from '@prisma/client';
@@ -80,6 +87,33 @@ export interface ExpressionPackJobPayload {
 let breakerInstance: ReturnType<
   typeof createBreaker<[string, string, string[]], string[]>
 > | null = null;
+
+let variantBreakerInstance: ReturnType<
+  typeof createBreaker<[string, string, string], string[]>
+> | null = null;
+
+function getVariantEditBreaker() {
+  variantBreakerInstance ??= createBreaker(
+    'openrouter-avatar-variant-edit',
+    async (
+      sourceDataUri: string,
+      prompt: string,
+      modelId: string
+    ): Promise<string[]> =>
+      openRouterService.editImage(sourceDataUri, prompt, {
+        model: modelId,
+        aspectRatio: '1:1',
+        imageSize: '1K',
+      }),
+    {
+      timeout: SLOT_TIMEOUT_MS,
+      errorThresholdPercentage: 50,
+      resetTimeout: 30_000,
+      volumeThreshold: 4,
+    }
+  );
+  return variantBreakerInstance;
+}
 
 function getExpressionBreaker() {
   breakerInstance ??= createBreaker(
@@ -176,23 +210,39 @@ export async function processExpressionPackJob(
   });
   if (!activated) return;
 
+  const isVariantJob =
+    stored.jobKind === 'photo_variant' &&
+    Boolean(stored.sourcePhotoId) &&
+    Boolean(stored.variantPrompt);
+  const targetPool: PhotoPool =
+    isVariantJob && stored.targetPool === 'reference' ? 'reference' : 'gallery';
+
   let refDataUris: string[] = [];
   let framingPreset: FramingPreset = '85mm_portrait';
   let preserveTraits: PreserveTraits = {};
   try {
-    const resolved = await getFaceAvatarService().resolveAvatarForGeneration(
-      userId,
-      avatarId,
-      undefined,
-      3
-    );
-    refDataUris = resolved.faceDataUris;
-    const avatar = await repo.findByIdForUser(avatarId, userId);
-    if (avatar) {
-      framingPreset = isValidFramingPreset(avatar.framingPreset)
-        ? avatar.framingPreset
-        : '85mm_portrait';
-      preserveTraits = parseTraits(avatar.preserveTraitsJson);
+    if (isVariantJob && stored.sourcePhotoId) {
+      const singleUri = await getFaceAvatarService().resolveSinglePhotoDataUri(
+        userId,
+        avatarId,
+        stored.sourcePhotoId
+      );
+      refDataUris = [singleUri];
+    } else {
+      const resolved = await getFaceAvatarService().resolveAvatarForGeneration(
+        userId,
+        avatarId,
+        undefined,
+        3
+      );
+      refDataUris = resolved.faceDataUris;
+      const avatar = await repo.findByIdForUser(avatarId, userId);
+      if (avatar) {
+        framingPreset = isValidFramingPreset(avatar.framingPreset)
+          ? avatar.framingPreset
+          : '85mm_portrait';
+        preserveTraits = parseTraits(avatar.preserveTraitsJson);
+      }
     }
   } catch (err) {
     const msg =
@@ -209,6 +259,13 @@ export async function processExpressionPackJob(
 
   const subscription = await getCurrentSubscription(userId);
   const needsWatermark = shouldApplyWatermarkForSubscription(subscription);
+  const refEntitlements =
+    targetPool === 'reference'
+      ? getFaceAvatarEntitlements(
+          subscription?.planType,
+          subscription ? isPaidSubscriptionActive(subscription) : false
+        )
+      : null;
   const cloudinary = getCloudinaryProvider();
 
   const slots: ExpressionPackSlot[] = stored.slots.map(s => ({ ...s }));
@@ -269,17 +326,22 @@ export async function processExpressionPackJob(
     }
 
     try {
-      const prompt = buildExpressionSlotPrompt(
-        slot,
-        framingPreset,
-        preserveTraits,
-        refDataUris.length
-      );
-      const urls = await getExpressionBreaker().fire(
-        prompt,
-        modelId,
-        refDataUris
-      );
+      let urls: string[];
+      if (isVariantJob && stored.variantPrompt && refDataUris[0]) {
+        urls = await getVariantEditBreaker().fire(
+          refDataUris[0],
+          stored.variantPrompt,
+          modelId
+        );
+      } else {
+        const prompt = buildExpressionSlotPrompt(
+          slot,
+          framingPreset,
+          preserveTraits,
+          refDataUris.length
+        );
+        urls = await getExpressionBreaker().fire(prompt, modelId, refDataUris);
+      }
       const firstUrl = urls[0];
       if (!firstUrl) {
         throw new Error('Provider returned no image');
@@ -339,25 +401,40 @@ export async function processExpressionPackJob(
           }
 
           if (!replacingExisting) {
-            const currentGalleryCount = await repo.countPhotosByAvatar(
-              avatarId,
-              tx,
-              'gallery'
-            );
-            if (currentGalleryCount >= MAX_GALLERY_PHOTOS_PER_AVATAR) {
-              throw new FaceAvatarLimitError(
-                `Expression gallery limit reached (${MAX_GALLERY_PHOTOS_PER_AVATAR} photos per avatar).`,
-                'AVATAR_GALLERY_LIMIT_REACHED'
+            if (targetPool === 'reference' && refEntitlements) {
+              const currentRefCount = await repo.countPhotosByAvatar(
+                avatarId,
+                tx,
+                'reference'
               );
+              assertPhotoCapNotReached(currentRefCount, refEntitlements);
+            } else {
+              const currentGalleryCount = await repo.countPhotosByAvatar(
+                avatarId,
+                tx,
+                'gallery'
+              );
+              if (currentGalleryCount >= MAX_GALLERY_PHOTOS_PER_AVATAR) {
+                throw new FaceAvatarLimitError(
+                  `Expression gallery limit reached (${MAX_GALLERY_PHOTOS_PER_AVATAR} photos per avatar).`,
+                  'AVATAR_GALLERY_LIMIT_REACHED'
+                );
+              }
             }
           }
 
+          const photoSourceType: PhotoSourceType = isVariantJob
+            ? 'photo_variant'
+            : 'expression_pack';
           const created = await repo.createPhoto(
             {
               avatarId,
-              sourceType: 'expression_pack',
-              pool: 'gallery',
-              isActiveReference: false,
+              sourceType: photoSourceType,
+              sourceAssetRefId: isVariantJob
+                ? (stored.sourcePhotoId ?? null)
+                : null,
+              pool: targetPool,
+              isActiveReference: targetPool === 'reference',
               customLabel: slot.customLabel ?? null,
               customPrompt: slot.customPrompt ?? null,
               modelLabel: resolvedModelLabel,
@@ -602,6 +679,10 @@ export class ExpressionPackQueueService implements ExpressionPackQueueLike {
     if (breakerInstance) {
       breakerInstance.shutdown();
       breakerInstance = null;
+    }
+    if (variantBreakerInstance) {
+      variantBreakerInstance.shutdown();
+      variantBreakerInstance = null;
     }
   }
 }

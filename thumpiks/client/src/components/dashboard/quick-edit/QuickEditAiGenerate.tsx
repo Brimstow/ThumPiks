@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ImagePlus, Loader2, Sparkles, User, UserCircle, X } from 'lucide-react';
 import Tooltip from '../../ui/Tooltip';
 import {
@@ -7,11 +7,19 @@ import {
   type SavedAssetSelection,
 } from '../../../features/user-assets';
 import {
+  AvatarPromptHelperBar,
   AvatarSelectorModal,
   EXPRESSION_LABELS,
   EXPRESSION_TAGS,
+  listFaceAvatars,
+  patchPromptAvatarToken,
+  removeAvatarTokenFromPrompt,
+  toAvatarSlug,
+  useAvatarPromptChain,
+  type AvatarModifierToken,
   type AvatarSelectionSummary,
   type ExpressionTag,
+  type FaceAvatarRecord,
 } from '../../../features/face-avatar';
 import { STYLE_PRESETS } from './constants';
 
@@ -51,8 +59,40 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
   const [internalFaces, setInternalFaces] = useState<SavedAssetSelection[]>([]);
   const [internalLogo, setInternalLogo] = useState<SavedAssetSelection | null>(null);
   const [internalAvatar, setInternalAvatar] = useState<AvatarSelectionSummary | null>(null);
+  const [availableAvatars, setAvailableAvatars] = useState<FaceAvatarRecord[]>([]);
   const [pickerRole, setPickerRole] = useState<'face' | 'logo' | null>(null);
   const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const avatarsLoadedRef = useRef(false);
+  const avatarsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      avatarsAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!aiPrompt.includes('@') || avatarsLoadedRef.current) return;
+    avatarsLoadedRef.current = true;
+    const controller = new AbortController();
+    avatarsAbortRef.current = controller;
+    void Promise.resolve(listFaceAvatars({ signal: controller.signal }))
+      .then(list => {
+        if (Array.isArray(list)) {
+          setAvailableAvatars(list);
+        }
+      })
+      .catch(() => undefined);
+  }, [aiPrompt]);
+
+  const avatarChain = useAvatarPromptChain({
+    prompt: aiPrompt,
+    setPrompt: setAiPrompt,
+    avatars: availableAvatars,
+    textareaRef: promptRef,
+  });
 
   const activeFaces = onSavedFacesChange ? (savedFaces ?? []) : internalFaces;
   const activeLogo = onSavedLogoChange ? (savedLogo ?? null) : internalLogo;
@@ -89,6 +129,32 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
     } else {
       setInternalAvatar(next);
     }
+    if (next) {
+      const hasExplicitMods = Boolean(next.modifiers && next.modifiers.length > 0);
+      if (hasExplicitMods || avatarChain.parsedChain) {
+        const slug = toAvatarSlug(next.name);
+        const nextMods: AvatarModifierToken[] = [
+          ...(next.modifiers ?? []),
+          ...(next.expression &&
+          next.expression !== 'neutral' &&
+          next.expression !== 'custom' &&
+          !(next.modifiers ?? []).includes(
+            next.expression as AvatarModifierToken
+          )
+            ? [next.expression as AvatarModifierToken]
+            : []),
+        ];
+        const patched = patchPromptAvatarToken(
+          aiPrompt,
+          slug,
+          nextMods,
+          availableAvatars
+        );
+        setAiPrompt(patched.prompt);
+      }
+    } else if (avatarChain.parsedChain) {
+      setAiPrompt(removeAvatarTokenFromPrompt(aiPrompt, availableAvatars));
+    }
   };
 
   return (
@@ -109,13 +175,37 @@ const QuickEditAiGenerate: React.FC<QuickEditAiGenerateProps> = ({
 
       <div className="relative">
         <textarea
+          ref={promptRef}
           value={aiPrompt}
-          onChange={e => setAiPrompt(e.target.value)}
-          placeholder="e.g. A person reacting with shock, neon background, bold text saying 'NO WAY'"
+          onChange={e => {
+            setAiPrompt(e.target.value);
+            avatarChain.syncCaretFromTarget(e.target);
+          }}
+          onKeyDown={avatarChain.handleKeyDown}
+          onSelect={avatarChain.handleSelectOrClick}
+          onClick={avatarChain.handleSelectOrClick}
+          onCompositionStart={avatarChain.handleCompositionStart}
+          onCompositionEnd={avatarChain.handleCompositionEnd}
+          {...avatarChain.textareaAriaProps}
+          placeholder="e.g. A person reacting with shock, neon background — or @kells(clean-shaven, glasses)"
           rows={3}
           className="w-full px-4 py-3 pr-9 rounded-xl bg-gray-800 border border-gray-700
                      text-white placeholder-gray-500 focus:outline-none focus:border-amber-500
                      transition-colors resize-none"
+        />
+        <AvatarPromptHelperBar
+          listboxId={avatarChain.listboxId}
+          isOpen={avatarChain.isOpen}
+          options={avatarChain.options}
+          activeIndex={avatarChain.activeIndex}
+          parsedChain={avatarChain.parsedChain}
+          defaultAvatarSlug={avatarChain.defaultAvatarSlug}
+          theme="dark"
+          onApplyOption={avatarChain.applyOption}
+          onRemoveModifier={avatarChain.removeModifier}
+          onClearChain={avatarChain.clearChain}
+          onApplyTypoFix={avatarChain.applyTypoFix}
+          onHoverIndex={avatarChain.setActiveIndex}
         />
         {aiPrompt && (
           <Tooltip content="Clear prompt">

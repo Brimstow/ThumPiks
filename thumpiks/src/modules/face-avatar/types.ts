@@ -57,6 +57,7 @@ export const PHOTO_SOURCE_TYPES = [
   'clipboard',
   'webcam',
   'expression_pack',
+  'photo_variant',
 ] as const;
 
 export type PhotoSourceType = (typeof PHOTO_SOURCE_TYPES)[number];

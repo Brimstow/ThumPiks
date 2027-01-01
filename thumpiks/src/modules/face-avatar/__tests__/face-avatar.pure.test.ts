@@ -70,6 +70,7 @@ describe('face-avatar types & domain errors', () => {
       'clipboard',
       'webcam',
       'expression_pack',
+      'photo_variant',
     ]);
     expect(AVATAR_NAME_MAX_LEN).toBe(60);
     expect(MAX_BAKED_RECIPE_JSON_BYTES).toBe(16_384);

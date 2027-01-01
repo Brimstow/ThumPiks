@@ -26,6 +26,23 @@ export {
 } from './expression-pack.worker';
 
 export {
+  AVATAR_MODIFIER_TOKENS,
+  isValidAvatarModifier,
+  parseAvatarChainInPrompt,
+  spliceAvatarChainForGeneration,
+  toAvatarSlug,
+  type AvatarModifierToken,
+  type ParsedAvatarChain,
+} from './avatar-chain.pure';
+
+export {
+  HAIR_COLOR_SWATCHES,
+  PHOTO_VARIANT_PRESETS,
+  type HairColorSwatch,
+  type PhotoVariantPreset,
+} from './photo-variant.pure';
+
+export {
   AVATAR_ANGLES,
   EXPRESSION_TAGS,
   FRAMING_PRESETS,

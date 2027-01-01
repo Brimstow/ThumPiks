@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { sanitizeAvatarName } from './face-avatar.pure';
 import {
+  HAIR_COLOR_SWATCHES,
+  PHOTO_VARIANT_PRESETS,
+} from './photo-variant.pure';
+import {
   AVATAR_ANGLES,
   AVATAR_NAME_MAX_LEN,
   CUSTOM_EXPRESSION_MAX_LEN,
@@ -417,6 +421,36 @@ export const YouTubeCommitRequestSchema = z
   })
   .strict();
 
+export const CreatePhotoVariantSchema = z
+  .object({
+    preset: z.enum(PHOTO_VARIANT_PRESETS),
+    hairColor: z.enum(HAIR_COLOR_SWATCHES).optional(),
+    customPrompt: z.string().max(CUSTOM_EXPRESSION_MAX_LEN).optional(),
+    customLabel: z.string().max(CUSTOM_LABEL_MAX_LEN).optional(),
+    tier: ExpressionPackTierSchema.optional().default('pro'),
+    targetPool: z.enum(PHOTO_POOLS).optional().default('gallery'),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.preset === 'hair_color' && !val.hairColor) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['hairColor'],
+        message: 'Select a hair color swatch for this variant.',
+      });
+    }
+    if (val.preset === 'custom') {
+      const trimmed = val.customPrompt?.trim() ?? '';
+      if (trimmed.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['customPrompt'],
+          message: 'Describe the appearance edit you want.',
+        });
+      }
+    }
+  });
+
 export type CreateFaceAvatarInput = z.infer<typeof CreateFaceAvatarSchema>;
 export type UpdateFaceAvatarInput = z.infer<typeof UpdateFaceAvatarSchema>;
 export type AttachAvatarPhotoInput = z.infer<typeof AttachAvatarPhotoSchema>;
@@ -436,3 +470,4 @@ export type StartExpressionPackInput = z.infer<
 export type RegenerateExpressionSlotInput = z.infer<
   typeof RegenerateExpressionSlotSchema
 >;
+export type CreatePhotoVariantInput = z.infer<typeof CreatePhotoVariantSchema>;

@@ -58,6 +58,7 @@ export interface ExpressionPackGridProps {
   onPhotosRefresh: () => void;
   onInspectPhoto?: (photoId: string) => void;
   onOpenBeautyStudio?: (photoId: string) => void;
+  onCreateVariant?: (photoId: string) => void;
   onMoveToReference?: (photoId: string) => void;
   onDeletePhoto?: (photoId: string) => void;
   onJobStateChange?: (state: ExpressionJobProgressState) => void;
@@ -110,6 +111,7 @@ const ExpressionPackGridInner: React.FC<ExpressionPackGridProps> = ({
   onPhotosRefresh,
   onInspectPhoto,
   onOpenBeautyStudio,
+  onCreateVariant,
   onMoveToReference,
   onDeletePhoto,
   onJobStateChange,
@@ -690,6 +692,11 @@ const ExpressionPackGridInner: React.FC<ExpressionPackGridProps> = ({
                       )}
                     </div>
                   </button>
+                  {photo.sourceType === 'photo_variant' && (
+                    <span className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600/90 text-white shadow">
+                      Variant
+                    </span>
+                  )}
 
                   {/* Top-right sibling actions: Hover ✨ Beauty + always-accessible ⋯ menu */}
                   <div className="absolute top-2 right-2 flex items-center gap-1">
@@ -747,6 +754,16 @@ const ExpressionPackGridInner: React.FC<ExpressionPackGridProps> = ({
                             >
                               <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                               Polish in Beauty Studio
+                            </DropdownMenu.Item>
+                          )}
+
+                          {onCreateVariant && (
+                            <DropdownMenu.Item
+                              onSelect={() => onCreateVariant(photo.id)}
+                              className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+                            >
+                              <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              Create Variant…
                             </DropdownMenu.Item>
                           )}
 

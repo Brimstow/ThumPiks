@@ -16,6 +16,7 @@ import type { SavedAssetSelection } from '../../../features/user-assets';
 import {
   getSafeAvatarPreviewUrl,
   listFaceAvatars,
+  parseAvatarChainInPrompt,
   type AvatarSelectionSummary,
   type ExpressionTag,
 } from '../../../features/face-avatar';
@@ -328,8 +329,12 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     setLoading(true);
     setLoadingMessage('Creating your thumbnail with AI...');
 
+    const hasInlineChain = parseAvatarChainInPrompt(aiPrompt) !== null;
     const hasSavedAssets =
-      savedFaces.length > 0 || savedLogo !== null || selectedAvatar !== null;
+      savedFaces.length > 0 ||
+      savedLogo !== null ||
+      selectedAvatar !== null ||
+      hasInlineChain;
     const { controller, timeoutId } = createAIToolAbortController(
       hasSavedAssets ? 'generate-variants' : 'generate'
     );
@@ -349,6 +354,8 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           brandPhotoIds?: string[];
           logoAssetId?: string;
           avatarId?: string;
+          avatarPhotoId?: string;
+          avatarModifiers?: string[];
           expression?: ExpressionTag;
         } = {};
         if (faceAssetIds.length > 0) assets.faceAssetIds = faceAssetIds;
@@ -356,6 +363,12 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
         if (savedLogo) assets.logoAssetId = savedLogo.id;
         if (selectedAvatar) {
           assets.avatarId = selectedAvatar.id;
+          if (selectedAvatar.photoId) {
+            assets.avatarPhotoId = selectedAvatar.photoId;
+          }
+          if (selectedAvatar.modifiers && selectedAvatar.modifiers.length > 0) {
+            assets.avatarModifiers = selectedAvatar.modifiers;
+          }
           if (selectedAvatar.expression) {
             assets.expression = selectedAvatar.expression;
           }
@@ -367,6 +380,8 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           brandPhotoIds,
           logoAssetId: savedLogo?.id ?? '',
           avatarId: selectedAvatar?.id ?? '',
+          avatarPhotoId: selectedAvatar?.photoId ?? '',
+          avatarModifiers: selectedAvatar?.modifiers ?? [],
           expression: selectedAvatar?.expression ?? '',
         });
         if (!pendingAiGenKeyRef.current || pendingAiGenKeyRef.current.sig !== sig) {

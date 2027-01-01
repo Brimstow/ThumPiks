@@ -274,6 +274,40 @@ export class OpenRouterAIService {
    * @param options Optional generation overrides (reference images, text-free plate mode, aspect/size)
    * @returns Array of image URLs (base64 data URLs)
    */
+  /**
+   * Single-reference surgical image editing bypassing applyStyle() so models
+   * perform pixel-faithful attribute edits instead of full stylized re-renders.
+   */
+  async editImage(
+    imageBase64: string,
+    prompt: string,
+    options?: {
+      model?: string | undefined;
+      aspectRatio?: string | undefined;
+      imageSize?: '1K' | '2K' | '4K' | undefined;
+      toolType?: string | undefined;
+    }
+  ): Promise<string[]> {
+    if (!this.apiKey) {
+      throw new Error('OpenRouter API key not configured');
+    }
+    if (!imageBase64 || imageBase64.trim().length === 0) {
+      throw new Error('Source image is required');
+    }
+    if (!prompt || prompt.trim().length === 0) {
+      throw new Error('Prompt is required');
+    }
+    const model = options?.model ?? this.defaultImageModel;
+    return this.callImageAPIWithImage(
+      imageBase64,
+      prompt,
+      model,
+      options?.aspectRatio ?? '1:1',
+      options?.imageSize ?? '1K',
+      options?.toolType
+    );
+  }
+
   async generateImages(
     prompt: string,
     model: string = this.defaultImageModel,
