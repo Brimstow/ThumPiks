@@ -162,6 +162,13 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   } | null>(null);
   const loadSeqRef = useRef(0);
   const openSessionRef = useRef(0);
+  const targetFaceRef = useRef<'all' | number>(targetFace);
+  targetFaceRef.current = targetFace;
+  const resumableMetaRef = useRef<{
+    jobId: string;
+    recipeSnapshot: BakedBeautyRecipe | null;
+    hadLiveRetouchEdits: boolean;
+  } | null>(null);
   const recipeRef = useRef<BakedBeautyRecipe>(recipe);
   recipeRef.current = recipe;
 
@@ -305,8 +312,10 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
 
   useEffect(() => {
     preAiRecipeRef.current = null;
+    resumableMetaRef.current = null;
     setAiPassResultUrl(null);
     setActiveAiJob(null);
+    setResumableAiJobId(null);
     isStartingAiRef.current = false;
     setIsStartingAi(false);
     stopAiPolling();
@@ -392,11 +401,12 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           return;
         }
 
+        const desiredTarget = targetFaceRef.current;
         const resolvedTarget: 'all' | number =
-          typeof initialTargetFace === 'number' &&
-          initialTargetFace >= 0 &&
-          initialTargetFace < faces.length
-            ? initialTargetFace
+          typeof desiredTarget === 'number' &&
+          desiredTarget >= 0 &&
+          desiredTarget < faces.length
+            ? desiredTarget
             : 'all';
         setDetectionError(workerErr);
         setDetectedFaces(faces);
@@ -546,6 +556,11 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       stopAiPolling();
       const controller = new AbortController();
       pollAbortRef.current = controller;
+      resumableMetaRef.current = {
+        jobId,
+        recipeSnapshot,
+        hadLiveRetouchEdits,
+      };
       setResumableAiJobId(null);
       setIsPollingAi(true);
       setAiElapsedSeconds(0);
@@ -583,6 +598,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           setActiveAiJob(latest);
           if (latest.status === 'completed' && latest.resultUrl) {
             stopAiPolling();
+            resumableMetaRef.current = null;
             setResumableAiJobId(null);
             if (!preAiRecipeRef.current && recipeSnapshot) {
               preAiRecipeRef.current = recipeSnapshot;
@@ -599,6 +615,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           }
           if (latest.status === 'failed') {
             stopAiPolling();
+            resumableMetaRef.current = null;
             setResumableAiJobId(null);
             setStatusMessage({
               kind: 'error',
@@ -645,12 +662,20 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   );
 
   const handleRunAiPass = async (passType: PostGenPassType) => {
-    if (!effectiveSourceUrl || isApplying || isStartingAiRef.current || usingFallback2d) return;
+    if (
+      !effectiveSourceUrl ||
+      isApplying ||
+      isStartingAiRef.current ||
+      usingFallback2d ||
+      resumableAiJobId
+    ) {
+      return;
+    }
     const sessionId = openSessionRef.current;
     isStartingAiRef.current = true;
     setIsStartingAi(true);
+    setActiveAiJob(null);
     stopAiPolling();
-    setResumableAiJobId(null);
     setStatusMessage(null);
 
     let faceBox:
@@ -1112,7 +1137,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                     isLoading ||
                     Boolean(loadError) ||
                     usingFallback2d ||
-                    isApplying
+                    isApplying ||
+                    Boolean(resumableAiJobId)
                   }
                   activeJob={activeAiJob}
                   isPolling={isPollingAi}
@@ -1128,11 +1154,17 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   onSelectExpressionPhotoId={setSelectedExprPhotoId}
                   onRunPass={passType => void handleRunAiPass(passType)}
                   onResumePolling={jobId => {
+                    const meta =
+                      resumableMetaRef.current?.jobId === jobId
+                        ? resumableMetaRef.current
+                        : null;
                     startPollingJob(
                       jobId,
                       openSessionRef.current,
-                      preAiRecipeRef.current ?? recipeRef.current,
-                      false
+                      meta?.recipeSnapshot ??
+                        preAiRecipeRef.current ??
+                        recipeRef.current,
+                      meta?.hadLiveRetouchEdits ?? false
                     );
                   }}
                   onCancelPolling={() => {
@@ -1151,6 +1183,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                       setRecipe(preAiRecipeRef.current);
                       preAiRecipeRef.current = null;
                     }
+                    resumableMetaRef.current = null;
                     setAiPassResultUrl(null);
                     setActiveAiJob(null);
                     setResumableAiJobId(null);

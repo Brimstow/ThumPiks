@@ -198,14 +198,16 @@ export const AiStudioPassesPanel: React.FC<AiStudioPassesPanelProps> = ({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onCancelPolling}
-            aria-label="Stop waiting for AI pass"
-            className="shrink-0 p-1 rounded-lg text-indigo-200 hover:bg-indigo-500/20"
-          >
-            <X className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
+          {isPolling && (
+            <button
+              type="button"
+              onClick={onCancelPolling}
+              aria-label="Stop waiting for AI pass"
+              className="shrink-0 p-1 rounded-lg text-indigo-200 hover:bg-indigo-500/20"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
         </div>
       )}
 
