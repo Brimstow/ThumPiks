@@ -1,5 +1,12 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const WEBGL_LAUNCH_ARGS = [
+  '--use-gl=angle',
+  '--use-angle=swiftshader-webgl',
+  '--enable-unsafe-swiftshader',
+  '--ignore-gpu-blocklist',
+];
+
 /**
  * Playwright Configuration for E2E Tests
  * 
@@ -65,12 +72,12 @@ export default defineConfig({
           slowMo: 500,
         },
       },
-      grepInvert: /@staging-smoke|@ci-mocked/,
+      grepInvert: /@staging-smoke|@ci-mocked|@local-live|@live-ai/,
     },
     
     {
       name: 'firefox',
-      grepInvert: /@staging-smoke|@ci-mocked/,
+      grepInvert: /@staging-smoke|@ci-mocked|@local-live|@live-ai/,
       use: { 
         ...devices['Desktop Firefox'],
         headless: false,
@@ -82,7 +89,7 @@ export default defineConfig({
     
     {
       name: 'webkit',
-      grepInvert: /@staging-smoke|@ci-mocked/,
+      grepInvert: /@staging-smoke|@ci-mocked|@local-live|@live-ai/,
       use: { 
         ...devices['Desktop Safari'],
         headless: false,
@@ -95,10 +102,13 @@ export default defineConfig({
     // Headless mode for CI
     {
       name: 'chromium-headless',
-      grepInvert: /@staging-smoke|@ci-mocked/,
+      grepInvert: /@staging-smoke|@ci-mocked|@local-live|@live-ai/,
       use: { 
         ...devices['Desktop Chrome'],
         headless: true,
+        launchOptions: {
+          args: WEBGL_LAUNCH_ARGS,
+        },
       },
     },
 
@@ -106,20 +116,48 @@ export default defineConfig({
     {
       name: 'ci-mocked',
       grep: /@ci-mocked/,
-      grepInvert: /@staging-smoke/,
+      grepInvert: /@staging-smoke|@local-live|@live-ai/,
       retries: process.env.CI ? 1 : 0,
+      timeout: 90 * 1000,
       use: {
         ...devices['Desktop Chrome'],
         headless: true,
         baseURL: process.env.BASE_URL || 'http://localhost:8556',
         trace: 'on-first-retry',
+        launchOptions: {
+          args: WEBGL_LAUNCH_ARGS,
+        },
       },
     },
 
-    // Track B: Live Staging E2E smoke suite (Netlify + Railway Staging)
+    // Track B: Local full-stack integration suite (real Express + Prisma, 0 AI credits).
+    // Opt-in via RUN_LOCAL_LIVE=1 so unscoped `npm run test:e2e` / `npx playwright test` never mutates real avatars.
+    ...(process.env.RUN_LOCAL_LIVE === '1'
+      ? [
+          {
+            name: 'local-live',
+            grep: /@local-live/,
+            grepInvert: /@live-ai/,
+            retries: 0,
+            timeout: 90 * 1000,
+            use: {
+              ...devices['Desktop Chrome'],
+              headless: true,
+              baseURL: process.env.BASE_URL || 'http://localhost:8556',
+              trace: 'retain-on-failure',
+              launchOptions: {
+                args: WEBGL_LAUNCH_ARGS,
+              },
+            },
+          },
+        ]
+      : []),
+
+    // Track C: Live Staging E2E smoke suite (Netlify + Railway Staging)
     {
       name: 'staging-smoke',
       grep: /@staging-smoke/,
+      grepInvert: /@local-live|@live-ai/,
       retries: 0,
       timeout: 90 * 1000,
       use: {

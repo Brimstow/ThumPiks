@@ -59,6 +59,8 @@ export interface BakedControlsTabProps {
   disabled?: boolean;
   /** Disable face-landmark-gated sliders/looks while keeping Tap-to-Heal usable (e.g. 0 faces on 16:9). */
   faceSlidersDisabled?: boolean;
+  /** Disable Eyes & Teeth + Subtle Sculpt when no facial landmarks are detected, while keeping Skin & Polish YCbCr fallback enabled. */
+  landmarkControlsDisabled?: boolean;
 }
 
 interface StudioSliderProps {
@@ -242,9 +244,11 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
   onResetAll,
   disabled = false,
   faceSlidersDisabled = false,
+  landmarkControlsDisabled = false,
 }) => {
   const preset = resolveLookPreset(recipe.lookId);
   const slidersDisabled = disabled || faceSlidersDisabled;
+  const landmarkSlidersDisabled = slidersDisabled || landmarkControlsDisabled;
 
   return (
     <div className="space-y-4">
@@ -360,7 +364,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.darkCircles}
           onChange={v => onSkinChange('darkCircles', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-nasolabial"
@@ -370,7 +374,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.nasolabial}
           onChange={v => onSkinChange('nasolabial', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-warmth"
@@ -506,7 +510,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.eyeSparkle}
           onChange={v => onEyesTeethChange('eyeSparkle', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-eye-brighten"
@@ -516,7 +520,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.eyeBrighten}
           onChange={v => onEyesTeethChange('eyeBrighten', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-teeth-whiten"
@@ -526,7 +530,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.teethWhiten}
           onChange={v => onEyesTeethChange('teethWhiten', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
       </CollapsibleGroup>
 
@@ -543,7 +547,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('jawlineSlim', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-eye"
@@ -553,7 +557,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('eyeEnlarge', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-smile"
@@ -563,7 +567,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('smileLift', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-crown"
@@ -573,7 +577,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('highCrown', v)}
-          disabled={slidersDisabled}
+          disabled={landmarkSlidersDisabled}
         />
       </CollapsibleGroup>
     </div>

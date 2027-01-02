@@ -369,4 +369,367 @@ describe('AvatarEditorModal', () => {
       expect.any(Blob)
     );
   });
+
+  it('preserves saved avatar landmark fields when switching Studio Look on a 0-face photo without opt-in', async () => {
+    const cleanAvatar: FaceAvatarRecord = {
+      ...SAMPLE_AVATAR,
+      bakedRecipeJson: {
+        version: 1,
+        lookId: 'clean_studio',
+        masterIntensity: 100,
+        skin: {
+          smooth: 28,
+          textureClarity: 30,
+          deShine: 35,
+          rednessBlemish: 26,
+          darkCircles: 25,
+          nasolabial: 18,
+          warmth: 4,
+          radiance: 14,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 22,
+          eyeBrighten: 18,
+          teethWhiten: 16,
+        },
+        sculpt: {
+          jawlineSlim: 0,
+          eyeEnlarge: 0,
+          smileLift: 0,
+          highCrown: 0,
+        },
+        spotHealsByPhotoId: {},
+      },
+    };
+    const bakedPhoto = {
+      ...cleanAvatar.photos[0],
+      bakedUrl: 'https://res.cloudinary.com/demo/image/upload/v2/baked.jpg',
+    };
+    mockBakeAvatarPhoto.mockResolvedValueOnce(bakedPhoto);
+    mockUpdateFaceAvatar.mockResolvedValueOnce(cleanAvatar);
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={cleanAvatar}
+        initialPhotoId="photo-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No clear face landmarks detected/i)
+      ).toBeInTheDocument()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'High-CTR Pop' }));
+
+    expect(
+      screen.getByText(
+        /cannot be previewed on this photo\. Saving preserves your avatar's existing face settings/i
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(
+        /Also apply unpreviewed eye\/teeth\/sculpt preset values to face photos/i
+      )
+    ).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Bake Photo/i }));
+
+    await waitFor(() => expect(mockBakeAvatarPhoto).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockUpdateFaceAvatar).toHaveBeenCalledTimes(1));
+
+    const savedPayload = mockUpdateFaceAvatar.mock.calls[0][1] as {
+      bakedRecipeJson: Record<string, unknown>;
+    };
+    expect(savedPayload.bakedRecipeJson).toMatchObject({
+      lookId: 'clean_studio',
+      skin: {
+        smooth: 24,
+        textureClarity: 38,
+        deShine: 32,
+        rednessBlemish: 28,
+        darkCircles: 25,
+        nasolabial: 18,
+        warmth: 6,
+        radiance: 24,
+      },
+      eyesAndTeeth: {
+        eyeSparkle: 22,
+        eyeBrighten: 18,
+        teethWhiten: 16,
+      },
+    });
+    expect(
+      screen.getByText(
+        /Polished photo saved\. Avatar eye\/teeth\/sculpt settings were preserved/i
+      )
+    ).toBeInTheDocument();
+  });
+
+  it('persists full preset landmark fields on a 0-face photo when user explicitly opts in', async () => {
+    const cleanAvatar: FaceAvatarRecord = {
+      ...SAMPLE_AVATAR,
+      bakedRecipeJson: {
+        version: 1,
+        lookId: 'clean_studio',
+        masterIntensity: 100,
+        skin: {
+          smooth: 28,
+          textureClarity: 30,
+          deShine: 35,
+          rednessBlemish: 26,
+          darkCircles: 25,
+          nasolabial: 18,
+          warmth: 4,
+          radiance: 14,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 22,
+          eyeBrighten: 18,
+          teethWhiten: 16,
+        },
+        sculpt: {
+          jawlineSlim: 0,
+          eyeEnlarge: 0,
+          smileLift: 0,
+          highCrown: 0,
+        },
+        spotHealsByPhotoId: {},
+      },
+    };
+    const bakedPhoto = {
+      ...cleanAvatar.photos[0],
+      bakedUrl: 'https://res.cloudinary.com/demo/image/upload/v2/baked.jpg',
+    };
+    mockBakeAvatarPhoto.mockResolvedValueOnce(bakedPhoto);
+    mockUpdateFaceAvatar.mockResolvedValueOnce(cleanAvatar);
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={cleanAvatar}
+        initialPhotoId="photo-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No clear face landmarks detected/i)
+      ).toBeInTheDocument()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'High-CTR Pop' }));
+    fireEvent.click(
+      screen.getByLabelText(
+        /Also apply unpreviewed eye\/teeth\/sculpt preset values to face photos/i
+      )
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Save & Bake Photo/i }));
+
+    await waitFor(() => expect(mockUpdateFaceAvatar).toHaveBeenCalledTimes(1));
+
+    const savedPayload = mockUpdateFaceAvatar.mock.calls[0][1] as {
+      bakedRecipeJson: Record<string, unknown>;
+    };
+    expect(savedPayload.bakedRecipeJson).toMatchObject({
+      lookId: 'high_ctr_pop',
+      skin: {
+        darkCircles: 30,
+        nasolabial: 16,
+      },
+      eyesAndTeeth: {
+        eyeSparkle: 46,
+        eyeBrighten: 34,
+        teethWhiten: 28,
+      },
+    });
+    expect(
+      screen.getByText(/Polished photo and beauty recipe saved/i)
+    ).toBeInTheDocument();
+  });
+
+  it('bakes Apply to Reference Pool and PATCHes with merged safe recipe when invoked from a 0-face photo without opt-in', async () => {
+    const cleanMultiPoolAvatar: FaceAvatarRecord = {
+      ...SAMPLE_AVATAR,
+      bakedRecipeJson: {
+        version: 1,
+        lookId: 'clean_studio',
+        masterIntensity: 100,
+        skin: {
+          smooth: 28,
+          textureClarity: 30,
+          deShine: 35,
+          rednessBlemish: 26,
+          darkCircles: 25,
+          nasolabial: 18,
+          warmth: 4,
+          radiance: 14,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 22,
+          eyeBrighten: 18,
+          teethWhiten: 16,
+        },
+        sculpt: {
+          jawlineSlim: 0,
+          eyeEnlarge: 0,
+          smileLift: 0,
+          highCrown: 0,
+        },
+        spotHealsByPhotoId: {},
+      },
+      photos: [
+        { ...SAMPLE_AVATAR.photos[0], id: 'ref-1', pool: 'reference', isPrimary: true },
+        { ...SAMPLE_AVATAR.photos[0], id: 'ref-2', pool: 'reference', isPrimary: false },
+      ],
+    };
+    mockBakeAvatarPhoto.mockImplementation(async (_avatarId: string, photoId: string) => ({
+      ...cleanMultiPoolAvatar.photos.find(p => p.id === photoId)!,
+      bakedUrl: `https://res.cloudinary.com/demo/image/upload/v2/${photoId}.jpg`,
+    }));
+    mockUpdateFaceAvatar.mockResolvedValueOnce(cleanMultiPoolAvatar);
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={cleanMultiPoolAvatar}
+        initialPhotoId="ref-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No clear face landmarks detected/i)
+      ).toBeInTheDocument()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'High-CTR Pop' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: /Apply to Reference Pool \(2\)/i })
+    );
+
+    await waitFor(() => expect(mockBakeAvatarPhoto).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mockUpdateFaceAvatar).toHaveBeenCalledTimes(1));
+
+    for (const call of mockExportBakeBlob.mock.calls) {
+      const exportedRecipe = call[0] as Record<string, unknown>;
+      expect(exportedRecipe).toMatchObject({
+        lookId: 'clean_studio',
+        skin: {
+          smooth: 24,
+          darkCircles: 25,
+          nasolabial: 18,
+          radiance: 24,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 22,
+          eyeBrighten: 18,
+          teethWhiten: 16,
+        },
+      });
+    }
+    const savedPayload = mockUpdateFaceAvatar.mock.calls[0][1] as {
+      bakedRecipeJson: Record<string, unknown>;
+    };
+    expect(savedPayload.bakedRecipeJson).toMatchObject({
+      lookId: 'clean_studio',
+      eyesAndTeeth: {
+        eyeSparkle: 22,
+        eyeBrighten: 18,
+        teethWhiten: 16,
+      },
+    });
+  });
+
+  it('retries the exact same safe merged recipe if metadata PATCH fails on a 0-face photo', async () => {
+    const cleanAvatar: FaceAvatarRecord = {
+      ...SAMPLE_AVATAR,
+      bakedRecipeJson: {
+        version: 1,
+        lookId: 'clean_studio',
+        masterIntensity: 100,
+        skin: {
+          smooth: 28,
+          textureClarity: 30,
+          deShine: 35,
+          rednessBlemish: 26,
+          darkCircles: 25,
+          nasolabial: 18,
+          warmth: 4,
+          radiance: 14,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 22,
+          eyeBrighten: 18,
+          teethWhiten: 16,
+        },
+        sculpt: {
+          jawlineSlim: 0,
+          eyeEnlarge: 0,
+          smileLift: 0,
+          highCrown: 0,
+        },
+        spotHealsByPhotoId: {},
+      },
+    };
+    const bakedPhoto = {
+      ...cleanAvatar.photos[0],
+      bakedUrl: 'https://res.cloudinary.com/demo/image/upload/v2/baked.jpg',
+    };
+    mockBakeAvatarPhoto.mockResolvedValueOnce(bakedPhoto);
+    mockUpdateFaceAvatar
+      .mockRejectedValueOnce(new Error('Network blip'))
+      .mockResolvedValueOnce(cleanAvatar);
+
+    render(
+      <AvatarEditorModal
+        open={true}
+        avatar={cleanAvatar}
+        initialPhotoId="photo-1"
+        onOpenChange={jest.fn()}
+        onPhotoBaked={jest.fn()}
+        onRecipeSaved={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No clear face landmarks detected/i)
+      ).toBeInTheDocument()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'High-CTR Pop' }));
+    fireEvent.click(screen.getByRole('button', { name: /Save & Bake Photo/i }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /Retry Saving Recipe/i })
+      ).toBeInTheDocument()
+    );
+    // Toggling opt-in after failure shouldn't alter the queued retry payload
+    fireEvent.click(
+      screen.getByLabelText(
+        /Also apply unpreviewed eye\/teeth\/sculpt preset values to face photos/i
+      )
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: /Retry Saving Recipe/i })
+    );
+    await waitFor(() => expect(mockUpdateFaceAvatar).toHaveBeenCalledTimes(2));
+
+    expect(mockUpdateFaceAvatar.mock.calls[1][1]).toEqual(
+      mockUpdateFaceAvatar.mock.calls[0][1]
+    );
+  });
 });

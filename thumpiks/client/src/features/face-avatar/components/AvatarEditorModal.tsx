@@ -27,6 +27,8 @@ import {
   createDefaultBakedRecipe,
   DEFAULT_SPOT_RADIUS,
   getSpotHealsForPhoto,
+  hasLandmarkRecipeDiff,
+  mergeNonLandmarkRecipeEdits,
   parseBakedRecipe,
   undoSpotHeal,
 } from '../pure/recipe';
@@ -134,6 +136,16 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [recipeSavePendingRetry, setRecipeSavePendingRetry] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [includeUnpreviewedLandmarkEdits, setIncludeUnpreviewedLandmarkEdits] =
+    useState(false);
+  const includeUnpreviewedLandmarkEditsRef = useRef(
+    includeUnpreviewedLandmarkEdits
+  );
+  includeUnpreviewedLandmarkEditsRef.current = includeUnpreviewedLandmarkEdits;
+  const pendingRecipeSaveRef = useRef<{
+    recipe: BakedBeautyRecipe;
+    preservedUnpreviewedLandmarkEdits: boolean;
+  } | null>(null);
 
   const [workingDims, setWorkingDims] = useState<{
     width: number;
@@ -155,6 +167,16 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
   const loadSeqRef = useRef(0);
   const recipeRef = useRef<BakedBeautyRecipe>(recipe);
   recipeRef.current = recipe;
+  const prevSessionKeyRef = useRef<string | null>(null);
+  const bakedRecipeJsonRef = useRef(avatar.bakedRecipeJson);
+  bakedRecipeJsonRef.current = avatar.bakedRecipeJson;
+
+  const savedBaseRecipe = useMemo(
+    () => parseBakedRecipe(avatar.bakedRecipeJson),
+    [avatar.bakedRecipeJson]
+  );
+  const hasUnpreviewedLandmarkDiff =
+    hasFace === false && hasLandmarkRecipeDiff(savedBaseRecipe, recipe);
 
   const activePhoto = useMemo(
     () => photos.find(p => p.id === activePhotoId) ?? photos[0] ?? null,
@@ -187,10 +209,19 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     };
   }, []);
 
-  // Sync recipe, initial photo, and view each time modal opens
+  // Sync recipe, initial photo, and view only when opening a new modal session
+  // (never reset saveSuccess/zoom/pan/photo when parent updates avatar.bakedRecipeJson on save).
   useEffect(() => {
-    if (!open) return;
-    setRecipe(parseBakedRecipe(avatar.bakedRecipeJson));
+    if (!open) {
+      prevSessionKeyRef.current = null;
+      return;
+    }
+    const sessionKey = `${avatar.id}:${resolvedInitialPhotoId ?? ''}`;
+    if (prevSessionKeyRef.current === sessionKey) {
+      return;
+    }
+    prevSessionKeyRef.current = sessionKey;
+    setRecipe(parseBakedRecipe(bakedRecipeJsonRef.current));
     setActivePhotoId(resolvedInitialPhotoId);
     setSpotHealActive(false);
     setShowSpotPins(false);
@@ -200,17 +231,27 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     setSaveError(null);
     setSaveSuccess(null);
     setRecipeSavePendingRetry(false);
+    setIncludeUnpreviewedLandmarkEdits(false);
+    pendingRecipeSaveRef.current = null;
     setApplyAllProgress(null);
     loadedSourceRef.current = null;
-    pendingSourceRef.current = null;
+    if (pendingSourceRef.current) {
+      try {
+        pendingSourceRef.current.bitmap.close();
+      } catch {
+        // ignore already-closed bitmap
+      }
+      pendingSourceRef.current = null;
+    }
     setWorkingDims(null);
-  }, [open, avatar.id, avatar.bakedRecipeJson, resolvedInitialPhotoId, resetView]);
+  }, [open, avatar.id, resolvedInitialPhotoId, resetView]);
 
   // Reset zoom/pan cleanly when switching between avatar photos
   useEffect(() => {
     resetView();
     setBrushCursor(null);
     setFlashingSpotId(null);
+    setIncludeUnpreviewedLandmarkEdits(false);
   }, [activePhoto?.id, resetView]);
 
   // Mount/dispose WebGL2 engine whenever Radix Portal mounts the canvas element
@@ -524,15 +565,49 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     []
   );
 
-  const persistRecipeOnly = async () => {
+  const resolveRecipeForPersist = (): {
+    recipe: BakedBeautyRecipe;
+    preservedUnpreviewedLandmarkEdits: boolean;
+  } => {
+    const draft = recipeRef.current;
+    if (hasFace === false && !includeUnpreviewedLandmarkEditsRef.current) {
+      const savedBase = parseBakedRecipe(bakedRecipeJsonRef.current);
+      if (hasLandmarkRecipeDiff(savedBase, draft)) {
+        return {
+          recipe: mergeNonLandmarkRecipeEdits(savedBase, draft),
+          preservedUnpreviewedLandmarkEdits: true,
+        };
+      }
+    }
+    return {
+      recipe: draft,
+      preservedUnpreviewedLandmarkEdits: false,
+    };
+  };
+
+  const persistRecipeOnly = async (payload?: {
+    recipe: BakedBeautyRecipe;
+    preservedUnpreviewedLandmarkEdits: boolean;
+  }) => {
+    const target =
+      payload ?? pendingRecipeSaveRef.current ?? resolveRecipeForPersist();
+    pendingRecipeSaveRef.current = target;
     setSaveError(null);
     try {
       const updated = await updateFaceAvatar(avatar.id, {
-        bakedRecipeJson: recipeRef.current as unknown as Record<string, unknown>,
+        bakedRecipeJson: target.recipe as unknown as Record<string, unknown>,
       });
+      pendingRecipeSaveRef.current = null;
       setRecipeSavePendingRetry(false);
+      recipeRef.current = target.recipe;
+      setRecipe(target.recipe);
+      setIncludeUnpreviewedLandmarkEdits(false);
       onRecipeSaved(updated);
-      setSaveSuccess('Polished photo and beauty recipe saved.');
+      setSaveSuccess(
+        target.preservedUnpreviewedLandmarkEdits
+          ? 'Polished photo saved. Avatar eye/teeth/sculpt settings were preserved (not previewed on this photo).'
+          : 'Polished photo and beauty recipe saved.'
+      );
     } catch (err) {
       setRecipeSavePendingRetry(true);
       setSaveError(
@@ -547,6 +622,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     setSaveError(null);
     setSaveSuccess(null);
     setRecipeSavePendingRetry(false);
+    const persistTarget = resolveRecipeForPersist();
 
     try {
       const blob = await engineRef.current.exportBakeBlob(
@@ -559,7 +635,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
         blob
       );
       onPhotoBaked(updatedPhoto);
-      await persistRecipeOnly();
+      await persistRecipeOnly(persistTarget);
     } catch (err) {
       setSaveError(
         getErrorMessage(err, 'Failed to bake and save polished photo.')
@@ -575,6 +651,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     setSaveError(null);
     setSaveSuccess(null);
     setRecipeSavePendingRetry(false);
+    const persistTarget = resolveRecipeForPersist();
 
     let offscreen: HTMLCanvasElement | null = null;
     let tempEngine: BeautyWebGLEngine | null = null;
@@ -608,7 +685,7 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
           tempEngine.uploadSourceBitmap(source.workingBitmap, source.sourceBlob);
           tempEngine.setLandmarks(landmarks);
           const blob = await tempEngine.exportBakeBlob(
-            recipeRef.current,
+            persistTarget.recipe,
             photo.id
           );
           const baked = await bakeAvatarPhoto(avatar.id, photo.id, blob);
@@ -620,11 +697,11 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
       }
 
       setApplyAllProgress(null);
-      await persistRecipeOnly();
+      await persistRecipeOnly(persistTarget);
     } catch (err) {
       setApplyAllProgress(null);
       if (bakedCount > 0) {
-        await persistRecipeOnly();
+        await persistRecipeOnly(persistTarget);
       }
       setSaveError(
         getErrorMessage(err, 'Failed while baking one or more avatar photos.')
@@ -678,7 +755,13 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
               {referencePhotos.length > 1 && (
                 <button
                   type="button"
-                  disabled={isSaving || isLoadingPhoto || usingFallback2d}
+                  disabled={
+                    isSaving ||
+                    isLoadingPhoto ||
+                    isDetectingFace ||
+                    Boolean(loadError) ||
+                    usingFallback2d
+                  }
                   onClick={() => {
                     void handleApplyToAllPhotos();
                   }}
@@ -692,7 +775,12 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
               <button
                 type="button"
                 disabled={
-                  isSaving || isLoadingPhoto || usingFallback2d || !activePhoto
+                  isSaving ||
+                  isLoadingPhoto ||
+                  isDetectingFace ||
+                  Boolean(loadError) ||
+                  usingFallback2d ||
+                  !activePhoto
                 }
                 onClick={() => {
                   void handleSaveBake();
@@ -855,11 +943,33 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
               )}
 
               {hasFace === false && !isDetectingFace && !loadError && (
-                <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" aria-hidden="true" />
-                  <span>
-                    No clear face landmarks detected — running skin-tone fallback mode. Eye/teeth/sculpt controls are paused.
-                  </span>
+                <div className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" aria-hidden="true" />
+                    <span>
+                      No clear face landmarks detected — running skin-tone fallback mode. Eye/teeth/sculpt controls are paused.
+                    </span>
+                  </div>
+                  {hasUnpreviewedLandmarkDiff && (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-amber-200 space-y-1.5">
+                      <p>
+                        This preset includes eye, teeth, or sculpt changes that cannot be previewed on this photo. Saving preserves your avatar&apos;s existing face settings unless you opt in below.
+                      </p>
+                      <label className="flex items-center gap-2 cursor-pointer text-amber-100">
+                        <input
+                          type="checkbox"
+                          checked={includeUnpreviewedLandmarkEdits}
+                          onChange={e =>
+                            setIncludeUnpreviewedLandmarkEdits(e.target.checked)
+                          }
+                          className="rounded border-amber-400/60 bg-slate-950 text-amber-500 focus:ring-amber-400"
+                        />
+                        <span>
+                          Also apply unpreviewed eye/teeth/sculpt preset values to face photos
+                        </span>
+                      </label>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1079,7 +1189,14 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
                     engineRef.current?.renderImmediate(next, activePhoto.id);
                   }
                 }}
-                disabled={isSaving || isLoadingPhoto || usingFallback2d}
+                disabled={
+                  isSaving ||
+                  isLoadingPhoto ||
+                  isDetectingFace ||
+                  Boolean(loadError) ||
+                  usingFallback2d
+                }
+                landmarkControlsDisabled={hasFace === false || isDetectingFace}
               />
             </aside>
           </div>

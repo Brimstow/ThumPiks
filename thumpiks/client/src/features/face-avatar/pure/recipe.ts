@@ -241,6 +241,48 @@ export function applyLookPreset(
   };
 }
 
+export function hasLandmarkRecipeDiff(
+  base: BakedBeautyRecipe,
+  candidate: BakedBeautyRecipe
+): boolean {
+  return (
+    base.skin.darkCircles !== candidate.skin.darkCircles ||
+    base.skin.nasolabial !== candidate.skin.nasolabial ||
+    base.eyesAndTeeth.eyeSparkle !== candidate.eyesAndTeeth.eyeSparkle ||
+    base.eyesAndTeeth.eyeBrighten !== candidate.eyesAndTeeth.eyeBrighten ||
+    base.eyesAndTeeth.teethWhiten !== candidate.eyesAndTeeth.teethWhiten ||
+    base.sculpt.jawlineSlim !== candidate.sculpt.jawlineSlim ||
+    base.sculpt.eyeEnlarge !== candidate.sculpt.eyeEnlarge ||
+    base.sculpt.smileLift !== candidate.sculpt.smileLift ||
+    base.sculpt.highCrown !== candidate.sculpt.highCrown
+  );
+}
+
+export function mergeNonLandmarkRecipeEdits(
+  savedBase: BakedBeautyRecipe,
+  draft: BakedBeautyRecipe
+): BakedBeautyRecipe {
+  const preservesLandmarks = hasLandmarkRecipeDiff(savedBase, draft);
+  return {
+    version: 1,
+    lookId: preservesLandmarks ? savedBase.lookId : draft.lookId,
+    masterIntensity: draft.masterIntensity,
+    skin: {
+      smooth: draft.skin.smooth,
+      textureClarity: draft.skin.textureClarity,
+      deShine: draft.skin.deShine,
+      rednessBlemish: draft.skin.rednessBlemish,
+      darkCircles: savedBase.skin.darkCircles,
+      nasolabial: savedBase.skin.nasolabial,
+      warmth: draft.skin.warmth,
+      radiance: draft.skin.radiance,
+    },
+    eyesAndTeeth: { ...savedBase.eyesAndTeeth },
+    sculpt: { ...savedBase.sculpt },
+    spotHealsByPhotoId: cloneSpotMap(draft.spotHealsByPhotoId),
+  };
+}
+
 export function applyMasterIntensity(
   recipe: BakedBeautyRecipe
 ): Omit<BakedBeautyRecipe, 'spotHealsByPhotoId'> {
