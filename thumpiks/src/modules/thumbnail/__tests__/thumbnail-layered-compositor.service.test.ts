@@ -24,6 +24,7 @@ import {
   rectsOverlap,
   renderLayeredPreviewPng,
   resolveHighContrastHeadlineFill,
+  resolveHeadlineScaleFactor,
   resolveOverlayLayout,
   resolveSafeScrimColor,
   SAFE_ZONE_DURATION_X,
@@ -2246,5 +2247,39 @@ describe('thumbnail-layered-compositor.service', () => {
     ) as { scrimConfig?: { direction?: string } } | undefined;
     expect(scrim?.scrimConfig?.direction).toBe('right');
     expect(doc.layerOrder).not.toContain('header-bar');
+  });
+
+  it('uses shared resolveHeadlineScaleFactor and guards slab-fit above-headline badge fallback', () => {
+    expect(resolveHeadlineScaleFactor('hero-word')).toBe(1.28);
+    expect(resolveHeadlineScaleFactor('punch-boost')).toBe(1.16);
+    expect(resolveHeadlineScaleFactor('uniform')).toBe(1.0);
+    expect(resolveHeadlineScaleFactor(undefined)).toBe(1.0);
+
+    // Tall headline box occupying y=180..540 (height 360); slab-fit expands to ~0.96*360=346px
+    // Bottom slot hits duration safe zone; above slot must stay above headlineBlockTop (y=187)
+    const headlineRect = { x: 760, y: 180, width: 470, height: 360 };
+    const badge = buildSubBadgeLayer({
+      badgeText: 'PROVEN BENCHMARK',
+      headlineRect,
+      headlineLineCount: 2,
+      headlineFontSize: 80,
+      headlineLineHeight: 1.0,
+      headlineScaleFactor: resolveHeadlineScaleFactor('uniform'),
+      headlineSlabFit: true,
+      align: 'right',
+      accentColor: '#FACC15',
+      badgeStyle: 'pill',
+      obstacles: [{ x: 760, y: 550, width: 470, height: 80 }],
+      faceBoxes: [],
+    });
+
+    const slabBlockH = Math.round(headlineRect.height * 0.96);
+    const slabTop = Math.round(
+      headlineRect.y + (headlineRect.height - slabBlockH) / 2
+    );
+    expect(badge).not.toBeNull();
+    expect(badge!.rect.y + badge!.rect.height).toBeLessThanOrEqual(
+      slabTop - 10
+    );
   });
 });

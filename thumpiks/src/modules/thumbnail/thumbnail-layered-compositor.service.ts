@@ -32,6 +32,7 @@ import type {
   HeadlineTextDepth,
   HeadlineTilt,
   PlannedBet,
+  ScaleBoostLevel,
   SubBadgeStyle,
   TextLane,
   TextPresetId,
@@ -2634,12 +2635,7 @@ export function buildHeadlineTypographySpec(
   const textTransform: 'uppercase' | 'none' =
     dna.caseStyle === 'mixed' ? 'none' : 'uppercase';
 
-  const scaleFactor =
-    dna.scaleBoost === 'hero-word'
-      ? 1.28
-      : dna.scaleBoost === 'punch-boost'
-        ? 1.16
-        : 1.0;
+  const scaleFactor = resolveHeadlineScaleFactor(dna.scaleBoost);
 
   const activeGradient =
     dna.fillStyle &&
@@ -2966,6 +2962,14 @@ export function buildHeadlineTypographySpec(
   };
 }
 
+export function resolveHeadlineScaleFactor(
+  scaleBoost?: ScaleBoostLevel | undefined
+): number {
+  if (scaleBoost === 'hero-word') return 1.28;
+  if (scaleBoost === 'punch-boost') return 1.16;
+  return 1.0;
+}
+
 export interface BuildSubBadgeLayerOptions {
   badgeText: string;
   headlineRect: BoxRect;
@@ -2973,6 +2977,7 @@ export interface BuildSubBadgeLayerOptions {
   headlineFontSize: number;
   headlineLineHeight: number;
   headlineScaleFactor?: number | undefined;
+  headlineSlabFit?: boolean | undefined;
   align: 'left' | 'center' | 'right';
   accentColor?: string | undefined;
   badgeStyle?: SubBadgeStyle | undefined;
@@ -3036,10 +3041,16 @@ export function buildSubBadgeLayer(
     options.headlineFontSize * (scaleFactor - 1)
   );
   const strokeDescenderMargin = Math.round(options.headlineFontSize * 0.12);
-  const headlineBlockH = Math.max(
+  let headlineBlockH = Math.max(
     options.headlineFontSize,
     options.headlineLineCount * lineStep + boostedExtraH + strokeDescenderMargin
   );
+  if (options.headlineSlabFit && options.headlineLineCount >= 2) {
+    headlineBlockH = Math.max(
+      headlineBlockH,
+      Math.round(options.headlineRect.height * 0.96)
+    );
+  }
   const headlineBlockTop = Math.round(
     options.headlineRect.y + (options.headlineRect.height - headlineBlockH) / 2
   );
@@ -3641,13 +3652,12 @@ export function buildLayeredCanvasDocument(
     const obstacles: BoxRect[] = [];
     if (layout.screenshotRect) obstacles.push(layout.screenshotRect);
     if (layout.logoRect) obstacles.push(layout.logoRect);
-    const scaleBoost = bet.typographyDna?.scaleBoost;
-    const headlineScaleFactor =
-      scaleBoost === 'hero-word'
-        ? 1.28
-        : scaleBoost === 'punch-boost'
-          ? 1.16
-          : 1.0;
+    const headlineScaleFactor = resolveHeadlineScaleFactor(
+      bet.typographyDna?.scaleBoost
+    );
+    const headlineLayer = layers.find(
+      l => (l as { id?: string }).id === 'headline-text'
+    ) as { slabFit?: boolean } | undefined;
     const badge = buildSubBadgeLayer({
       badgeText: bet.subBadge,
       headlineRect: textRect,
@@ -3655,6 +3665,7 @@ export function buildLayeredCanvasDocument(
       headlineFontSize: fontSize,
       headlineLineHeight,
       headlineScaleFactor,
+      headlineSlabFit: Boolean(headlineLayer?.slabFit),
       align,
       accentColor: bet.palette.accent,
       badgeStyle: bet.typographyDna?.subBadgeStyle ?? 'pill',
