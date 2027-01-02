@@ -106,7 +106,13 @@ test.describe('Face Avatars — Expressions, Photo Variants & Prompt Chains', { 
       .toBe(1);
     expect(state.expressionStartRequests[0].idempotencyKey).toBeTruthy();
 
+    const pollsBeforeHide = state.expressionPollIndex.get('ej-1') ?? 0;
     await page.getByRole('tab', { name: /Reference Pool/ }).click();
+    await expect
+      .poll(() => state.expressionPollIndex.get('ej-1') ?? 0, {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(pollsBeforeHide);
     await page.getByRole('tab', { name: /Expression Studio/ }).click();
 
     await expect(

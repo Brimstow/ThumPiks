@@ -268,6 +268,12 @@ test.describe('Face Avatars — Beauty Studio (WebGL2 + MediaPipe)', { tag: ['@c
     await expect
       .poll(() => state.bakeRequests.length, { timeout: 25_000 })
       .toBe(3);
+    expect(
+      state.bakeRequests
+        .slice(1)
+        .map((r) => r.photoId)
+        .sort()
+    ).toEqual(['p-1', 'p-2']);
   });
 
   test('FA-BS-08: detects no-face warm image and displays skin-tone fallback banner', async ({
