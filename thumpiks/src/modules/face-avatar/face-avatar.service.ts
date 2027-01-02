@@ -1485,13 +1485,17 @@ export class FaceAvatarService {
         pickedPhotos = [
           { id: matched.photo.id, url: resolveUrl(matched.photo) },
         ];
-      } else if (matched?.matchKind === 'expression' && hasActiveRefPhotos) {
+      } else if (
+        matched?.matchKind === 'expression' &&
+        hasActiveRefPhotos &&
+        effectiveLimit > 1
+      ) {
         matchedGalleryExpressionPhoto = matched.photo;
         canFallbackToActivePoolOnGalleryError = true;
         pickedPhotos = [
           { id: matched.photo.id, url: resolveUrl(matched.photo) },
         ];
-        if (!overrides?.hasAppearanceOverride && effectiveLimit > 1) {
+        if (!overrides?.hasAppearanceOverride) {
           const extras = selectBestAvatarPhotos(
             avatar.photos.filter(p => p.id !== matched.photo.id),
             undefined,
@@ -1521,10 +1525,13 @@ export class FaceAvatarService {
             p.expression === effectiveExpression &&
             resolveUrl(p).length > 0
         );
+      // Require effectiveLimit > 1 so a synthetic Expression Pack photo never displaces
+      // the only available slot for a ground-truth active Reference Pool identity anchor.
       const galleryMatch =
         effectiveExpression !== undefined &&
         effectiveExpression !== 'neutral' &&
         hasActiveRefPhotos &&
+        effectiveLimit > 1 &&
         !hasActiveRefExpressionMatch
           ? findBestGalleryExpressionPhoto(avatar.photos, effectiveExpression)
           : null;
@@ -1533,15 +1540,13 @@ export class FaceAvatarService {
         matchedGalleryExpressionPhoto = galleryMatch;
         canFallbackToActivePoolOnGalleryError = true;
         pickedPhotos = [{ id: galleryMatch.id, url: resolveUrl(galleryMatch) }];
-        if (effectiveLimit > 1) {
-          const extras = selectBestAvatarPhotos(
-            avatar.photos.filter(p => p.id !== galleryMatch.id),
-            undefined,
-            effectiveLimit - 1
-          );
-          for (const extra of extras) {
-            pickedPhotos.push({ id: extra.id, url: extra.url });
-          }
+        const extras = selectBestAvatarPhotos(
+          avatar.photos.filter(p => p.id !== galleryMatch.id),
+          undefined,
+          effectiveLimit - 1
+        );
+        for (const extra of extras) {
+          pickedPhotos.push({ id: extra.id, url: extra.url });
         }
       } else {
         pickedPhotos = selectBestAvatarPhotos(
@@ -1562,10 +1567,6 @@ export class FaceAvatarService {
       );
     }
 
-    let validatedEntries = pickedPhotos.map(photo => ({
-      photoId: photo.id,
-      url: this.validateCloudinarySourceUrl(photo.url),
-    }));
     let faceDataUris: string[];
     let usedGalleryFallback = false;
 
@@ -1573,17 +1574,20 @@ export class FaceAvatarService {
       matchedGalleryExpressionPhoto &&
       canFallbackToActivePoolOnGalleryError
     ) {
-      const firstEntry = validatedEntries[0]!;
-      const restEntries = validatedEntries.slice(1);
+      const firstPicked = pickedPhotos[0]!;
+      const restPicked = pickedPhotos.slice(1);
       const rawUrlCandidate = matchedGalleryExpressionPhoto.rawUrl.trim();
       const bakedUrlCandidate = matchedGalleryExpressionPhoto.bakedUrl?.trim();
       let firstDataUri: string | null = null;
 
       try {
+        const validatedFirstUrl = this.validateCloudinarySourceUrl(
+          firstPicked.url
+        );
         const fetchedFirst = await this.fetchPhotosAsDataUris(
           userId,
           avatarId,
-          [firstEntry]
+          [{ photoId: firstPicked.id, url: validatedFirstUrl }]
         );
         firstDataUri = fetchedFirst[0] ?? null;
       } catch (err) {
@@ -1592,9 +1596,9 @@ export class FaceAvatarService {
           rawUrlCandidate &&
           rawUrlCandidate !== bakedUrlCandidate
         ) {
-          const validatedRawUrl =
-            this.validateCloudinarySourceUrl(rawUrlCandidate);
           try {
+            const validatedRawUrl =
+              this.validateCloudinarySourceUrl(rawUrlCandidate);
             const retriedRaw = await this.fetchPhotosAsDataUris(
               userId,
               avatarId,
@@ -1632,9 +1636,13 @@ export class FaceAvatarService {
       }
 
       if (firstDataUri) {
+        const validatedRest = restPicked.map(photo => ({
+          photoId: photo.id,
+          url: this.validateCloudinarySourceUrl(photo.url),
+        }));
         const restDataUris =
-          restEntries.length > 0
-            ? await this.fetchPhotosAsDataUris(userId, avatarId, restEntries)
+          validatedRest.length > 0
+            ? await this.fetchPhotosAsDataUris(userId, avatarId, validatedRest)
             : [];
         faceDataUris = [firstDataUri, ...restDataUris];
       } else {
@@ -1653,17 +1661,21 @@ export class FaceAvatarService {
             'NO_ACTIVE_REFERENCE_PHOTOS'
           );
         }
-        validatedEntries = fallbackPicked.map(photo => ({
+        const validatedFallback = fallbackPicked.map(photo => ({
           photoId: photo.id,
           url: this.validateCloudinarySourceUrl(photo.url),
         }));
         faceDataUris = await this.fetchPhotosAsDataUris(
           userId,
           avatarId,
-          validatedEntries
+          validatedFallback
         );
       }
     } else {
+      const validatedEntries = pickedPhotos.map(photo => ({
+        photoId: photo.id,
+        url: this.validateCloudinarySourceUrl(photo.url),
+      }));
       faceDataUris = await this.fetchPhotosAsDataUris(
         userId,
         avatarId,

@@ -58,6 +58,38 @@ function assertValidResolvedAvatarId(id: string): string {
   return id;
 }
 
+const OPTIONAL_PHOTO_FIELDS: ReadonlyArray<{
+  key: Exclude<keyof FaceAvatarPhotoSummary, 'id'>;
+  kind: 'string' | 'nullable-string' | 'boolean';
+}> = [
+  { key: 'pool', kind: 'string' },
+  { key: 'expression', kind: 'string' },
+  { key: 'customLabel', kind: 'nullable-string' },
+  { key: 'isPrimary', kind: 'boolean' },
+  { key: 'isActiveReference', kind: 'boolean' },
+];
+
+function parseOptionalPhotoFields(
+  photo: Record<string, unknown>
+): Omit<FaceAvatarPhotoSummary, 'id'> {
+  const out: Record<string, unknown> = {};
+  for (const field of OPTIONAL_PHOTO_FIELDS) {
+    const val = photo[field.key];
+    if (val === undefined) {
+      continue;
+    }
+    const valid =
+      field.kind === 'nullable-string'
+        ? val === null || typeof val === 'string'
+        : typeof val === field.kind;
+    if (!valid) {
+      throw invalidAvatarsResponseError();
+    }
+    out[field.key] = val;
+  }
+  return out as Omit<FaceAvatarPhotoSummary, 'id'>;
+}
+
 function parseFaceAvatarRow(row: unknown): FaceAvatarSummaryRow {
   if (
     !isPlainRecord(row) ||
@@ -99,49 +131,9 @@ function parseFaceAvatarRow(row: unknown): FaceAvatarSummaryRow {
       ) {
         throw invalidAvatarsResponseError();
       }
-      if (photo.pool !== undefined && typeof photo.pool !== 'string') {
-        throw invalidAvatarsResponseError();
-      }
-      if (
-        photo.expression !== undefined &&
-        typeof photo.expression !== 'string'
-      ) {
-        throw invalidAvatarsResponseError();
-      }
-      if (
-        photo.customLabel !== undefined &&
-        photo.customLabel !== null &&
-        typeof photo.customLabel !== 'string'
-      ) {
-        throw invalidAvatarsResponseError();
-      }
-      if (
-        photo.isPrimary !== undefined &&
-        typeof photo.isPrimary !== 'boolean'
-      ) {
-        throw invalidAvatarsResponseError();
-      }
-      if (
-        photo.isActiveReference !== undefined &&
-        typeof photo.isActiveReference !== 'boolean'
-      ) {
-        throw invalidAvatarsResponseError();
-      }
       parsedPhotos.push({
         id: photo.id,
-        ...(photo.pool !== undefined ? { pool: photo.pool } : {}),
-        ...(photo.expression !== undefined
-          ? { expression: photo.expression }
-          : {}),
-        ...(photo.customLabel !== undefined
-          ? { customLabel: photo.customLabel }
-          : {}),
-        ...(photo.isPrimary !== undefined
-          ? { isPrimary: photo.isPrimary }
-          : {}),
-        ...(photo.isActiveReference !== undefined
-          ? { isActiveReference: photo.isActiveReference }
-          : {}),
+        ...parseOptionalPhotoFields(photo),
       });
     }
     photos = parsedPhotos;
@@ -191,7 +183,8 @@ function summarizeAvatarPools(
   let refCount = 0;
   let mutedRefCount = 0;
   let galleryCount = 0;
-  const tagSet = new Set<string>();
+  const refTagSet = new Set<string>();
+  const galleryTagSet = new Set<string>();
 
   for (const photo of photos) {
     const isGallery = photo.pool === 'gallery';
@@ -212,31 +205,38 @@ function summarizeAvatarPools(
         : photo.expression;
     if (typeof rawExpr === 'string') {
       const safeTag = sanitizeTerminalText(rawExpr);
-      if (safeTag.length > 0 && (isGallery || (isActiveRef && safeTag !== 'neutral'))) {
-        tagSet.add(safeTag);
+      if (safeTag.length > 0) {
+        if (isGallery) {
+          galleryTagSet.add(safeTag);
+        } else if (isActiveRef && safeTag !== 'neutral') {
+          refTagSet.add(safeTag);
+        }
       }
     }
   }
 
-  const tags = Array.from(tagSet).sort((a, b) => a.localeCompare(b));
+  const refTags = Array.from(refTagSet).sort((a, b) => a.localeCompare(b));
+  const galleryTags = Array.from(galleryTagSet).sort((a, b) =>
+    a.localeCompare(b)
+  );
   const counts: string[] = [];
   if (galleryCount > 0 || mutedRefCount > 0) {
-    counts.push(`${refCount} ref`);
+    counts.push(
+      refTags.length > 0 ? `${refCount} ref (${refTags.join(', ')})` : `${refCount} ref`
+    );
     if (mutedRefCount > 0) {
       counts.push(`${mutedRefCount} muted`);
     }
     if (galleryCount > 0) {
       counts.push(
-        tags.length > 0
-          ? `${galleryCount} gallery: ${tags.join(', ')}`
+        galleryTags.length > 0
+          ? `${galleryCount} gallery: ${galleryTags.join(', ')}`
           : `${galleryCount} gallery`
       );
-    } else if (tags.length > 0) {
-      counts.push(tags.join(', '));
     }
     return `  [${counts.join(', ')}]`;
   }
-  return tags.length > 0 ? `  [${tags.join(', ')}]` : '';
+  return refTags.length > 0 ? `  [${refTags.join(', ')}]` : '';
 }
 
 function formatAvatarRow(avatar: FaceAvatarSummaryRow): string {

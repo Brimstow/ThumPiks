@@ -600,6 +600,42 @@ describe('runAvatarsList command', () => {
       withMutedRes.stdout.trimEnd(),
       /av-muted\s+kells\s+\(3 photos\)\s+\[1 ref, 1 muted, 1 gallery: skeptical\]/
     );
+
+    const separateTagsRes = await execCli(['avatars', 'list'], {
+      env: {
+        THUMPIKS_API_URL: 'https://api.example.com',
+        THUMPIKS_API_KEY: syntheticToken('test', 'z'),
+      },
+      isStdoutTTY: true,
+      fetchImpl: async () =>
+        makeJsonResponse({
+          avatars: [
+            {
+              id: 'av-sep',
+              name: 'kells',
+              photos: [
+                {
+                  id: 'p-ref-shocked',
+                  pool: 'reference',
+                  expression: 'shocked',
+                  isActiveReference: true,
+                },
+                {
+                  id: 'p-gal-skep',
+                  pool: 'gallery',
+                  expression: 'skeptical',
+                  isActiveReference: false,
+                },
+              ],
+            },
+          ],
+        }),
+    });
+    assert.equal(separateTagsRes.exitCode, EXIT_CODES.OK);
+    assert.match(
+      separateTagsRes.stdout.trimEnd(),
+      /av-sep\s+kells\s+\(2 photos\)\s+\[1 ref \(shocked\), 1 gallery: skeptical\]/
+    );
   });
 
   it('rejects malformed GET /api/face-avatars payloads with INVALID_RESPONSE', async () => {

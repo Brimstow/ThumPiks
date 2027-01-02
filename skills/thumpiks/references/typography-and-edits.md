@@ -5,9 +5,9 @@ Complete verified flag and enum catalog for `thumpiks edit <thumbnailId> --scope
 ## Scope Categories
 
 | Category                 | Scopes                                                          | Image Credits | Behavior                                                                                                                          |
-| ------------------------ | --------------------------------------------------------------- | :-----------: | --------------------------------------------------------------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------- |
+| ------------------------ | --------------------------------------------------------------- | :-----------: | --------------------------------------------------------------------------------------------------------------------------------- |
 | **Deterministic Canvas** | `text`, `scrim`, `logo`, `screenshot`, `callout`, `social-card` |     **0**     | Re-composites overlay layers cleanly. Zero diffusion re-run, zero pixel/grain degradation. Supports `--remove` to drop the layer. |
-| **Edit-Clean Pixel**     | `expression`, `bg`, `relight`                                   |    **Yes**    | Routes to inpaint model tier (`--tier flash                                                                                       | standard | pro`) and preserves existing overlay layers. Supports `--idempotency-key`. |
+| **Edit-Clean Pixel**     | `expression`, `bg`, `relight`                                   |    **Yes**    | Routes to inpaint model tier (`--tier flash\|standard\|pro`) and preserves existing overlay layers. Supports `--idempotency-key`. |
 
 > **Always iterate deterministic canvas layers at 0 credits first** (font, emphasis, lane, scrim, callout, social card, geometry) before spending credits on pixel edits.
 

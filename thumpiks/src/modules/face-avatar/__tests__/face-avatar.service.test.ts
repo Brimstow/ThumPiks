@@ -2082,6 +2082,102 @@ describe('FaceAvatarService', () => {
           )
         ).toBe(false);
       }
+
+      // 4) effectiveLimit === 1 keeps active Reference Pool identity anchor (never unanchored gallery photo)
+      {
+        const { repository, mocks } = createMockRepository();
+        const fetchOrder: string[] = [];
+        mocks.findByIdForUser.mockResolvedValue(
+          makeAvatarRecord({
+            id: 'av-one-slot',
+            photos: [
+              makePhotoRecord({
+                id: 'p-primary',
+                rawUrl: urlPrimary,
+                pool: 'reference',
+                isActiveReference: true,
+                isPrimary: true,
+              }),
+              makePhotoRecord({
+                id: 'p-skep',
+                rawUrl: urlSkepRaw,
+                bakedUrl: urlSkepBaked,
+                expression: 'skeptical',
+                sourceType: 'expression_pack',
+                pool: 'gallery',
+                isActiveReference: false,
+                isPrimary: false,
+              }),
+            ],
+          })
+        );
+        const service = new FaceAvatarService({
+          repository,
+          fetchBuffer: jest.fn(async (url: string) => {
+            fetchOrder.push(url);
+            return img;
+          }),
+          expectedCloudName: 'demo',
+        });
+        const resolved = await service.resolveAvatarForGeneration(
+          'user-1',
+          'av-one-slot',
+          'skeptical',
+          1
+        );
+        expect(fetchOrder).toEqual([urlPrimary]);
+        expect(
+          resolved.promptDirectives.some(d =>
+            d.includes('Reference Image 1 shows the exact target')
+          )
+        ).toBe(false);
+      }
+
+      // 5) Invalid gallery URL (cross-cloud) falls back cleanly to active Reference Pool without aborting
+      {
+        const { repository, mocks } = createMockRepository();
+        const fetchOrder: string[] = [];
+        mocks.findByIdForUser.mockResolvedValue(
+          makeAvatarRecord({
+            id: 'av-bad-gal-url',
+            photos: [
+              makePhotoRecord({
+                id: 'p-primary',
+                rawUrl: urlPrimary,
+                pool: 'reference',
+                isActiveReference: true,
+                isPrimary: true,
+              }),
+              makePhotoRecord({
+                id: 'p-skep-bad',
+                rawUrl:
+                  'https://res.cloudinary.com/evil-cloud/image/upload/v1/bad.png',
+                expression: 'skeptical',
+                sourceType: 'expression_pack',
+                pool: 'gallery',
+                isActiveReference: false,
+                isPrimary: false,
+              }),
+            ],
+          })
+        );
+        const service = new FaceAvatarService({
+          repository,
+          fetchBuffer: jest.fn(async (url: string) => {
+            fetchOrder.push(url);
+            return img;
+          }),
+          expectedCloudName: 'demo',
+        });
+        const resolved = await service.resolveAvatarForGeneration(
+          'user-1',
+          'av-bad-gal-url',
+          'skeptical',
+          3
+        );
+        expect(fetchOrder).toEqual([urlPrimary]);
+        expect(resolved.faceDataUris).toHaveLength(1);
+      }
     });
 
     it('throws 404 FaceAvatarNotFoundError for unowned avatar and 400 AVATAR_EMPTY when avatar has no photos', async () => {
