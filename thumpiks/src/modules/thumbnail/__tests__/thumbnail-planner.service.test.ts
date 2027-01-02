@@ -1,10 +1,14 @@
 import {
+  computePlannerMaxTokens,
   extractFallbackHeadline,
   isVisualSpectaclePrompt,
+  mergeEnsembleBets,
   planThumbnailBets,
+  resolvePlannerModelProfile,
   sanitizePlannerFallbackReason,
   shouldDisableThinkingForPlanner,
   supportsCustomTemperature,
+  type PlannedBet,
 } from '../thumbnail-planner.service';
 
 describe('thumbnail-planner.service', () => {
@@ -777,7 +781,8 @@ describe('thumbnail-planner.service', () => {
     expect(systemContent).toMatch(/line-split/i);
     expect(systemContent).toMatch(/extrude-3d/i);
     expect(systemContent).toMatch(/white-sticker/i);
-    expect(systemContent).toMatch(/pitch-black obsidian/i);
+    expect(systemContent).toMatch(/Rich Midtone \/ Environmental Bokeh/i);
+    expect(systemContent).not.toMatch(/pitch-black obsidian/i);
     expect(systemContent).toMatch(
       /strictly grounded in facts from the user prompt/i
     );
@@ -1049,7 +1054,9 @@ describe('thumbnail-planner.service', () => {
     expect(res.plannerFallback).toBe(false);
     expect(res.bets[0]?.typographyDna?.theme).toBe('light');
     expect(res.bets[0]?.scenePrompt).toContain('high-key studio white');
-    expect(capturedSystemPrompt).toContain('For theme: default "dark"');
+    expect(capturedSystemPrompt).toContain(
+      'For theme: aim for lighting variety'
+    );
   });
 
   it('sends provider.sort="throughput" to OpenRouter and forbids letterbox bars in top-band prompts', async () => {
@@ -1074,6 +1081,7 @@ describe('thumbnail-planner.service', () => {
     expect(capturedBody?.provider).toEqual({
       require_parameters: true,
       sort: 'throughput',
+      preferred_max_latency: { p90: 2.5 },
     });
     const topBandBet = res.bets.find(b => b.textLane === 'top-band');
     expect(topBandBet).toBeDefined();
@@ -1634,5 +1642,1008 @@ describe('thumbnail-planner.service', () => {
       ?.socialCard;
     expect(schema?.properties?.accentColor).toBeDefined();
     expect(schema?.required).toContain('accentColor');
+  });
+
+  describe('Phase 1 multi-model ensemble & capability registry', () => {
+    const makeBet = (
+      overrides: Partial<PlannedBet> & {
+        textLane: PlannedBet['textLane'];
+        archetype: PlannedBet['archetype'];
+        headline: string;
+        scenePrompt: string;
+      }
+    ): PlannedBet => ({
+      textPreset: 'fire',
+      palette: {
+        primary: '#FFFFFF',
+        accent: '#FACC15',
+        scrimColor: '#05070B',
+      },
+      ...overrides,
+    });
+
+    const makeJsonResp = (
+      bets: PlannedBet[],
+      finishReason: string | null = 'stop'
+    ) =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: finishReason,
+              message: { content: JSON.stringify({ bets }) },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    it('resolves per-model OpenRouter capability profiles and keeps wrapper parity', () => {
+      expect(resolvePlannerModelProfile('anthropic/claude-haiku-5.5')).toEqual({
+        supportsCustomTemperature: false,
+        reasoningParam: { enabled: false },
+        mandatoryReasoning: false,
+      });
+      expect(
+        resolvePlannerModelProfile('deepseek/deepseek-v4.1-flash-1214')
+      ).toEqual({
+        supportsCustomTemperature: true,
+        reasoningParam: { enabled: false },
+        mandatoryReasoning: false,
+      });
+      expect(resolvePlannerModelProfile('qwen/qwen3.8-flash')).toEqual({
+        supportsCustomTemperature: true,
+        reasoningParam: { enabled: false },
+        mandatoryReasoning: false,
+      });
+      expect(resolvePlannerModelProfile('openai/gpt-4.1-mini')).toEqual({
+        supportsCustomTemperature: true,
+        mandatoryReasoning: false,
+      });
+      expect(resolvePlannerModelProfile('openai/gpt-5.4-mini')).toEqual({
+        supportsCustomTemperature: false,
+        reasoningParam: { effort: 'none' },
+        mandatoryReasoning: false,
+      });
+      expect(resolvePlannerModelProfile('google/gemini-3.8-flash')).toEqual({
+        supportsCustomTemperature: false,
+        reasoningParam: { effort: 'low' },
+        mandatoryReasoning: true,
+      });
+      expect(supportsCustomTemperature('anthropic/claude-haiku-5.5')).toBe(
+        false
+      );
+      expect(supportsCustomTemperature('google/gemini-3.8-flash')).toBe(false);
+      expect(
+        shouldDisableThinkingForPlanner('deepseek/deepseek-v4.1-flash-1214')
+      ).toBe(true);
+      expect(shouldDisableThinkingForPlanner('google/gemini-3.8-flash')).toBe(
+        false
+      );
+
+      expect(
+        computePlannerMaxTokens(
+          1,
+          resolvePlannerModelProfile('openai/gpt-4.1-mini')
+        )
+      ).toBe(2200);
+      expect(
+        computePlannerMaxTokens(
+          4,
+          resolvePlannerModelProfile('anthropic/claude-haiku-5.5')
+        )
+      ).toBe(5200);
+      expect(
+        computePlannerMaxTokens(
+          4,
+          resolvePlannerModelProfile('google/gemini-3.8-flash')
+        )
+      ).toBe(6700);
+    });
+
+    it('detects finish_reason=length and reports length_truncated', async () => {
+      const mockFetch = jest.fn(async () =>
+        makeJsonResp([], 'length')
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Huge launch',
+        style: 'bold',
+        variants: 2,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        ensembleEnabled: false,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(true);
+      expect(res.fallbackReason).toBe('length_truncated');
+    });
+
+    it('interleaves bets round-robin in mergeEnsembleBets preferring distinct archetypes', () => {
+      const a0 = makeBet({
+        textLane: 'left-third',
+        archetype: 'emotion-reaction',
+        headline: 'H1',
+        scenePrompt:
+          'Shocked founder staring at blazing red chart under studio neon light.',
+      });
+      const a1 = makeBet({
+        textLane: 'top-band',
+        archetype: 'versus-contrast',
+        headline: 'H2',
+        scenePrompt:
+          'Split screen old laptop versus sleek aluminum workstation glowing cyan.',
+      });
+      const b0 = makeBet({
+        textLane: 'right-third',
+        archetype: 'proof-closeup',
+        headline: 'H3',
+        scenePrompt:
+          'Macro closeup of mechanical keyboard keycap covered in glowing sparks.',
+      });
+      const b1Dup = makeBet({
+        textLane: 'bottom-band',
+        archetype: 'emotion-reaction',
+        headline: 'H4',
+        scenePrompt:
+          'Different photo of astonished creator waving hands wildly.',
+      });
+
+      const merged = mergeEnsembleBets([a0, a1], [b0, b1Dup], 3);
+      expect(merged.map(b => b.headline)).toEqual(['H1', 'H3', 'H2']);
+    });
+
+    it('merges parallel A+B ensemble with disjoint hints, scaled max_tokens, latency preference, and lane sync', async () => {
+      const captured: Array<{
+        model: string;
+        body: Record<string, unknown>;
+      }> = [];
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          const model = String(body.model);
+          captured.push({ model, body });
+          if (model === 'anthropic/claude-haiku-5.5') {
+            return makeJsonResp([
+              makeBet({
+                textLane: 'left-third',
+                archetype: 'emotion-reaction',
+                headline: 'STOP PAYING',
+                scenePrompt:
+                  'Shocked engineer holding electric bill beside red rim light on right.',
+              }),
+              makeBet({
+                textLane: 'top-band',
+                archetype: 'versus-contrast',
+                headline: 'OLD VS NEW',
+                scenePrompt:
+                  'Split frame burning server rack opposite crisp icy blue laptop.',
+              }),
+              makeBet({
+                textLane: 'bottom-band',
+                archetype: 'metaphor-scene',
+                headline: 'DRAINED',
+                scenePrompt:
+                  'Hourglass shattering into golden coins across dark obsidian studio.',
+              }),
+            ]);
+          }
+          return makeJsonResp([
+            makeBet({
+              textLane: 'left-third', // intentionally collides with A[0] to verify lane sync!
+              archetype: 'proof-closeup',
+              headline: 'TEN TIMES',
+              scenePrompt:
+                'Extreme macro view of gleaming copper microchip with uncluttered left negative space.',
+            }),
+            makeBet({
+              textLane: 'bottom-band',
+              archetype: 'metaphor-scene',
+              headline: 'BROKEN',
+              scenePrompt:
+                'Cracked marble piggy bank illuminated by dramatic spotlight beam.',
+            }),
+          ]);
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Cloud bills out of control',
+        style: 'vibrant',
+        variants: 3,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'deepseek/deepseek-v4.1-flash-1214',
+        ensembleEnabled: true,
+        openRouterApiKey: 'test-key',
+        openRouterApiUrl: 'https://openrouter.ai/api/v1',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toBe(
+        'anthropic/claude-haiku-5.5+deepseek/deepseek-v4.1-flash-1214'
+      );
+      expect(res.bets).toHaveLength(3);
+      expect(res.bets.map(b => b.headline)).toEqual([
+        'STOP PAYING',
+        'TEN TIMES',
+        'OLD VS NEW',
+      ]);
+      // Collided lane from B[0] ('left-third') reassigned to 'right-third' with authoritative instruction
+      expect(res.bets[1]?.textLane).toBe('right-third');
+      expect(res.bets[1]?.scenePrompt.toLowerCase()).toContain('right');
+      expect(res.ensembleTelemetry?.winnerModels).toEqual([
+        'anthropic/claude-haiku-5.5',
+        'deepseek/deepseek-v4.1-flash-1214',
+      ]);
+
+      const haikuCall = captured.find(
+        c => c.model === 'anthropic/claude-haiku-5.5'
+      )!;
+      expect(haikuCall.body).not.toHaveProperty('temperature');
+      expect(haikuCall.body.reasoning).toEqual({ enabled: false });
+      expect(haikuCall.body.max_tokens).toBe(4200);
+      expect(haikuCall.body.provider).toEqual({
+        require_parameters: true,
+        sort: 'throughput',
+        preferred_max_latency: { p90: 2.5 },
+      });
+      const haikuSys = String(
+        (haikuCall.body.messages as Array<{ content: string }>)[0]?.content
+      );
+      expect(haikuSys).toContain('left-third, top-band');
+
+      const dsCall = captured.find(
+        c => c.model === 'deepseek/deepseek-v4.1-flash-1214'
+      )!;
+      expect(dsCall.body.temperature).toBe(0.8);
+      expect(dsCall.body.max_tokens).toBe(3200); // secondary requests min(3, 2) = 2 bets
+      const dsSys = String(
+        (dsCall.body.messages as Array<{ content: string }>)[0]?.content
+      );
+      expect(dsSys).toContain('right-third, bottom-band');
+    });
+
+    it('aborts slow Drafter B at softDeadlineMs when Drafter A has full quorum', async () => {
+      let secondaryAborted = false;
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            model: string;
+          };
+          if (body.model === 'anthropic/claude-haiku-5.5') {
+            return makeJsonResp([
+              makeBet({
+                textLane: 'left-third',
+                archetype: 'emotion-reaction',
+                headline: 'FAST A1',
+                scenePrompt:
+                  'Creator pointing excitedly beside glowing orange studio backdrop.',
+              }),
+              makeBet({
+                textLane: 'top-band',
+                archetype: 'versus-contrast',
+                headline: 'FAST A2',
+                scenePrompt:
+                  'Sleek smartphone opposing cracked old flip phone across split line.',
+              }),
+            ]);
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              secondaryAborted = true;
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Soft deadline test',
+        style: 'bold',
+        variants: 2,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'qwen/qwen3.8-flash',
+        ensembleEnabled: true,
+        softDeadlineMs: 1500,
+        timeoutMs: 10000,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(secondaryAborted).toBe(true);
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toBe('anthropic/claude-haiku-5.5');
+      expect(res.bets.map(b => b.headline)).toEqual(['FAST A1', 'FAST A2']);
+    });
+
+    it('uses Drafter B when Drafter A fails, pads short responses, and falls back when both fail', async () => {
+      const onlyBFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            model: string;
+          };
+          if (body.model === 'anthropic/claude-haiku-5.5') {
+            return new Response('boom', { status: 500 });
+          }
+          return makeJsonResp([
+            makeBet({
+              textLane: 'right-third',
+              archetype: 'proof-closeup',
+              headline: 'B ONLY',
+              scenePrompt:
+                'Bright closeup of gleaming stopwatch hitting zero in studio.',
+            }),
+          ]);
+        }
+      ) as unknown as typeof fetch;
+
+      const resB = await planThumbnailBets({
+        prompt: 'A fails B short',
+        style: 'bold',
+        variants: 2,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'deepseek/deepseek-v4.1-flash-1214',
+        ensembleEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: onlyBFetch,
+      });
+      // HTTP 500 does NOT retry in ensemble mode -> 1 call for A + 1 call for B = 2 total
+      expect(onlyBFetch).toHaveBeenCalledTimes(2);
+      expect(resB.plannerModel).toBe('deepseek/deepseek-v4.1-flash-1214');
+      expect(resB.plannerFallback).toBe(true);
+      expect(resB.fallbackReason).toBe('short_planner_response');
+      expect(resB.bets[0]?.headline).toBe('B ONLY');
+      expect(resB.bets).toHaveLength(2);
+
+      const bothFailFetch = jest.fn(
+        async () => new Response('down', { status: 503 })
+      ) as unknown as typeof fetch;
+      const resFail = await planThumbnailBets({
+        prompt: 'Both down',
+        style: 'bold',
+        variants: 2,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'qwen/qwen3.8-flash',
+        ensembleEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: bothFailFetch,
+      });
+      expect(resFail.plannerFallback).toBe(true);
+      expect(resFail.bets).toHaveLength(2);
+    });
+
+    it('runs single-model only when variants === 1 even if ensembleEnabled is true', async () => {
+      const mockFetch = jest.fn(async () =>
+        makeJsonResp([
+          makeBet({
+            textLane: 'left-third',
+            archetype: 'emotion-reaction',
+            headline: 'SOLO',
+            scenePrompt: 'Dramatic studio portrait with warm amber rim light.',
+          }),
+        ])
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Single variant',
+        style: 'bold',
+        variants: 1,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'deepseek/deepseek-v4.1-flash-1214',
+        ensembleEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toBe('anthropic/claude-haiku-5.5');
+    });
+
+    it('skips parameter-strip retry bug: ensemble drafter retries once without reasoning on HTTP 404', async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          bodies.push(body);
+          if (
+            body.model === 'qwen/qwen3.8-flash' &&
+            body.reasoning !== undefined
+          ) {
+            return new Response('no endpoints', { status: 404 });
+          }
+          return makeJsonResp([
+            makeBet({
+              textLane: 'left-third',
+              archetype: 'emotion-reaction',
+              headline: 'OK',
+              scenePrompt:
+                'Crisp studio desk scene with dramatic cyan backlight.',
+            }),
+            makeBet({
+              textLane: 'right-third',
+              archetype: 'proof-closeup',
+              headline: 'WIN',
+              scenePrompt:
+                'Macro close-up of glowing golden trophy against black.',
+            }),
+          ]);
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: '404 strip retry in ensemble',
+        style: 'bold',
+        variants: 2,
+        primaryModelOverride: 'anthropic/claude-haiku-5.5',
+        secondaryModelOverride: 'qwen/qwen3.8-flash',
+        ensembleEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      const qwenBodies = bodies.filter(b => b.model === 'qwen/qwen3.8-flash');
+      expect(qwenBodies).toHaveLength(2);
+      expect(qwenBodies[0]?.reasoning).toEqual({ enabled: false });
+      expect(qwenBodies[1]).not.toHaveProperty('reasoning');
+    });
+
+    it('deduplicates normalized headlines in mergeEnsembleBets while allowing empty zero-text headlines', () => {
+      const primary = [
+        makeBet({
+          textLane: 'left-third',
+          archetype: 'emotion-reaction',
+          headline: '$3 VS $90',
+          scenePrompt:
+            'Dramatic dark food studio closeup of steaming instant cup ramen.',
+        }),
+        makeBet({
+          textLane: 'right-third',
+          archetype: 'proof-closeup',
+          headline: 'A quiet reset.',
+          scenePrompt:
+            'Minimalist white desk notebook with fountain pen and morning sunlight.',
+        }),
+        makeBet({
+          textLane: 'top-band',
+          archetype: 'versus-contrast',
+          headline: '',
+          scenePrompt:
+            'Split frame volcanic lava versus frozen glacier canyon aerial shot.',
+        }),
+      ];
+      const secondary = [
+        makeBet({
+          textLane: 'bottom-band',
+          archetype: 'metaphor-scene',
+          headline: '$3 vs $90',
+          scenePrompt:
+            'Overhead gourmet ceramic bowl garnished with soft egg and scallions.',
+        }),
+        makeBet({
+          textLane: 'top-band',
+          archetype: 'versus-contrast',
+          headline: 'A quiet reset',
+          scenePrompt:
+            'Clean architectural studio keyboard beside ceramic espresso cup.',
+        }),
+        makeBet({
+          textLane: 'right-third',
+          archetype: 'proof-closeup',
+          headline: '',
+          scenePrompt:
+            'Macro close-up of crisp sizzling steak crust over open charcoal grill.',
+        }),
+      ];
+
+      const merged = mergeEnsembleBets(primary, secondary, 3);
+      expect(merged).toHaveLength(3);
+      expect(merged.map(b => b.headline)).toEqual([
+        '$3 VS $90',
+        'A quiet reset.',
+        '',
+      ]);
+    });
+
+    it('preserves orthogonal archetypes & distinct prompts in mergeEnsembleBets under shared headlineOverride', () => {
+      const primary = [
+        makeBet({
+          textLane: 'left-third',
+          archetype: 'emotion-reaction',
+          headline: 'LOCKED TITLE',
+          scenePrompt:
+            'Presenter shocked beside warm oak desk and sunlit window.',
+        }),
+        makeBet({
+          textLane: 'top-band',
+          archetype: 'emotion-reaction',
+          headline: 'LOCKED TITLE',
+          scenePrompt:
+            'Nearly identical shocked presenter beside warm oak desk window.',
+        }),
+        makeBet({
+          textLane: 'right-third',
+          archetype: 'versus-contrast',
+          headline: 'LOCKED TITLE',
+          scenePrompt:
+            'Split comparison of heavy cloud rack versus compact mini metal server.',
+        }),
+      ];
+      const secondary = [
+        makeBet({
+          textLane: 'bottom-band',
+          archetype: 'proof-closeup',
+          headline: 'LOCKED TITLE',
+          scenePrompt:
+            'Macro photograph of braided ethernet cable plugged into brushed chassis.',
+        }),
+      ];
+
+      const merged = mergeEnsembleBets(primary, secondary, 3);
+      expect(merged.map(b => b.archetype)).toEqual([
+        'emotion-reaction',
+        'proof-closeup',
+        'versus-contrast',
+      ]);
+    });
+  });
+
+  describe('Pattern C orchestrator -> parallel executor + prompt hygiene', () => {
+    const makeOrchBet = (overrides: Record<string, unknown> = {}) => ({
+      textLane: 'left-third',
+      archetype: 'emotion-reaction',
+      headline: 'AWS BILL SHOCK',
+      subBadge: 'SAVED $2,400/MO',
+      textPreset: 'fire',
+      palette: {
+        primary: '#FFFFFF',
+        accent: '#FF2E2E',
+        scrimColor: '#05070B',
+      },
+      typographyDna: {
+        emphasisStrategy: 'line-split',
+        emphasisWord: 'SHOCK',
+        scaleBoost: 'punch-boost',
+        tilt: 'none',
+        shadowStyle: 'soft-lift',
+        strokeWeight: 'hairline',
+        italic: false,
+        fillStyle: 'fire-gradient',
+        strokeStyle: 'dark',
+        caseStyle: 'uppercase',
+        textDepth: 'front',
+        fontFamily: 'Anton',
+        accentDecoration: 'none',
+        subBadgeStyle: 'pill',
+        frameStyle: 'none',
+        theme: 'dark',
+        calloutArrow: 'none',
+        textMode: 'headline',
+      },
+      socialCard: {
+        author: 'Kells',
+        handle: '@kells',
+        quote: 'Cut my bill from $2,440 to $40',
+        theme: 'dark',
+        badgeLabel: 'VERIFIED',
+        verified: true,
+        accentColor: '#38BDF8',
+      },
+      visualConcept:
+        'Presenter reacting beside compact bare-metal server box on dark steel workbench with amber rim light.',
+      ...overrides,
+    });
+
+    const jsonOk = (obj: unknown) =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: JSON.stringify(obj) },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+
+    it('runs happy path, preserves typographyDna/socialCard, and keeps prompts clean and gender-neutral', async () => {
+      let capturedOrchBody = '';
+      let capturedExecBody = '';
+
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const raw = String(init?.body ?? '{}');
+          const body = JSON.parse(raw) as {
+            model: string;
+            response_format?: { json_schema?: { name?: string } };
+          };
+          const schemaName = body.response_format?.json_schema?.name;
+          if (schemaName === 'orchestrator_plan') {
+            capturedOrchBody = raw;
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'BET ONE',
+                  visualConcept:
+                    'Close-up of the presenter looking stunned beside a glowing bare-metal server chassis.',
+                }),
+                makeOrchBet({
+                  textLane: 'right-third',
+                  archetype: 'proof-closeup',
+                  headline: 'BET TWO',
+                  socialCard: {
+                    author: '',
+                    handle: '',
+                    quote: '',
+                    theme: 'dark',
+                    badgeLabel: '',
+                    verified: false,
+                    accentColor: '',
+                  },
+                  visualConcept:
+                    'Macro photograph of brushed steel server ports with one braided ethernet cable.',
+                }),
+                makeOrchBet({
+                  textLane: 'top-band',
+                  archetype: 'versus-contrast',
+                  headline: 'BET THREE',
+                  socialCard: {
+                    author: '',
+                    handle: '',
+                    quote: '',
+                    theme: 'dark',
+                    badgeLabel: '',
+                    verified: false,
+                    accentColor: '',
+                  },
+                  visualConcept:
+                    'Split desk showing bulky dark cloud rack hardware versus compact mini server.',
+                }),
+              ],
+            });
+          }
+          capturedExecBody = raw;
+          return jsonOk({
+            scenePrompt:
+              'Photorealistic dark studio shot of weathered steel server hardware with blinking amber LEDs and dramatic cyan rim lighting. No text, no letters, no numbers, no readable UI labels, no captions, no watermark.',
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Moved SaaS off AWS to a $40 bare-metal box',
+        style: 'bold',
+        variants: 3,
+        hasFaceRefs: true,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toBe(
+        'anthropic/claude-haiku-5.5->deepseek/deepseek-v4.1-flash-1214'
+      );
+      expect(res.bets).toHaveLength(3);
+      expect(res.bets[0]?.typographyDna?.fontFamily).toBe('Anton');
+      expect(res.bets[0]?.socialCard?.quote).toBe(
+        'Cut my bill from $2,440 to $40'
+      );
+      expect(res.bets[0]?.scenePrompt).toContain('IDENTITY LOCK');
+      expect(mockFetch).toHaveBeenCalledTimes(4); // 1 orchestrator + 3 parallel executors
+
+      // Prompt hygiene assertions
+      expect(capturedOrchBody).not.toContain('A reset is coming');
+      expect(capturedOrchBody).toContain('GENDER-NEUTRAL FACE REFERENCE RULE');
+      expect(capturedOrchBody).toContain('Never describe readable numbers');
+      expect(capturedOrchBody).toContain('USER PROMPT PRECEDENCE');
+      expect(capturedExecBody).toContain('GENDER-NEUTRAL FACE REFERENCE RULE');
+      expect(capturedExecBody).toContain('Never describe readable numbers');
+      expect(capturedExecBody).toContain('USER PROMPT PRECEDENCE');
+    });
+
+    it('fails over orchestrator primary 503 to gpt-4.1-mini and skips Anthropic in executor backup', async () => {
+      const execModels: string[] = [];
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            model: string;
+            response_format?: { json_schema?: { name?: string } };
+          };
+          const schemaName = body.response_format?.json_schema?.name;
+          if (schemaName === 'orchestrator_plan') {
+            if (body.model === 'anthropic/claude-haiku-5.5') {
+              return new Response('down', { status: 503 });
+            }
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'GPT ORCH 1',
+                }),
+                makeOrchBet({
+                  textLane: 'right-third',
+                  archetype: 'proof-closeup',
+                  headline: 'GPT ORCH 2',
+                }),
+              ],
+            });
+          }
+          execModels.push(body.model);
+          // Fail DeepSeek on every bet to prove Anthropic is NOT called as backup
+          if (body.model === 'deepseek/deepseek-v4.1-flash-1214') {
+            return new Response('deepseek down', { status: 503 });
+          }
+          return jsonOk({
+            scenePrompt:
+              'Tactile dark studio photograph of a bare-metal server box on scarred steel table with warm amber rim light. No text, no watermark.',
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Orchestrator failover test',
+        style: 'bold',
+        variants: 2,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toBe('openai/gpt-4.1-mini->openai/gpt-4.1-mini');
+      expect(execModels).not.toContain('anthropic/claude-haiku-5.5');
+      expect(execModels).toContain('openai/gpt-4.1-mini');
+    });
+
+    it('recovers executor Bet #2 on Haiku and promotes Bet #3 deterministically on double failure', async () => {
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            model: string;
+            messages?: Array<{ role: string; content: string }>;
+            response_format?: { json_schema?: { name?: string } };
+          };
+          const schemaName = body.response_format?.json_schema?.name;
+          if (schemaName === 'orchestrator_plan') {
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'ONE',
+                  visualConcept:
+                    'First concrete subject concept on dark background.',
+                }),
+                makeOrchBet({
+                  textLane: 'right-third',
+                  archetype: 'proof-closeup',
+                  headline: 'TWO',
+                  visualConcept:
+                    'Second concrete macro hardware concept in studio light.',
+                }),
+                makeOrchBet({
+                  textLane: 'top-band',
+                  archetype: 'versus-contrast',
+                  headline: 'THREE',
+                  visualConcept:
+                    'Third deterministic fallback concept showing metal rack versus laptop.',
+                }),
+              ],
+            });
+          }
+          const userMsg = body.messages?.[1]?.content ?? '';
+          if (
+            userMsg.includes('BET_INDEX: 2') &&
+            body.model === 'deepseek/deepseek-v4.1-flash-1214'
+          ) {
+            return new Response('bet2 deepseek 503', { status: 503 });
+          }
+          if (userMsg.includes('BET_INDEX: 3')) {
+            return new Response('bet3 all down', { status: 503 });
+          }
+          return jsonOk({
+            scenePrompt: `Expanded by ${body.model} with concrete studio textures and rim light. No text, no watermark.`,
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Partial executor failover test',
+        style: 'bold',
+        variants: 3,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      expect(res.plannerModel).toContain('anthropic/claude-haiku-5.5->');
+      expect(res.ensembleTelemetry?.winnerModels).toEqual([
+        'anthropic/claude-haiku-5.5',
+        'deepseek/deepseek-v4.1-flash-1214',
+        'anthropic/claude-haiku-5.5',
+        'deterministic-concept',
+      ]);
+      expect(res.bets[0]?.scenePrompt).toContain(
+        'Expanded by deepseek/deepseek-v4.1-flash-1214'
+      );
+      expect(res.bets[1]?.scenePrompt).toContain(
+        'Expanded by anthropic/claude-haiku-5.5'
+      );
+      expect(res.bets[2]?.scenePrompt).toContain(
+        'Third deterministic fallback concept showing metal rack versus laptop.'
+      );
+      expect(res.bets[2]?.scenePrompt).toContain('No text');
+    });
+
+    it('enforces Stage 2 zero-text/logo/screenshot parity, bounds extra orchestrator bets, and pre-dedupes textLane', async () => {
+      const execCalls: Array<{ system: string; user: string }> = [];
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            messages?: Array<{ role: string; content: string }>;
+            response_format?: { json_schema?: { name?: string } };
+          };
+          const schemaName = body.response_format?.json_schema?.name;
+          if (schemaName === 'orchestrator_plan') {
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'A',
+                }),
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'B',
+                }),
+                makeOrchBet({
+                  textLane: 'top-band',
+                  archetype: 'versus-contrast',
+                  headline: 'EXTRA 3',
+                }),
+                makeOrchBet({
+                  textLane: 'bottom-band',
+                  archetype: 'metaphor-scene',
+                  headline: 'EXTRA 4',
+                }),
+              ],
+            });
+          }
+          execCalls.push({
+            system: body.messages?.[0]?.content ?? '',
+            user: body.messages?.[1]?.content ?? '',
+          });
+          return jsonOk({
+            scenePrompt:
+              'Full-bleed daylight workshop scene with real metal server hardware and natural bokeh.',
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Workshop server teardown',
+        style: 'bold',
+        variants: 2,
+        noText: true,
+        hasLogo: true,
+        hasScreenshot: true,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(false);
+      expect(res.bets).toHaveLength(2);
+      // Bounded to variants=2 before Stage 2 fan-out (no wasted calls for EXTRA 3/4)
+      expect(execCalls).toHaveLength(2);
+      // Pre-Stage-2 lane/archetype deduplication
+      expect(execCalls[0]?.user).toContain('"textLane":"left-third"');
+      expect(execCalls[1]?.user).toContain('"textLane":"right-third"');
+      expect(execCalls[0]?.user).toContain('"textMode":"none"');
+      // Stage 2 prompt mirrors zero-text, logo, and screenshot rules
+      expect(execCalls[0]?.system).toContain(
+        'ZERO-TEXT FULL-FRAME COMPOSITION'
+      );
+      expect(execCalls[0]?.system).toContain('do NOT paint any logos');
+      expect(execCalls[0]?.system).toContain(
+        'screenshot card will be composited'
+      );
+    });
+
+    it('scales orchestrator max_tokens for variants=4, bumps headroom on 404 param-strip, and short-circuits HTTP 401', async () => {
+      const capturedMaxTokens: number[] = [];
+      let stripCount = 0;
+      const stripFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            max_tokens: number;
+            reasoning?: unknown;
+            response_format?: { json_schema?: { name?: string } };
+          };
+          const schemaName = body.response_format?.json_schema?.name;
+          if (schemaName === 'orchestrator_plan') {
+            capturedMaxTokens.push(body.max_tokens);
+            if (body.reasoning !== undefined && stripCount === 0) {
+              stripCount += 1;
+              return new Response('param unsupported', { status: 404 });
+            }
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'H1',
+                }),
+                makeOrchBet({
+                  textLane: 'right-third',
+                  archetype: 'proof-closeup',
+                  headline: 'H2',
+                }),
+                makeOrchBet({
+                  textLane: 'top-band',
+                  archetype: 'versus-contrast',
+                  headline: 'H3',
+                }),
+                makeOrchBet({
+                  textLane: 'bottom-band',
+                  archetype: 'metaphor-scene',
+                  headline: 'H4',
+                }),
+              ],
+            });
+          }
+          return jsonOk({
+            scenePrompt:
+              'Bright modern sunlit office scene with clean uncluttered bokeh backdrop.',
+          });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'Four variants with scaled tokens',
+        style: 'bold',
+        variants: 4,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: stripFetch,
+      });
+      expect(res.plannerFallback).toBe(false);
+      expect(capturedMaxTokens[0]).toBe(3200); // 800 + 600 * 4
+      expect(capturedMaxTokens[1]).toBe(4700); // +1500 headroom after stripping reasoning
+
+      const authFetch = jest.fn(
+        async () => new Response('invalid key', { status: 401 })
+      ) as unknown as typeof fetch;
+      const authRes = await planThumbnailBets({
+        prompt: 'Auth outage',
+        style: 'bold',
+        variants: 2,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'bad-key',
+        fetchImpl: authFetch,
+      });
+      expect(authRes.plannerFallback).toBe(true);
+      expect(authRes.fallbackReason).toBe('http_401');
+      // Short-circuited on 401 — did NOT fire backup models in chain
+      expect(authFetch).toHaveBeenCalledTimes(1);
+    });
   });
 });

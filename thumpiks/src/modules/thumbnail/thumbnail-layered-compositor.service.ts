@@ -2972,6 +2972,7 @@ export interface BuildSubBadgeLayerOptions {
   headlineLineCount: number;
   headlineFontSize: number;
   headlineLineHeight: number;
+  headlineScaleFactor?: number | undefined;
   align: 'left' | 'center' | 'right';
   accentColor?: string | undefined;
   badgeStyle?: SubBadgeStyle | undefined;
@@ -3030,34 +3031,60 @@ export function buildSubBadgeLayer(
   const lineStep = Math.round(
     options.headlineFontSize * options.headlineLineHeight
   );
+  const scaleFactor = Math.max(1, options.headlineScaleFactor ?? 1);
+  const boostedExtraH = Math.round(
+    options.headlineFontSize * (scaleFactor - 1)
+  );
+  const strokeDescenderMargin = Math.round(options.headlineFontSize * 0.12);
   const headlineBlockH = Math.max(
     options.headlineFontSize,
-    options.headlineLineCount * lineStep
+    options.headlineLineCount * lineStep + boostedExtraH + strokeDescenderMargin
   );
-  const headlineBlockBottom = Math.round(
+  const headlineBlockTop = Math.round(
+    options.headlineRect.y + (options.headlineRect.height - headlineBlockH) / 2
+  );
+  const headlineBlockBottom = headlineBlockTop + headlineBlockH;
+  const preferredY = Math.max(
+    headlineBlockBottom + 16,
     options.headlineRect.y +
-      (options.headlineRect.height - headlineBlockH) / 2 +
-      headlineBlockH
-  );
-  const preferredY = Math.min(
-    options.headlineRect.y + options.headlineRect.height + 10,
-    headlineBlockBottom + 14
+      Math.round((options.headlineRect.height + headlineBlockH) / 2) +
+      16
   );
 
-  const candRect = clampRectOutOfDurationCorner(
+  const paddedFaces = (options.faceBoxes ?? []).map(padFaceBox);
+  const isClear = (rect: BoxRect): boolean =>
+    !overlapsDurationSafeZone(rect) &&
+    !options.obstacles.some(o => rectsOverlap(rect, o, 8)) &&
+    !paddedFaces.some(f => rectsOverlap(rect, f, 4));
+
+  let candRect = clampRectOutOfDurationCorner(
     clampRectToCanvas(
       { x: badgeX, y: preferredY, width: badgeW, height: badgeH },
       CANVAS_MARGIN
     )
   );
 
-  if (overlapsDurationSafeZone(candRect)) return null;
-  const paddedFaces = (options.faceBoxes ?? []).map(padFaceBox);
-  const collidesObstacle = options.obstacles.some(o =>
-    rectsOverlap(candRect, o, 8)
-  );
-  const collidesFace = paddedFaces.some(f => rectsOverlap(candRect, f, 4));
-  if (collidesObstacle || collidesFace) return null;
+  const clearsBelow =
+    candRect.y >= headlineBlockBottom + 10 && isClear(candRect);
+  if (!clearsBelow) {
+    const aboveCandidate = clampRectOutOfDurationCorner(
+      clampRectToCanvas(
+        {
+          x: badgeX,
+          y: headlineBlockTop - badgeH - 16,
+          width: badgeW,
+          height: badgeH,
+        },
+        CANVAS_MARGIN
+      )
+    );
+    const clearsAbove =
+      aboveCandidate.y >= CANVAS_MARGIN &&
+      aboveCandidate.y + aboveCandidate.height <= headlineBlockTop - 10 &&
+      isClear(aboveCandidate);
+    if (!clearsAbove) return null;
+    candRect = aboveCandidate;
+  }
 
   const effectiveBadgeStyle: SubBadgeStyle = options.badgeStyle ?? 'pill';
   const accentHex = resolveVividPillBg(options.accentColor || '#F43F5E');
@@ -3223,8 +3250,12 @@ export function buildLayeredCanvasDocument(
     bet.typographyDna?.frameStyle ?? 'none';
   const effectiveTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
 
-  // 1b. Optional solid top header bar behind top-band headlines
-  if (!isZeroText && effectiveFrameStyle === 'header-bar') {
+  // 1b. Optional solid top header bar behind top-band headlines only
+  if (
+    !isZeroText &&
+    effectiveFrameStyle === 'header-bar' &&
+    effectiveLane === 'top-band'
+  ) {
     const barH = 224;
     const barBg = effectiveTheme === 'light' ? '#FFFFFF' : '#090D16';
     const barAccent =
@@ -3610,12 +3641,20 @@ export function buildLayeredCanvasDocument(
     const obstacles: BoxRect[] = [];
     if (layout.screenshotRect) obstacles.push(layout.screenshotRect);
     if (layout.logoRect) obstacles.push(layout.logoRect);
+    const scaleBoost = bet.typographyDna?.scaleBoost;
+    const headlineScaleFactor =
+      scaleBoost === 'hero-word'
+        ? 1.28
+        : scaleBoost === 'punch-boost'
+          ? 1.16
+          : 1.0;
     const badge = buildSubBadgeLayer({
       badgeText: bet.subBadge,
       headlineRect: textRect,
       headlineLineCount: Math.max(1, wrappedLines.length),
       headlineFontSize: fontSize,
       headlineLineHeight,
+      headlineScaleFactor,
       align,
       accentColor: bet.palette.accent,
       badgeStyle: bet.typographyDna?.subBadgeStyle ?? 'pill',

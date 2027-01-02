@@ -15,6 +15,7 @@
  */
 
 import { z } from 'zod';
+import { getPlannerFeatureFlags } from '../../config/feature-flags.config';
 import { logger } from '../../utils/logger';
 import type { BrandPromptContext } from './thumbnail-variant-generation.service';
 
@@ -155,6 +156,16 @@ export interface PlanThumbnailBetsParams {
   openRouterApiUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  primaryModelOverride?: string | undefined;
+  secondaryModelOverride?: string | undefined;
+  ensembleEnabled?: boolean | undefined;
+  orchestratorExecutorEnabled?: boolean | undefined;
+  softDeadlineMs?: number | undefined;
+}
+
+export interface PlanEnsembleTelemetry {
+  drafterLatenciesMs: Record<string, number>;
+  winnerModels: string[];
 }
 
 export interface PlanThumbnailBetsResult {
@@ -162,6 +173,7 @@ export interface PlanThumbnailBetsResult {
   plannerFallback: boolean;
   plannerModel: string;
   fallbackReason?: string;
+  ensembleTelemetry?: PlanEnsembleTelemetry | undefined;
 }
 
 const TEXT_LANES: readonly TextLane[] = [
@@ -421,29 +433,147 @@ export const TEXT_FREE_DIRECTIVE =
 
 const DEFAULT_TEXT_MODEL = 'openai/gpt-4.1-mini';
 const DEFAULT_VISION_MODEL = 'qwen/qwen3.8-flash';
+const DEFAULT_ORCHESTRATOR_MODEL = 'anthropic/claude-haiku-5.5';
+const DEFAULT_EXECUTOR_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 const DEFAULT_TIMEOUT_MS = 25_000;
 const JACCARD_DEDUP_THRESHOLD = 0.55;
+const MIN_ENSEMBLE_SOFT_DEADLINE_MS = 1500;
+const BASE_MAX_TOKENS = 1200;
+const MAX_TOKENS_PER_BET = 1000;
+const MAX_TOKENS_CAP = 6000;
+const EXECUTOR_MAX_TOKENS = 550;
+const MANDATORY_REASONING_TOKEN_HEADROOM = 1500;
+const MANDATORY_REASONING_MAX_TOKENS_CAP = 8000;
 
-const REASONING_MODEL_RE = /^openai\/(gpt-5|o1|o3|o4)/i;
+const OrchestratorBetSchema = PlannedBetSchema.omit({
+  scenePrompt: true,
+}).extend({
+  visualConcept: z.string().min(10).max(320),
+});
 
-/**
- * Reasoning models (GPT-5 / o-series) reject custom `temperature` values on
- * OpenAI/OpenRouter (especially with `provider.require_parameters: true`).
- */
-export function supportsCustomTemperature(model: string): boolean {
-  return !REASONING_MODEL_RE.test(model.trim());
+const OrchestratorEnvelopeSchema = z.object({
+  bets: z.array(OrchestratorBetSchema).min(1).max(4),
+});
+
+const ExecutorResponseSchema = z.object({
+  scenePrompt: z.string().min(20).max(1200),
+});
+
+type OrchestratorBet = z.infer<typeof OrchestratorBetSchema>;
+
+export interface PlannerModelProfile {
+  supportsCustomTemperature: boolean;
+  reasoningParam?: Record<string, unknown> | undefined;
+  mandatoryReasoning: boolean;
 }
 
-const QWEN_THINKING_MODEL_RE = /^qwen\/qwen3\./i;
+const PLANNER_MODEL_PROFILES: ReadonlyArray<{
+  pattern: RegExp;
+  profile: PlannerModelProfile;
+}> = [
+  {
+    pattern: /^anthropic\/claude-haiku-5\.5/i,
+    profile: {
+      supportsCustomTemperature: false,
+      reasoningParam: { enabled: false },
+      mandatoryReasoning: false,
+    },
+  },
+  {
+    pattern: /^deepseek\/deepseek-v4\.1-flash/i,
+    profile: {
+      supportsCustomTemperature: true,
+      reasoningParam: { enabled: false },
+      mandatoryReasoning: false,
+    },
+  },
+  {
+    pattern: /^qwen\/qwen3\./i,
+    profile: {
+      supportsCustomTemperature: true,
+      reasoningParam: { enabled: false },
+      mandatoryReasoning: false,
+    },
+  },
+  {
+    pattern: /^openai\/gpt-4\.1/i,
+    profile: {
+      supportsCustomTemperature: true,
+      mandatoryReasoning: false,
+    },
+  },
+  {
+    pattern: /^openai\/(gpt-5|o1|o3|o4)/i,
+    profile: {
+      supportsCustomTemperature: false,
+      reasoningParam: { effort: 'none' },
+      mandatoryReasoning: false,
+    },
+  },
+  {
+    pattern: /^google\/gemini-3/i,
+    profile: {
+      supportsCustomTemperature: false,
+      reasoningParam: { effort: 'low' },
+      mandatoryReasoning: true,
+    },
+  },
+];
+
+const DEFAULT_MODEL_PROFILE: PlannerModelProfile = {
+  supportsCustomTemperature: true,
+  mandatoryReasoning: false,
+};
 
 /**
- * Qwen 3.x Flash models default to extended thinking on OpenRouter, which
- * can exhaust the planner's latency budget on strict JSON schemas.
- * Scoped strictly to Qwen 3.x because Gemini 3.8 returns HTTP 400 when
- * `reasoning.enabled: false` is sent.
+ * Single source of truth for per-model OpenRouter capability flags
+ * (`temperature`, `reasoning`, mandatory thinking headroom).
+ */
+export function resolvePlannerModelProfile(model: string): PlannerModelProfile {
+  const normalized = model.trim();
+  const matched = PLANNER_MODEL_PROFILES.find(entry =>
+    entry.pattern.test(normalized)
+  );
+  return matched ? matched.profile : DEFAULT_MODEL_PROFILE;
+}
+
+/**
+ * Scaled explicit `max_tokens` to bound OpenRouter in-flight spending reserves
+ * during parallel fan-out while leaving full headroom for 4-bet schemas and
+ * mandatory-reasoning models.
+ */
+export function computePlannerMaxTokens(
+  requestedBetCount: number,
+  profile: PlannerModelProfile
+): number {
+  const safeCount = Math.max(1, Math.floor(requestedBetCount));
+  const base = Math.min(
+    MAX_TOKENS_CAP,
+    BASE_MAX_TOKENS + MAX_TOKENS_PER_BET * safeCount
+  );
+  return profile.mandatoryReasoning
+    ? Math.min(
+        MANDATORY_REASONING_MAX_TOKENS_CAP,
+        base + MANDATORY_REASONING_TOKEN_HEADROOM
+      )
+    : base;
+}
+
+/**
+ * Reasoning models (GPT-5 / o-series), Claude Haiku 5.5, and Gemini 3 reject
+ * or degrade under custom `temperature` values on OpenRouter.
+ */
+export function supportsCustomTemperature(model: string): boolean {
+  return resolvePlannerModelProfile(model).supportsCustomTemperature;
+}
+
+/**
+ * Models whose default extended thinking is disabled via `reasoning.enabled: false`
+ * to protect latency and `max_tokens` budgets on strict JSON schemas.
  */
 export function shouldDisableThinkingForPlanner(model: string): boolean {
-  return QWEN_THINKING_MODEL_RE.test(model.trim());
+  const param = resolvePlannerModelProfile(model).reasoningParam;
+  return param?.enabled === false;
 }
 
 const SAFE_FALLBACK_REASONS = new Set([
@@ -454,6 +584,7 @@ const SAFE_FALLBACK_REASONS = new Set([
   'http_429',
   'http_5xx',
   'timeout',
+  'length_truncated',
   'invalid_json',
   'schema_validation_failed',
   'empty_content',
@@ -491,13 +622,13 @@ export function sanitizePlannerFallbackReason(
 
 const LANE_SPACE_INSTRUCTIONS: Record<TextLane, string> = {
   'left-third':
-    'Reserve the entire left 42% of the frame as pitch-black obsidian studio negative space (#05070B, zero objects, zero screens, zero shelves, zero flat gray wash) for giant headline overlays; place the main focal subject strictly in the right 58% sculpted with a saturated colored rim-light/backlight halo (crimson red, electric cyan, or amber-orange) separating them sharply from the black void.',
+    'Keep the left 40% of the frame uncluttered and softly out-of-focus matching the scene environment (blurred room/studio wall, rich midtone slate/cobalt/teal/warm-amber atmosphere, or moody directional shadow — NOT a pasted solid black void and zero distracting objects/screens) so bold headlines read cleanly; place the main focal subject strictly in the right 60% with crisp key and rim lighting.',
   'right-third':
-    'Reserve the entire right 42% of the frame as pitch-black obsidian studio negative space (#05070B, keeping the bottom-right corner clear, zero objects, zero screens, zero shelves, zero flat gray wash) for giant headline overlays; place the main focal subject strictly in the left 58% sculpted with a saturated colored rim-light/backlight halo (crimson red, electric cyan, or amber-orange) separating them sharply from the black void.',
+    'Keep the right 40% of the frame uncluttered and softly out-of-focus matching the scene environment (blurred room/studio wall, rich midtone slate/cobalt/teal/warm-amber atmosphere, or moody directional shadow — keeping the bottom-right corner clear, NOT a pasted solid black void and zero distracting objects/screens) so bold headlines read cleanly; place the main focal subject strictly in the left 60% with crisp key and rim lighting.',
   'top-band':
-    'Frame the scene with generous, seamless dark studio headroom across the upper 32% of the frame that falls off organically and continuously into deep obsidian ambient shadow (#05070B, NO hard horizontal split line, NO black letterbox bar, NO cropped/cut-off head) reserved for an edge-to-edge giant headline; anchor the main visual action naturally in the lower two-thirds illuminated with bold colored rim-light/backlight halos.',
+    'Frame the scene with generous, seamless softly out-of-focus environmental headroom across the upper 32% that blends continuously into the room/backdrop tone (NO hard horizontal split line, NO black letterbox bar, NO cropped/cut-off head) reserved for a bold headline; anchor the main visual action naturally in the lower two-thirds with crisp lighting separation.',
   'bottom-band':
-    'Frame the scene so the lower-left and bottom-center fall off organically and continuously into deep obsidian ambient shadow (#05070B, avoiding the bottom-right corner, NO hard horizontal split line, NO black letterbox bar) for a giant headline; anchor the focal subject in the upper two-thirds with saturated colored rim-light/backlight glow separating the silhouette from darkness.',
+    'Frame the scene with a seamless, uncluttered out-of-focus lower foreground across the lower-left and bottom-center that blends continuously into the environment (avoiding the bottom-right corner, NO hard horizontal split line, NO black letterbox bar) for a bold headline; anchor the focal subject in the upper two-thirds with crisp lighting separation.',
 };
 
 const LIGHT_LANE_SPACE_INSTRUCTIONS: Record<TextLane, string> = {
@@ -987,8 +1118,13 @@ function enforceOrthogonality(
 
   return bets.slice(0, params.variants).map((bet, idx) => {
     let lane = bet.textLane;
+    let laneReassigned = false;
     if (usedLanes.has(lane) && usedLanes.size < TEXT_LANES.length) {
-      lane = TEXT_LANES.find(l => !usedLanes.has(l)) ?? lane;
+      const nextLane = TEXT_LANES.find(l => !usedLanes.has(l));
+      if (nextLane && nextLane !== lane) {
+        lane = nextLane;
+        laneReassigned = true;
+      }
     }
     usedLanes.add(lane);
 
@@ -1000,17 +1136,6 @@ function enforceOrthogonality(
       archetype = BET_ARCHETYPES.find(a => !usedArchetypes.has(a)) ?? archetype;
     }
     usedArchetypes.add(archetype);
-
-    let scenePrompt = bet.scenePrompt;
-    const curTokens = tokenize(scenePrompt);
-    const isTooSimilar = priorTokens.some(
-      prev => jaccardSimilarity(prev, curTokens) > JACCARD_DEDUP_THRESHOLD
-    );
-    const betTheme: ThumbnailThemeMode = bet.typographyDna?.theme ?? 'dark';
-    if (isTooSimilar) {
-      scenePrompt = `${ARCHETYPE_FRAMING[archetype]} ${scenePrompt} ${betTheme === 'light' ? LIGHT_LANE_SPACE_INSTRUCTIONS[lane] : LANE_SPACE_INSTRUCTIONS[lane]}`;
-    }
-    priorTokens.push(tokenize(scenePrompt));
 
     const fallbackDna =
       DEFAULT_TYPOGRAPHY_DNA[idx % DEFAULT_TYPOGRAPHY_DNA.length]!;
@@ -1096,6 +1221,26 @@ function enforceOrthogonality(
     }
     const effectiveSocial =
       resolvedTextMode === 'none' ? undefined : normalizedSocial;
+
+    let scenePrompt = bet.scenePrompt;
+    const curTokens = tokenize(scenePrompt);
+    const isTooSimilar = priorTokens.some(
+      prev => jaccardSimilarity(prev, curTokens) > JACCARD_DEDUP_THRESHOLD
+    );
+    const betTheme: ThumbnailThemeMode = typographyDna.theme ?? 'dark';
+    const laneSpaceDirective =
+      betTheme === 'light'
+        ? LIGHT_LANE_SPACE_INSTRUCTIONS[lane]
+        : LANE_SPACE_INSTRUCTIONS[lane];
+    if (isTooSimilar) {
+      scenePrompt =
+        resolvedTextMode === 'none'
+          ? `${ARCHETYPE_FRAMING[archetype]} ${scenePrompt}`
+          : `${ARCHETYPE_FRAMING[archetype]} ${scenePrompt} ${laneSpaceDirective}`;
+    } else if (laneReassigned && resolvedTextMode !== 'none') {
+      scenePrompt = `${scenePrompt} ${laneSpaceDirective}`;
+    }
+    priorTokens.push(tokenize(scenePrompt));
 
     const finalPrompt = applyIdentityAndTextFreeContract(
       scenePrompt,
@@ -1350,7 +1495,7 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
                   type: 'string',
                   enum: ['uppercase', 'mixed'],
                   description:
-                    'uppercase for loud display impact headlines; mixed for sleek modern sentence-case editorial/tutorial headlines (e.g. "A reset is coming").',
+                    'uppercase for loud display impact headlines; mixed for natural sentence-case editorial/tutorial headlines.',
                 },
                 textDepth: {
                   type: 'string',
@@ -1468,7 +1613,7 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
               ],
               additionalProperties: false,
             },
-            scenePrompt: { type: 'string' },
+            scenePrompt: { type: 'string', maxLength: 1200 },
           },
           required: [
             'textLane',
@@ -1490,22 +1635,37 @@ function buildPlannerJsonSchema(variantCount: number): Record<string, unknown> {
   };
 }
 
-function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
+interface DrafterPromptHints {
+  betCount: number;
+  preferredArchetypes?: readonly BetArchetype[] | undefined;
+  preferredLanes?: readonly TextLane[] | undefined;
+}
+
+function buildSystemPrompt(
+  params: PlanThumbnailBetsParams,
+  hints?: DrafterPromptHints
+): string {
+  const targetVariants = hints?.betCount ?? params.variants;
   const lines = [
     'You are an elite YouTube thumbnail Creative Director.',
-    `Generate EXACTLY ${params.variants} genuinely DISTINCT thumbnail click-bet concepts (NOT paraphrases of one scene).`,
+    `Generate EXACTLY ${targetVariants} genuinely DISTINCT thumbnail click-bet concepts (NOT paraphrases of one scene).`,
     'Rules:',
     '1. Assign each bet a DIFFERENT archetype (emotion-reaction, proof-closeup, versus-contrast, metaphor-scene) and a DIFFERENT textLane (left-third, right-third, top-band, bottom-band).',
-    '2. Every headline must be 1 to 4 punchy words creating tension or curiosity (never repeat a long essay title). Use ALL-CAPS when caseStyle is "uppercase", or sleek natural sentence-case (e.g. "A reset is coming") when caseStyle is "mixed".',
+    '2. Every headline must be 1 to 4 punchy words creating tension or curiosity (never repeat a long essay title). Use ALL-CAPS when caseStyle is "uppercase", or natural sentence-case editorial/tutorial headlines when caseStyle is "mixed".',
     '3. Keep the bottom-right corner free of important subjects/text (YouTube duration stamp covers it).',
-    '4. Each scenePrompt describes ONLY the clean text-free background/subject plate. For theme "dark" (default): reserve pitch-black obsidian negative space (#05070B, never murky flat gray) in its assigned textLane with saturated colored rim-light/backlight halos (red, cyan, or amber-orange). For theme "light": reserve crisp high-key studio white negative space (#FFFFFF / #F8FAFC, zero dark vignette) in its assigned textLane with clean bright editorial studio lighting.',
+    '4. Each scenePrompt describes ONLY the clean text-free background/subject plate. Vary lighting and backdrop atmosphere across a multi-variant batch (unless the prompt explicitly demands all-dark or all-light):',
+    '   - Rich Midtone / Environmental Bokeh ("in-between" — include on 1–2 bets in a 3-bet batch): real-world softly blurred environment (warm sunlit home office, textured workshop, colorful kitchen/cafe, rich cobalt/slate/teal/warm-amber wall, or natural outdoor bokeh) with uncluttered out-of-focus negative space in textLane (use theme "dark" so bright crisp text sits over a soft adaptive scrim — NO pasted solid black void).',
+    '   - Dramatic Moody (at most 1 bet per batch unless dark/night/horror/gaming): deep atmospheric shadow (navy, charcoal, warm tungsten/cyan practical light inside a grounded real room/studio — NOT a flat black void or hard horizontal letterbox bar).',
+    '   - Bright High-Key Daylight Editorial (theme "light" — encourage on 1 bet for tech, finance, commentary, lifestyle, product, or tutorial topics): clean sunlit studio or bright modern workspace with uncluttered #FFFFFF / #F8FAFC negative space and crisp dark #0A0A0A text.',
+    '   Never describe readable numbers, circled prices, printed totals, or text labels on props (bills, screens, receipts, tags); keep all prop surfaces visually clear and text-free.',
+    "   USER PROMPT PRECEDENCE: If the user's prompt explicitly specifies lighting (e.g., neon cyberpunk, golden hour, Rembrandt chiaroscuro, high-key studio), camera/lens (e.g., 24mm wide-angle, fish-eye, overhead flat-lay), color palette, backdrop/location, wardrobe, or composition, HONOR those explicit creative directions faithfully across all bets instead of overriding them with the default 3-tier lighting spread — vary only hook angle, framing, and secondary details.",
     `5. End every scenePrompt with: "${TEXT_FREE_DIRECTIVE}"`,
     '6. Anti-cliché banlist: NO generic sci-fi space/hologram monitors, NO floating question marks, NO glowing blue AI brains, NO glowing AI/atom/neural icons, NO floating abstract code-bar diagrams, NO sterile corporate SaaS icon-card slides.',
     '7. Commit each bet to a crisp 2-3 color hex palette (#RRGGBB). For theme "dark" (default): palette.primary MUST be a BRIGHT, high-contrast headline text fill color (e.g. #FFFFFF, #FACC15, #38BDF8, #A3E635) — NEVER dark/black/charcoal; palette.accent is the vivid punch accent (e.g. #FF2E2E, #FACC15, #F43F5E); palette.scrimColor MUST be a very dark pitch-black shadow tint (#05070B, #06080E, #0F172A). For theme "light": set palette.primary to "#0A0A0A", palette.scrimColor to "#FFFFFF", and palette.accent to a saturated dark-friendly accent (e.g. #10B981, #DC2626, #2563EB).',
     '8. Vary typographyDna across bets favoring elite creator craft: use line-split (Line 1 pure white + Line 2 blazing accent or gold/fire gradient) with clean strokeWeight "none" or "hairline" and soft-lift shadow, weight-hierarchy (regular italic setup + black bold hero, caseStyle "mixed"), multi-line-rhythm (alternating vivid colors per stacked line), extrude-3d (bold stacked 3D block depth), or white-sticker (saturated fill with thick #FFFFFF outer stroke). Emit a crisp 2-5 word proof/stat subBadge ONLY when strictly grounded in facts from the user prompt (never invent unrelated metrics), otherwise "".',
     '   For textDepth: set "behind-subject" ONLY when (a) the inspiration thumbnail visibly layers the subject in front of headline text, (b) the user prompt explicitly asks for poster/editorial/behind-subject depth, or (c) on at most 1 hero top-band or bottom-band portrait bet with a short 1-3 word giant headline. Keep textDepth "front" on left-third/right-third side-split layouts, mixed-case/badge-heavy layouts, and flat-lay/abstract scenes.',
     '   For Wave 2B/3A fonts & framing: use fontFamily "Playfair Display" + frameStyle "editorial-card" for authority/commentary/documentary topics; "Bangers" + subBadgeStyle "jagged-brush" for comic/reaction/challenge energy; "Black Ops One" for stencil/military/documentary/survival; "Chakra Petch" for sporty digital timers/esports/speed/automotive; "JetBrains Mono" for tabular countdowns/prices/code/benchmarks; "Permanent Marker" for handwritten marker accents/DIY/breakdowns; frameStyle "outer-border" for bold branded product/release frames; frameStyle "header-bar" for breaking-news top-band banners; accentDecoration "brush-underline" for clean tutorial/dev-tool swoops. Use calloutArrow "curved" or "hand-drawn" ONLY when pointing from headline toward a focal detail clarifies the hook (at most 1 arrow bet per batch). Keep framing restrained (at most 1 framed/editorial bet per batch unless the inspire image shows it).',
-    '   For theme: default "dark". Use "light" ONLY when (a) the inspire image is bright/minimalist white, (b) the prompt explicitly asks for a white/light studio background, or (c) clean minimalist tutorial/editorial styling fits best — pair theme "light" with scrimColor "#FFFFFF", primary "#0A0A0A", and a saturated accent (e.g. #10B981, #DC2626, #2563EB).',
+    '   For theme: aim for lighting variety across a 3-bet batch — pair theme "dark" with EITHER rich midtone environmental bokeh OR moody real-room lighting (not all flat black voids), and use theme "light" (scrimColor "#FFFFFF", primary "#0A0A0A", saturated accent like #10B981, #DC2626, #2563EB) on bright editorial/daylight bets (especially tech, finance, commentary, lifestyle, product, or tutorial topics).',
     '   For Wave 3B socialCard & textMode: leave socialCard.quote as "" by default; populate a short 4-8 word quote ONLY when a social-post/news quote card genuinely strengthens proof (never invent fake quotes or trademarked X/Twitter logos). Set textMode "none" (with headline "") ONLY for pure visual spectacle (food, challenge, cars, before/after, extreme gaming) on at most 1 bet per batch.',
   ];
 
@@ -1529,15 +1689,35 @@ function buildSystemPrompt(params: PlanThumbnailBetsParams): string {
       'Note: A real crisp brand logo will be composited deterministically later — do NOT ask the image model to paint any logos.'
     );
   }
+  if (params.hasFaceRefs) {
+    lines.push(
+      "GENDER-NEUTRAL FACE REFERENCE RULE: Because a real face reference photo is provided, ALWAYS refer to the hero subject neutrally ('the subject', 'the presenter', or 'the person from the reference photo') — NEVER assume or invent gender, facial hair, hairstyle, or stereotypes like 'bearded man' or 'young woman'."
+    );
+  }
   if (params.inspireImageDataUri) {
     lines.push(
-      'INSPIRE IMAGE RULE: Extract ONLY high-level visual DNA (framing, lighting contrast, energy, color hierarchy, scale). Also extract Typography DNA from the inspiration thumbnail (emphasis strategy: line-split vs. weight-hierarchy vs. multi-line-rhythm vs. colored accent word vs. tight word-pill vs. big-word scale hierarchy, fillStyle: solid vs. vertical gold/fire/ice gradient, strokeStyle: dark vs. white-sticker, caseStyle: uppercase vs. mixed, fontFamily: auto/Anton/Bebas Neue/Montserrat/Bangers/Playfair Display/Black Ops One/Chakra Petch/JetBrains Mono/Permanent Marker, accentDecoration: brush-underline when a marker swoop underlines text, subBadgeStyle: pill/jagged-brush/editorial-card, frameStyle: none/outer-border/header-bar/editorial-card, calloutArrow: none/curved/hand-drawn when a pointer arrow directs attention from text to a subject/proof, theme: light when the thumbnail uses a clean bright white background with dark text vs. dark, textDepth: behind-subject when subject overlaps in front of headline vs. front, tilt direction, stroke weight including none/hairline, shadowStyle including hard-sticker/soft-lift/dual/extrude-3d, italic slant, and optional stat/proof subBadge) and encode it into typographyDna. NEVER copy competitor faces, logos, text, or pixels.'
+      "INSPIRE IMAGE RULE: Extract ONLY high-level visual DNA (framing, lighting contrast, energy, color hierarchy, scale). Also extract Typography DNA from the inspiration thumbnail (emphasis strategy: line-split vs. weight-hierarchy vs. multi-line-rhythm vs. colored accent word vs. tight word-pill vs. big-word scale hierarchy, fillStyle: solid vs. vertical gold/fire/ice gradient, strokeStyle: dark vs. white-sticker, caseStyle: uppercase vs. mixed, fontFamily: auto/Anton/Bebas Neue/Montserrat/Bangers/Playfair Display/Black Ops One/Chakra Petch/JetBrains Mono/Permanent Marker, accentDecoration: brush-underline when a marker swoop underlines text, subBadgeStyle: pill/jagged-brush/editorial-card, frameStyle: none/outer-border/header-bar/editorial-card, calloutArrow: none/curved/hand-drawn when a pointer arrow directs attention from text to a subject/proof, theme: light when the thumbnail uses a clean bright white background with dark text vs. dark, textDepth: behind-subject when subject overlaps in front of headline vs. front, tilt direction, stroke weight including none/hairline, shadowStyle including hard-sticker/soft-lift/dual/extrude-3d, italic slant, and optional stat/proof subBadge) and encode it into typographyDna. NEVER copy literal abstract shapes, spheres, orbs, competitor faces, logos, text, or pixels from the inspiration image — extract ONLY layout geometry, lighting contrast, color hierarchy, and typography DNA, and always cast concrete real-world subjects from the user's topic."
     );
   }
   if (params.brandContext?.primaryColor || params.brandContext?.tone) {
     lines.push(
       `Brand styling hint (optional): primary=${params.brandContext.primaryColor ?? 'n/a'}, secondary=${params.brandContext.secondaryColor ?? 'n/a'}, tone=${params.brandContext.tone ?? 'n/a'}.`
     );
+  }
+
+  if (hints?.preferredArchetypes?.length || hints?.preferredLanes?.length) {
+    const parts: string[] = [];
+    if (hints.preferredArchetypes?.length) {
+      parts.push(
+        `lead with archetypes [${hints.preferredArchetypes.join(', ')}]`
+      );
+    }
+    if (hints.preferredLanes?.length) {
+      parts.push(
+        `prioritize negative-space textLanes [${hints.preferredLanes.join(', ')}]`
+      );
+    }
+    lines.push(`Creative lens assignment: ${parts.join(' and ')}.`);
   }
 
   return lines.join('\n');
@@ -1571,42 +1751,149 @@ function extractJsonContent(raw: unknown): string | null {
   return null;
 }
 
-export async function planThumbnailBets(
-  params: PlanThumbnailBetsParams
-): Promise<PlanThumbnailBetsResult> {
-  const apiKey =
-    params.openRouterApiKey ?? process.env.OPENROUTER_API_KEY ?? '';
-  const apiUrl = (
-    params.openRouterApiUrl ??
-    process.env.OPENROUTER_API_URL ??
-    'https://openrouter.ai/api/v1'
-  ).replace(/\/$/, '');
-  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
-  const hasVision = Boolean(params.inspireImageDataUri);
-  const plannerModel = hasVision
-    ? process.env.OPENROUTER_MODEL_PLANNER_VISION || DEFAULT_VISION_MODEL
-    : process.env.OPENROUTER_MODEL_PLANNER || DEFAULT_TEXT_MODEL;
-  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+function normalizeHeadlineKey(headline: string): string {
+  return headline
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
-  if (!apiKey || typeof fetchImpl !== 'function') {
-    const reason = !apiKey ? 'missing_api_key' : 'fetch_unavailable';
-    logger.warn('Thumbnail planner falling back to deterministic bets', {
-      reason,
-      plannerModel,
-      variants: params.variants,
-    });
-    return {
-      bets: buildFallbackBets(params),
-      plannerFallback: true,
-      plannerModel,
-      fallbackReason: reason,
-    };
+/**
+ * Deterministic round-robin merge of complementary drafter outputs.
+ * Interleaves [A[0], B[0], A[1], B[1], ...] while preferring distinct archetypes,
+ * non-duplicate normalized headlines (allowing empty "" for textMode: 'none'),
+ * and scenePrompts with Jaccard similarity <= JACCARD_DEDUP_THRESHOLD.
+ */
+export function mergeEnsembleBets(
+  primaryBets: readonly PlannedBet[],
+  secondaryBets: readonly PlannedBet[],
+  variants: number
+): PlannedBet[] {
+  const target = Math.max(0, Math.floor(variants));
+  if (target === 0) {
+    return [];
+  }
+  const interleaved: PlannedBet[] = [];
+  const maxLen = Math.max(primaryBets.length, secondaryBets.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i < primaryBets.length) interleaved.push(primaryBets[i]!);
+    if (i < secondaryBets.length) interleaved.push(secondaryBets[i]!);
   }
 
+  const picked: PlannedBet[] = [];
+  const pickedIndices = new Set<number>();
+  const usedArchetypes = new Set<BetArchetype>();
+  const usedHeadlines = new Set<string>();
+  const priorTokens: Array<Set<string>> = [];
+
+  const tryPick = (
+    requireArchetypeFree: boolean,
+    requireHeadlineFree: boolean,
+    requirePromptDistinct: boolean
+  ): void => {
+    for (let i = 0; i < interleaved.length && picked.length < target; i += 1) {
+      if (pickedIndices.has(i)) continue;
+      const candidate = interleaved[i]!;
+      const tokens = tokenize(candidate.scenePrompt);
+      const headlineKey = normalizeHeadlineKey(candidate.headline);
+      if (requireArchetypeFree && usedArchetypes.has(candidate.archetype)) {
+        continue;
+      }
+      if (
+        requireHeadlineFree &&
+        headlineKey &&
+        usedHeadlines.has(headlineKey)
+      ) {
+        continue;
+      }
+      if (
+        requirePromptDistinct &&
+        !priorTokens.every(
+          prev => jaccardSimilarity(prev, tokens) <= JACCARD_DEDUP_THRESHOLD
+        )
+      ) {
+        continue;
+      }
+      picked.push(candidate);
+      pickedIndices.add(i);
+      usedArchetypes.add(candidate.archetype);
+      if (headlineKey) usedHeadlines.add(headlineKey);
+      priorTokens.push(tokens);
+    }
+  };
+
+  // Pass 1: orthogonal archetype + unique headline + distinct scenePrompt
+  tryPick(true, true, true);
+  // Pass 2: orthogonal archetype + distinct scenePrompt (e.g. shared headlineOverride)
+  tryPick(true, false, true);
+  // Pass 3: distinct scenePrompt
+  tryPick(false, false, true);
+  // Pass 4: fill any remaining slots by interleaved priority
+  tryPick(false, false, false);
+
+  return picked;
+}
+
+type DrafterOutcome =
+  | { ok: true; model: string; bets: PlannedBet[]; latencyMs: number }
+  | { ok: false; model: string; reason: string; latencyMs: number };
+
+interface RunSingleDrafterArgs {
+  params: PlanThumbnailBetsParams;
+  model: string;
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  hasVision: boolean;
+  requestedBetCount: number;
+  maxInferenceAttempts: 1 | 2;
+  timeoutMs: number;
+  externalSignal?: AbortSignal | undefined;
+  promptHints?: DrafterPromptHints | undefined;
+}
+
+function buildAbortableSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+async function runSinglePlannerDrafter(
+  args: RunSingleDrafterArgs
+): Promise<DrafterOutcome> {
+  const startedAt = Date.now();
+  const { params, model, apiKey, apiUrl, fetchImpl, hasVision } = args;
+  const profile = resolvePlannerModelProfile(model);
+  let maxTokens = computePlannerMaxTokens(args.requestedBetCount, profile);
+  const systemPrompt = buildSystemPrompt(
+    params,
+    args.promptHints ?? { betCount: args.requestedBetCount }
+  );
+  const jsonSchema = buildPlannerJsonSchema(args.requestedBetCount);
   const userContent: Array<Record<string, unknown>> = [
     {
       type: 'text',
-      text: `Video/thumbnail concept: ${params.prompt}\nRequested visual style: ${params.style}\nVariant count: ${params.variants}`,
+      text: `Video/thumbnail concept: ${params.prompt}\nRequested visual style: ${params.style}\nVariant count: ${args.requestedBetCount}`,
     },
   ];
   if (params.inspireImageDataUri) {
@@ -1616,20 +1903,23 @@ export async function planThumbnailBets(
     });
   }
 
-  const systemPrompt = buildSystemPrompt(params);
-  const jsonSchema = buildPlannerJsonSchema(params.variants);
+  let reasoningParamForAttempt = profile.reasoningParam;
+  let inferenceAttempts = 0;
+  let usedParamStripRetry = false;
   let lastReason = 'unknown_error';
+  const deadlineAt = startedAt + args.timeoutMs;
 
-  const deadlineAt = Date.now() + timeoutMs;
-  let disableThinkingForAttempt = shouldDisableThinkingForPlanner(plannerModel);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  while (Date.now() < deadlineAt) {
     const remainingMs = deadlineAt - Date.now();
-    if (remainingMs <= 0) {
-      if (!lastReason) lastReason = 'timeout';
+    if (remainingMs <= 0 || args.externalSignal?.aborted) {
+      lastReason = 'timeout';
       break;
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), remainingMs);
+
+    const { signal, cleanup } = buildAbortableSignal(
+      remainingMs,
+      args.externalSignal
+    );
 
     try {
       const messages: Array<Record<string, unknown>> = [
@@ -1639,7 +1929,7 @@ export async function planThumbnailBets(
           content: hasVision ? userContent : (userContent[0]!.text as string),
         },
       ];
-      if (attempt === 1) {
+      if (inferenceAttempts >= 1) {
         messages.push({
           role: 'user',
           content:
@@ -1648,11 +1938,14 @@ export async function planThumbnailBets(
       }
 
       const requestBody: Record<string, unknown> = {
-        model: plannerModel,
-        ...(supportsCustomTemperature(plannerModel)
-          ? { temperature: attempt === 0 ? 0.8 : 0.2 }
+        model,
+        max_tokens: maxTokens,
+        ...(profile.supportsCustomTemperature
+          ? { temperature: inferenceAttempts === 0 ? 0.8 : 0.2 }
           : {}),
-        ...(disableThinkingForAttempt ? { reasoning: { enabled: false } } : {}),
+        ...(reasoningParamForAttempt
+          ? { reasoning: reasoningParamForAttempt }
+          : {}),
         messages,
         response_format: {
           type: 'json_schema',
@@ -1665,7 +1958,10 @@ export async function planThumbnailBets(
         provider: {
           require_parameters: true,
           ...(apiUrl.toLowerCase().includes('openrouter.ai')
-            ? { sort: 'throughput' }
+            ? {
+                sort: 'throughput',
+                preferred_max_latency: { p90: 2.5 },
+              }
             : {}),
         },
       };
@@ -1678,7 +1974,7 @@ export async function planThumbnailBets(
           'X-Title': 'ThumPiks Thumbnail Planner',
         },
         body: JSON.stringify(requestBody),
-        signal: controller.signal,
+        signal,
       });
 
       if (!res.ok) {
@@ -1686,18 +1982,23 @@ export async function planThumbnailBets(
         lastReason = `http_${res.status}`;
         logger.warn('Thumbnail planner HTTP error', {
           status: res.status,
-          plannerModel,
-          attempt,
+          plannerModel: model,
+          attempt: inferenceAttempts,
+          paramStripRetry: usedParamStripRetry,
           errorPreview,
         });
-        // If OpenRouter rejects or filters endpoints due to `reasoning: { enabled: false }`
-        // under `require_parameters: true`, retry once without the reasoning parameter.
+        // Fast parameter-strip retry solely on HTTP 400/404 when `reasoning` was sent on the first call.
         if (
-          attempt === 0 &&
-          disableThinkingForAttempt &&
+          !usedParamStripRetry &&
+          reasoningParamForAttempt !== undefined &&
           (res.status === 400 || res.status === 404)
         ) {
-          disableThinkingForAttempt = false;
+          reasoningParamForAttempt = undefined;
+          maxTokens = Math.min(
+            maxTokens + MANDATORY_REASONING_TOKEN_HEADROOM,
+            MANDATORY_REASONING_MAX_TOKENS_CAP
+          );
+          usedParamStripRetry = true;
           continue;
         }
         if (
@@ -1709,25 +2010,50 @@ export async function planThumbnailBets(
         ) {
           break;
         }
+        inferenceAttempts += 1;
+        if (inferenceAttempts >= args.maxInferenceAttempts) {
+          break;
+        }
         continue;
       }
 
-      const payload = await res.json();
-      if (
-        payload &&
-        typeof payload === 'object' &&
-        (payload as { error?: unknown }).error
-      ) {
+      const payload = (await res.json()) as {
+        error?: unknown;
+        choices?: Array<{ finish_reason?: string | null }>;
+      };
+      if (payload && typeof payload === 'object' && payload.error) {
         lastReason = 'provider_error';
         logger.warn('Thumbnail planner received HTTP 200 provider error', {
-          plannerModel,
-          attempt,
+          plannerModel: model,
+          attempt: inferenceAttempts,
         });
+        inferenceAttempts += 1;
+        if (inferenceAttempts >= args.maxInferenceAttempts) {
+          break;
+        }
         continue;
       }
+
+      if (payload?.choices?.[0]?.finish_reason === 'length') {
+        lastReason = 'length_truncated';
+        logger.warn(
+          'Thumbnail planner output truncated at max_tokens (finish_reason=length)',
+          { plannerModel: model, maxTokens, attempt: inferenceAttempts }
+        );
+        inferenceAttempts += 1;
+        if (inferenceAttempts >= args.maxInferenceAttempts) {
+          break;
+        }
+        continue;
+      }
+
       const jsonText = extractJsonContent(payload);
       if (!jsonText) {
         lastReason = 'empty_content';
+        inferenceAttempts += 1;
+        if (inferenceAttempts >= args.maxInferenceAttempts) {
+          break;
+        }
         continue;
       }
 
@@ -1735,59 +2061,1046 @@ export async function planThumbnailBets(
       const validated = PlannerEnvelopeSchema.safeParse(parsedJson);
       if (!validated.success) {
         lastReason = 'schema_validation_failed';
+        inferenceAttempts += 1;
+        if (inferenceAttempts >= args.maxInferenceAttempts) {
+          break;
+        }
         continue;
       }
 
-      const rawBets = validated.data.bets;
-      const isShortResponse = rawBets.length < params.variants;
-      const paddedBets = isShortResponse
-        ? [...rawBets, ...buildFallbackBets(params).slice(rawBets.length)]
-        : rawBets;
-      if (isShortResponse) {
-        logger.warn(
-          'Thumbnail planner returned fewer bets than requested; padding with fallback bets',
-          {
-            requested: params.variants,
-            received: rawBets.length,
-            plannerModel,
-          }
-        );
-      }
-
       return {
-        bets: enforceOrthogonality(paddedBets, params),
-        plannerFallback: isShortResponse,
-        plannerModel,
-        ...(isShortResponse
-          ? { fallbackReason: 'short_planner_response' }
-          : {}),
+        ok: true,
+        model,
+        bets: validated.data.bets,
+        latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         lastReason = 'timeout';
-        // Avoid doubling the 25s stall when the provider itself timed out
+        // Avoid doubling the stall when the provider itself timed out
         break;
       } else if (err instanceof SyntaxError) {
         lastReason = 'invalid_json';
       } else {
         lastReason = err instanceof Error ? err.message : String(err);
       }
+      inferenceAttempts += 1;
+      if (inferenceAttempts >= args.maxInferenceAttempts) {
+        break;
+      }
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   }
 
-  const sanitizedReason = sanitizePlannerFallbackReason(lastReason);
+  return {
+    ok: false,
+    model,
+    reason: sanitizePlannerFallbackReason(lastReason) ?? 'planner_error',
+    latencyMs: Date.now() - startedAt,
+  };
+}
+
+function finalizePlannerBets(
+  bets: PlannedBet[],
+  params: PlanThumbnailBetsParams,
+  plannerModel: string,
+  ensembleTelemetry?: PlanEnsembleTelemetry
+): PlanThumbnailBetsResult {
+  const isShortResponse = bets.length < params.variants;
+  const paddedBets = isShortResponse
+    ? [...bets, ...buildFallbackBets(params).slice(bets.length)]
+    : bets;
+  if (isShortResponse) {
+    logger.warn(
+      'Thumbnail planner returned fewer bets than requested; padding with fallback bets',
+      {
+        requested: params.variants,
+        received: bets.length,
+        plannerModel,
+      }
+    );
+  }
+  return {
+    bets: enforceOrthogonality(paddedBets, params),
+    plannerFallback: isShortResponse,
+    plannerModel,
+    ...(isShortResponse ? { fallbackReason: 'short_planner_response' } : {}),
+    ...(ensembleTelemetry ? { ensembleTelemetry } : {}),
+  };
+}
+
+async function runEnsemblePlanners(args: {
+  params: PlanThumbnailBetsParams;
+  primaryModel: string;
+  secondaryModel: string;
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  hasVision: boolean;
+  timeoutMs: number;
+  softDeadlineMs: number;
+}): Promise<PlanThumbnailBetsResult> {
+  const { params, primaryModel, secondaryModel, timeoutMs, softDeadlineMs } =
+    args;
+  const primaryController = new AbortController();
+  const secondaryController = new AbortController();
+  const primaryTimer = setTimeout(() => primaryController.abort(), timeoutMs);
+  const secondaryTimer = setTimeout(
+    () => secondaryController.abort(),
+    timeoutMs
+  );
+
+  let softDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let softDeadlineElapsed = false;
+  let outcomeA: DrafterOutcome | undefined;
+  let outcomeB: DrafterOutcome | undefined;
+  let resolved = false;
+
+  const secondaryCount = Math.min(params.variants, 2);
+
+  try {
+    await new Promise<void>(resolve => {
+      const finish = (): void => {
+        if (!resolved) {
+          resolved = true;
+          resolve();
+        }
+      };
+
+      const checkSettle = (): void => {
+        if (outcomeA && outcomeB) {
+          finish();
+          return;
+        }
+        if (
+          outcomeA &&
+          outcomeA.ok &&
+          outcomeA.bets.length >= params.variants &&
+          softDeadlineElapsed
+        ) {
+          secondaryController.abort();
+          finish();
+        }
+      };
+
+      softDeadlineTimer = setTimeout(() => {
+        softDeadlineElapsed = true;
+        if (
+          outcomeA &&
+          outcomeA.ok &&
+          outcomeA.bets.length >= params.variants &&
+          !outcomeB
+        ) {
+          secondaryController.abort();
+          finish();
+        }
+      }, softDeadlineMs);
+
+      void runSinglePlannerDrafter({
+        params,
+        model: primaryModel,
+        apiKey: args.apiKey,
+        apiUrl: args.apiUrl,
+        fetchImpl: args.fetchImpl,
+        hasVision: args.hasVision,
+        requestedBetCount: params.variants,
+        maxInferenceAttempts: 1,
+        timeoutMs,
+        externalSignal: primaryController.signal,
+        promptHints: {
+          betCount: params.variants,
+          preferredArchetypes: ['emotion-reaction', 'versus-contrast'],
+          preferredLanes: ['left-third', 'top-band'],
+        },
+      }).then(res => {
+        outcomeA = res;
+        checkSettle();
+      });
+
+      void runSinglePlannerDrafter({
+        params,
+        model: secondaryModel,
+        apiKey: args.apiKey,
+        apiUrl: args.apiUrl,
+        fetchImpl: args.fetchImpl,
+        hasVision: args.hasVision,
+        requestedBetCount: secondaryCount,
+        maxInferenceAttempts: 1,
+        timeoutMs,
+        externalSignal: secondaryController.signal,
+        promptHints: {
+          betCount: secondaryCount,
+          preferredArchetypes: ['proof-closeup', 'metaphor-scene'],
+          preferredLanes: ['right-third', 'bottom-band'],
+        },
+      }).then(res => {
+        outcomeB = res;
+        checkSettle();
+      });
+    });
+  } finally {
+    if (softDeadlineTimer !== undefined) clearTimeout(softDeadlineTimer);
+    clearTimeout(primaryTimer);
+    clearTimeout(secondaryTimer);
+  }
+
+  const a = outcomeA;
+  const b = outcomeB;
+  const drafterLatenciesMs: Record<string, number> = {
+    ...(a ? { [primaryModel]: a.latencyMs } : {}),
+    ...(b ? { [secondaryModel]: b.latencyMs } : {}),
+  };
+
+  if (a?.ok && b?.ok) {
+    const merged = mergeEnsembleBets(a.bets, b.bets, params.variants);
+    const label =
+      primaryModel === secondaryModel
+        ? primaryModel
+        : `${primaryModel}+${secondaryModel}`;
+    return finalizePlannerBets(merged, params, label, {
+      drafterLatenciesMs,
+      winnerModels: [primaryModel, secondaryModel],
+    });
+  }
+
+  if (a?.ok) {
+    return finalizePlannerBets(a.bets, params, primaryModel, {
+      drafterLatenciesMs,
+      winnerModels: [primaryModel],
+    });
+  }
+
+  if (b?.ok) {
+    return finalizePlannerBets(b.bets, params, secondaryModel, {
+      drafterLatenciesMs,
+      winnerModels: [secondaryModel],
+    });
+  }
+
+  const reason = sanitizePlannerFallbackReason(
+    a?.reason ?? b?.reason ?? 'planner_error'
+  );
+  const label =
+    primaryModel === secondaryModel
+      ? primaryModel
+      : `${primaryModel}+${secondaryModel}`;
+  logger.warn('Thumbnail ensemble planner falling back after both failed', {
+    reason,
+    primaryModel,
+    secondaryModel,
+    variants: params.variants,
+  });
+  return {
+    bets: buildFallbackBets(params),
+    plannerFallback: true,
+    plannerModel: label,
+    ...(reason ? { fallbackReason: reason } : {}),
+    ensembleTelemetry: { drafterLatenciesMs, winnerModels: [] },
+  };
+}
+
+function dedupeModels(models: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of models) {
+    const trimmed = m.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function buildOrchestratorJsonSchema(
+  variantCount: number
+): Record<string, unknown> {
+  const base = buildPlannerJsonSchema(variantCount) as {
+    properties: {
+      bets: {
+        items: {
+          properties: Record<string, unknown>;
+          required: string[];
+        };
+      };
+    };
+  };
+  const itemProps = { ...base.properties.bets.items.properties };
+  delete itemProps.scenePrompt;
+  itemProps.visualConcept = {
+    type: 'string',
+    minLength: 10,
+    maxLength: 320,
+    description:
+      'Concise 15-35 word real-world photographic scene concept (subject action/expression, physical props, lighting mood). Avoid abstract glowing spheres/orbs, holograms, or readable text/numbers on props.',
+  };
+  const required = base.properties.bets.items.required.map(key =>
+    key === 'scenePrompt' ? 'visualConcept' : key
+  );
+  return {
+    ...base,
+    properties: {
+      bets: {
+        ...base.properties.bets,
+        items: {
+          ...base.properties.bets.items,
+          properties: itemProps,
+          required,
+        },
+      },
+    },
+  };
+}
+
+function buildOrchestratorSystemPrompt(
+  params: PlanThumbnailBetsParams
+): string {
+  const base = buildSystemPrompt(params, { betCount: params.variants });
+  return [
+    base,
+    '',
+    'ORCHESTRATOR MODE (TWO-STAGE):',
+    "- You are Stage 1 (Creative Director Orchestrator). A dedicated photographic art director will expand each bet's visualConcept into the final scenePrompt afterward.",
+    '- Write visualConcept as 15-35 concrete words naming the real-world subject, action/expression, key physical props, AND the specific backdrop/lighting tier (bright daylight editorial, rich midtone environmental bokeh, or moody dramatic room — spread across the batch, not all dark voids).',
+    '- Do NOT duplicate or near-duplicate headlines across bets.',
+    '- Never describe readable numbers, circled prices, printed totals, or text labels on props.',
+  ].join('\n');
+}
+
+function buildExecutorSystemPrompt(
+  params: PlanThumbnailBetsParams,
+  textMode: HeadlineTextMode = 'headline'
+): string {
+  const lines = [
+    'You are an elite YouTube thumbnail Photographic Art Director (Stage 2 Executor).',
+    'Expand the locked Creative Director concept into a single vivid, tactile, photorealistic scenePrompt (60-130 words).',
+    'Rules:',
+    "1. Ground the shot in concrete real-world materials, textures, skin/surface micro-detail, physical props, focal depth, and practical lighting matching the concept's lighting mood.",
+    textMode === 'none'
+      ? '2. ZERO-TEXT FULL-FRAME COMPOSITION: fill the entire 16:9 frame edge-to-edge with the dramatic visual spectacle and focal subject balanced across the frame — do NOT reserve an empty negative-space band or column for text.'
+      : '2. Strictly honor the assigned theme and textLane negative space (NEVER create a hard horizontal letterbox bar or pasted solid black box):',
+  ];
+  if (textMode !== 'none') {
+    lines.push(
+      '   - If theme "dark": keep the assigned textLane uncluttered and softly out-of-focus matching the concept\'s real environment (blurred warm/cool room wall, rich midtone slate/cobalt/teal/amber bokeh, OR grounded moody atmospheric shadow — NOT a flat black void unless the concept specifically asks for dark studio drama).',
+      '   - If theme "light": reserve crisp high-key studio white or sunlit bright daylight negative space (#FFFFFF / #F8FAFC, zero dark vignette) in the assigned textLane with clean bright editorial lighting.'
+    );
+  }
+  lines.push(
+    '3. Keep the bottom-right corner uncluttered and free of key subjects (YouTube duration stamp covers it).',
+    '4. Anti-cliché banlist: NO glowing abstract spheres/orbs, NO sci-fi holograms, NO glowing blue AI brains, NO floating code-bar diagrams, NO SaaS slide cards.',
+    '5. Never describe readable numbers, circled prices, printed totals, or text labels on props (bills, screens, receipts, tags); keep all prop surfaces visually clear and text-free.',
+    "   USER PROMPT PRECEDENCE: If the user's prompt explicitly specifies lighting (e.g., neon cyberpunk, golden hour, Rembrandt chiaroscuro, high-key studio), camera/lens (e.g., 24mm wide-angle, fish-eye, overhead flat-lay), color palette, backdrop/location, wardrobe, or composition, HONOR those explicit creative directions faithfully instead of overriding them with a default lighting tier.",
+    `6. End scenePrompt with this exact sentence: "${TEXT_FREE_DIRECTIVE}"`,
+    '7. Return JSON strictly matching { "scenePrompt": string }.'
+  );
+  if (params.hasScreenshot) {
+    lines.push(
+      'Note: A real crisp screenshot card will be composited deterministically on top later — do NOT draw UI text, monitors, laptop screens, fake dashboards, code windows, or abstract code bars in the reserved negative space.'
+    );
+  }
+  if (params.hasLogo) {
+    lines.push(
+      'Note: A real crisp brand logo will be composited deterministically later — do NOT paint any logos.'
+    );
+  }
+  if (params.hasFaceRefs) {
+    lines.push(
+      "GENDER-NEUTRAL FACE REFERENCE RULE: Because a real face reference photo is provided, ALWAYS refer to the hero subject neutrally ('the subject', 'the presenter', or 'the person from the reference photo') — NEVER assume or invent gender, facial hair, hairstyle, or stereotypes like 'bearded man' or 'young woman'."
+    );
+  }
+  return lines.join('\n');
+}
+
+function buildExecutorJsonSchema(): Record<string, unknown> {
+  return {
+    type: 'object',
+    properties: {
+      scenePrompt: { type: 'string', minLength: 20, maxLength: 1200 },
+    },
+    required: ['scenePrompt'],
+    additionalProperties: false,
+  };
+}
+
+interface StructuredCallOutcome<T> {
+  ok: boolean;
+  data?: T;
+  model: string;
+  reason?: string;
+  latencyMs: number;
+}
+
+async function runStructuredOpenRouterCall<T>(args: {
+  model: string;
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  timeoutMs: number;
+  maxTokens: number;
+  schemaName: string;
+  schema: Record<string, unknown>;
+  systemPrompt: string;
+  userContent: string | Array<Record<string, unknown>>;
+  title: string;
+  validate: (parsed: unknown) => T | null;
+}): Promise<StructuredCallOutcome<T>> {
+  const startedAt = Date.now();
+  const profile = resolvePlannerModelProfile(args.model);
+  let maxTokens = profile.mandatoryReasoning
+    ? Math.min(
+        args.maxTokens + MANDATORY_REASONING_TOKEN_HEADROOM,
+        MANDATORY_REASONING_MAX_TOKENS_CAP
+      )
+    : args.maxTokens;
+  let reasoningParamForAttempt = profile.reasoningParam;
+  let usedParamStripRetry = false;
+  let lastReason = 'unknown_error';
+  const deadlineAt = startedAt + args.timeoutMs;
+
+  while (Date.now() < deadlineAt) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      lastReason = 'timeout';
+      break;
+    }
+
+    const { signal, cleanup } = buildAbortableSignal(remainingMs);
+    try {
+      const requestBody: Record<string, unknown> = {
+        model: args.model,
+        max_tokens: maxTokens,
+        ...(profile.supportsCustomTemperature ? { temperature: 0.7 } : {}),
+        ...(reasoningParamForAttempt
+          ? { reasoning: reasoningParamForAttempt }
+          : {}),
+        messages: [
+          { role: 'system', content: args.systemPrompt },
+          { role: 'user', content: args.userContent },
+        ],
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: args.schemaName,
+            strict: true,
+            schema: args.schema,
+          },
+        },
+        provider: {
+          require_parameters: true,
+          ...(args.apiUrl.toLowerCase().includes('openrouter.ai')
+            ? {
+                sort: 'throughput',
+                preferred_max_latency: { p90: 2.5 },
+              }
+            : {}),
+        },
+      };
+
+      const res = await args.fetchImpl(`${args.apiUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${args.apiKey}`,
+          'X-Title': args.title,
+        },
+        body: JSON.stringify(requestBody),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errorPreview = (await res.text().catch(() => '')).slice(0, 300);
+        lastReason = `http_${res.status}`;
+        logger.warn('Thumbnail planner structured call HTTP error', {
+          status: res.status,
+          plannerModel: args.model,
+          schemaName: args.schemaName,
+          paramStripRetry: usedParamStripRetry,
+          errorPreview,
+        });
+        if (
+          !usedParamStripRetry &&
+          reasoningParamForAttempt !== undefined &&
+          (res.status === 400 || res.status === 404)
+        ) {
+          reasoningParamForAttempt = undefined;
+          maxTokens = Math.min(
+            maxTokens + MANDATORY_REASONING_TOKEN_HEADROOM,
+            MANDATORY_REASONING_MAX_TOKENS_CAP
+          );
+          usedParamStripRetry = true;
+          continue;
+        }
+        break;
+      }
+
+      const payload = (await res.json()) as {
+        error?: unknown;
+        choices?: Array<{ finish_reason?: string | null }>;
+      };
+      if (payload && typeof payload === 'object' && payload.error) {
+        lastReason = 'provider_error';
+        break;
+      }
+      if (payload?.choices?.[0]?.finish_reason === 'length') {
+        lastReason = 'length_truncated';
+        logger.warn(
+          'Thumbnail planner structured call truncated at max_tokens',
+          { plannerModel: args.model, schemaName: args.schemaName, maxTokens }
+        );
+        break;
+      }
+
+      const jsonText = extractJsonContent(payload);
+      if (!jsonText) {
+        lastReason = 'empty_content';
+        break;
+      }
+
+      const parsedJson = JSON.parse(jsonText);
+      const validated = args.validate(parsedJson);
+      if (validated === null) {
+        lastReason = 'schema_validation_failed';
+        break;
+      }
+
+      return {
+        ok: true,
+        data: validated,
+        model: args.model,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        lastReason = 'timeout';
+      } else if (err instanceof SyntaxError) {
+        lastReason = 'invalid_json';
+      } else {
+        lastReason = err instanceof Error ? err.message : String(err);
+      }
+      break;
+    } finally {
+      cleanup();
+    }
+  }
+
+  return {
+    ok: false,
+    model: args.model,
+    reason: sanitizePlannerFallbackReason(lastReason) ?? 'planner_error',
+    latencyMs: Date.now() - startedAt,
+  };
+}
+
+async function runOrchestratorStage(args: {
+  params: PlanThumbnailBetsParams;
+  chain: readonly string[];
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  hasVision: boolean;
+  attemptTimeoutMs: number;
+  deadlineAt: number;
+}): Promise<{
+  ok: boolean;
+  model?: string;
+  bets?: OrchestratorBet[];
+  lastReason?: string;
+  latenciesMs: Record<string, number>;
+}> {
+  const { params, chain, hasVision } = args;
+  const userContent: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text: `Video/thumbnail concept: ${params.prompt}\nRequested visual style: ${params.style}\nVariant count: ${params.variants}`,
+    },
+  ];
+  if (params.inspireImageDataUri) {
+    userContent.push({
+      type: 'image_url',
+      image_url: { url: params.inspireImageDataUri },
+    });
+  }
+  const systemPrompt = buildOrchestratorSystemPrompt(params);
+  const schema = buildOrchestratorJsonSchema(params.variants);
+  const latenciesMs: Record<string, number> = {};
+  let lastReason = 'planner_error';
+
+  const orchMaxTokens = Math.min(
+    4000,
+    800 + 600 * Math.max(1, Math.floor(params.variants))
+  );
+  for (const model of chain) {
+    const remainingMs = args.deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      lastReason = 'timeout';
+      break;
+    }
+    const perAttemptMs = Math.max(
+      1,
+      Math.min(args.attemptTimeoutMs, remainingMs)
+    );
+    const outcome = await runStructuredOpenRouterCall<OrchestratorBet[]>({
+      model,
+      apiKey: args.apiKey,
+      apiUrl: args.apiUrl,
+      fetchImpl: args.fetchImpl,
+      timeoutMs: perAttemptMs,
+      maxTokens: orchMaxTokens,
+      schemaName: 'orchestrator_plan',
+      schema,
+      systemPrompt,
+      userContent: hasVision ? userContent : (userContent[0]!.text as string),
+      title: 'ThumPiks Thumbnail Orchestrator',
+      validate: parsed => {
+        const res = OrchestratorEnvelopeSchema.safeParse(parsed);
+        return res.success ? res.data.bets : null;
+      },
+    });
+    latenciesMs[model] = outcome.latencyMs;
+    if (outcome.ok && outcome.data && outcome.data.length > 0) {
+      return { ok: true, model, bets: outcome.data, latenciesMs };
+    }
+    lastReason = outcome.reason ?? 'planner_error';
+    if (lastReason === 'http_401' || lastReason === 'http_402') {
+      logger.warn(
+        'Thumbnail orchestrator hit account-wide HTTP error; aborting backup chain',
+        {
+          plannerModel: model,
+          reason: lastReason,
+          latencyMs: outcome.latencyMs,
+        }
+      );
+      break;
+    }
+    logger.warn('Thumbnail orchestrator attempt failed; trying next backup', {
+      plannerModel: model,
+      reason: lastReason,
+      latencyMs: outcome.latencyMs,
+      hasVision,
+    });
+  }
+
+  return { ok: false, lastReason, latenciesMs };
+}
+
+async function runExecutorForBet(args: {
+  bet: OrchestratorBet;
+  betIndex: number;
+  resolvedTextMode: HeadlineTextMode;
+  params: PlanThumbnailBetsParams;
+  chain: ReadonlyArray<{ model: string; timeoutMs: number }>;
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  systemPrompt: string;
+  schema: Record<string, unknown>;
+  deadlineAt: number;
+}): Promise<{ bet: PlannedBet; source: string; latencyMs: number }> {
+  const { bet, betIndex, resolvedTextMode, params, chain } = args;
+  const betStartedAt = Date.now();
+  const userPrompt = [
+    `BET_INDEX: ${betIndex + 1}`,
+    `Video/thumbnail concept: ${params.prompt}`,
+    `Requested visual style: ${params.style}`,
+    `Face reference available: ${params.hasFaceRefs ? 'yes (hero subject face)' : 'no'}`,
+    `Locked creative brief: ${JSON.stringify({
+      archetype: bet.archetype,
+      textLane: bet.textLane,
+      theme: bet.typographyDna?.theme ?? 'dark',
+      textMode: resolvedTextMode,
+      headline: resolvedTextMode === 'none' ? '' : bet.headline,
+      palette: bet.palette,
+      visualConcept: bet.visualConcept,
+    })}`,
+    'Expand this into the final photorealistic scenePrompt (60-130 words).',
+  ].join('\n');
+
+  for (const step of chain) {
+    const remainingMs = args.deadlineAt - Date.now();
+    if (remainingMs <= 0) break;
+    const perAttemptMs = Math.max(1, Math.min(step.timeoutMs, remainingMs));
+    const outcome = await runStructuredOpenRouterCall<string>({
+      model: step.model,
+      apiKey: args.apiKey,
+      apiUrl: args.apiUrl,
+      fetchImpl: args.fetchImpl,
+      timeoutMs: perAttemptMs,
+      maxTokens: EXECUTOR_MAX_TOKENS,
+      schemaName: 'scene_prompt_expansion',
+      schema: args.schema,
+      systemPrompt: args.systemPrompt,
+      userContent: userPrompt,
+      title: 'ThumPiks Thumbnail Executor',
+      validate: parsed => {
+        const res = ExecutorResponseSchema.safeParse(parsed);
+        if (!res.success) return null;
+        return res.data.scenePrompt.trim();
+      },
+    });
+    if (outcome.ok && outcome.data) {
+      const { visualConcept: omittedConcept, ...rest } = bet;
+      void omittedConcept;
+      return {
+        bet: { ...rest, scenePrompt: outcome.data },
+        source: step.model,
+        latencyMs: Date.now() - betStartedAt,
+      };
+    }
+    const reason = outcome.reason ?? 'empty_scene';
+    if (reason === 'http_401' || reason === 'http_402') {
+      logger.warn(
+        'Thumbnail executor hit account-wide HTTP error; aborting backup chain',
+        {
+          plannerModel: step.model,
+          betIndex,
+          reason,
+          latencyMs: outcome.latencyMs,
+        }
+      );
+      break;
+    }
+    logger.warn('Thumbnail executor attempt failed; trying next backup', {
+      plannerModel: step.model,
+      betIndex,
+      reason,
+      latencyMs: outcome.latencyMs,
+    });
+  }
+
+  // Backup 2: deterministic promotion of locked visualConcept (enforceOrthogonality adds full contract)
+  logger.warn('Thumbnail executor fell back to deterministic visualConcept', {
+    betIndex,
+    archetype: bet.archetype,
+    textLane: bet.textLane,
+  });
+  const { visualConcept, ...rest } = bet;
+  const fallbackScene = `${visualConcept.trim().replace(/[.]+$/, '')}. ${TEXT_FREE_DIRECTIVE}`;
+  return {
+    bet: { ...rest, scenePrompt: fallbackScene },
+    source: 'deterministic-concept',
+    latencyMs: Date.now() - betStartedAt,
+  };
+}
+
+async function runOrchestratorExecutorPlanner(args: {
+  params: PlanThumbnailBetsParams;
+  apiKey: string;
+  apiUrl: string;
+  fetchImpl: typeof fetch;
+  hasVision: boolean;
+  timeoutMs: number;
+  orchestratorTimeoutMs: number;
+  executorTimeoutMs: number;
+  executorBackupTimeoutMs: number;
+}): Promise<PlanThumbnailBetsResult> {
+  const { params, hasVision, timeoutMs } = args;
+  const deadlineAt = Date.now() + timeoutMs;
+
+  const primaryOrchModel =
+    params.primaryModelOverride?.trim() ||
+    (hasVision
+      ? process.env.OPENROUTER_MODEL_PLANNER_VISION_ORCHESTRATOR ||
+        DEFAULT_ORCHESTRATOR_MODEL
+      : process.env.OPENROUTER_MODEL_PLANNER_ORCHESTRATOR ||
+        DEFAULT_ORCHESTRATOR_MODEL);
+  const orchChain = dedupeModels(
+    hasVision
+      ? [
+          primaryOrchModel,
+          DEFAULT_EXECUTOR_MODEL,
+          DEFAULT_VISION_MODEL,
+          DEFAULT_ORCHESTRATOR_MODEL,
+        ]
+      : [
+          primaryOrchModel,
+          DEFAULT_TEXT_MODEL,
+          DEFAULT_EXECUTOR_MODEL,
+          DEFAULT_ORCHESTRATOR_MODEL,
+        ]
+  );
+
+  const orchResult = await runOrchestratorStage({
+    params,
+    chain: orchChain,
+    apiKey: args.apiKey,
+    apiUrl: args.apiUrl,
+    fetchImpl: args.fetchImpl,
+    hasVision,
+    attemptTimeoutMs: Math.min(args.orchestratorTimeoutMs, timeoutMs),
+    deadlineAt,
+  });
+
+  if (!orchResult.ok || !orchResult.model || !orchResult.bets) {
+    const sanitizedReason = sanitizePlannerFallbackReason(
+      orchResult.lastReason ?? 'planner_error'
+    );
+    logger.warn(
+      'Thumbnail orchestrator planner falling back after chain failed',
+      {
+        reason: sanitizedReason,
+        chain: orchChain,
+        variants: params.variants,
+      }
+    );
+    return {
+      bets: buildFallbackBets(params),
+      plannerFallback: true,
+      plannerModel: primaryOrchModel,
+      ...(sanitizedReason ? { fallbackReason: sanitizedReason } : {}),
+      ensembleTelemetry: {
+        drafterLatenciesMs: orchResult.latenciesMs,
+        winnerModels: [],
+      },
+    };
+  }
+
+  const orchModel = orchResult.model;
+  const execPrimaryModel =
+    params.secondaryModelOverride?.trim() ||
+    process.env.OPENROUTER_MODEL_PLANNER_EXECUTOR?.trim() ||
+    DEFAULT_EXECUTOR_MODEL;
+  const anthropicOrchHealthy = /^anthropic\//i.test(orchModel);
+  const preferredExecBackup = anthropicOrchHealthy
+    ? DEFAULT_ORCHESTRATOR_MODEL
+    : DEFAULT_TEXT_MODEL;
+  const execCandidates = dedupeModels(
+    anthropicOrchHealthy
+      ? [
+          execPrimaryModel,
+          preferredExecBackup,
+          DEFAULT_TEXT_MODEL,
+          DEFAULT_EXECUTOR_MODEL,
+        ]
+      : [execPrimaryModel, preferredExecBackup, DEFAULT_EXECUTOR_MODEL]
+  );
+  const execChain: ReadonlyArray<{ model: string; timeoutMs: number }> =
+    execCandidates.slice(0, 2).map((model, idx) => ({
+      model,
+      timeoutMs:
+        idx === 0 ? args.executorTimeoutMs : args.executorBackupTimeoutMs,
+    }));
+
+  // Bound to requested variants and pre-deduplicate textLane/archetype/textMode BEFORE Stage 2 fan-out
+  // so every Executor call paints the final assigned lane & honors zero-text parity.
+  const targetCount = Math.max(1, Math.min(4, Math.floor(params.variants)));
+  const boundedBets = orchResult.bets.slice(0, targetCount);
+  const headlineOverride = params.headlineOverride?.trim();
+  const spectacleEligible = isVisualSpectaclePrompt(
+    params.prompt,
+    params.style
+  );
+  const usedLanes = new Set<TextLane>();
+  const usedArchetypes = new Set<BetArchetype>();
+  let autoZeroTextCount = 0;
+
+  const normalizedOrchBets = boundedBets.map(bet => {
+    let lane = bet.textLane;
+    if (usedLanes.has(lane) && usedLanes.size < TEXT_LANES.length) {
+      lane = TEXT_LANES.find(l => !usedLanes.has(l)) ?? lane;
+    }
+    usedLanes.add(lane);
+
+    let archetype = bet.archetype;
+    if (
+      usedArchetypes.has(archetype) &&
+      usedArchetypes.size < BET_ARCHETYPES.length
+    ) {
+      archetype = BET_ARCHETYPES.find(a => !usedArchetypes.has(a)) ?? archetype;
+    }
+    usedArchetypes.add(archetype);
+
+    const hasValidSocial = Boolean(bet.socialCard?.quote?.trim());
+    let resolvedTextMode: HeadlineTextMode = 'headline';
+    if (headlineOverride) {
+      resolvedTextMode = 'headline';
+    } else if (params.noText === true) {
+      resolvedTextMode = 'none';
+    } else if (hasValidSocial) {
+      resolvedTextMode = 'headline';
+    } else if (
+      bet.typographyDna?.textMode === 'none' &&
+      spectacleEligible &&
+      autoZeroTextCount < 1
+    ) {
+      resolvedTextMode = 'none';
+      autoZeroTextCount += 1;
+    }
+
+    return {
+      bet: {
+        ...bet,
+        textLane: lane,
+        archetype,
+        ...(bet.typographyDna
+          ? {
+              typographyDna: {
+                ...bet.typographyDna,
+                textMode: resolvedTextMode,
+              },
+            }
+          : {}),
+      },
+      resolvedTextMode,
+    };
+  });
+
+  const execHeadlinePrompt = buildExecutorSystemPrompt(params, 'headline');
+  const execZeroTextPrompt = buildExecutorSystemPrompt(params, 'none');
+  const execSchema = buildExecutorJsonSchema();
+
+  const execResults = await Promise.all(
+    normalizedOrchBets.map(({ bet, resolvedTextMode }, betIndex) =>
+      runExecutorForBet({
+        bet,
+        betIndex,
+        resolvedTextMode,
+        params,
+        chain: execChain,
+        apiKey: args.apiKey,
+        apiUrl: args.apiUrl,
+        fetchImpl: args.fetchImpl,
+        systemPrompt:
+          resolvedTextMode === 'none' ? execZeroTextPrompt : execHeadlinePrompt,
+        schema: execSchema,
+        deadlineAt,
+      })
+    )
+  );
+
+  const uniqueExecSources = dedupeModels(execResults.map(r => r.source));
+  const execSuffix =
+    uniqueExecSources.length > 0
+      ? uniqueExecSources.join('+')
+      : 'deterministic-concept';
+  const plannerLabel = `${orchModel}->${execSuffix}`;
+  const drafterLatenciesMs: Record<string, number> = {
+    ...orchResult.latenciesMs,
+  };
+  for (const r of execResults) {
+    drafterLatenciesMs[`exec:${r.source}`] = Math.max(
+      drafterLatenciesMs[`exec:${r.source}`] ?? 0,
+      r.latencyMs
+    );
+  }
+
+  return finalizePlannerBets(
+    execResults.map(r => r.bet),
+    params,
+    plannerLabel,
+    {
+      drafterLatenciesMs,
+      winnerModels: [orchModel, ...uniqueExecSources],
+    }
+  );
+}
+
+export async function planThumbnailBets(
+  params: PlanThumbnailBetsParams
+): Promise<PlanThumbnailBetsResult> {
+  const apiKey =
+    params.openRouterApiKey ?? process.env.OPENROUTER_API_KEY ?? '';
+  const apiUrl = (
+    params.openRouterApiUrl ??
+    process.env.OPENROUTER_API_URL ??
+    'https://openrouter.ai/api/v1'
+  ).replace(/\/$/, '');
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+  const hasVision = Boolean(params.inspireImageDataUri);
+  const flags = getPlannerFeatureFlags();
+
+  const primaryModel =
+    params.primaryModelOverride?.trim() ||
+    (hasVision
+      ? process.env.OPENROUTER_MODEL_PLANNER_VISION?.trim() ||
+        DEFAULT_VISION_MODEL
+      : process.env.OPENROUTER_MODEL_PLANNER?.trim() || DEFAULT_TEXT_MODEL);
+  const secondaryModel =
+    params.secondaryModelOverride?.trim() ||
+    (hasVision
+      ? process.env.OPENROUTER_MODEL_PLANNER_VISION_SECONDARY?.trim() || ''
+      : process.env.OPENROUTER_MODEL_PLANNER_SECONDARY?.trim() || '');
+  const ensembleEnabled = params.ensembleEnabled ?? flags.ensemble;
+  const orchestratorExecutorEnabled =
+    params.orchestratorExecutorEnabled ?? flags.orchestratorExecutor;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rawSoftDeadline = params.softDeadlineMs ?? flags.ensembleSoftDeadlineMs;
+  const softDeadlineMs = Math.min(
+    Math.max(rawSoftDeadline, MIN_ENSEMBLE_SOFT_DEADLINE_MS),
+    timeoutMs
+  );
+
+  if (!apiKey || typeof fetchImpl !== 'function') {
+    const reason = !apiKey ? 'missing_api_key' : 'fetch_unavailable';
+    logger.warn('Thumbnail planner falling back to deterministic bets', {
+      reason,
+      plannerModel: primaryModel,
+      variants: params.variants,
+    });
+    return {
+      bets: buildFallbackBets(params),
+      plannerFallback: true,
+      plannerModel: primaryModel,
+      fallbackReason: reason,
+    };
+  }
+
+  if (orchestratorExecutorEnabled) {
+    return runOrchestratorExecutorPlanner({
+      params,
+      apiKey,
+      apiUrl,
+      fetchImpl,
+      hasVision,
+      timeoutMs,
+      orchestratorTimeoutMs: flags.orchestratorTimeoutMs,
+      executorTimeoutMs: flags.executorTimeoutMs,
+      executorBackupTimeoutMs: flags.executorBackupTimeoutMs,
+    });
+  }
+
+  if (ensembleEnabled && params.variants >= 2 && secondaryModel.length > 0) {
+    return runEnsemblePlanners({
+      params,
+      primaryModel,
+      secondaryModel,
+      apiKey,
+      apiUrl,
+      fetchImpl,
+      hasVision,
+      timeoutMs,
+      softDeadlineMs,
+    });
+  }
+
+  const singleOutcome = await runSinglePlannerDrafter({
+    params,
+    model: primaryModel,
+    apiKey,
+    apiUrl,
+    fetchImpl,
+    hasVision,
+    requestedBetCount: params.variants,
+    maxInferenceAttempts: 2,
+    timeoutMs,
+  });
+
+  if (singleOutcome.ok) {
+    return finalizePlannerBets(singleOutcome.bets, params, primaryModel);
+  }
+
+  const sanitizedReason = sanitizePlannerFallbackReason(singleOutcome.reason);
   logger.warn('Thumbnail planner falling back after failure', {
     reason: sanitizedReason,
-    plannerModel,
+    plannerModel: primaryModel,
     variants: params.variants,
   });
 
   return {
     bets: buildFallbackBets(params),
     plannerFallback: true,
-    plannerModel,
+    plannerModel: primaryModel,
     ...(sanitizedReason ? { fallbackReason: sanitizedReason } : {}),
   };
 }
