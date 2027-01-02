@@ -17,6 +17,10 @@ import AICommandBar from './components/AICommandBar';
 import Tooltip from '../ui/Tooltip';
 import YouTubeFeedMockModal from './components/YouTubeFeedMockModal';
 import {
+  FacePolishModal,
+  type BakedBeautyRecipe,
+} from '../../features/face-avatar';
+import {
   canvasPointToLayerLocal,
   localBboxToCanvasTransform,
 } from './canvas/layerCoordinateMap';
@@ -670,6 +674,10 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [showFeedMock, setShowFeedMock] = useState(false);
   const [feedMockPreview, setFeedMockPreview] = useState<string | null>(null);
+  const [showFacePolish, setShowFacePolish] = useState(false);
+  const [polishRecipesByLayer, setPolishRecipesByLayer] = useState<
+    Record<string, BakedBeautyRecipe>
+  >({});
   const clearCancelBtnRef = useRef<HTMLButtonElement>(null);
   const clearDialogPrevFocusRef = useRef<HTMLElement | null>(null);
 
@@ -1870,6 +1878,19 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     setShowFeedMock(true);
   }, []);
 
+  const polishTargetLayer = useMemo<ImageLayer | null>(() => {
+    if (selectedLayers.length === 1 && selectedLayers[0].type === 'image') {
+      return selectedLayers[0];
+    }
+    return findBackgroundPlateLayer(state.layers) ?? null;
+  }, [selectedLayers, state.layers]);
+
+  const polishTargetIsBackground = useMemo(() => {
+    if (!polishTargetLayer) return false;
+    const bgPlate = findBackgroundPlateLayer(state.layers);
+    return bgPlate?.id === polishTargetLayer.id;
+  }, [polishTargetLayer, state.layers]);
+
   // Keep Feed Preview thumbnail live-updated if layers change while the modal is open (e.g. Ctrl+V paste)
   useEffect(() => {
     if (!showFeedMock) return;
@@ -2406,6 +2427,17 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
           >
             <Icons.YouTube />
             Feed Preview
+          </button>
+
+          {/* Post-Gen Face Polish (0 credits, live WebGL2 on image layer) */}
+          <button
+            className={`editor-btn ${showFacePolish ? 'editor-btn--accent' : ''}`}
+            onClick={() => setShowFacePolish(true)}
+            disabled={!polishTargetLayer}
+            title="Non-destructive Face Polish on the selected image or background layer (0 credits)"
+          >
+            <Icons.Sparkles />
+            Face Polish
           </button>
 
           {/* View Controls — hidden in Simple mode */}
@@ -3350,6 +3382,39 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
         canvasHeight={state.canvas.height}
         initialTitle={thumbnailData?.title || platformPreview.titleText || 'Your Video Title'}
         durationText={platformPreview.durationText || '12:34'}
+      />
+
+      {/* In-Context Post-Gen Face Polish Modal (0 credits, live WebGL2) */}
+      <FacePolishModal
+        open={showFacePolish}
+        sourceImageUrl={
+          polishTargetLayer
+            ? (polishTargetLayer.originalSrc ?? polishTargetLayer.src)
+            : null
+        }
+        initialRecipe={
+          polishTargetLayer
+            ? (polishRecipesByLayer[polishTargetLayer.id] ?? null)
+            : null
+        }
+        preserveAlpha={Boolean(polishTargetLayer && !polishTargetIsBackground)}
+        title={
+          polishTargetLayer
+            ? `Face Polish · ${polishTargetLayer.name}`
+            : 'Face Polish'
+        }
+        onOpenChange={setShowFacePolish}
+        onApply={({ dataUrl, recipe }) => {
+          if (!polishTargetLayer) return;
+          setPolishRecipesByLayer(prev => ({
+            ...prev,
+            [polishTargetLayer.id]: recipe,
+          }));
+          handleUpdateLayer(polishTargetLayer.id, {
+            src: dataUrl,
+            originalSrc: polishTargetLayer.originalSrc ?? polishTargetLayer.src,
+          });
+        }}
       />
 
       {/* AI Command Bar Modal */}

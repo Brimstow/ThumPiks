@@ -19,9 +19,10 @@ uniform vec4 uSpots[20]; // (cx, cy, radius, active)
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
 void main() {
-  vec3 col = texture(uTex, vUv).rgb;
+  vec4 srcSample = texture(uTex, vUv);
+  vec3 col = srcSample.rgb;
   if (uSpotCount <= 0) {
-    fragColor = vec4(col, 1.0);
+    fragColor = srcSample;
     return;
   }
 
@@ -76,6 +77,6 @@ void main() {
     col = mix(col, patchCol, feather * 0.98);
   }
 
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(col, 0.0, 1.0), srcSample.a);
 }
 `;

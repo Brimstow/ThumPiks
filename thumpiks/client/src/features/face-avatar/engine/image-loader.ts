@@ -144,11 +144,17 @@ export async function loadCorsSafeImage(
   const maxWorkingDim = resolveWorkingMaxDim(options.maxWorkingDim);
   const maxLandmarkDim = options.maxLandmarkDim ?? DEFAULT_MAX_LANDMARK_DIM;
 
-  const response = await fetch(url, {
-    mode: 'cors',
-    credentials: 'omit',
-    signal: options.signal,
-  });
+  const isLocalUri = url.startsWith('data:') || url.startsWith('blob:');
+  const response = await fetch(
+    url,
+    isLocalUri
+      ? { signal: options.signal }
+      : {
+          mode: 'cors',
+          credentials: 'omit',
+          signal: options.signal,
+        }
+  );
   if (!response.ok) {
     throw new Error(`Failed to fetch photo (${response.status})`);
   }

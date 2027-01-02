@@ -7,7 +7,11 @@ import {
   type FaceLandmarkMetrics,
   type NormalizedPoint,
 } from '../pure/uniforms';
-import { buildLandmarkMaskData, LANDMARK_MASK_SIZE } from './landmark-mask';
+import {
+  buildMultiFaceLandmarkMaskData,
+  LANDMARK_MASK_SIZE,
+  resolveLandmarkMaskDimensions,
+} from './landmark-mask';
 import { fitDimensions, resolveWorkingMaxDim } from './image-loader';
 import {
   COPY_FRAGMENT_SHADER,
@@ -26,6 +30,15 @@ export interface BeautyEngineOptions {
   onContextFallback?: () => void;
   onContextRestored?: () => void;
   onCropHintChange?: (showHint: boolean) => void;
+  /** Disable blind full-frame YCbCr skin fallback (mandatory on 16:9 thumbnails). */
+  disableYcbcrFallback?: boolean;
+  /** Preserve alpha channel for transparent cutout layers in Thumbnail Studio. */
+  preserveAlpha?: boolean;
+}
+
+export interface ExportBakeOptions {
+  mimeType?: 'image/jpeg' | 'image/png';
+  quality?: number;
 }
 
 interface CompiledProgram {
@@ -165,28 +178,36 @@ function createFramebuffer(
   return { fbo, texture, width, height };
 }
 
-function canvasToJpegBlob(
-  canvas: HTMLCanvasElement
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg',
+  quality: number = EXPORT_JPEG_QUALITY
 ): Promise<Blob | null> {
   return new Promise(resolve => {
     try {
-      canvas.toBlob(blob => resolve(blob), 'image/jpeg', EXPORT_JPEG_QUALITY);
+      canvas.toBlob(
+        blob => resolve(blob),
+        mimeType,
+        mimeType === 'image/jpeg' ? quality : undefined
+      );
     } catch {
       resolve(null);
     }
   });
 }
 
-async function downscaleCanvasToJpegBlob(
+async function downscaleCanvasToBlob(
   source: HTMLCanvasElement,
-  maxDim: number
+  maxDim: number,
+  mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg',
+  quality: number = EXPORT_JPEG_QUALITY
 ): Promise<Blob | null> {
   const longest = Math.max(source.width, source.height, 1);
   const scale = longest > maxDim ? maxDim / longest : 1;
   const tmp = document.createElement('canvas');
   tmp.width = Math.max(1, Math.round(source.width * scale));
   tmp.height = Math.max(1, Math.round(source.height * scale));
-  const ctx = tmp.getContext('2d');
+  const ctx = tmp.getContext('2d', { colorSpace: 'srgb' });
   if (!ctx) {
     tmp.width = 0;
     tmp.height = 0;
@@ -194,7 +215,7 @@ async function downscaleCanvasToJpegBlob(
   }
   ctx.drawImage(source, 0, 0, tmp.width, tmp.height);
   try {
-    return await canvasToJpegBlob(tmp);
+    return await canvasToBlob(tmp, mimeType, quality);
   } finally {
     tmp.width = 0;
     tmp.height = 0;
@@ -229,6 +250,8 @@ export class BeautyWebGLEngine {
 
   private srcTexture: WebGLTexture | null = null;
   private maskTexture: WebGLTexture | null = null;
+  private maskWidth = LANDMARK_MASK_SIZE;
+  private maskHeight = LANDMARK_MASK_SIZE;
   private rawMaskData: Uint8Array | null = null;
   private maskFboA: FramebufferTarget | null = null;
   private maskFboB: FramebufferTarget | null = null;
@@ -243,6 +266,8 @@ export class BeautyWebGLEngine {
   private sourceHeight = 0;
   private sourceAspect = 1;
   private landmarks: NormalizedPoint[] = [];
+  private faceSet: NormalizedPoint[][] = [];
+  private primaryFaceIndex = 0;
   private metrics: FaceLandmarkMetrics = EMPTY_FACE_METRICS;
   private lastRecipe: BakedBeautyRecipe | null = null;
   private lastPhotoId = '';
@@ -299,7 +324,8 @@ export class BeautyWebGLEngine {
 
   private initGL(): void {
     const gl = this.canvas.getContext('webgl2', {
-      alpha: false,
+      alpha: Boolean(this.options.preserveAlpha),
+      premultipliedAlpha: false,
       antialias: false,
       depth: false,
       stencil: false,
@@ -310,6 +336,18 @@ export class BeautyWebGLEngine {
     if (!gl) {
       this.enterCanvas2DFallback();
       return;
+    }
+
+    // Lock sRGB once at context creation to prevent Display-P3/sRGB color drift
+    if ('unpackColorSpace' in gl) {
+      (
+        gl as WebGL2RenderingContext & { unpackColorSpace: string }
+      ).unpackColorSpace = 'srgb';
+    }
+    if ('drawingBufferColorSpace' in gl) {
+      (
+        gl as WebGL2RenderingContext & { drawingBufferColorSpace: string }
+      ).drawingBufferColorSpace = 'srgb';
     }
 
     try {
@@ -433,7 +471,9 @@ export class BeautyWebGLEngine {
       bitmap = await this.decodeBlobCappedForRestore(this.sourceBlob, cap);
       this.uploadSourceBitmap(bitmap, this.sourceBlob);
       if (this.fallback2d) return;
-      if (this.landmarks.length > 0) {
+      if (this.faceSet.length > 0) {
+        this.setMultiFaceLandmarks(this.faceSet, this.primaryFaceIndex);
+      } else if (this.landmarks.length > 0) {
         this.setLandmarks(this.landmarks);
       }
       if (this.lastRecipe) {
@@ -528,8 +568,17 @@ export class BeautyWebGLEngine {
       this.srcTexture = tex;
 
       this.ensureWorkingFramebuffers(this.sourceWidth, this.sourceHeight);
-      if (!this.maskTexture) {
-        this.ensureMaskTexture(new Uint8Array(LANDMARK_MASK_SIZE * LANDMARK_MASK_SIZE * 4));
+      const maskDims = resolveLandmarkMaskDimensions(this.sourceAspect);
+      if (
+        !this.maskTexture ||
+        this.maskWidth !== maskDims.width ||
+        this.maskHeight !== maskDims.height
+      ) {
+        this.ensureMaskTexture(
+          new Uint8Array(maskDims.width * maskDims.height * 4),
+          maskDims.width,
+          maskDims.height
+        );
       }
     } finally {
       // Always reclaim decoded GPU/CPU ImageBitmap (including on Canvas 2D fallback early returns)
@@ -541,31 +590,38 @@ export class BeautyWebGLEngine {
     }
   }
 
-  private ensureMaskTexture(rgbaData: Uint8Array): void {
+  private ensureMaskTexture(
+    rgbaData: Uint8Array,
+    width: number = this.maskWidth,
+    height: number = this.maskHeight
+  ): void {
     const gl = this.gl;
     const programs = this.programs;
     if (!gl || !programs) return;
 
+    const dimsChanged =
+      width !== this.maskWidth || height !== this.maskHeight;
+    if (dimsChanged) {
+      this.deleteFramebuffer(this.maskFboA);
+      this.deleteFramebuffer(this.maskFboB);
+      this.maskFboA = null;
+      this.maskFboB = null;
+      if (this.maskTexture) {
+        gl.deleteTexture(this.maskTexture);
+        this.maskTexture = null;
+      }
+      this.maskWidth = width;
+      this.maskHeight = height;
+    }
+
     if (!this.maskFboA) {
-      this.maskFboA = createFramebuffer(
-        gl,
-        LANDMARK_MASK_SIZE,
-        LANDMARK_MASK_SIZE
-      );
+      this.maskFboA = createFramebuffer(gl, width, height);
     }
     if (!this.maskFboB) {
-      this.maskFboB = createFramebuffer(
-        gl,
-        LANDMARK_MASK_SIZE,
-        LANDMARK_MASK_SIZE
-      );
+      this.maskFboB = createFramebuffer(gl, width, height);
     }
     if (!this.maskTexture) {
-      this.maskTexture = createRgba8Texture(
-        gl,
-        LANDMARK_MASK_SIZE,
-        LANDMARK_MASK_SIZE
-      );
+      this.maskTexture = createRgba8Texture(gl, width, height);
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
@@ -574,35 +630,55 @@ export class BeautyWebGLEngine {
       0,
       0,
       0,
-      LANDMARK_MASK_SIZE,
-      LANDMARK_MASK_SIZE,
+      width,
+      height,
       gl.RGBA,
       gl.UNSIGNED_BYTE,
       rgbaData
     );
 
-    // Feather the 320px mask in WebGL (avoids unreliable Safari ctx.filter='blur')
-    const texel = 1.6 / LANDMARK_MASK_SIZE;
+    // Feather the aspect-matched mask in WebGL (avoids unreliable Safari ctx.filter='blur')
+    const texelX = 1.6 / width;
+    const texelY = 1.6 / height;
     this.drawPass(programs.maskBlur, this.maskFboA, 0, () => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
       gl.uniform1i(getUniform(gl, programs.maskBlur, 'uTex'), 0);
-      gl.uniform2f(getUniform(gl, programs.maskBlur, 'uDir'), texel, 0);
+      gl.uniform2f(getUniform(gl, programs.maskBlur, 'uDir'), texelX, 0);
     });
     this.drawPass(programs.maskBlur, this.maskFboB, 0, () => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.maskFboA!.texture);
       gl.uniform1i(getUniform(gl, programs.maskBlur, 'uTex'), 0);
-      gl.uniform2f(getUniform(gl, programs.maskBlur, 'uDir'), 0, texel);
+      gl.uniform2f(getUniform(gl, programs.maskBlur, 'uDir'), 0, texelY);
     });
   }
 
-  public setLandmarks(landmarks: NormalizedPoint[]): void {
-    this.landmarks = landmarks;
-    this.metrics = computeFaceMetricsFromLandmarks(landmarks);
+  public setMultiFaceLandmarks(
+    faces: ReadonlyArray<ReadonlyArray<NormalizedPoint>>,
+    primaryIndex = 0
+  ): void {
+    const valid = faces.filter(f => f.length >= 468);
+    this.faceSet = valid.map(f => f.slice());
+    this.primaryFaceIndex =
+      valid.length > 0
+        ? Math.min(Math.max(primaryIndex, 0), valid.length - 1)
+        : 0;
+    const primary = valid[this.primaryFaceIndex] ?? [];
+    this.landmarks = primary.slice();
+    this.metrics = computeFaceMetricsFromLandmarks(primary, this.sourceAspect);
     if (this.fallback2d || !this.gl) return;
-    this.rawMaskData = buildLandmarkMaskData(landmarks, LANDMARK_MASK_SIZE);
-    this.ensureMaskTexture(this.rawMaskData);
+    const dims = resolveLandmarkMaskDimensions(this.sourceAspect);
+    this.rawMaskData = buildMultiFaceLandmarkMaskData(
+      valid,
+      dims.width,
+      dims.height
+    );
+    this.ensureMaskTexture(this.rawMaskData, dims.width, dims.height);
+  }
+
+  public setLandmarks(landmarks: NormalizedPoint[]): void {
+    this.setMultiFaceLandmarks(landmarks.length >= 468 ? [landmarks] : [], 0);
   }
 
   public getMetrics(): FaceLandmarkMetrics {
@@ -715,8 +791,9 @@ export class BeautyWebGLEngine {
       gl.uniform4fv(getUniform(gl, programs.spotHeal, 'uSpots[0]'), u.spotsBuffer);
     });
 
-    // 3. 2-pass separable edge-aware blur (1/2-res FBOs scaled by face width)
-    const blurScale = Math.max(1.2, u.faceWidthRatio * 14);
+    // 3. 2-pass separable edge-aware blur (1/2-res FBOs scaled by IOD so small 16:9 faces stay crisp)
+    const iodScale = Math.max(0.8, this.metrics.interOcularDistance * 26);
+    const blurScale = Math.min(Math.max(0.8, u.faceWidthRatio * 14), iodScale);
     const dx = blurScale / this.blurFboA.width;
     const dy = blurScale / this.blurFboA.height;
 
@@ -753,6 +830,10 @@ export class BeautyWebGLEngine {
       gl.uniform1f(
         getUniform(gl, programs.skinComposite, 'uHasLandmarks'),
         u.hasLandmarks
+      );
+      gl.uniform1f(
+        getUniform(gl, programs.skinComposite, 'uAllowYcbcrFallback'),
+        this.options.disableYcbcrFallback ? 0 : 1
       );
       gl.uniform1f(
         getUniform(gl, programs.skinComposite, 'uSmooth'),
@@ -863,7 +944,8 @@ export class BeautyWebGLEngine {
       recipe,
       photoId,
       this.metrics,
-      this.sourceAspect
+      this.sourceAspect,
+      { disableYcbcrFallback: Boolean(this.options.disableYcbcrFallback) }
     );
     this.options.onCropHintChange?.(uniforms.showCropHint);
     this.applyUniformsAndDraw(uniforms);
@@ -912,7 +994,8 @@ export class BeautyWebGLEngine {
    */
   public async exportBakeBlob(
     recipe: BakedBeautyRecipe,
-    photoId: string
+    photoId: string,
+    options: ExportBakeOptions = {}
   ): Promise<Blob> {
     if (this.disposed) {
       throw new Error('Beauty engine is disposed');
@@ -923,15 +1006,19 @@ export class BeautyWebGLEngine {
       );
     }
 
+    const mimeType = options.mimeType ?? 'image/jpeg';
+    const quality = options.quality ?? EXPORT_JPEG_QUALITY;
     this.renderImmediate(recipe, photoId);
-    const primary = await canvasToJpegBlob(this.canvas);
+    const primary = await canvasToBlob(this.canvas, mimeType, quality);
     if (primary && primary.size > 0) {
       return primary;
     }
 
-    const retry = await downscaleCanvasToJpegBlob(
+    const retry = await downscaleCanvasToBlob(
       this.canvas,
-      EXPORT_FALLBACK_DIM
+      EXPORT_FALLBACK_DIM,
+      mimeType,
+      quality
     );
     if (retry && retry.size > 0) {
       return retry;
@@ -981,5 +1068,6 @@ export class BeautyWebGLEngine {
     this.sourceBlob = null;
     this.rawMaskData = null;
     this.landmarks = [];
+    this.faceSet = [];
   }
 }

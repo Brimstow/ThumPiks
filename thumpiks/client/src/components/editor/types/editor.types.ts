@@ -259,6 +259,8 @@ export interface CanvasDocument {
 export interface ImageLayer extends BaseLayer {
   type: 'image';
   src: string;
+  /** Immutable pre-polish image source so repeated Face Polish sessions never double-compress. */
+  originalSrc?: string;
   originalWidth: number;
   originalHeight: number;
   filters: ImageFilters;

@@ -89,6 +89,7 @@ export interface FaceAvatarRecord {
   framingPreset: FramingPreset;
   preserveTraitsJson: PreserveTraits;
   bakedRecipeJson: Record<string, unknown>;
+  postGenRecipeJson?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
   photos: FaceAvatarPhotoRecord[];
@@ -198,6 +199,7 @@ export interface UpdateFaceAvatarInput {
   framingPreset?: FramingPreset;
   preserveTraitsJson?: PreserveTraits;
   bakedRecipeJson?: Record<string, unknown>;
+  postGenRecipeJson?: Record<string, unknown>;
 }
 
 export interface AttachAvatarPhotoMetadata {

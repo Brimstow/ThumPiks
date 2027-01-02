@@ -1074,6 +1074,7 @@ model FaceAvatar {
   name               String
   isDefault          Boolean             @default(false)
   bakedRecipeJson    Json                @default("{}")
+  postGenRecipeJson  Json                @default("{}")
   preserveTraitsJson Json                @default("{}")
   framingPreset      String              @default("85mm_portrait")
   createdAt          DateTime            @default(now())

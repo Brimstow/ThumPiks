@@ -31,6 +31,7 @@ export interface UpdateFaceAvatarRecordData {
   framingPreset?: FramingPreset | undefined;
   preserveTraitsJson?: Prisma.InputJsonValue | undefined;
   bakedRecipeJson?: Prisma.InputJsonValue | undefined;
+  postGenRecipeJson?: Prisma.InputJsonValue | undefined;
 }
 
 export interface CreateFaceAvatarPhotoRecordData {
@@ -113,6 +114,9 @@ function toAvatarUpdateData(
       : {}),
     ...(data.bakedRecipeJson !== undefined
       ? { bakedRecipeJson: data.bakedRecipeJson }
+      : {}),
+    ...(data.postGenRecipeJson !== undefined
+      ? { postGenRecipeJson: data.postGenRecipeJson }
       : {}),
   };
 }

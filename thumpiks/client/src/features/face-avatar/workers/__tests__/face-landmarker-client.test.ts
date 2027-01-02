@@ -1,5 +1,6 @@
 import {
   extractFaceLandmarks,
+  extractMultiFaceLandmarks,
   type FaceLandmarkerWorkerLike,
 } from '../face-landmarker-client';
 import type { WorkerLandmarkResponse } from '../face-landmarker.worker';
@@ -106,6 +107,37 @@ describe('extractFaceLandmarks', () => {
     jest.advanceTimersByTime(300);
 
     await expect(promise).rejects.toThrow('timed out');
+    expect(mockWorker.terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it('extractMultiFaceLandmarks sorts faces largest-area-first and terminates worker', async () => {
+    const mockWorker = new MockWorker();
+    const smallFace = [
+      { x: 0.7, y: 0.3 },
+      { x: 0.75, y: 0.4 },
+    ];
+    const largeFace = [
+      { x: 0.1, y: 0.1 },
+      { x: 0.4, y: 0.6 },
+    ];
+    mockWorker.postMessage.mockImplementation(() => {
+      queueMicrotask(() => {
+        mockWorker.onmessage?.({
+          data: {
+            ok: true,
+            landmarks: largeFace,
+            faces: [smallFace, largeFace],
+          },
+        } as MessageEvent<WorkerLandmarkResponse>);
+      });
+    });
+
+    const detected = await extractMultiFaceLandmarks(makeFakeBitmap(), {
+      createWorker: () => mockWorker,
+    });
+    expect(detected).toHaveLength(2);
+    expect(detected[0].bbox.area).toBeGreaterThan(detected[1].bbox.area);
+    expect(detected[0].landmarks).toEqual(largeFace);
     expect(mockWorker.terminate).toHaveBeenCalledTimes(1);
   });
 });

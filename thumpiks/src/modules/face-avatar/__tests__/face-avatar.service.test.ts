@@ -118,6 +118,7 @@ function makeAvatarRecord(
     name: overrides.name ?? 'Main Host',
     isDefault: overrides.isDefault ?? true,
     bakedRecipeJson: overrides.bakedRecipeJson ?? {},
+    postGenRecipeJson: overrides.postGenRecipeJson ?? {},
     preserveTraitsJson: overrides.preserveTraitsJson ?? {},
     framingPreset: overrides.framingPreset ?? '85mm_portrait',
     createdAt: overrides.createdAt ?? new Date('2026-01-01T00:00:00.000Z'),
@@ -532,6 +533,31 @@ describe('FaceAvatarService', () => {
         'av-2',
         'user-1',
         { name: 'Updated Host', isDefault: true },
+        expect.anything()
+      );
+    });
+
+    it('persists and returns postGenRecipeJson on updateAvatar', async () => {
+      const { repository, mocks } = createMockRepository();
+      const postGenRecipe = { version: 1, lookId: 'clean_studio' };
+      const existing = makeAvatarRecord({ id: 'av-3', isDefault: false });
+      const updated = makeAvatarRecord({
+        id: 'av-3',
+        isDefault: false,
+        postGenRecipeJson: postGenRecipe,
+      });
+      mocks.findByIdForUser.mockResolvedValue(existing);
+      mocks.updateAvatarForUser.mockResolvedValue(updated);
+
+      const service = new FaceAvatarService({ repository });
+      const result = await service.updateAvatar('user-1', 'av-3', {
+        postGenRecipeJson: postGenRecipe,
+      });
+      expect(result.postGenRecipeJson).toEqual(postGenRecipe);
+      expect(mocks.updateAvatarForUser).toHaveBeenCalledWith(
+        'av-3',
+        'user-1',
+        { postGenRecipeJson: postGenRecipe },
         expect.anything()
       );
     });

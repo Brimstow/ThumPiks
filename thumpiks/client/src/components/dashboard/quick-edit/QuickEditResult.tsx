@@ -173,6 +173,13 @@ const QuickEditWarpedTextCanvas: React.FC<{
     />
   );
 };
+import {
+  AvatarSelectorModal,
+  FacePolishModal,
+  type AvatarSelectionSummary,
+  type BakedBeautyRecipe,
+} from '../../../features/face-avatar';
+import { isSafeAssetUrl } from '../../../features/user-assets';
 import Tooltip from '../../ui/Tooltip';
 import AICommandBar from '../../editor/components/AICommandBar';
 import { safeCanvasToDataURL } from '../../../utils/browserCompat';
@@ -203,6 +210,7 @@ export interface QuickEditResultProps {
   onStartOver: () => void;
   onPickDifferentFrame?: () => void;
   clearVisionAnalysis: () => void;
+  selectedAvatar?: AvatarSelectionSummary | null;
 }
 
 // ============================================
@@ -227,6 +235,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
   onStartOver,
   onPickDifferentFrame,
   clearVisionAnalysis,
+  selectedAvatar,
 }) => {
   const navigate = useNavigate();
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -273,6 +282,15 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     try { return localStorage.getItem(FACE_STORAGE_KEY); } catch { return null; }
   });
   const faceInputRef = useRef<HTMLInputElement>(null);
+  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+  const [showFacePolish, setShowFacePolish] = useState(false);
+  // Pre-polish base image & recipe so repeated Face Polish edits never double-compress
+  const [unpolishedImageUrl, setUnpolishedImageUrl] = useState<string | null>(null);
+  const [lastPolishRecipe, setLastPolishRecipe] = useState<BakedBeautyRecipe | null>(null);
+  React.useEffect(() => {
+    setUnpolishedImageUrl(null);
+    setLastPolishRecipe(null);
+  }, [originalImageUrl]);
 
   // Command bar state
   const [isCommandBarOpen, setIsCommandBarOpen] = useState(false);
@@ -402,6 +420,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.success && data.images?.length > 0) {
+        setUnpolishedImageUrl(null);
+        setLastPolishRecipe(null);
         setResultImageUrl(data.images[0]);
         clearVisionAnalysis();
       }
@@ -450,6 +470,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.images?.length > 0) {
+        setUnpolishedImageUrl(null);
+        setLastPolishRecipe(null);
         setResultImageUrl(data.images[0]);
         clearVisionAnalysis();
       }
@@ -483,6 +505,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.images?.length > 0) {
+        setUnpolishedImageUrl(null);
+        setLastPolishRecipe(null);
         setResultImageUrl(data.images[0]);
         clearVisionAnalysis();
       }
@@ -496,6 +520,8 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
 
   const handleRevert = () => {
     if (originalImageUrl) {
+      setUnpolishedImageUrl(null);
+      setLastPolishRecipe(null);
       setResultImageUrl(originalImageUrl);
       clearVisionAnalysis();
       clearAllOverlays();
@@ -958,6 +984,18 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                   Enhance
                 </button>
                 <button
+                  type="button"
+                  onClick={() => setShowFacePolish(true)}
+                  disabled={loading || !resultImageUrl}
+                  title="Live WebGL2 Face Polish (0 credits)"
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl
+                             bg-indigo-600 hover:bg-indigo-500
+                             text-white font-medium disabled:opacity-50 transition-all text-sm"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  Face Polish
+                </button>
+                <button
                   onClick={() => navigate('/dashboard/editor', { state: { initialImage: resultImageUrl, source: 'quick-edit' } })}
                   disabled={loading}
                   className="flex-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl
@@ -1118,23 +1156,39 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                   </button>
                   <button
                     onClick={() => faceInputRef.current?.click()}
-                    className="text-xs text-gray-500 hover:text-gray-300 transition-colors"
+                    className="text-xs text-gray-500 hover:text-gray-300 transition-colors text-left"
                   >
                     Change photo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAvatarPicker(true)}
+                    className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors text-left"
+                  >
+                    Choose saved avatar
                   </button>
                 </div>
               </div>
             ) : (
-              <button
-                onClick={() => faceInputRef.current?.click()}
-                className="w-full flex flex-col items-center gap-2 py-4 rounded-lg border-2 border-dashed
-                           border-gray-600 hover:border-pink-500/40 hover:bg-gray-800/50
-                           text-gray-400 hover:text-gray-300 transition-all cursor-pointer"
-              >
-                <Camera className="w-6 h-6" />
-                <span className="text-xs">Upload a photo of yourself</span>
-                <span className="text-[10px] text-gray-600">Saved for next time</span>
-              </button>
+              <div className="space-y-2">
+                <button
+                  onClick={() => faceInputRef.current?.click()}
+                  className="w-full flex flex-col items-center gap-2 py-4 rounded-lg border-2 border-dashed
+                             border-gray-600 hover:border-pink-500/40 hover:bg-gray-800/50
+                             text-gray-400 hover:text-gray-300 transition-all cursor-pointer"
+                >
+                  <Camera className="w-6 h-6" />
+                  <span className="text-xs">Upload a photo of yourself</span>
+                  <span className="text-[10px] text-gray-600">Saved for next time</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAvatarPicker(true)}
+                  className="w-full px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 transition-colors"
+                >
+                  Use My Avatar
+                </button>
+              </div>
             )}
           </div>
 
@@ -1298,6 +1352,42 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
           'Upscale to 4x resolution',
           'Generate a sunset background',
         ]}
+      />
+
+      {/* Saved Avatar Picker for Face Swap */}
+      <AvatarSelectorModal
+        isOpen={showAvatarPicker}
+        selectedAvatar={null}
+        onSelect={avatar => {
+          if (avatar?.previewUrl && isSafeAssetUrl(avatar.previewUrl)) {
+            setFacePhoto(avatar.previewUrl);
+            try {
+              localStorage.setItem(FACE_STORAGE_KEY, avatar.previewUrl);
+            } catch {
+              /* full */
+            }
+          }
+          setShowAvatarPicker(false);
+        }}
+        onClose={() => setShowAvatarPicker(false)}
+      />
+
+      {/* In-Context Post-Gen Face Polish Modal (0 credits, live WebGL2) */}
+      <FacePolishModal
+        open={showFacePolish}
+        sourceImageUrl={unpolishedImageUrl ?? resultImageUrl}
+        initialRecipe={lastPolishRecipe}
+        avatarId={selectedAvatar?.id ?? null}
+        title="Face Polish · Quick Edit"
+        onOpenChange={setShowFacePolish}
+        onApply={({ dataUrl, recipe }) => {
+          if (!unpolishedImageUrl && resultImageUrl) {
+            setUnpolishedImageUrl(resultImageUrl);
+          }
+          setLastPolishRecipe(recipe);
+          setResultImageUrl(dataUrl);
+          clearVisionAnalysis();
+        }}
       />
     </>
   );

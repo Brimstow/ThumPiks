@@ -57,6 +57,8 @@ export interface BakedControlsTabProps {
   onClearSpotHeals: () => void;
   onResetAll: () => void;
   disabled?: boolean;
+  /** Disable face-landmark-gated sliders/looks while keeping Tap-to-Heal usable (e.g. 0 faces on 16:9). */
+  faceSlidersDisabled?: boolean;
 }
 
 interface StudioSliderProps {
@@ -239,8 +241,10 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
   onClearSpotHeals,
   onResetAll,
   disabled = false,
+  faceSlidersDisabled = false,
 }) => {
   const preset = resolveLookPreset(recipe.lookId);
+  const slidersDisabled = disabled || faceSlidersDisabled;
 
   return (
     <div className="space-y-4">
@@ -273,7 +277,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
               <button
                 key={lookId}
                 type="button"
-                disabled={disabled}
+                disabled={slidersDisabled}
                 aria-pressed={isActive}
                 title={look.description}
                 onClick={() => onSelectLook(lookId)}
@@ -301,7 +305,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={100}
           onChange={onMasterIntensityChange}
-          disabled={disabled}
+          disabled={slidersDisabled}
           formatValue={v => `${Math.round(v)}%`}
         />
       </div>
@@ -316,7 +320,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.smooth}
           onChange={v => onSkinChange('smooth', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-clarity"
@@ -326,7 +330,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.textureClarity}
           onChange={v => onSkinChange('textureClarity', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-deshine"
@@ -336,7 +340,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.deShine}
           onChange={v => onSkinChange('deShine', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-redness"
@@ -346,7 +350,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.rednessBlemish}
           onChange={v => onSkinChange('rednessBlemish', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-dark-circles"
@@ -356,7 +360,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.darkCircles}
           onChange={v => onSkinChange('darkCircles', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-nasolabial"
@@ -366,7 +370,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.nasolabial}
           onChange={v => onSkinChange('nasolabial', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-warmth"
@@ -376,7 +380,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={preset.defaults.skin.warmth}
           onChange={v => onSkinChange('warmth', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-skin-radiance"
@@ -386,7 +390,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.skin.radiance}
           onChange={v => onSkinChange('radiance', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
 
         {/* Tap-to-Heal Spot Remover */}
@@ -502,7 +506,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.eyeSparkle}
           onChange={v => onEyesTeethChange('eyeSparkle', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-eye-brighten"
@@ -512,7 +516,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.eyeBrighten}
           onChange={v => onEyesTeethChange('eyeBrighten', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-teeth-whiten"
@@ -522,7 +526,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={100}
           defaultValue={preset.defaults.eyesAndTeeth.teethWhiten}
           onChange={v => onEyesTeethChange('teethWhiten', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
       </CollapsibleGroup>
 
@@ -539,7 +543,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('jawlineSlim', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-eye"
@@ -549,7 +553,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('eyeEnlarge', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-smile"
@@ -559,7 +563,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('smileLift', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
         <StudioSlider
           id="beauty-sculpt-crown"
@@ -569,7 +573,7 @@ export const BakedControlsTab: React.FC<BakedControlsTabProps> = ({
           max={50}
           defaultValue={0}
           onChange={v => onSculptChange('highCrown', v)}
-          disabled={disabled}
+          disabled={slidersDisabled}
         />
       </CollapsibleGroup>
     </div>

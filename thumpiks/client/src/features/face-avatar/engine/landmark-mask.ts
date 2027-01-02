@@ -36,21 +36,42 @@ const INNER_MOUTH_INDICES: readonly number[] = [
   81, 80, 191,
 ];
 
+export function resolveLandmarkMaskDimensions(aspect: number): {
+  width: number;
+  height: number;
+} {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  if (safeAspect > 1.2) {
+    return {
+      width: 512,
+      height: Math.max(128, Math.round(512 / safeAspect)),
+    };
+  }
+  if (safeAspect < 0.83) {
+    return {
+      width: Math.max(128, Math.round(512 * safeAspect)),
+      height: 512,
+    };
+  }
+  return { width: LANDMARK_MASK_SIZE, height: LANDMARK_MASK_SIZE };
+}
+
 function rasterizePolygonAlpha(
   ctx: CanvasRenderingContext2D,
   landmarks: ReadonlyArray<NormalizedPoint>,
   indices: readonly number[],
-  size: number,
+  width: number,
+  height: number,
   outChannel: Uint8Array
 ): void {
-  ctx.clearRect(0, 0, size, size);
+  ctx.clearRect(0, 0, width, height);
   ctx.beginPath();
   let drawn = 0;
   for (const idx of indices) {
     const pt = landmarks[idx];
     if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-    const x = pt.x * size;
-    const y = pt.y * size;
+    const x = pt.x * width;
+    const y = pt.y * height;
     if (drawn === 0) {
       ctx.moveTo(x, y);
     } else {
@@ -63,7 +84,7 @@ function rasterizePolygonAlpha(
   ctx.fillStyle = '#ffffff';
   ctx.fill();
 
-  const imgData = ctx.getImageData(0, 0, size, size).data;
+  const imgData = ctx.getImageData(0, 0, width, height).data;
   for (let i = 0; i < outChannel.length; i += 1) {
     const alpha = imgData[i * 4 + 3];
     if (alpha > outChannel[i]) {
@@ -73,27 +94,30 @@ function rasterizePolygonAlpha(
 }
 
 /**
- * Builds a deterministic 320x320 RGBA landmark mask buffer with zero
- * premultiplied-alpha or Safari ctx.filter('blur') artifacts:
+ * Builds an aspect-matched RGBA landmark mask buffer for 1 or more faces
+ * with zero premultiplied-alpha or Safari ctx.filter('blur') artifacts:
  *   R = skin (face oval minus eyes, eyebrows, lips)
  *   G = outer lips
  *   B = eyes (left + right)
  *   A = inner mouth cavity (teeth whitening mask)
- * Feathering is performed in WebGL2 via a fast 2-pass separable blur shader.
  */
-export function buildLandmarkMaskData(
-  landmarks: ReadonlyArray<NormalizedPoint>,
-  size: number = LANDMARK_MASK_SIZE
+export function buildMultiFaceLandmarkMaskData(
+  faces: ReadonlyArray<ReadonlyArray<NormalizedPoint>>,
+  width: number,
+  height: number
 ): Uint8Array {
-  const pixelCount = size * size;
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  const pixelCount = safeW * safeH;
   const rgba = new Uint8Array(pixelCount * 4);
-  if (landmarks.length < 468) {
+  const validFaces = faces.filter(f => f.length >= 468);
+  if (validFaces.length === 0) {
     return rgba;
   }
 
   const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
+  canvas.width = safeW;
+  canvas.height = safeH;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
     canvas.width = 0;
@@ -108,13 +132,15 @@ export function buildLandmarkMaskData(
     const brows = new Uint8Array(pixelCount);
     const mouthInner = new Uint8Array(pixelCount);
 
-    rasterizePolygonAlpha(ctx, landmarks, FACE_OVAL_INDICES, size, faceOval);
-    rasterizePolygonAlpha(ctx, landmarks, OUTER_LIPS_INDICES, size, lips);
-    rasterizePolygonAlpha(ctx, landmarks, LEFT_EYE_INDICES, size, eyes);
-    rasterizePolygonAlpha(ctx, landmarks, RIGHT_EYE_INDICES, size, eyes);
-    rasterizePolygonAlpha(ctx, landmarks, LEFT_EYEBROW_INDICES, size, brows);
-    rasterizePolygonAlpha(ctx, landmarks, RIGHT_EYEBROW_INDICES, size, brows);
-    rasterizePolygonAlpha(ctx, landmarks, INNER_MOUTH_INDICES, size, mouthInner);
+    for (const landmarks of validFaces) {
+      rasterizePolygonAlpha(ctx, landmarks, FACE_OVAL_INDICES, safeW, safeH, faceOval);
+      rasterizePolygonAlpha(ctx, landmarks, OUTER_LIPS_INDICES, safeW, safeH, lips);
+      rasterizePolygonAlpha(ctx, landmarks, LEFT_EYE_INDICES, safeW, safeH, eyes);
+      rasterizePolygonAlpha(ctx, landmarks, RIGHT_EYE_INDICES, safeW, safeH, eyes);
+      rasterizePolygonAlpha(ctx, landmarks, LEFT_EYEBROW_INDICES, safeW, safeH, brows);
+      rasterizePolygonAlpha(ctx, landmarks, RIGHT_EYEBROW_INDICES, safeW, safeH, brows);
+      rasterizePolygonAlpha(ctx, landmarks, INNER_MOUTH_INDICES, safeW, safeH, mouthInner);
+    }
 
     for (let i = 0; i < pixelCount; i += 1) {
       const punchOut = Math.max(eyes[i], brows[i], lips[i]);
@@ -130,4 +156,14 @@ export function buildLandmarkMaskData(
     canvas.width = 0;
     canvas.height = 0;
   }
+}
+
+/**
+ * Builds a deterministic 320x320 RGBA landmark mask buffer for a single portrait.
+ */
+export function buildLandmarkMaskData(
+  landmarks: ReadonlyArray<NormalizedPoint>,
+  size: number = LANDMARK_MASK_SIZE
+): Uint8Array {
+  return buildMultiFaceLandmarkMaskData([landmarks], size, size);
 }

@@ -41,6 +41,10 @@ export {
   type CreatePhotoVariantDialogProps,
 } from './components/CreatePhotoVariantDialog';
 export {
+  FacePolishModal,
+  type FacePolishModalProps,
+} from './components/FacePolishModal';
+export {
   AvatarPromptHelperBar,
   useAvatarPromptChain,
   type AvatarPromptHelperBarProps,
@@ -74,6 +78,7 @@ export {
   HAIR_COLOR_SWATCHES,
   PHOTO_VARIANT_PRESETS,
   type AvatarModifierToken,
+  type BakedBeautyRecipe,
   type CreatePhotoVariantInput,
   type FaceAvatarRecord,
   type FaceAvatarPhotoRecord,

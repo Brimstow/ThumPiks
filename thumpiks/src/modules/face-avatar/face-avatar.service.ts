@@ -378,6 +378,12 @@ function buildUpdateAvatarRecordData(
             input.bakedRecipeJson as unknown as Prisma.InputJsonValue,
         }
       : {}),
+    ...(input.postGenRecipeJson !== undefined
+      ? {
+          postGenRecipeJson:
+            input.postGenRecipeJson as unknown as Prisma.InputJsonValue,
+        }
+      : {}),
   };
 }
 

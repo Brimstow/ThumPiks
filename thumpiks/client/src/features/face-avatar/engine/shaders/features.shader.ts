@@ -34,7 +34,8 @@ float softBlob(vec2 uv, vec2 center, float radius) {
 }
 
 void main() {
-  vec3 col = texture(uTex, vUv).rgb;
+  vec4 texSample = texture(uTex, vUv);
+  vec3 col = texSample.rgb;
   vec4 mask = texture(uMask, vUv);
 
   if (uHasLandmarks > 0.5) {
@@ -92,6 +93,6 @@ void main() {
     }
   }
 
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(col, 0.0, 1.0), texSample.a);
 }
 `;

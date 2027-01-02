@@ -314,6 +314,7 @@ export const UpdateFaceAvatarSchema = z
     framingPreset: z.enum(FRAMING_PRESETS).optional(),
     preserveTraitsJson: PreserveTraitsSchema.optional(),
     bakedRecipeJson: BakedRecipeJsonSchema.optional(),
+    postGenRecipeJson: BakedRecipeJsonSchema.optional(),
   })
   .strict()
   .refine(

@@ -6,6 +6,7 @@ import {
   SpotHealPointSchema,
   StartExpressionPackSchema,
   StudioLookIdSchema,
+  UpdateFaceAvatarSchema,
 } from '../schemas';
 
 function makeValidRecipe() {
@@ -186,6 +187,19 @@ describe('Face Avatar M2 Schemas', () => {
       expect(BakedRecipeJsonSchema.safeParse({ foo: 'bar' }).success).toBe(
         false
       );
+    });
+
+    it('accepts valid postGenRecipeJson on UpdateFaceAvatarSchema and rejects poisoned payloads', () => {
+      expect(
+        UpdateFaceAvatarSchema.safeParse({
+          postGenRecipeJson: makeValidRecipe(),
+        }).success
+      ).toBe(true);
+      const poisoned = JSON.parse('{"__proto__":{"polluted":true}}') as unknown;
+      expect(
+        UpdateFaceAvatarSchema.safeParse({ postGenRecipeJson: poisoned })
+          .success
+      ).toBe(false);
     });
   });
 
