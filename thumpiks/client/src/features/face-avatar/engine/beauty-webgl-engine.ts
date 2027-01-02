@@ -258,6 +258,7 @@ export class BeautyWebGLEngine {
   private workFboA: FramebufferTarget | null = null;
   private workFboB: FramebufferTarget | null = null;
   private workFboC: FramebufferTarget | null = null;
+  private multiFaceFbo: FramebufferTarget | null = null;
   private blurFboA: FramebufferTarget | null = null;
   private blurFboB: FramebufferTarget | null = null;
 
@@ -452,6 +453,8 @@ export class BeautyWebGLEngine {
     this.maskTexture = null;
     this.workFboA = null;
     this.workFboB = null;
+    this.workFboC = null;
+    this.multiFaceFbo = null;
     this.maskFboA = null;
     this.maskFboB = null;
     this.blurFboA = null;
@@ -510,6 +513,8 @@ export class BeautyWebGLEngine {
     this.deleteFramebuffer(this.workFboA);
     this.deleteFramebuffer(this.workFboB);
     this.deleteFramebuffer(this.workFboC);
+    this.deleteFramebuffer(this.multiFaceFbo);
+    this.multiFaceFbo = null;
     this.deleteFramebuffer(this.blurFboA);
     this.deleteFramebuffer(this.blurFboB);
 
@@ -708,14 +713,19 @@ export class BeautyWebGLEngine {
     gl.bindVertexArray(null);
   }
 
-  private applyUniformsAndDraw(u: BeautyWebGLUniforms): void {
+  private runSingleFaceChain(
+    inputTex: WebGLTexture,
+    outputFbo: FramebufferTarget,
+    activeMaskTex: WebGLTexture,
+    u: BeautyWebGLUniforms,
+    interOcularDistance: number,
+    includeSpotHeal: boolean
+  ): void {
     const gl = this.gl;
     const programs = this.programs;
     if (
       !gl ||
       !programs ||
-      !this.srcTexture ||
-      !this.maskFboB ||
       !this.workFboA ||
       !this.workFboB ||
       !this.workFboC ||
@@ -725,9 +735,7 @@ export class BeautyWebGLEngine {
       return;
     }
 
-    const activeMaskTex = this.maskFboB.texture;
-
-    // 1. Warp source image AND warp mask identically so masks never detach
+    // 1. Warp input image AND warp mask identically so masks never detach
     const handlesFlat = new Float32Array(5 * 4);
     const deltasFlat = new Float32Array(5 * 2);
     for (let i = 0; i < 5; i += 1) {
@@ -769,8 +777,9 @@ export class BeautyWebGLEngine {
       );
     };
 
-    this.drawPass(programs.radialWarp, this.workFboA, 0, () =>
-      bindWarpUniforms(this.srcTexture!)
+    const warpTarget = this.workFboA;
+    this.drawPass(programs.radialWarp, warpTarget, 0, () =>
+      bindWarpUniforms(inputTex)
     );
 
     let warpedMaskTex = activeMaskTex;
@@ -781,25 +790,29 @@ export class BeautyWebGLEngine {
       warpedMaskTex = this.maskFboA.texture;
     }
 
-    // 2. Non-destructive Tap-to-Heal spot removal (up to 20 per-photo spots)
-    this.drawPass(programs.spotHeal, this.workFboB, 0, () => {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workFboA!.texture);
-      gl.uniform1i(getUniform(gl, programs.spotHeal, 'uTex'), 0);
-      gl.uniform1i(getUniform(gl, programs.spotHeal, 'uSpotCount'), u.spotCount);
-      gl.uniform1f(getUniform(gl, programs.spotHeal, 'uAspect'), u.aspect);
-      gl.uniform4fv(getUniform(gl, programs.spotHeal, 'uSpots[0]'), u.spotsBuffer);
-    });
+    // 2. Tap-to-Heal runs ONLY when includeSpotHeal is true (prevents N× application in multi-face mode)
+    let skinSrcTex = warpTarget.texture;
+    if (includeSpotHeal) {
+      this.drawPass(programs.spotHeal, this.workFboB, 0, () => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, warpTarget.texture);
+        gl.uniform1i(getUniform(gl, programs.spotHeal, 'uTex'), 0);
+        gl.uniform1i(getUniform(gl, programs.spotHeal, 'uSpotCount'), u.spotCount);
+        gl.uniform1f(getUniform(gl, programs.spotHeal, 'uAspect'), u.aspect);
+        gl.uniform4fv(getUniform(gl, programs.spotHeal, 'uSpots[0]'), u.spotsBuffer);
+      });
+      skinSrcTex = this.workFboB.texture;
+    }
 
     // 3. 2-pass separable edge-aware blur (1/2-res FBOs scaled by IOD so small 16:9 faces stay crisp)
-    const iodScale = Math.max(0.8, this.metrics.interOcularDistance * 26);
+    const iodScale = Math.max(0.8, interOcularDistance * 26);
     const blurScale = Math.min(Math.max(0.8, u.faceWidthRatio * 14), iodScale);
     const dx = blurScale / this.blurFboA.width;
     const dy = blurScale / this.blurFboA.height;
 
     this.drawPass(programs.skinBlur, this.blurFboA, 0, () => {
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workFboB!.texture);
+      gl.bindTexture(gl.TEXTURE_2D, skinSrcTex);
       gl.uniform1i(getUniform(gl, programs.skinBlur, 'uTex'), 0);
       gl.uniform2f(getUniform(gl, programs.skinBlur, 'uDir'), dx, 0);
       gl.uniform1f(getUniform(gl, programs.skinBlur, 'uSigmaLuma'), 0.11);
@@ -816,7 +829,7 @@ export class BeautyWebGLEngine {
     // 4. Frequency-separation skin composite + de-shine + warmth + radiance
     this.drawPass(programs.skinComposite, this.workFboC, 0, () => {
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.workFboB!.texture);
+      gl.bindTexture(gl.TEXTURE_2D, skinSrcTex);
       gl.uniform1i(getUniform(gl, programs.skinComposite, 'uSrc'), 0);
 
       gl.activeTexture(gl.TEXTURE1);
@@ -835,10 +848,7 @@ export class BeautyWebGLEngine {
         getUniform(gl, programs.skinComposite, 'uAllowYcbcrFallback'),
         this.options.disableYcbcrFallback ? 0 : 1
       );
-      gl.uniform1f(
-        getUniform(gl, programs.skinComposite, 'uSmooth'),
-        u.smooth
-      );
+      gl.uniform1f(getUniform(gl, programs.skinComposite, 'uSmooth'), u.smooth);
       gl.uniform1f(
         getUniform(gl, programs.skinComposite, 'uTextureClarity'),
         u.textureClarity
@@ -851,10 +861,7 @@ export class BeautyWebGLEngine {
         getUniform(gl, programs.skinComposite, 'uRednessBlemish'),
         u.rednessBlemish
       );
-      gl.uniform1f(
-        getUniform(gl, programs.skinComposite, 'uWarmth'),
-        u.warmth
-      );
+      gl.uniform1f(getUniform(gl, programs.skinComposite, 'uWarmth'), u.warmth);
       gl.uniform1f(
         getUniform(gl, programs.skinComposite, 'uRadiance'),
         u.radiance
@@ -862,7 +869,7 @@ export class BeautyWebGLEngine {
     });
 
     // 5. Regional features (under-eye, nasolabial, eyes, teeth)
-    this.drawPass(programs.features, this.workFboA, 0, () => {
+    this.drawPass(programs.features, outputFbo, 0, () => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.workFboC!.texture);
       gl.uniform1i(getUniform(gl, programs.features, 'uTex'), 0);
@@ -925,6 +932,23 @@ export class BeautyWebGLEngine {
         u.nasolabialRadius
       );
     });
+  }
+
+  private applyUniformsAndDraw(u: BeautyWebGLUniforms): void {
+    const gl = this.gl;
+    const programs = this.programs;
+    if (!gl || !programs || !this.srcTexture || !this.maskFboB || !this.workFboA) {
+      return;
+    }
+
+    this.runSingleFaceChain(
+      this.srcTexture,
+      this.workFboA,
+      this.maskFboB.texture,
+      u,
+      this.metrics.interOcularDistance,
+      true
+    );
 
     // 6. Final right-side-up copy to canvas (uFlipY = 1.0)
     this.drawPass(programs.copy, null, 1, () => {
@@ -934,10 +958,113 @@ export class BeautyWebGLEngine {
     });
   }
 
+  private renderMultiFacePingPong(
+    recipe: BakedBeautyRecipe,
+    photoId: string
+  ): void {
+    const gl = this.gl;
+    const programs = this.programs;
+    if (!gl || !programs || !this.srcTexture || !this.workFboB || !this.maskFboB) {
+      return;
+    }
+    if (
+      !this.multiFaceFbo ||
+      this.multiFaceFbo.width !== this.sourceWidth ||
+      this.multiFaceFbo.height !== this.sourceHeight
+    ) {
+      this.deleteFramebuffer(this.multiFaceFbo);
+      this.multiFaceFbo = createFramebuffer(
+        gl,
+        this.sourceWidth,
+        this.sourceHeight
+      );
+    }
+
+    // Apply Tap-to-Heal ONCE on source texture before chaining per-face passes
+    const globalUniforms = recipeToWebGLUniforms(
+      recipe,
+      photoId,
+      EMPTY_FACE_METRICS,
+      this.sourceAspect,
+      { disableYcbcrFallback: Boolean(this.options.disableYcbcrFallback) }
+    );
+    this.drawPass(programs.spotHeal, this.multiFaceFbo, 0, () => {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTexture!);
+      gl.uniform1i(getUniform(gl, programs.spotHeal, 'uTex'), 0);
+      gl.uniform1i(
+        getUniform(gl, programs.spotHeal, 'uSpotCount'),
+        globalUniforms.spotCount
+      );
+      gl.uniform1f(
+        getUniform(gl, programs.spotHeal, 'uAspect'),
+        globalUniforms.aspect
+      );
+      gl.uniform4fv(
+        getUniform(gl, programs.spotHeal, 'uSpots[0]'),
+        globalUniforms.spotsBuffer
+      );
+    });
+
+    const dims = resolveLandmarkMaskDimensions(this.sourceAspect);
+    let readFbo = this.multiFaceFbo;
+    let writeFbo = this.workFboB;
+    let anyCropHint = false;
+
+    for (let i = 0; i < this.faceSet.length; i += 1) {
+      const faceLandmarks = this.faceSet[i];
+      const faceMetrics = computeFaceMetricsFromLandmarks(
+        faceLandmarks,
+        this.sourceAspect
+      );
+      const faceUniforms = recipeToWebGLUniforms(
+        recipe,
+        photoId,
+        faceMetrics,
+        this.sourceAspect,
+        { disableYcbcrFallback: Boolean(this.options.disableYcbcrFallback) }
+      );
+      if (faceUniforms.showCropHint) {
+        anyCropHint = true;
+      }
+
+      const maskData = buildMultiFaceLandmarkMaskData(
+        [faceLandmarks],
+        dims.width,
+        dims.height
+      );
+      this.ensureMaskTexture(maskData, dims.width, dims.height);
+
+      this.runSingleFaceChain(
+        readFbo.texture,
+        writeFbo,
+        this.maskFboB.texture,
+        faceUniforms,
+        faceMetrics.interOcularDistance,
+        false
+      );
+
+      const tmp = readFbo;
+      readFbo = writeFbo;
+      writeFbo = tmp;
+    }
+
+    this.options.onCropHintChange?.(anyCropHint);
+    this.drawPass(programs.copy, null, 1, () => {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, readFbo.texture);
+      gl.uniform1i(getUniform(gl, programs.copy, 'uTex'), 0);
+    });
+  }
+
   public renderImmediate(recipe: BakedBeautyRecipe, photoId: string): void {
     this.lastRecipe = recipe;
     this.lastPhotoId = photoId;
     if (this.disposed || this.fallback2d || !this.gl || !this.srcTexture) {
+      return;
+    }
+    if (this.faceSet.length > 1) {
+      this.renderMultiFacePingPong(recipe, photoId);
       return;
     }
     const uniforms = recipeToWebGLUniforms(
@@ -1049,6 +1176,7 @@ export class BeautyWebGLEngine {
       this.deleteFramebuffer(this.workFboA);
       this.deleteFramebuffer(this.workFboB);
       this.deleteFramebuffer(this.workFboC);
+      this.deleteFramebuffer(this.multiFaceFbo);
       this.deleteFramebuffer(this.blurFboA);
       this.deleteFramebuffer(this.blurFboB);
       if (this.srcTexture) gl.deleteTexture(this.srcTexture);

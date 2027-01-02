@@ -18,7 +18,7 @@ import Tooltip from '../ui/Tooltip';
 import YouTubeFeedMockModal from './components/YouTubeFeedMockModal';
 import {
   FacePolishModal,
-  type BakedBeautyRecipe,
+  parseBakedRecipe,
 } from '../../features/face-avatar';
 import {
   canvasPointToLayerLocal,
@@ -675,9 +675,6 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
   const [showFeedMock, setShowFeedMock] = useState(false);
   const [feedMockPreview, setFeedMockPreview] = useState<string | null>(null);
   const [showFacePolish, setShowFacePolish] = useState(false);
-  const [polishRecipesByLayer, setPolishRecipesByLayer] = useState<
-    Record<string, BakedBeautyRecipe>
-  >({});
   const clearCancelBtnRef = useRef<HTMLButtonElement>(null);
   const clearDialogPrevFocusRef = useRef<HTMLElement | null>(null);
 
@@ -1891,7 +1888,31 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     return bgPlate?.id === polishTargetLayer.id;
   }, [polishTargetLayer, state.layers]);
 
-  // Keep Feed Preview thumbnail live-updated if layers change while the modal is open (e.g. Ctrl+V paste)
+  const activePolishMeta = useMemo(() => {
+    const meta = polishTargetLayer?.polishMeta;
+    if (!polishTargetLayer || !meta) return null;
+    // Self-healing invalidation: any external edit mutating layer.src drops stale polish metadata
+    if (polishTargetLayer.src !== meta.lastPolishedSrc) return null;
+    return meta;
+  }, [polishTargetLayer]);
+
+  const polishSourceUrl = polishTargetLayer
+    ? (activePolishMeta?.baseSrc ?? polishTargetLayer.src)
+    : null;
+
+  const polishPreserveAlpha = useMemo(() => {
+    if (!polishTargetLayer) return true;
+    if (polishTargetLayer.id === 'bg-plate') return false;
+    const srcLower = (polishSourceUrl ?? '').toLowerCase();
+    if (
+      polishTargetIsBackground &&
+      (srcLower.startsWith('data:image/jpeg') ||
+        /\.(jpe?g)(\?|$)/i.test(srcLower))
+    ) {
+      return false;
+    }
+    return true;
+  }, [polishTargetLayer, polishTargetIsBackground, polishSourceUrl]);
   useEffect(() => {
     if (!showFeedMock) return;
     let rafId = 0;
@@ -3387,32 +3408,30 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       {/* In-Context Post-Gen Face Polish Modal (0 credits, live WebGL2) */}
       <FacePolishModal
         open={showFacePolish}
-        sourceImageUrl={
-          polishTargetLayer
-            ? (polishTargetLayer.originalSrc ?? polishTargetLayer.src)
-            : null
-        }
+        sourceImageUrl={polishSourceUrl}
         initialRecipe={
-          polishTargetLayer
-            ? (polishRecipesByLayer[polishTargetLayer.id] ?? null)
-            : null
+          activePolishMeta ? parseBakedRecipe(activePolishMeta.recipe) : null
         }
-        preserveAlpha={Boolean(polishTargetLayer && !polishTargetIsBackground)}
+        initialTargetFace={activePolishMeta?.targetFace ?? 'all'}
+        preserveAlpha={polishPreserveAlpha}
         title={
           polishTargetLayer
             ? `Face Polish · ${polishTargetLayer.name}`
             : 'Face Polish'
         }
         onOpenChange={setShowFacePolish}
-        onApply={({ dataUrl, recipe }) => {
+        onApply={({ dataUrl, recipe, targetFace }) => {
           if (!polishTargetLayer) return;
-          setPolishRecipesByLayer(prev => ({
-            ...prev,
-            [polishTargetLayer.id]: recipe,
-          }));
+          const nextBaseSrc =
+            activePolishMeta?.baseSrc ?? polishTargetLayer.src;
           handleUpdateLayer(polishTargetLayer.id, {
             src: dataUrl,
-            originalSrc: polishTargetLayer.originalSrc ?? polishTargetLayer.src,
+            polishMeta: {
+              baseSrc: nextBaseSrc,
+              lastPolishedSrc: dataUrl,
+              recipe: recipe as unknown as Record<string, unknown>,
+              targetFace,
+            },
           });
         }}
       />

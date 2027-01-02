@@ -88,7 +88,19 @@ function safeCloseLandmarker(): void {
   }
 }
 
-function computeArea(face: readonly WorkerLandmarkPoint[]): number {
+interface FaceBoxStats {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+  area: number;
+  cx: number;
+  cy: number;
+}
+
+function computeFaceBox(face: readonly WorkerLandmarkPoint[]): FaceBoxStats {
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -99,27 +111,72 @@ function computeArea(face: readonly WorkerLandmarkPoint[]): number {
     if (pt.y < minY) minY = pt.y;
     if (pt.y > maxY) maxY = pt.y;
   }
-  if (!Number.isFinite(minX)) return 0;
-  return Math.max(0, maxX - minX) * Math.max(0, maxY - minY);
+  if (!Number.isFinite(minX)) {
+    return {
+      minX: 0,
+      minY: 0,
+      maxX: 0,
+      maxY: 0,
+      width: 0,
+      height: 0,
+      area: 0,
+      cx: 0,
+      cy: 0,
+    };
+  }
+  const width = Math.max(0, maxX - minX);
+  const height = Math.max(0, maxY - minY);
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width,
+    height,
+    area: width * height,
+    cx: (minX + maxX) * 0.5,
+    cy: (minY + maxY) * 0.5,
+  };
+}
+
+function computeIoU(a: FaceBoxStats, b: FaceBoxStats): number {
+  const ix1 = Math.max(a.minX, b.minX);
+  const iy1 = Math.max(a.minY, b.minY);
+  const ix2 = Math.min(a.maxX, b.maxX);
+  const iy2 = Math.min(a.maxY, b.maxY);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  const union = a.area + b.area - inter;
+  return union > 0 ? inter / union : 0;
 }
 
 function dedupeFaces(
   candidates: WorkerLandmarkPoint[][]
 ): WorkerLandmarkPoint[][] {
-  const accepted: WorkerLandmarkPoint[][] = [];
-  for (const face of candidates) {
-    const anchor = face[1] ?? face[0];
-    if (!anchor) continue;
+  const sorted = candidates
+    .map(face => ({ face, box: computeFaceBox(face) }))
+    .filter(item => item.box.area > 0)
+    .sort((a, b) => b.box.area - a.box.area);
+
+  const accepted: Array<{ face: WorkerLandmarkPoint[]; box: FaceBoxStats }> = [];
+  for (const item of sorted) {
     const isDup = accepted.some(existing => {
-      const other = existing[1] ?? existing[0];
-      if (!other) return false;
-      return Math.hypot(anchor.x - other.x, anchor.y - other.y) < 0.08;
+      if (computeIoU(item.box, existing.box) >= 0.35) {
+        return true;
+      }
+      const minW = Math.min(item.box.width, existing.box.width);
+      const centerDist = Math.hypot(
+        item.box.cx - existing.box.cx,
+        item.box.cy - existing.box.cy
+      );
+      return centerDist < Math.max(0.015, minW * 0.45);
     });
     if (!isDup) {
-      accepted.push(face);
+      accepted.push(item);
     }
   }
-  return accepted;
+  return accepted.map(a => a.face);
 }
 
 workerScope.onmessage = async (event: MessageEvent<WorkerLandmarkRequest>) => {
@@ -150,11 +207,11 @@ workerScope.onmessage = async (event: MessageEvent<WorkerLandmarkRequest>) => {
       face => face.map(point => ({ x: point.x, y: point.y }))
     );
 
-    // Tiled 1:1 rescue pass for small faces on wide 16:9 thumbnails.
+    // Tiled 1:1 rescue pass for small faces on wide 16:9 thumbnails whenever slots remain.
     // Never pass imageProcessingOptions.regionOfInterest — @mediapipe/tasks-vision@1.5.0 throws on it.
     if (
       isThumbnail &&
-      faces.length === 0 &&
+      faces.length < numFaces &&
       bitmap.width > bitmap.height * 1.2 &&
       typeof OffscreenCanvas !== 'undefined'
     ) {
@@ -193,11 +250,13 @@ workerScope.onmessage = async (event: MessageEvent<WorkerLandmarkRequest>) => {
             );
           }
         }
-        faces = dedupeFaces(rescued).slice(0, numFaces);
+        // dedupeFaces sorts largest-area-first BEFORE slicing to numFaces
+        faces = dedupeFaces([...faces, ...rescued]).slice(0, numFaces);
       }
+    } else {
+      faces = dedupeFaces(faces).slice(0, numFaces);
     }
 
-    faces.sort((a, b) => computeArea(b) - computeArea(a));
     const firstFace = faces[0] ?? [];
     workerScope.postMessage({ ok: true, landmarks: firstFace, faces });
   } catch (err) {

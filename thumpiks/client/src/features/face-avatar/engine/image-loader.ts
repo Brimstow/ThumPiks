@@ -132,10 +132,99 @@ export function resolveWorkingMaxDim(requested?: number): number {
 }
 
 /**
+ * Pure-JS conversion of a `data:image/...` URI to a Blob without calling `fetch()`
+ * (avoids CSP `connect-src` blocks in deployed strict-CSP environments).
+ */
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) {
+    throw new Error('Invalid data URI image');
+  }
+  const header = dataUrl.slice(5, commaIdx);
+  const payload = dataUrl.slice(commaIdx + 1);
+  const semiParts = header.split(';').map(p => p.trim());
+  const mime = (semiParts[0] || '').toLowerCase();
+  if (!mime.startsWith('image/')) {
+    throw new Error('Data URI must contain an image MIME type');
+  }
+  const isBase64 = semiParts.some(p => p.toLowerCase() === 'base64');
+  if (isBase64) {
+    const binary = atob(payload);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+  const decoded = decodeURIComponent(payload);
+  const bytes = new Uint8Array(decoded.length);
+  for (let i = 0; i < decoded.length; i += 1) {
+    bytes[i] = decoded.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Image load aborted', 'AbortError');
+  }
+}
+
+async function decodeBlobUrlViaImage(
+  blobUrl: string,
+  signal?: AbortSignal
+): Promise<{ decoded: ImageBitmap; sourceBlob: Blob }> {
+  throwIfAborted(signal);
+  // Same-origin blob: URLs are origin-clean under img-src and must NOT set crossOrigin
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = blobUrl;
+  if (typeof img.decode === 'function') {
+    await img.decode();
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Failed to decode blob image'));
+    });
+  }
+  throwIfAborted(signal);
+
+  const width = img.naturalWidth || img.width || 1;
+  const height = img.naturalHeight || img.height || 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { colorSpace: 'srgb' });
+  if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
+    throw new Error('Could not acquire 2D canvas context for blob image decode');
+  }
+  try {
+    ctx.drawImage(img, 0, 0, width, height);
+    const decoded = await createImageBitmap(canvas);
+    const sourceBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(blob => {
+        if (blob) {
+          resolve(blob);
+        } else {
+          reject(new Error('Failed to serialize blob image snapshot'));
+        }
+      }, 'image/png');
+    });
+    return { decoded, sourceBlob };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/**
  * Fetches an avatar photo via CORS-safe mode (`credentials: 'omit'`) to avoid
  * WebGL tainting under `COEP: credentialless`, decodes respecting EXIF without
  * `flipY` (matching MediaPipe top-left origin), and caps working dimensions to
  * stay within iOS Safari memory budgets.
+ * Decodes `data:` and `blob:` URIs without `fetch()` so strict `connect-src` CSP passes.
  */
 export async function loadCorsSafeImage(
   url: string,
@@ -144,22 +233,28 @@ export async function loadCorsSafeImage(
   const maxWorkingDim = resolveWorkingMaxDim(options.maxWorkingDim);
   const maxLandmarkDim = options.maxLandmarkDim ?? DEFAULT_MAX_LANDMARK_DIM;
 
-  const isLocalUri = url.startsWith('data:') || url.startsWith('blob:');
-  const response = await fetch(
-    url,
-    isLocalUri
-      ? { signal: options.signal }
-      : {
-          mode: 'cors',
-          credentials: 'omit',
-          signal: options.signal,
-        }
-  );
-  if (!response.ok) {
-    throw new Error(`Failed to fetch photo (${response.status})`);
+  let sourceBlob: Blob;
+  let decoded: ImageBitmap;
+  if (url.startsWith('data:')) {
+    throwIfAborted(options.signal);
+    sourceBlob = dataUrlToBlob(url);
+    decoded = await decodeBlobToBitmap(sourceBlob);
+  } else if (url.startsWith('blob:')) {
+    const localResult = await decodeBlobUrlViaImage(url, options.signal);
+    decoded = localResult.decoded;
+    sourceBlob = localResult.sourceBlob;
+  } else {
+    const response = await fetch(url, {
+      mode: 'cors',
+      credentials: 'omit',
+      signal: options.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch photo (${response.status})`);
+    }
+    sourceBlob = await response.blob();
+    decoded = await decodeBlobToBitmap(sourceBlob);
   }
-  const sourceBlob = await response.blob();
-  const decoded = await decodeBlobToBitmap(sourceBlob);
 
   const workSize = fitDimensions(decoded.width, decoded.height, maxWorkingDim);
   const landmarkSize = fitDimensions(

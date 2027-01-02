@@ -52,11 +52,16 @@ export interface FacePolishModalProps {
   open: boolean;
   sourceImageUrl: string | null;
   initialRecipe?: BakedBeautyRecipe | null;
+  initialTargetFace?: 'all' | number;
   avatarId?: string | null;
   preserveAlpha?: boolean;
   title?: string;
   onOpenChange: (open: boolean) => void;
-  onApply: (result: { dataUrl: string; recipe: BakedBeautyRecipe }) => void;
+  onApply: (result: {
+    dataUrl: string;
+    recipe: BakedBeautyRecipe;
+    targetFace: 'all' | number;
+  }) => void;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -78,6 +83,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   open,
   sourceImageUrl,
   initialRecipe,
+  initialTargetFace = 'all',
   avatarId,
   preserveAlpha = false,
   title = 'Face Polish',
@@ -95,10 +101,14 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   const [spotBrushRadius, setSpotBrushRadius] = useState(DEFAULT_SPOT_RADIUS);
 
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
-  const [targetFace, setTargetFace] = useState<'all' | number>('all');
+  const [targetFace, setTargetFace] = useState<'all' | number>(
+    initialTargetFace
+  );
 
   const [isLoading, setIsLoading] = useState(false);
   const [isDetecting, setIsDetecting] = useState(false);
+  const [detectionError, setDetectionError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [usingFallback2d, setUsingFallback2d] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isApplying, setIsApplying] = useState(false);
@@ -119,13 +129,15 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     faces: DetectedFace[];
   } | null>(null);
   const loadSeqRef = useRef(0);
+  const openSessionRef = useRef(0);
   const recipeRef = useRef<BakedBeautyRecipe>(recipe);
   recipeRef.current = recipe;
 
-  const activeSpotCount = useMemo(
-    () => getSpotHealsForPhoto(recipe, POST_GEN_SPOT_KEY).length,
+  const activeSpots = useMemo(
+    () => getSpotHealsForPhoto(recipe, POST_GEN_SPOT_KEY),
     [recipe]
   );
+  const activeSpotCount = activeSpots.length;
 
   const selectedAvatar = useMemo(
     () => avatars.find(a => a.id === syncAvatarId) ?? null,
@@ -156,13 +168,17 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   );
 
   useEffect(() => {
+    openSessionRef.current += 1;
     if (!open) return;
     setRecipe(initialRecipe ?? createDefaultBakedRecipe());
     setSpotHealActive(false);
     setShowSpotPins(false);
     setStatusMessage(null);
     setLoadError(null);
-    setTargetFace('all');
+    setDetectionError(null);
+    setUsingFallback2d(false);
+    setIsApplying(false);
+    setTargetFace(initialTargetFace);
     if (avatarId) setSyncAvatarId(avatarId);
 
     const controller = new AbortController();
@@ -176,8 +192,11 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         }
       })
       .catch(() => undefined);
-    return () => controller.abort();
-  }, [open, initialRecipe, avatarId]);
+    return () => {
+      openSessionRef.current += 1;
+      controller.abort();
+    };
+  }, [open, initialRecipe, initialTargetFace, avatarId]);
 
   useEffect(() => {
     if (!open || !canvasEl) return;
@@ -194,7 +213,12 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     if (pending) {
       pendingSourceRef.current = null;
       engine.uploadSourceBitmap(pending.bitmap, pending.blob);
-      applyFacesToEngine(engine, pending.faces, 'all');
+      const validSelection =
+        typeof initialTargetFace === 'number' &&
+        initialTargetFace < pending.faces.length
+          ? initialTargetFace
+          : 'all';
+      applyFacesToEngine(engine, pending.faces, validSelection);
       engine.renderImmediate(recipeRef.current, POST_GEN_SPOT_KEY);
     }
 
@@ -202,7 +226,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       engine.dispose();
       engineRef.current = null;
     };
-  }, [open, canvasEl, preserveAlpha, applyFacesToEngine]);
+  }, [open, canvasEl, preserveAlpha, initialTargetFace, applyFacesToEngine]);
 
   useEffect(() => {
     if (!open || !sourceImageUrl) return;
@@ -213,6 +237,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     setIsLoading(true);
     setIsDetecting(true);
     setLoadError(null);
+    setDetectionError(null);
     setDetectedFaces([]);
 
     void (async () => {
@@ -223,23 +248,28 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           maxLandmarkDim: 1280,
           signal: controller.signal,
         });
-        if (loadSeqRef.current !== seq) {
+        if (controller.signal.aborted || loadSeqRef.current !== seq) {
           loaded.dispose();
           return;
         }
 
         // Run disposable MediaPipe worker BEFORE WebGL2 FBO upload (reclaims WASM heap first)
         let faces: DetectedFace[] = [];
+        let workerErr: string | null = null;
         try {
           faces = await extractMultiFaceLandmarks(loaded.landmarkBitmap, {
             mode: 'thumbnail',
             maxFaces: 4,
             minFaceDetectionConfidence: 0.35,
           });
-        } catch {
+        } catch (err) {
+          workerErr = getErrorMessage(
+            err,
+            'Face detection failed to run. Retry or use Tap-to-Heal.'
+          );
           faces = [];
         }
-        if (loadSeqRef.current !== seq) {
+        if (controller.signal.aborted || loadSeqRef.current !== seq) {
           try {
             loaded.workingBitmap.close();
           } catch {
@@ -248,14 +278,21 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           return;
         }
 
+        const resolvedTarget: 'all' | number =
+          typeof initialTargetFace === 'number' &&
+          initialTargetFace >= 0 &&
+          initialTargetFace < faces.length
+            ? initialTargetFace
+            : 'all';
+        setDetectionError(workerErr);
         setDetectedFaces(faces);
-        setTargetFace('all');
+        setTargetFace(resolvedTarget);
         setIsDetecting(false);
 
         const engine = engineRef.current;
         if (engine) {
           engine.uploadSourceBitmap(loaded.workingBitmap, loaded.sourceBlob);
-          applyFacesToEngine(engine, faces, 'all');
+          applyFacesToEngine(engine, faces, resolvedTarget);
           engine.renderImmediate(recipeRef.current, POST_GEN_SPOT_KEY);
         } else {
           pendingSourceRef.current?.bitmap.close();
@@ -280,6 +317,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     })();
 
     return () => {
+      loadSeqRef.current += 1;
       controller.abort();
       if (pendingSourceRef.current) {
         try {
@@ -290,7 +328,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         pendingSourceRef.current = null;
       }
     };
-  }, [open, sourceImageUrl, applyFacesToEngine]);
+  }, [open, sourceImageUrl, retryNonce, initialTargetFace, applyFacesToEngine]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -387,6 +425,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   const handleApply = async () => {
     const engine = engineRef.current;
     if (!engine || usingFallback2d || isApplying) return;
+    const sessionId = openSessionRef.current;
     setIsApplying(true);
     setStatusMessage(null);
     try {
@@ -395,15 +434,19 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         quality: 0.95,
       });
       const dataUrl = await blobToDataUrl(blob);
-      onApply({ dataUrl, recipe });
+      if (openSessionRef.current !== sessionId) return;
+      onApply({ dataUrl, recipe, targetFace });
       onOpenChange(false);
     } catch (err) {
+      if (openSessionRef.current !== sessionId) return;
       setStatusMessage({
         kind: 'error',
         text: getErrorMessage(err, 'Failed to apply face polish.'),
       });
     } finally {
-      setIsApplying(false);
+      if (openSessionRef.current === sessionId) {
+        setIsApplying(false);
+      }
     }
   };
 
@@ -429,7 +472,12 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   };
 
   const noFaceDetected =
-    !isLoading && !isDetecting && !loadError && detectedFaces.length === 0;
+    !isLoading &&
+    !isDetecting &&
+    !loadError &&
+    !detectionError &&
+    detectedFaces.length === 0;
+  const faceSlidersDisabled = noFaceDetected || Boolean(detectionError);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -462,9 +510,9 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           </div>
 
           {/* Body */}
-          <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
             {/* Preview column */}
-            <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-4 gap-3 bg-slate-950 overflow-y-auto">
+            <div className="min-h-[260px] lg:flex-1 lg:min-h-0 flex flex-col p-3 sm:p-4 gap-3 bg-slate-950 lg:overflow-y-auto">
               {/* Multi-face selector pills */}
               {detectedFaces.length > 1 && (
                 <div
@@ -503,6 +551,25 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                       Face {idx + 1}
                     </button>
                   ))}
+                </div>
+              )}
+
+              {detectionError && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
+                    <span className="truncate">{detectionError}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRetryNonce(n => n + 1)}
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-red-100 font-medium"
+                  >
+                    Retry Detection
+                  </button>
                 </div>
               )}
 
@@ -563,7 +630,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                         />
                       ) : (
                         <div
-                          className={`relative flex items-center justify-center w-full h-full ${
+                          className={`relative inline-flex items-center justify-center max-h-full max-w-full ${
                             spotHealActive ? 'cursor-crosshair' : ''
                           }`}
                           onClick={handleCanvasTap}
@@ -571,8 +638,26 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                         >
                           <canvas
                             ref={setCanvasEl}
-                            className="max-h-full max-w-full object-contain"
+                            className="block max-h-full max-w-full object-contain"
                           />
+                          {showSpotPins && activeSpots.length > 0 && (
+                            <div
+                              className="pointer-events-none absolute inset-0"
+                              aria-label="Spot heal pins"
+                            >
+                              {activeSpots.map((spot, idx) => (
+                                <span
+                                  key={spot.id}
+                                  data-testid={`spot-pin-${idx}`}
+                                  style={{
+                                    left: `${spot.x * 100}%`,
+                                    top: `${spot.y * 100}%`,
+                                  }}
+                                  className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 border-emerald-400 bg-emerald-400/25 shadow"
+                                />
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )
                     }
@@ -590,7 +675,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
             </div>
 
             {/* Controls column */}
-            <aside className="w-full lg:w-80 xl:w-96 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-900/50 p-4 overflow-y-auto shrink-0 space-y-4">
+            <aside className="w-full lg:w-80 xl:w-96 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-900/50 p-4 lg:overflow-y-auto shrink-0 space-y-4">
               <BakedControlsTab
                 recipe={recipe}
                 activePhotoSpotCount={activeSpotCount}
@@ -598,7 +683,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                 showSpotPins={showSpotPins}
                 spotBrushRadius={spotBrushRadius}
                 disabled={usingFallback2d || isLoading}
-                faceSlidersDisabled={noFaceDetected}
+                faceSlidersDisabled={faceSlidersDisabled}
                 onSelectLook={handleSelectLook}
                 onMasterIntensityChange={val =>
                   setRecipe(prev => ({ ...prev, masterIntensity: val }))

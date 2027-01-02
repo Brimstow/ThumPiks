@@ -123,8 +123,99 @@ describe('FacePolishModal', () => {
     expect(onApply).toHaveBeenCalledWith(
       expect.objectContaining({
         dataUrl: expect.stringMatching(/^data:image\/jpeg;base64,/),
+        targetFace: 1,
       })
     );
+  });
+
+  it('shows detection error alert with Retry Detection distinct from zero-face banner', async () => {
+    mockExtractMultiFaceLandmarks
+      .mockRejectedValueOnce(new Error('Model load failed'))
+      .mockResolvedValueOnce([]);
+
+    render(
+      <FacePolishModal
+        open={true}
+        sourceImageUrl="https://res.cloudinary.com/demo/thumb.jpg"
+        onOpenChange={jest.fn()}
+        onApply={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/Model load failed/i)
+    );
+    expect(
+      screen.queryByText(/No face detected in this thumbnail/i)
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry Detection/i }));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No face detected in this thumbnail/i)
+      ).toBeInTheDocument()
+    );
+  });
+
+  it('renders spot-heal pin markers when showSpotPins is enabled and guards dismissed async apply', async () => {
+    mockExtractMultiFaceLandmarks.mockResolvedValue([
+      {
+        landmarks: [{ x: 0.5, y: 0.5 }],
+        bbox: { x: 0.3, y: 0.2, width: 0.4, height: 0.5, area: 0.2 },
+      },
+    ]);
+    let resolveExport!: (b: Blob) => void;
+    mockExportBakeBlob.mockImplementationOnce(
+      () => new Promise<Blob>(res => { resolveExport = res; })
+    );
+
+    const onApply = jest.fn();
+    const { rerender } = render(
+      <FacePolishModal
+        open={true}
+        sourceImageUrl="https://res.cloudinary.com/demo/thumb.jpg"
+        onOpenChange={jest.fn()}
+        onApply={onApply}
+      />
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Apply Polish/i })).toBeEnabled()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Tap-to-Heal/i }));
+    const canvas = document.querySelector('canvas');
+    expect(canvas).not.toBeNull();
+    jest.spyOn(canvas!, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 400,
+      height: 225,
+      right: 400,
+      bottom: 225,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.click(canvas!, { clientX: 200, clientY: 112 });
+    fireEvent.click(
+      screen.getByRole('button', { name: /Toggle spot heal pin markers/i })
+    );
+    expect(screen.getByTestId('spot-pin-0')).toBeInTheDocument();
+
+    // Start async apply then dismiss dialog before export resolves
+    fireEvent.click(screen.getByRole('button', { name: /Apply Polish/i }));
+    rerender(
+      <FacePolishModal
+        open={false}
+        sourceImageUrl="https://res.cloudinary.com/demo/thumb.jpg"
+        onOpenChange={jest.fn()}
+        onApply={onApply}
+      />
+    );
+    resolveExport(new Blob(['late'], { type: 'image/jpeg' }));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onApply).not.toHaveBeenCalled();
   });
 
   it('shows no-face guardrail banner and disables face sliders while keeping Tap-to-Heal enabled', async () => {

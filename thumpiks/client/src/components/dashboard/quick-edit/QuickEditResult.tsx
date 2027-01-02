@@ -276,21 +276,40 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
   const aiTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiProgressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Face photo state (persisted in localStorage)
-  const FACE_STORAGE_KEY = 'quickedit_face_photo';
-  const [facePhoto, setFacePhoto] = useState<string | null>(() => {
-    try { return localStorage.getItem(FACE_STORAGE_KEY); } catch { return null; }
-  });
+  // Face photo state kept strictly in memory (never persisted in shared browser localStorage)
+  const LEGACY_FACE_STORAGE_KEY = 'quickedit_face_photo';
+  const [facePhoto, setFacePhoto] = useState<string | null>(null);
   const faceInputRef = useRef<HTMLInputElement>(null);
   const [showAvatarPicker, setShowAvatarPicker] = useState(false);
   const [showFacePolish, setShowFacePolish] = useState(false);
   // Pre-polish base image & recipe so repeated Face Polish edits never double-compress
   const [unpolishedImageUrl, setUnpolishedImageUrl] = useState<string | null>(null);
   const [lastPolishRecipe, setLastPolishRecipe] = useState<BakedBeautyRecipe | null>(null);
+  const [lastTargetFace, setLastTargetFace] = useState<'all' | number>('all');
+
+  React.useEffect(() => {
+    try {
+      localStorage.removeItem(LEGACY_FACE_STORAGE_KEY);
+    } catch {
+      /* ignore storage access errors */
+    }
+  }, []);
+
   React.useEffect(() => {
     setUnpolishedImageUrl(null);
     setLastPolishRecipe(null);
+    setLastTargetFace('all');
   }, [originalImageUrl]);
+
+  const applyExternalResultImage = useCallback(
+    (nextUrl: string) => {
+      setUnpolishedImageUrl(null);
+      setLastPolishRecipe(null);
+      setLastTargetFace('all');
+      setResultImageUrl(nextUrl);
+    },
+    [setResultImageUrl]
+  );
 
   // Command bar state
   const [isCommandBarOpen, setIsCommandBarOpen] = useState(false);
@@ -370,7 +389,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     },
     setActiveOverlayId,
     getResultImageUrl: () => resultImageUrlRef.current,
-    setResultImageUrl: url => setResultImageUrl(url),
+    setResultImageUrl: url => applyExternalResultImage(url),
     setLoading,
     setLoadingMessage,
     setError,
@@ -420,9 +439,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.success && data.images?.length > 0) {
-        setUnpolishedImageUrl(null);
-        setLastPolishRecipe(null);
-        setResultImageUrl(data.images[0]);
+        applyExternalResultImage(data.images[0]);
         clearVisionAnalysis();
       }
     } catch (err: unknown) {
@@ -470,9 +487,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.images?.length > 0) {
-        setUnpolishedImageUrl(null);
-        setLastPolishRecipe(null);
-        setResultImageUrl(data.images[0]);
+        applyExternalResultImage(data.images[0]);
         clearVisionAnalysis();
       }
     } catch (err: unknown) {
@@ -505,9 +520,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
       }
       const data = await res.json();
       if (data.images?.length > 0) {
-        setUnpolishedImageUrl(null);
-        setLastPolishRecipe(null);
-        setResultImageUrl(data.images[0]);
+        applyExternalResultImage(data.images[0]);
         clearVisionAnalysis();
       }
     } catch (err: unknown) {
@@ -520,9 +533,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
 
   const handleRevert = () => {
     if (originalImageUrl) {
-      setUnpolishedImageUrl(null);
-      setLastPolishRecipe(null);
-      setResultImageUrl(originalImageUrl);
+      applyExternalResultImage(originalImageUrl);
       clearVisionAnalysis();
       clearAllOverlays();
     }
@@ -539,7 +550,6 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
     reader.onload = ev => {
       const dataUrl = ev.target?.result as string;
       setFacePhoto(dataUrl);
-      try { localStorage.setItem(FACE_STORAGE_KEY, dataUrl); } catch { /* full */ }
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -547,7 +557,11 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
 
   const clearFacePhoto = useCallback(() => {
     setFacePhoto(null);
-    try { localStorage.removeItem(FACE_STORAGE_KEY); } catch { /* */ }
+    try {
+      localStorage.removeItem(LEGACY_FACE_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
   }, []);
 
   // ============================================
@@ -686,7 +700,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
         const composited = await compositeCanvas();
         if (composited) {
           imageToSave = composited;
-          setResultImageUrl(composited);
+          applyExternalResultImage(composited);
           clearAllOverlays();
         }
       } finally {
@@ -1179,7 +1193,7 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
                 >
                   <Camera className="w-6 h-6" />
                   <span className="text-xs">Upload a photo of yourself</span>
-                  <span className="text-[10px] text-gray-600">Saved for next time</span>
+                  <span className="text-[10px] text-gray-600">Used for this session</span>
                 </button>
                 <button
                   type="button"
@@ -1361,11 +1375,6 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
         onSelect={avatar => {
           if (avatar?.previewUrl && isSafeAssetUrl(avatar.previewUrl)) {
             setFacePhoto(avatar.previewUrl);
-            try {
-              localStorage.setItem(FACE_STORAGE_KEY, avatar.previewUrl);
-            } catch {
-              /* full */
-            }
           }
           setShowAvatarPicker(false);
         }}
@@ -1377,14 +1386,16 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
         open={showFacePolish}
         sourceImageUrl={unpolishedImageUrl ?? resultImageUrl}
         initialRecipe={lastPolishRecipe}
+        initialTargetFace={lastTargetFace}
         avatarId={selectedAvatar?.id ?? null}
         title="Face Polish · Quick Edit"
         onOpenChange={setShowFacePolish}
-        onApply={({ dataUrl, recipe }) => {
+        onApply={({ dataUrl, recipe, targetFace }) => {
           if (!unpolishedImageUrl && resultImageUrl) {
             setUnpolishedImageUrl(resultImageUrl);
           }
           setLastPolishRecipe(recipe);
+          setLastTargetFace(targetFace);
           setResultImageUrl(dataUrl);
           clearVisionAnalysis();
         }}

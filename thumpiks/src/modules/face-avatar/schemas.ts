@@ -266,6 +266,19 @@ export const BakedRecipeJsonSchema = z
   )
   .refine(isValidBakedRecipeObject, 'Invalid beauty studio recipe payload');
 
+function hasEmptySpotHeals(value: Record<string, unknown>): boolean {
+  const spotMap = value.spotHealsByPhotoId;
+  if (spotMap === undefined) {
+    return true;
+  }
+  return isPlainObject(spotMap) && Object.keys(spotMap).length === 0;
+}
+
+export const PostGenRecipeJsonSchema = BakedRecipeJsonSchema.refine(
+  hasEmptySpotHeals,
+  'Avatar default post-gen polish recipe cannot store photo-specific spot heals'
+);
+
 export const StartExpressionPackSchema = z
   .object({
     tier: ExpressionPackTierSchema.optional(),
@@ -314,7 +327,7 @@ export const UpdateFaceAvatarSchema = z
     framingPreset: z.enum(FRAMING_PRESETS).optional(),
     preserveTraitsJson: PreserveTraitsSchema.optional(),
     bakedRecipeJson: BakedRecipeJsonSchema.optional(),
-    postGenRecipeJson: BakedRecipeJsonSchema.optional(),
+    postGenRecipeJson: PostGenRecipeJsonSchema.optional(),
   })
   .strict()
   .refine(

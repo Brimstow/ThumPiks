@@ -70,6 +70,7 @@ export {
   listFaceAvatars,
 } from './services/faceAvatarApi';
 export { EXPRESSION_LABELS, getSafeAvatarPreviewUrl } from './pure/display';
+export { parseBakedRecipe } from './pure/recipe';
 export {
   AVATAR_MODIFIER_TOKENS,
   EXPRESSION_TAGS,
