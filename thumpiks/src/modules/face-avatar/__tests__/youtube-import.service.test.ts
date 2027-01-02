@@ -163,6 +163,7 @@ function makeAvatarStub(
     name: overrides.name ?? 'Main Host',
     isDefault: overrides.isDefault ?? true,
     bakedRecipeJson: overrides.bakedRecipeJson ?? {},
+    postGenRecipeJson: overrides.postGenRecipeJson ?? {},
     preserveTraitsJson: overrides.preserveTraitsJson ?? {},
     framingPreset: overrides.framingPreset ?? '85mm_portrait',
     createdAt: overrides.createdAt ?? new Date('2026-06-01T00:00:00.000Z'),

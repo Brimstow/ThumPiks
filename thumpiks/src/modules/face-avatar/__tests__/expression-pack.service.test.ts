@@ -43,6 +43,7 @@ function makeAvatar() {
     framingPreset: '85mm_portrait',
     preserveTraitsJson: {},
     bakedRecipeJson: {},
+    postGenRecipeJson: {},
     createdAt: new Date(),
     updatedAt: new Date(),
     photos: [

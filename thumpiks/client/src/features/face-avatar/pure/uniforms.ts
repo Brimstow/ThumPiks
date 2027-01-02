@@ -14,6 +14,7 @@ export interface FaceLandmarkMetrics {
   hasFace: boolean;
   faceHeightRatio: number;
   faceWidthRatio: number;
+  interOcularDistance: number;
   faceCenter: NormalizedPoint;
   leftEyeCenter: NormalizedPoint;
   rightEyeCenter: NormalizedPoint;
@@ -82,6 +83,7 @@ export const EMPTY_FACE_METRICS: FaceLandmarkMetrics = {
   hasFace: false,
   faceHeightRatio: 0,
   faceWidthRatio: 0.3,
+  interOcularDistance: 0.16,
   faceCenter: EMPTY_POINT,
   leftEyeCenter: { x: 0.42, y: 0.42 },
   rightEyeCenter: { x: 0.58, y: 0.42 },
@@ -120,11 +122,13 @@ function midpoint(a: NormalizedPoint, b: NormalizedPoint): NormalizedPoint {
 }
 
 export function computeFaceMetricsFromLandmarks(
-  landmarks: ReadonlyArray<NormalizedPoint>
+  landmarks: ReadonlyArray<NormalizedPoint>,
+  aspect = 1
 ): FaceLandmarkMetrics {
   if (landmarks.length < 468) {
     return EMPTY_FACE_METRICS;
   }
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
 
   const forehead = pickPoint(landmarks, 10, { x: 0.5, y: 0.25 });
   const chin = pickPoint(landmarks, 152, { x: 0.5, y: 0.75 });
@@ -155,6 +159,14 @@ export function computeFaceMetricsFromLandmarks(
     0.05,
     1.5
   );
+  const interOcularDistance = clamp(
+    Math.hypot(
+      (rightEyeCenter.x - leftEyeCenter.x) * safeAspect,
+      rightEyeCenter.y - leftEyeCenter.y
+    ),
+    0.02,
+    1.2
+  );
   const faceCenter = midpoint(forehead, chin);
 
   const underEyeLeft = pickPoint(landmarks, 145, {
@@ -183,6 +195,7 @@ export function computeFaceMetricsFromLandmarks(
     hasFace: true,
     faceHeightRatio,
     faceWidthRatio,
+    interOcularDistance,
     faceCenter,
     leftEyeCenter,
     rightEyeCenter,
@@ -221,11 +234,16 @@ function clampWarpHandle(
   return { cx, cy, radius: safeRadius, dx, dy };
 }
 
+export interface RecipeToUniformsOptions {
+  disableYcbcrFallback?: boolean;
+}
+
 export function recipeToWebGLUniforms(
   recipe: BakedBeautyRecipe,
   photoId: string,
   metrics: FaceLandmarkMetrics,
-  aspect: number
+  aspect: number,
+  options: RecipeToUniformsOptions = {}
 ): BeautyWebGLUniforms {
   const eff = applyMasterIntensity(recipe);
   const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
@@ -244,7 +262,9 @@ export function recipeToWebGLUniforms(
         SMOOTH_MIN_FACE_HEIGHT,
         SMOOTH_FULL_FACE_HEIGHT
       )
-    : 1;
+    : options.disableYcbcrFallback
+      ? 0
+      : 1;
   const showCropHint =
     metrics.hasFace && metrics.faceHeightRatio < WARP_MIN_FACE_HEIGHT;
 

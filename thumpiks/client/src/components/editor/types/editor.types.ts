@@ -256,9 +256,20 @@ export interface CanvasDocument {
   updatedAt?: string;
 }
 
+export interface ImagePolishMeta {
+  /** Base image URL prior to Face Polish; stripped during save if inline data URI. */
+  baseSrc?: string;
+  /** Exact `layer.src` written by the last Face Polish apply (auto-invalidates if mutated externally). */
+  lastPolishedSrc: string;
+  recipe: Record<string, unknown>;
+  targetFace?: 'all' | number;
+}
+
 export interface ImageLayer extends BaseLayer {
   type: 'image';
   src: string;
+  /** Self-healing non-destructive Face Polish metadata stored with document history. */
+  polishMeta?: ImagePolishMeta;
   originalWidth: number;
   originalHeight: number;
   filters: ImageFilters;

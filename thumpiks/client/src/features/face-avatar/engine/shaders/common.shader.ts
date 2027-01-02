@@ -48,7 +48,6 @@ out vec4 fragColor;
 uniform sampler2D uTex;
 
 void main() {
-  vec3 col = texture(uTex, vUv).rgb;
-  fragColor = vec4(col, 1.0);
+  fragColor = texture(uTex, vUv);
 }
 `;

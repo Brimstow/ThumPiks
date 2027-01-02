@@ -706,6 +706,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
             setView('frame-picker');
           } : undefined}
           clearVisionAnalysis={() => { aiText.clearVisionAnalysis(); aiText.clearSuggestions(); }}
+          selectedAvatar={selectedAvatar}
         />
       )}
 

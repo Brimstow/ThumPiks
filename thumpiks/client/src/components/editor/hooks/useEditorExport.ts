@@ -272,11 +272,23 @@ export function useEditorExport({
       const startedVersion = opts.getEditVersion?.();
       const domCanvas = document.querySelector('.canvas-wrapper canvas') as HTMLCanvasElement | null;
       const preview = domCanvas ? safeCanvasToDataURL(domCanvas, 'image/png') : '';
+      // Strip inline data: baseSrc copies from serialized polishMeta so saves never duplicate multi-MB blobs
+      const serializableLayers: Layer[] = opts.layers.map(layer => {
+        if (
+          layer.type !== 'image' ||
+          !layer.polishMeta?.baseSrc?.startsWith('data:')
+        ) {
+          return layer;
+        }
+        const nextMeta = { ...layer.polishMeta };
+        delete nextMeta.baseSrc;
+        return { ...layer, polishMeta: nextMeta };
+      });
       const canvasDocument: CanvasDocument = {
         schemaVersion: 1,
         canvas: opts.canvas,
-        layers: opts.layers,
-        layerOrder: opts.layerOrder ?? opts.layers.map((l) => l.id),
+        layers: serializableLayers,
+        layerOrder: opts.layerOrder ?? serializableLayers.map((l) => l.id),
         updatedAt: new Date().toISOString(),
       };
 

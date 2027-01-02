@@ -53,6 +53,7 @@ uniform sampler2D uSrc;
 uniform sampler2D uBlur;
 uniform sampler2D uMask;
 uniform float uHasLandmarks;
+uniform float uAllowYcbcrFallback;
 uniform float uSmooth;
 uniform float uTextureClarity;
 uniform float uDeShine;
@@ -78,11 +79,15 @@ float computeYCbCrSkinMask(vec3 rgb) {
 }
 
 void main() {
-  vec3 src = texture(uSrc, vUv).rgb;
+  vec4 srcSample = texture(uSrc, vUv);
+  vec3 src = srcSample.rgb;
   vec3 low = texture(uBlur, vUv).rgb;
   vec4 mask = texture(uMask, vUv);
 
-  float skinMask = uHasLandmarks > 0.5 ? mask.r : computeYCbCrSkinMask(src);
+  float skinMask =
+    uHasLandmarks > 0.5
+      ? mask.r
+      : (uAllowYcbcrFallback > 0.5 ? computeYCbCrSkinMask(src) : 0.0);
   skinMask = clamp(skinMask, 0.0, 1.0);
 
   // Frequency separation keeping strong structural edges sharp
@@ -113,6 +118,6 @@ void main() {
   col.b -= w * 0.85;
   col += (uRadiance * 0.14 * skinMask) * col * (1.0 - col);
 
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(col, 0.0, 1.0), srcSample.a);
 }
 `;
