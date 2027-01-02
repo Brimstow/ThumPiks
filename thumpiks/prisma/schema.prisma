@@ -390,6 +390,7 @@ model User {
   // Face Avatar profiles (PR 1B)
   FaceAvatar                                    FaceAvatar[]
   FaceExpressionJob                             FaceExpressionJob[]
+  FacePolishJob                                 FacePolishJob[]
 }
 
 model VisionAnalysis {
@@ -1082,6 +1083,7 @@ model FaceAvatar {
   User               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   photos             FaceAvatarPhoto[]
   expressionJobs     FaceExpressionJob[]
+  polishJobs         FacePolishJob[]
 
   @@index([userId, isDefault])
 }
@@ -1127,6 +1129,31 @@ model FaceExpressionJob {
   User            User       @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([avatarId])
+  @@index([userId, status])
+  @@index([userId, createdAt(sort: Desc)])
+  @@unique([userId, idempotencyKey])
+}
+
+model FacePolishJob {
+  id              String      @id @default(uuid())
+  userId          String
+  avatarId        String?
+  idempotencyKey  String?
+  passType        String
+  tier            String      @default("pro")
+  status          String      @default("queued")
+  payloadJson     Json        @default("{}")
+  resultUrl       String?
+  resultWidth     Int?
+  resultHeight    Int?
+  creditsReserved Int         @default(0)
+  creditsRefunded Int         @default(0)
+  errorMessage    String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  User            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  Avatar          FaceAvatar? @relation(fields: [avatarId], references: [id], onDelete: SetNull)
+
   @@index([userId, status])
   @@index([userId, createdAt(sort: Desc)])
   @@unique([userId, idempotencyKey])

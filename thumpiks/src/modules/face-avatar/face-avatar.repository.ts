@@ -1,6 +1,7 @@
 import type {
   FaceAvatarPhoto,
   FaceExpressionJob,
+  FacePolishJob,
   Prisma,
   PrismaClient,
 } from '@prisma/client';
@@ -570,6 +571,150 @@ export class FaceAvatarRepository {
     tx?: Prisma.TransactionClient
   ): Promise<Array<{ id: string; status: string; updatedAt: Date }>> {
     return this.getClient(tx).faceExpressionJob.findMany({
+      where: {
+        status: { in: ['queued', 'processing'] },
+        updatedAt: { lt: olderThan },
+      },
+      select: { id: true, status: true, updatedAt: true },
+      take: 50,
+    });
+  }
+
+  async createPolishJob(
+    data: {
+      id: string;
+      userId: string;
+      avatarId?: string | null;
+      idempotencyKey?: string | null;
+      passType: string;
+      tier: string;
+      status: string;
+      payloadJson: Prisma.InputJsonValue;
+      creditsReserved: number;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<FacePolishJob> {
+    return this.getClient(tx).facePolishJob.create({
+      data: {
+        id: data.id,
+        userId: data.userId,
+        avatarId: data.avatarId ?? null,
+        idempotencyKey: data.idempotencyKey ?? null,
+        passType: data.passType,
+        tier: data.tier,
+        status: data.status,
+        payloadJson: data.payloadJson,
+        creditsReserved: data.creditsReserved,
+      },
+    });
+  }
+
+  async findPolishJobById(
+    jobId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FacePolishJob | null> {
+    return this.getClient(tx).facePolishJob.findUnique({
+      where: { id: jobId },
+    });
+  }
+
+  async findPolishJobByIdForUser(
+    jobId: string,
+    userId: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FacePolishJob | null> {
+    return this.getClient(tx).facePolishJob.findFirst({
+      where: { id: jobId, userId },
+    });
+  }
+
+  async findPolishJobByIdempotencyKey(
+    userId: string,
+    idempotencyKey: string,
+    tx?: Prisma.TransactionClient
+  ): Promise<FacePolishJob | null> {
+    return this.getClient(tx).facePolishJob.findUnique({
+      where: {
+        userId_idempotencyKey: { userId, idempotencyKey },
+      },
+    });
+  }
+
+  async updatePolishJobState(
+    jobId: string,
+    data: {
+      status?: string;
+      resultUrl?: string | null;
+      resultWidth?: number | null;
+      resultHeight?: number | null;
+      creditsRefunded?: number;
+      errorMessage?: string | null;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<FacePolishJob> {
+    return this.getClient(tx).facePolishJob.update({
+      where: { id: jobId },
+      data,
+    });
+  }
+
+  async updateActivePolishJobState(
+    jobId: string,
+    data: {
+      status?: string;
+      resultUrl?: string | null;
+      resultWidth?: number | null;
+      resultHeight?: number | null;
+      creditsRefunded?: number;
+      errorMessage?: string | null;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<boolean> {
+    const res = await this.getClient(tx).facePolishJob.updateMany({
+      where: { id: jobId, status: { in: ['queued', 'processing'] } },
+      data,
+    });
+    return res.count > 0;
+  }
+
+  async lockPolishJobForSettlement(
+    jobId: string,
+    tx: Prisma.TransactionClient
+  ): Promise<FacePolishJob | null> {
+    const rows = await tx.$queryRaw<FacePolishJob[]>`
+      SELECT * FROM "FacePolishJob"
+      WHERE "id" = ${jobId}
+      FOR UPDATE
+    `;
+    return rows[0] ?? null;
+  }
+
+  async settlePolishJobAtomically(
+    jobId: string,
+    data: {
+      status: 'completed' | 'failed';
+      resultUrl?: string | null;
+      resultWidth?: number | null;
+      resultHeight?: number | null;
+      creditsRefunded?: number;
+      errorMessage?: string | null;
+    },
+    tx?: Prisma.TransactionClient
+  ): Promise<{ job: FacePolishJob | null; settled: boolean }> {
+    const client = this.getClient(tx);
+    const updated = await client.facePolishJob.updateMany({
+      where: { id: jobId, status: { in: ['queued', 'processing'] } },
+      data,
+    });
+    const job = await client.facePolishJob.findUnique({ where: { id: jobId } });
+    return { job, settled: updated.count === 1 };
+  }
+
+  async findStaleActivePolishJobs(
+    olderThan: Date,
+    tx?: Prisma.TransactionClient
+  ): Promise<Array<{ id: string; status: string; updatedAt: Date }>> {
+    return this.getClient(tx).facePolishJob.findMany({
       where: {
         status: { in: ['queued', 'processing'] },
         updatedAt: { lt: olderThan },

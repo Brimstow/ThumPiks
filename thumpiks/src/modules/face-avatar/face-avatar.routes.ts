@@ -15,11 +15,13 @@ import {
   deleteFaceAvatarPhoto,
   getExpressionPackJob,
   getFaceAvatar,
+  getPostGenPolishJob,
   listFaceAvatars,
   previewYouTubeImport,
   regenerateExpressionSlot,
   reorderFaceAvatarPhotos,
   startExpressionPack,
+  startPostGenPolish,
   updateFaceAvatar,
   updateFaceAvatarPhoto,
 } from './face-avatar.controller';
@@ -37,6 +39,17 @@ router.use((_req, res, next) => {
   res.set('Vary', 'Authorization, Cookie');
   next();
 });
+
+// Post-gen AI Studio Passes (session-only; declared BEFORE /:id to prevent route shadowing)
+router.post(
+  '/postgen-polish',
+  authenticateToken,
+  userUploadRateLimit,
+  (req, res) => startPostGenPolish(req as AuthRequest, res)
+);
+router.get('/postgen-polish/:jobId', authenticateToken, (req, res) =>
+  getPostGenPolishJob(req as unknown as AuthRequest, res)
+);
 
 // Read routes opt into API key `thumbnails:read` scope (for CLI `avatars list` & `--avatar <name>`)
 router.get('/', authenticateWithScope('thumbnails:read'), (req, res) =>

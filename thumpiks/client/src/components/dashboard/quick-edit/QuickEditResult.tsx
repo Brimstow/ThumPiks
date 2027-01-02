@@ -1390,8 +1390,10 @@ const QuickEditResult: React.FC<QuickEditResultProps> = ({
         avatarId={selectedAvatar?.id ?? null}
         title="Face Polish · Quick Edit"
         onOpenChange={setShowFacePolish}
-        onApply={({ dataUrl, recipe, targetFace }) => {
-          if (!unpolishedImageUrl && resultImageUrl) {
+        onApply={({ dataUrl, recipe, targetFace, appliedAiPassUrl }) => {
+          if (appliedAiPassUrl) {
+            setUnpolishedImageUrl(appliedAiPassUrl);
+          } else if (!unpolishedImageUrl && resultImageUrl) {
             setUnpolishedImageUrl(resultImageUrl);
           }
           setLastPolishRecipe(recipe);

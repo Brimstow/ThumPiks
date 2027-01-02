@@ -157,4 +157,113 @@ describe('OpenRouterAIService - Dedicated /api/v1/images API', () => {
     const [endpoint] = mockFetch.mock.calls[0]!;
     expect(endpoint).toBe('https://openrouter.ai/api/v1/chat/completions');
   });
+
+  it('supports single-string editImage backward compatibility on POST /images', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeDedicatedImageResponse('c2luZ2xl', 'image/png', 0.02)
+    );
+
+    const urls = await service.editImage(
+      'data:image/png;base64,Y3JvcA==',
+      'Restore skin texture',
+      {
+        model: 'bytedance-seed/seedream-5-5',
+        aspectRatio: '1:1',
+        imageSize: '1K',
+      }
+    );
+
+    expect(urls).toEqual(['data:image/png;base64,c2luZ2xl']);
+    const body = JSON.parse(mockFetch.mock.calls[0]![1]!.body as string);
+    expect(body.input_references).toEqual([
+      {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,Y3JvcA==' },
+      },
+    ]);
+  });
+
+  it('preserves positional ordering for multi-reference editImage (expression swap)', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeDedicatedImageResponse('c3dhcA==', 'image/png', 0.04)
+    );
+
+    const urls = await service.editImage(
+      ['data:image/png;base64,Y3JvcA==', 'data:image/png;base64,ZXhwcg=='],
+      'Transfer expression from Image 2 onto Image 1',
+      {
+        model: 'google/gemini-nano-banana-3',
+        aspectRatio: '1:1',
+        imageSize: '1K',
+      }
+    );
+
+    expect(urls).toEqual(['data:image/png;base64,c3dhcA==']);
+    const body = JSON.parse(mockFetch.mock.calls[0]![1]!.body as string);
+    expect(body.input_references).toEqual([
+      {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,Y3JvcA==' },
+      },
+      {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,ZXhwcg==' },
+      },
+    ]);
+  });
+
+  it('preserves positional ordering on chat-completions fallback for multi-reference editImage', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: jest.fn().mockReturnValue(null) },
+      json: jest.fn().mockResolvedValue({
+        choices: [
+          {
+            message: {
+              images: [
+                { image_url: { url: 'data:image/png;base64,bGVnYWN5Mg==' } },
+              ],
+            },
+          },
+        ],
+      }),
+      text: jest.fn().mockResolvedValue(''),
+    } as any);
+
+    await service.editImage(
+      ['https://cdn.example.com/crop.png', 'ZXhwcg=='],
+      'Transfer expression',
+      {
+        model: 'google/gemini-2.5-flash-image',
+        aspectRatio: '1:1',
+        imageSize: '1K',
+      }
+    );
+
+    const body = JSON.parse(mockFetch.mock.calls[0]![1]!.body as string);
+    expect(body.messages[0].content).toEqual([
+      {
+        type: 'image_url',
+        image_url: { url: 'https://cdn.example.com/crop.png' },
+      },
+      {
+        type: 'image_url',
+        image_url: { url: 'data:image/png;base64,ZXhwcg==' },
+      },
+      { type: 'text', text: 'Transfer expression' },
+    ]);
+  });
+
+  it('rejects empty array or >4 images in editImage', async () => {
+    await expect(service.editImage([], 'Prompt')).rejects.toThrow(
+      'Source image is required'
+    );
+    await expect(
+      service.editImage(['a', 'b', 'c', 'd', 'e'], 'Prompt')
+    ).rejects.toThrow('At most 4 reference images');
+    await expect(service.editImage(['a', '   '], 'Prompt')).rejects.toThrow(
+      'non-empty string'
+    );
+  });
 });
