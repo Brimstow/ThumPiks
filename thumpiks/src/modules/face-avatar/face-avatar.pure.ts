@@ -1,6 +1,7 @@
 import {
   CUSTOM_EXPRESSION_MAX_LEN,
   CUSTOM_LABEL_MAX_LEN,
+  FaceAvatarLimitError,
   FaceAvatarValidationError,
   MAX_IMAGE_DIMENSION_PX,
   MIN_CROP_PX,
@@ -181,6 +182,21 @@ export function normalizeTraitMode(
     return 'remove';
   }
   return 'auto';
+}
+
+export function assertPhotoCapNotReached(
+  currentCount: number,
+  entitlements: { maxPhotosPerAvatar: number; tier: string }
+): void {
+  if (
+    entitlements.maxPhotosPerAvatar !== -1 &&
+    currentCount >= entitlements.maxPhotosPerAvatar
+  ) {
+    throw new FaceAvatarLimitError(
+      `This avatar already has the maximum of ${entitlements.maxPhotosPerAvatar} photo(s) for your ${entitlements.tier} plan.`,
+      'AVATAR_PHOTO_LIMIT_REACHED'
+    );
+  }
 }
 
 export function isPhotoInReferencePool(

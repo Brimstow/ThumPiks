@@ -35,6 +35,14 @@ import {
   buildFaceUploadWarnings,
 } from '../user-asset';
 import {
+  buildAvatarSlugMap,
+  findMatchingSavedPhotoForModifiers,
+  resolveAvatarModifierOverrides,
+  type AvatarModifierToken,
+} from './avatar-chain.pure';
+import {
+  assertPhotoCapNotReached,
+  isPhotoActiveReference,
   isPhotoInReferencePool,
   recipeToPromptDirectives,
   sanitizeCustomLabel,
@@ -319,21 +327,6 @@ function toFaceAvatarUploadError(err: unknown): FaceAvatarError {
     classified.statusCode,
     classified.code
   );
-}
-
-function assertPhotoCapNotReached(
-  currentCount: number,
-  entitlements: FaceAvatarEntitlements
-): void {
-  if (
-    entitlements.maxPhotosPerAvatar !== -1 &&
-    currentCount >= entitlements.maxPhotosPerAvatar
-  ) {
-    throw new FaceAvatarLimitError(
-      `This avatar already has the maximum of ${entitlements.maxPhotosPerAvatar} photo(s) for your ${entitlements.tier} plan.`,
-      'AVATAR_PHOTO_LIMIT_REACHED'
-    );
-  }
 }
 
 function collectAvatarPublicIds(photos: readonly FaceAvatarPhoto[]): string[] {
@@ -1366,11 +1359,51 @@ export class FaceAvatarService {
     return faceDataUris;
   }
 
+  async resolveSinglePhotoDataUri(
+    userId: string,
+    avatarId: string,
+    photoId: string
+  ): Promise<string> {
+    const repo = this.getRepository();
+    const photo = await repo.findPhotoTripleBound(photoId, avatarId, userId);
+    if (!photo) {
+      throw new FaceAvatarNotFoundError('Face avatar photo not found');
+    }
+    const rawUrl = photo.bakedUrl?.trim() || photo.rawUrl.trim();
+    const validatedUrl = this.validateCloudinarySourceUrl(rawUrl);
+    const uris = await this.fetchPhotosAsDataUris(userId, avatarId, [
+      { photoId: photo.id, url: validatedUrl },
+    ]);
+    const first = uris[0];
+    if (!first) {
+      throw new FaceAvatarValidationError(
+        'Could not load source avatar photo.',
+        'AVATAR_PHOTO_UNAVAILABLE'
+      );
+    }
+    return first;
+  }
+
+  async findAvatarBySlugForUser(
+    userId: string,
+    slug: string
+  ): Promise<FaceAvatarWithPhotos | null> {
+    const normalizedSlug = slug.trim().toLowerCase();
+    if (normalizedSlug.length === 0) return null;
+    const avatars = await this.listAvatars(userId);
+    const slugged = buildAvatarSlugMap(avatars);
+    return slugged.find(a => a.slug === normalizedSlug) ?? null;
+  }
+
   async resolveAvatarForGeneration(
     userId: string,
     avatarId: string,
     expression?: ExpressionTag,
-    maxPhotos = DEFAULT_MAX_GENERATION_PHOTOS
+    maxPhotos = DEFAULT_MAX_GENERATION_PHOTOS,
+    options?: {
+      photoId?: string | undefined;
+      modifiers?: readonly AvatarModifierToken[] | undefined;
+    }
   ): Promise<ResolvedAvatarForGeneration> {
     const avatar = await this.getAvatarById(userId, avatarId);
     if (avatar.photos.length === 0) {
@@ -1380,19 +1413,99 @@ export class FaceAvatarService {
       );
     }
 
-    const selected = selectBestAvatarPhotos(
-      avatar.photos,
-      expression,
-      maxPhotos
+    const baseTraits = parsePreserveTraits(avatar.preserveTraitsJson);
+    const modifiers = options?.modifiers ?? [];
+    const overrides =
+      modifiers.length > 0
+        ? resolveAvatarModifierOverrides(baseTraits, modifiers)
+        : null;
+    const effectiveTraits = overrides ? overrides.effectiveTraits : baseTraits;
+    const effectiveExpression = overrides?.expressionOverride ?? expression;
+    const effectiveLimit = Math.max(
+      1,
+      Math.min(DEFAULT_MAX_GENERATION_PHOTOS, Math.floor(maxPhotos))
     );
-    if (selected.length === 0) {
+
+    const resolveUrl = (photo: FaceAvatarPhoto): string =>
+      photo.bakedUrl?.trim() || photo.rawUrl.trim();
+
+    let pickedPhotos: Array<{ id: string; url: string }> = [];
+
+    if (options?.photoId) {
+      const explicit = avatar.photos.find(p => p.id === options.photoId);
+      if (!explicit) {
+        throw new FaceAvatarNotFoundError('Selected avatar photo not found');
+      }
+      if (
+        explicit.sourceType === 'photo_variant' ||
+        overrides?.hasAppearanceOverride
+      ) {
+        // Anti-bleed: single-ref lock when using a variant or overriding appearance traits
+        pickedPhotos = [{ id: explicit.id, url: resolveUrl(explicit) }];
+      } else {
+        pickedPhotos = [{ id: explicit.id, url: resolveUrl(explicit) }];
+        if (effectiveLimit > 1) {
+          const extras = selectBestAvatarPhotos(
+            avatar.photos.filter(p => p.id !== explicit.id),
+            effectiveExpression,
+            effectiveLimit - 1
+          );
+          for (const extra of extras) {
+            pickedPhotos.push({ id: extra.id, url: extra.url });
+          }
+        }
+      }
+    } else if (modifiers.length > 0) {
+      const matched = findMatchingSavedPhotoForModifiers(
+        avatar.photos,
+        modifiers,
+        effectiveExpression
+      );
+      if (matched?.matchKind === 'variant') {
+        pickedPhotos = [
+          { id: matched.photo.id, url: resolveUrl(matched.photo) },
+        ];
+      } else if (matched?.matchKind === 'expression') {
+        pickedPhotos = [
+          { id: matched.photo.id, url: resolveUrl(matched.photo) },
+        ];
+        if (!overrides?.hasAppearanceOverride && effectiveLimit > 1) {
+          const extras = selectBestAvatarPhotos(
+            avatar.photos.filter(p => p.id !== matched.photo.id),
+            effectiveExpression,
+            effectiveLimit - 1
+          );
+          for (const extra of extras) {
+            pickedPhotos.push({ id: extra.id, url: extra.url });
+          }
+        }
+      } else {
+        const cap = overrides?.hasAppearanceOverride ? 1 : effectiveLimit;
+        pickedPhotos = selectBestAvatarPhotos(
+          avatar.photos,
+          effectiveExpression,
+          cap
+        ).map(p => ({ id: p.id, url: p.url }));
+      }
+    } else {
+      pickedPhotos = selectBestAvatarPhotos(
+        avatar.photos,
+        effectiveExpression,
+        effectiveLimit
+      ).map(p => ({ id: p.id, url: p.url }));
+    }
+
+    if (pickedPhotos.length === 0) {
+      const hasAnyActive = avatar.photos.some(p => isPhotoActiveReference(p));
       throw new FaceAvatarValidationError(
-        'Enable at least one active photo in your Avatar Reference Pool before generating.',
+        hasAnyActive
+          ? 'Selected face avatar has no usable photos.'
+          : 'Enable at least one active photo in your Avatar Reference Pool before generating.',
         'NO_ACTIVE_REFERENCE_PHOTOS'
       );
     }
 
-    const validatedEntries = selected.map(photo => ({
+    const validatedEntries = pickedPhotos.map(photo => ({
       photoId: photo.id,
       url: this.validateCloudinarySourceUrl(photo.url),
     }));
@@ -1407,10 +1520,10 @@ export class FaceAvatarService {
     )
       ? avatar.framingPreset
       : '85mm_portrait';
-    const promptDirectives = recipeToPromptDirectives(
-      framingPreset,
-      parsePreserveTraits(avatar.preserveTraitsJson)
-    );
+    const promptDirectives = [
+      ...recipeToPromptDirectives(framingPreset, effectiveTraits),
+      ...(overrides?.modifierDirectives ?? []),
+    ];
 
     return { avatarId: avatar.id, faceDataUris, promptDirectives };
   }

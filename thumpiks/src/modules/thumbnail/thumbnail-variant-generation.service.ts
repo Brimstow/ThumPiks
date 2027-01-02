@@ -107,7 +107,12 @@ import {
   FaceAvatarError,
   FaceAvatarValidationError,
   getFaceAvatarService,
+  isValidAvatarModifier,
   isValidExpressionTag,
+  parseAvatarChainInPrompt,
+  reduceModifierTokens,
+  spliceAvatarChainForGeneration,
+  type AvatarModifierToken,
   type ExpressionTag,
   type ResolvedAvatarForGeneration,
 } from '../face-avatar';
@@ -126,6 +131,8 @@ export interface GenerateVariantAssetsInput {
   faceAssetIds?: unknown;
   brandPhotoIds?: unknown;
   avatarId?: unknown;
+  avatarPhotoId?: unknown;
+  avatarModifiers?: unknown;
   expression?: unknown;
   logo?: unknown;
   logoAssetId?: unknown;
@@ -139,6 +146,8 @@ export interface ValidatedVariantAssets {
   faceAssetIds?: string[];
   brandPhotoIds?: string[];
   avatarId?: string;
+  avatarPhotoId?: string;
+  avatarModifiers?: AvatarModifierToken[];
   expression?: ExpressionTag;
   logo?: string;
   logoAssetId?: string;
@@ -262,7 +271,11 @@ export interface GenerateVariantsDeps {
     userId: string,
     avatarId: string,
     expression?: ExpressionTag,
-    maxPhotos?: number
+    maxPhotos?: number,
+    options?: {
+      photoId?: string | undefined;
+      modifiers?: readonly AvatarModifierToken[] | undefined;
+    }
   ) => Promise<ResolvedAvatarForGeneration>;
   unitCost?: number;
   idempotencyKey?: string;
@@ -478,6 +491,37 @@ function parseOptionalAvatarId(
   return raw;
 }
 
+function parseOptionalAvatarModifiers(
+  raw: unknown,
+  avatarId: string | undefined
+): AvatarModifierToken[] | undefined | GenerateVariantsResult {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    return invalidAssetsError('assets.avatarModifiers must be an array');
+  }
+  if (raw.length > 8) {
+    return invalidAssetsError(
+      'assets.avatarModifiers may contain at most 8 entries'
+    );
+  }
+  const mods: AvatarModifierToken[] = [];
+  for (const entry of raw) {
+    if (!isValidAvatarModifier(entry)) {
+      return invalidAssetsError(`Invalid avatar modifier: ${String(entry)}`);
+    }
+    mods.push(entry);
+  }
+  const reducedMods = reduceModifierTokens(mods).modifiers;
+  if (reducedMods.length > 0 && !avatarId) {
+    return invalidAssetsError(
+      'assets.avatarModifiers requires assets.avatarId'
+    );
+  }
+  return reducedMods.length > 0 ? reducedMods : undefined;
+}
+
 function parseOptionalExpression(
   raw: unknown,
   avatarId: string | undefined
@@ -648,6 +692,8 @@ function assembleValidatedAssets(params: {
   faceAssetIds: string[];
   brandPhotoIds: string[];
   avatarId?: string;
+  avatarPhotoId?: string;
+  avatarModifiers?: AvatarModifierToken[];
   expression?: ExpressionTag;
   logo?: string;
   logoAssetId?: string;
@@ -664,6 +710,10 @@ function assembleValidatedAssets(params: {
       ? { brandPhotoIds: params.brandPhotoIds }
       : {}),
     ...(params.avatarId ? { avatarId: params.avatarId } : {}),
+    ...(params.avatarPhotoId ? { avatarPhotoId: params.avatarPhotoId } : {}),
+    ...(params.avatarModifiers?.length
+      ? { avatarModifiers: params.avatarModifiers }
+      : {}),
     ...(params.expression ? { expression: params.expression } : {}),
     ...(params.logo ? { logo: params.logo } : {}),
     ...(params.logoAssetId ? { logoAssetId: params.logoAssetId } : {}),
@@ -694,6 +744,21 @@ function validateVariantAssets(
 
   const avatarId = parseOptionalAvatarId(input.avatarId);
   if (isErrorResult(avatarId)) return avatarId;
+
+  const avatarPhotoId = parseOptionalAssetId(
+    input.avatarPhotoId,
+    'assets.avatarPhotoId'
+  );
+  if (isErrorResult(avatarPhotoId)) return avatarPhotoId;
+  if (avatarPhotoId && !avatarId) {
+    return invalidAssetsError('assets.avatarPhotoId requires assets.avatarId');
+  }
+
+  const avatarModifiers = parseOptionalAvatarModifiers(
+    input.avatarModifiers,
+    avatarId
+  );
+  if (isErrorResult(avatarModifiers)) return avatarModifiers;
 
   const expression = parseOptionalExpression(input.expression, avatarId);
   if (isErrorResult(expression)) return expression;
@@ -759,6 +824,8 @@ function validateVariantAssets(
     faceAssetIds: savedCheck.faceAssetIds,
     brandPhotoIds: savedCheck.brandPhotoIds,
     ...(avatarId ? { avatarId } : {}),
+    ...(avatarPhotoId ? { avatarPhotoId } : {}),
+    ...(avatarModifiers ? { avatarModifiers } : {}),
     ...(expression ? { expression } : {}),
     ...(logo ? { logo } : {}),
     ...(savedCheck.logoAssetId ? { logoAssetId: savedCheck.logoAssetId } : {}),
@@ -1015,6 +1082,10 @@ function buildAssetFingerprint(
       ? { brandPhotoIds: assets.brandPhotoIds }
       : {}),
     ...(assets.avatarId ? { avatarId: assets.avatarId } : {}),
+    ...(assets.avatarPhotoId ? { avatarPhotoId: assets.avatarPhotoId } : {}),
+    ...(assets.avatarModifiers?.length
+      ? { avatarModifiers: assets.avatarModifiers }
+      : {}),
     ...(assets.expression ? { expression: assets.expression } : {}),
     logo: assets.logo ? sha256Short(assets.logo) : null,
     ...(assets.logoAssetId ? { logoAssetId: assets.logoAssetId } : {}),
@@ -1307,6 +1378,7 @@ async function resolveBufferFromRawImage(
 
 interface ResolvedBatchAssets {
   faceDataUris: string[];
+  avatarStartIndex?: number;
   avatarPromptDirectives?: string[];
   logo?: NormalizedUploadedAsset;
   screenshot?: NormalizedUploadedAsset;
@@ -1400,14 +1472,43 @@ async function applyAvatarAsset(
   }
   const resolveAvatar =
     deps.resolveAvatar ??
-    ((uid: string, aid: string, expr?: ExpressionTag, max?: number) =>
-      getFaceAvatarService().resolveAvatarForGeneration(uid, aid, expr, max));
-  const resolvedAvatar = await resolveAvatar(
-    userId,
-    assets.avatarId,
-    assets.expression,
-    remainingAvatarSlots
-  );
+    ((
+      uid: string,
+      aid: string,
+      expr?: ExpressionTag,
+      max?: number,
+      opts?: {
+        photoId?: string | undefined;
+        modifiers?: readonly AvatarModifierToken[] | undefined;
+      }
+    ) =>
+      getFaceAvatarService().resolveAvatarForGeneration(
+        uid,
+        aid,
+        expr,
+        max,
+        opts
+      ));
+  const hasResolveOpts =
+    Boolean(assets.avatarPhotoId) ||
+    Boolean(assets.avatarModifiers && assets.avatarModifiers.length > 0);
+  const resolvedAvatar = hasResolveOpts
+    ? await resolveAvatar(
+        userId,
+        assets.avatarId,
+        assets.expression,
+        remainingAvatarSlots,
+        {
+          photoId: assets.avatarPhotoId,
+          modifiers: assets.avatarModifiers,
+        }
+      )
+    : await resolveAvatar(
+        userId,
+        assets.avatarId,
+        assets.expression,
+        remainingAvatarSlots
+      );
   const usableFaceUris = resolvedAvatar.faceDataUris
     .filter(uri => typeof uri === 'string' && uri.trim().length > 0)
     .slice(0, remainingAvatarSlots);
@@ -1417,6 +1518,7 @@ async function applyAvatarAsset(
       'AVATAR_EMPTY'
     );
   }
+  out.avatarStartIndex = out.faceDataUris.length + 1;
   for (const faceUri of usableFaceUris) {
     out.faceDataUris.push(faceUri);
   }
@@ -2084,12 +2186,53 @@ export async function generateThumbnailVariants(
       projectId = projectLookup.projectId;
     }
 
+    // 3a. Parse optional inline `@slug(param1, param2)` chain from prompt
+    let promptForGeneration = validated.prompt;
+    let effectiveAssets = validated.assets;
+    let matchedInlineChain: ReturnType<typeof parseAvatarChainInPrompt> = null;
+    const rawInlineChain = parseAvatarChainInPrompt(validated.prompt);
+    if (rawInlineChain) {
+      let resolvedChain = rawInlineChain;
+      if (!effectiveAssets?.avatarId && !deps.resolveAvatar) {
+        try {
+          const userAvatars = await getFaceAvatarService().listAvatars(userId);
+          resolvedChain =
+            parseAvatarChainInPrompt(validated.prompt, userAvatars) ??
+            rawInlineChain;
+        } catch {
+          // Leave rawInlineChain unresolved; fallback strips stray syntax cleanly
+        }
+      } else if (effectiveAssets?.avatarId) {
+        resolvedChain = {
+          ...rawInlineChain,
+          avatarId: effectiveAssets.avatarId,
+        };
+      }
+
+      if (resolvedChain.avatarId) {
+        matchedInlineChain = resolvedChain;
+        // Merge explicit picker modifiers + inline chain modifiers with last-wins per-axis reduction
+        const mergedMods = reduceModifierTokens([
+          ...(effectiveAssets?.avatarModifiers ?? []),
+          ...resolvedChain.modifiers,
+        ]).modifiers;
+        const nextExpression =
+          resolvedChain.expression ?? effectiveAssets?.expression;
+        effectiveAssets = {
+          ...(effectiveAssets ?? { faces: [] }),
+          avatarId: resolvedChain.avatarId,
+          ...(nextExpression ? { expression: nextExpression } : {}),
+          ...(mergedMods.length > 0 ? { avatarModifiers: mergedMods } : {}),
+        };
+      }
+    }
+
     // 3b. Validate & normalize typed reference assets BEFORE deducting credits
-    if (validated.assets) {
+    if (effectiveAssets) {
       try {
         resolvedAssets = await resolveTypedAssets(
           userId,
-          validated.assets,
+          effectiveAssets,
           deps
         );
       } catch (assetErr) {
@@ -2114,6 +2257,25 @@ export async function generateThumbnailVariants(
           return errorResult(HTTP_BAD_REQUEST, assetErr.code, assetErr.message);
         }
         throw assetErr;
+      }
+    }
+
+    if (rawInlineChain) {
+      if (matchedInlineChain) {
+        const avatarRefIndex = resolvedAssets.avatarStartIndex ?? 1;
+        promptForGeneration = spliceAvatarChainForGeneration(
+          validated.prompt,
+          matchedInlineChain,
+          `the person from Reference Image ${avatarRefIndex}`
+        );
+      } else {
+        promptForGeneration = spliceAvatarChainForGeneration(
+          validated.prompt,
+          null
+        );
+      }
+      if (promptForGeneration.trim().length === 0) {
+        promptForGeneration = 'Eye-catching YouTube creator thumbnail portrait';
       }
     }
 
@@ -2162,7 +2324,7 @@ export async function generateThumbnailVariants(
     }
 
     enrichedPrompt = buildEnrichedPrompt(
-      validated.prompt,
+      promptForGeneration,
       brandContext,
       resolvedAssets.avatarPromptDirectives
     );

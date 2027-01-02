@@ -14,11 +14,19 @@ import {
   type SavedAssetSelection,
 } from '../features/user-assets';
 import {
+  AvatarPromptHelperBar,
   AvatarSelectorModal,
   EXPRESSION_LABELS,
   EXPRESSION_TAGS,
+  listFaceAvatars,
+  patchPromptAvatarToken,
+  removeAvatarTokenFromPrompt,
+  toAvatarSlug,
+  useAvatarPromptChain,
+  type AvatarModifierToken,
   type AvatarSelectionSummary,
   type ExpressionTag,
+  type FaceAvatarRecord,
 } from '../features/face-avatar';
 import { isImeComposing } from '../utils/keyboardGuards';
 import { trapFocusKeyDown } from '../utils/focusTrap';
@@ -35,6 +43,8 @@ export interface CreateThumbnailLayeredOptions {
     faceAssetIds?: string[];
     brandPhotoIds?: string[];
     avatarId?: string;
+    avatarPhotoId?: string;
+    avatarModifiers?: AvatarModifierToken[];
     expression?: ExpressionTag;
     logo?: string;
     logoAssetId?: string;
@@ -74,6 +84,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   const [faces, setFaces] = useState<PreparedImageAsset[]>([]);
   const [savedFaces, setSavedFaces] = useState<SavedAssetSelection[]>([]);
   const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(null);
+  const [availableAvatars, setAvailableAvatars] = useState<FaceAvatarRecord[]>([]);
   const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
   const [logo, setLogo] = useState<PreparedImageAsset | null>(null);
   const [savedLogo, setSavedLogo] = useState<SavedAssetSelection | null>(null);
@@ -114,6 +125,50 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
   useEffect(() => {
     hasAvatarRef.current = selectedAvatar !== null;
   }, [selectedAvatar]);
+
+  const avatarsLoadedRef = useRef(false);
+  const avatarsFetchingRef = useRef(false);
+  const avatarsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      avatarsAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      !prompt.includes('@') ||
+      avatarsLoadedRef.current ||
+      avatarsFetchingRef.current
+    ) {
+      return;
+    }
+    avatarsFetchingRef.current = true;
+    const controller = new AbortController();
+    avatarsAbortRef.current = controller;
+    void Promise.resolve(listFaceAvatars({ signal: controller.signal }))
+      .then(list => {
+        if (controller.signal.aborted) return;
+        if (Array.isArray(list)) {
+          setAvailableAvatars(list);
+          avatarsLoadedRef.current = true;
+        }
+      })
+      .catch(() => {
+        // Leave avatarsLoadedRef false so a later prompt edit can retry after transient errors
+      })
+      .finally(() => {
+        avatarsFetchingRef.current = false;
+      });
+  }, [prompt]);
+
+  const avatarChain = useAvatarPromptChain({
+    prompt,
+    setPrompt,
+    avatars: availableAvatars,
+    textareaRef: promptRef,
+  });
 
   useEffect(() => {
     previousFocusRef.current =
@@ -281,8 +336,34 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
       if (brandPhotoIds.length > 0) assetsPayload.brandPhotoIds = brandPhotoIds;
       if (selectedAvatar) {
         assetsPayload.avatarId = selectedAvatar.id;
-        if (selectedAvatar.expression) {
-          assetsPayload.expression = selectedAvatar.expression;
+        if (selectedAvatar.photoId) {
+          assetsPayload.avatarPhotoId = selectedAvatar.photoId;
+        }
+        const inlineOwnsParams =
+          avatarChain.parsedChain?.avatarId === selectedAvatar.id &&
+          avatarChain.parsedChain.rawToken.includes('(');
+        if (inlineOwnsParams && avatarChain.parsedChain) {
+          if (avatarChain.parsedChain.expression) {
+            assetsPayload.expression = avatarChain.parsedChain.expression;
+          }
+          if (avatarChain.parsedChain.modifiers.length > 0) {
+            assetsPayload.avatarModifiers = avatarChain.parsedChain.modifiers;
+          }
+        } else {
+          if (selectedAvatar.expression) {
+            assetsPayload.expression = selectedAvatar.expression;
+          }
+          if (selectedAvatar.modifiers && selectedAvatar.modifiers.length > 0) {
+            assetsPayload.avatarModifiers = selectedAvatar.modifiers;
+          }
+        }
+      } else if (avatarChain.parsedChain?.avatarId) {
+        assetsPayload.avatarId = avatarChain.parsedChain.avatarId;
+        if (avatarChain.parsedChain.expression) {
+          assetsPayload.expression = avatarChain.parsedChain.expression;
+        }
+        if (avatarChain.parsedChain.modifiers.length > 0) {
+          assetsPayload.avatarModifiers = avatarChain.parsedChain.modifiers;
         }
       }
       if (layered) {
@@ -367,6 +448,32 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
     setAssetError(null);
     hasAvatarRef.current = next !== null;
     setSelectedAvatar(next);
+    if (next) {
+      const hasExplicitMods = Boolean(next.modifiers && next.modifiers.length > 0);
+      if (hasExplicitMods || avatarChain.parsedChain) {
+        const slug = toAvatarSlug(next.name);
+        const nextMods: AvatarModifierToken[] = [
+          ...(next.modifiers ?? []),
+          ...(next.expression &&
+          next.expression !== 'neutral' &&
+          next.expression !== 'custom' &&
+          !(next.modifiers ?? []).includes(
+            next.expression as AvatarModifierToken
+          )
+            ? [next.expression as AvatarModifierToken]
+            : []),
+        ];
+        const patched = patchPromptAvatarToken(
+          prompt,
+          slug,
+          nextMods,
+          availableAvatars
+        );
+        setPrompt(patched.prompt);
+      }
+    } else if (avatarChain.parsedChain) {
+      setPrompt(removeAvatarTokenFromPrompt(prompt, availableAvatars));
+    }
   };
 
   return (
@@ -438,8 +545,17 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 ref={promptRef}
                 id="prompt"
                 value={prompt}
-                onChange={e => handlePromptChange(e.target.value)}
-                placeholder="Describe your video or paste a YouTube link for inspiration..."
+                onChange={e => {
+                  handlePromptChange(e.target.value);
+                  avatarChain.syncCaretFromTarget(e.target);
+                }}
+                onKeyDown={avatarChain.handleKeyDown}
+                onSelect={avatarChain.handleSelectOrClick}
+                onClick={avatarChain.handleSelectOrClick}
+                onCompositionStart={avatarChain.handleCompositionStart}
+                onCompositionEnd={avatarChain.handleCompositionEnd}
+                {...avatarChain.textareaAriaProps}
+                placeholder="Describe your video or type @avatar(clean-shaven, glasses)..."
                 maxLength={1000}
                 className={`w-full px-3 py-2 border ${
                   theme === 'dark'
@@ -448,6 +564,38 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                 } rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500`}
                 rows={3}
                 required
+              />
+              <AvatarPromptHelperBar
+                listboxId={avatarChain.listboxId}
+                isOpen={avatarChain.isOpen}
+                options={avatarChain.options}
+                activeIndex={avatarChain.activeIndex}
+                parsedChain={avatarChain.parsedChain}
+                defaultAvatarSlug={avatarChain.defaultAvatarSlug}
+                theme={theme}
+                onApplyOption={avatarChain.applyOption}
+                onRemoveModifier={mod => {
+                  avatarChain.removeModifier(mod);
+                  setSelectedAvatar(prev => {
+                    if (!prev) return null;
+                    const nextMods = prev.modifiers?.filter(m => m !== mod);
+                    return {
+                      ...prev,
+                      ...(nextMods && nextMods.length > 0
+                        ? { modifiers: nextMods }
+                        : { modifiers: undefined }),
+                      ...(prev.expression === mod
+                        ? { expression: undefined }
+                        : {}),
+                    };
+                  });
+                }}
+                onClearChain={() => {
+                  avatarChain.clearChain();
+                  handleSelectAvatar(null);
+                }}
+                onApplyTypoFix={avatarChain.applyTypoFix}
+                onHoverIndex={avatarChain.setActiveIndex}
               />
               <div
                 className={`mt-1 flex justify-between text-xs ${
@@ -561,10 +709,7 @@ const CreateThumbnail: React.FC<CreateThumbnailProps> = ({
                     <button
                       type="button"
                       aria-label={`Remove avatar ${selectedAvatar.name}`}
-                      onClick={() => {
-                        hasAvatarRef.current = false;
-                        setSelectedAvatar(null);
-                      }}
+                      onClick={() => handleSelectAvatar(null)}
                       className="hover:text-red-400"
                     >
                       <X className="w-3.5 h-3.5" />

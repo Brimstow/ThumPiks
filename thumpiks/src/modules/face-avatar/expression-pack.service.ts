@@ -30,9 +30,17 @@ import {
   type ExpressionPackSlot,
 } from './expression-pack.pure';
 import {
+  assertPhotoCapNotReached,
   isPhotoActiveReference,
   sanitizeExpressionCue,
 } from './face-avatar.pure';
+import {
+  buildPhotoVariantPrompt,
+  resolvePhotoVariantLabel,
+  screenCustomVariantCue,
+  type HairColorSwatch,
+  type PhotoVariantPreset,
+} from './photo-variant.pure';
 import { FaceAvatarRepository } from './face-avatar.repository';
 import type { ExpressionPackTier } from './schemas';
 import {
@@ -42,7 +50,10 @@ import {
   FaceAvatarNotFoundError,
   FaceAvatarValidationError,
   MAX_GALLERY_PHOTOS_PER_AVATAR,
+  type PhotoPool,
 } from './types';
+
+export type ExpressionJobKind = 'expression_pack' | 'photo_variant';
 
 export interface ExpressionJobStoredPayload {
   slots: ExpressionPackSlot[];
@@ -51,6 +62,10 @@ export interface ExpressionJobStoredPayload {
   slotCreditCost: number;
   replacePhotoId?: string | null;
   modelLabel?: string | null;
+  jobKind?: ExpressionJobKind;
+  sourcePhotoId?: string | null;
+  targetPool?: PhotoPool;
+  variantPrompt?: string | null;
 }
 
 export interface PublicExpressionPackJob {
@@ -116,6 +131,13 @@ export function parseStoredJobPayload(
     replacePhotoId:
       typeof raw.replacePhotoId === 'string' ? raw.replacePhotoId : null,
     modelLabel: typeof raw.modelLabel === 'string' ? raw.modelLabel : null,
+    jobKind:
+      raw.jobKind === 'photo_variant' ? 'photo_variant' : 'expression_pack',
+    sourcePhotoId:
+      typeof raw.sourcePhotoId === 'string' ? raw.sourcePhotoId : null,
+    targetPool: raw.targetPool === 'reference' ? 'reference' : 'gallery',
+    variantPrompt:
+      typeof raw.variantPrompt === 'string' ? raw.variantPrompt : null,
   };
 }
 
@@ -227,8 +249,13 @@ export class ExpressionPackService {
     idempotencyKey?: string | null;
     replacePhotoId?: string | null;
     description: string;
+    jobKind?: ExpressionJobKind;
+    sourcePhotoId?: string | null;
+    targetPool?: PhotoPool;
+    variantPrompt?: string | null;
   }): Promise<PublicExpressionPackJob> {
     const repo = this.getRepository();
+    const targetPool: PhotoPool = params.targetPool ?? 'gallery';
 
     if (params.idempotencyKey) {
       const existingByKey = await repo.findExpressionJobByIdempotencyKey(
@@ -240,14 +267,24 @@ export class ExpressionPackService {
       }
     }
 
+    const entitlements =
+      targetPool === 'reference'
+        ? await this.getEntitlements(params.userId)
+        : null;
+
     if (!params.replacePhotoId) {
-      const currentGalleryCount = await repo.countPhotosByAvatar(
+      const currentPoolCount = await repo.countPhotosByAvatar(
         params.avatarId,
         undefined,
-        'gallery'
+        targetPool
       );
-      if (
-        currentGalleryCount + params.slots.length >
+      if (targetPool === 'reference' && entitlements) {
+        assertPhotoCapNotReached(
+          currentPoolCount + params.slots.length - 1,
+          entitlements
+        );
+      } else if (
+        currentPoolCount + params.slots.length >
         MAX_GALLERY_PHOTOS_PER_AVATAR
       ) {
         throw new FaceAvatarLimitError(
@@ -287,19 +324,24 @@ export class ExpressionPackService {
           );
           if (active) {
             throw new FaceAvatarConflictError(
-              'You already have an expression pack running. Wait for it to finish before starting another.',
+              'You already have an expression or variant job running. Wait for it to finish before starting another.',
               'EXPRESSION_PACK_IN_PROGRESS'
             );
           }
 
           if (!params.replacePhotoId) {
-            const lockedGalleryCount = await repo.countPhotosByAvatar(
+            const lockedPoolCount = await repo.countPhotosByAvatar(
               params.avatarId,
               tx,
-              'gallery'
+              targetPool
             );
-            if (
-              lockedGalleryCount + initialSlots.length >
+            if (targetPool === 'reference' && entitlements) {
+              assertPhotoCapNotReached(
+                lockedPoolCount + initialSlots.length - 1,
+                entitlements
+              );
+            } else if (
+              lockedPoolCount + initialSlots.length >
               MAX_GALLERY_PHOTOS_PER_AVATAR
             ) {
               throw new FaceAvatarLimitError(
@@ -317,6 +359,14 @@ export class ExpressionPackService {
             modelLabel,
             ...(params.replacePhotoId
               ? { replacePhotoId: params.replacePhotoId }
+              : {}),
+            ...(params.jobKind ? { jobKind: params.jobKind } : {}),
+            ...(params.sourcePhotoId
+              ? { sourcePhotoId: params.sourcePhotoId }
+              : {}),
+            ...(targetPool === 'reference' ? { targetPool } : {}),
+            ...(params.variantPrompt
+              ? { variantPrompt: params.variantPrompt }
               : {}),
           };
 
@@ -466,6 +516,12 @@ export class ExpressionPackService {
         'INVALID_EXPRESSION_SLOT'
       );
     }
+    if (photo.sourceType === 'photo_variant') {
+      throw new FaceAvatarValidationError(
+        'Photo variants cannot be retried as expressions. Use Create Variant on the source photo instead.',
+        'INVALID_EXPRESSION_SLOT'
+      );
+    }
     const avatar = await repo.findByIdForUser(avatarId, userId);
     if (!avatar || !avatar.photos.some(p => isPhotoActiveReference(p))) {
       throw new FaceAvatarValidationError(
@@ -504,6 +560,70 @@ export class ExpressionPackService {
       idempotencyKey: options.idempotencyKey ?? null,
       replacePhotoId: photo.id,
       description: `Face Avatar Expression Retry (${photo.expression}, ${tier})`,
+    });
+  }
+
+  async startPhotoVariant(
+    userId: string,
+    avatarId: string,
+    photoId: string,
+    input: {
+      preset: PhotoVariantPreset;
+      hairColor?: HairColorSwatch | undefined;
+      customPrompt?: string | undefined;
+      customLabel?: string | undefined;
+      tier?: ExpressionPackTier | undefined;
+      targetPool?: PhotoPool | undefined;
+    },
+    idempotencyKey?: string | null
+  ): Promise<PublicExpressionPackJob> {
+    await this.assertStarterEntitlement(userId);
+    const repo = this.getRepository();
+    const photo = await repo.findPhotoTripleBound(photoId, avatarId, userId);
+    if (!photo) {
+      throw new FaceAvatarNotFoundError('Face avatar photo not found');
+    }
+
+    const variantPrompt = buildPhotoVariantPrompt({
+      preset: input.preset,
+      hairColor: input.hairColor,
+      customPrompt: input.customPrompt,
+      customLabel: input.customLabel,
+    });
+    const label = resolvePhotoVariantLabel({
+      preset: input.preset,
+      hairColor: input.hairColor,
+      customPrompt: input.customPrompt,
+      customLabel: input.customLabel,
+    });
+    const sanitizedCue =
+      input.preset === 'custom'
+        ? screenCustomVariantCue(input.customPrompt ?? '')
+        : null;
+
+    const slot: ExpressionPackSlot = {
+      expression: 'custom',
+      status: 'pending',
+      photoId: null,
+      error: null,
+      customLabel: label,
+      customPrompt: sanitizedCue,
+    };
+
+    const tier: ExpressionPackTier = input.tier ?? 'pro';
+    const targetPool: PhotoPool = input.targetPool ?? 'gallery';
+
+    return this.createAndEnqueueJob({
+      userId,
+      avatarId,
+      tier,
+      slots: [slot],
+      idempotencyKey: idempotencyKey ?? null,
+      description: `Avatar photo variant (${label}, ${tier})`,
+      jobKind: 'photo_variant',
+      sourcePhotoId: photoId,
+      targetPool,
+      variantPrompt,
     });
   }
 

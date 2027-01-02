@@ -48,6 +48,7 @@ export const PHOTO_SOURCE_TYPES = [
   'clipboard',
   'webcam',
   'expression_pack',
+  'photo_variant',
 ] as const;
 
 export type PhotoSourceType = (typeof PHOTO_SOURCE_TYPES)[number];
@@ -93,12 +94,73 @@ export interface FaceAvatarRecord {
   photos: FaceAvatarPhotoRecord[];
 }
 
+export const PHOTO_VARIANT_PRESETS = [
+  'clean_shaven',
+  'light_stubble',
+  'goatee',
+  'full_beard',
+  'hair_color',
+  'remove_glasses',
+  'add_glasses',
+  'remove_piercings',
+  'custom',
+] as const;
+
+export type PhotoVariantPreset = (typeof PHOTO_VARIANT_PRESETS)[number];
+
+export const HAIR_COLOR_SWATCHES = [
+  'blonde',
+  'jet_black',
+  'chestnut',
+  'copper_red',
+  'silver_gray',
+  'vivid_blue',
+] as const;
+
+export type HairColorSwatch = (typeof HAIR_COLOR_SWATCHES)[number];
+
+export interface CreatePhotoVariantInput {
+  preset: PhotoVariantPreset;
+  hairColor?: HairColorSwatch;
+  customPrompt?: string;
+  customLabel?: string;
+  tier?: ExpressionPackTier;
+  targetPool?: PhotoPool;
+}
+
+export const AVATAR_MODIFIER_TOKENS = [
+  'clean-shaven',
+  'stubble',
+  'goatee',
+  'full-beard',
+  'glasses',
+  'no-glasses',
+  'no-piercings',
+  'blonde-hair',
+  'black-hair',
+  'chestnut-hair',
+  'copper-hair',
+  'silver-hair',
+  'blue-hair',
+  'confident',
+  'excited',
+  'shocked',
+  'skeptical',
+  'serious',
+  'frustrated',
+] as const;
+
+export type AvatarModifierToken = (typeof AVATAR_MODIFIER_TOKENS)[number];
+
 export interface AvatarSelectionSummary {
   id: string;
   name: string;
   previewUrl: string | null;
   photoCount: number;
   expression?: ExpressionTag;
+  photoId?: string;
+  photoLabel?: string;
+  modifiers?: AvatarModifierToken[];
 }
 
 export interface YouTubeVideoPreview {

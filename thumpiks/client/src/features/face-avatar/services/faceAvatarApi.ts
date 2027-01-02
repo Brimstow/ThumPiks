@@ -10,6 +10,7 @@ import type {
   AttachAvatarPhotoResponse,
   CommitYouTubeVideoInput,
   CreateFaceAvatarInput,
+  CreatePhotoVariantInput,
   ExpressionPackJobRecord,
   ExpressionPackTier,
   ExpressionPackTierPricing,
@@ -523,6 +524,48 @@ export async function regenerateExpressionSlot(
   if (!body || !isExpressionPackJobRecord(body.job)) {
     throw new FaceAvatarApiError(
       'Received an invalid regenerate expression response.',
+      res.status
+    );
+  }
+  return body.job;
+}
+
+export async function createPhotoVariant(
+  avatarId: string,
+  photoId: string,
+  input: CreatePhotoVariantInput,
+  idempotencyKey?: string
+): Promise<ExpressionPackJobRecord> {
+  const payload: Record<string, unknown> = {
+    preset: input.preset,
+    tier: input.tier ?? 'pro',
+    targetPool: input.targetPool ?? 'gallery',
+  };
+  if (input.hairColor !== undefined) {
+    payload.hairColor = input.hairColor;
+  }
+  if (input.customPrompt !== undefined) {
+    payload.customPrompt = input.customPrompt;
+  }
+  if (input.customLabel !== undefined) {
+    payload.customLabel = input.customLabel;
+  }
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey;
+  }
+  const res = await authPost(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/photos/${encodeId(photoId)}/variants`,
+    payload,
+    Object.keys(headers).length > 0 ? { headers } : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to create photo variant.');
+  }
+  if (!body || !isExpressionPackJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid photo variant response.',
       res.status
     );
   }

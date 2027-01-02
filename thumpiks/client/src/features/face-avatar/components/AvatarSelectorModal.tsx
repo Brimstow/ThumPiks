@@ -10,19 +10,37 @@ import {
 } from 'lucide-react';
 import { trapFocusKeyDown } from '../../../utils/focusTrap';
 import { isImeComposing } from '../../../utils/keyboardGuards';
+import { toggleModifierExclusiveByAxis } from '../pure/avatarChain';
 import {
   EXPRESSION_LABELS,
   formatPhotoCount,
+  getPhotoExpressionLabel,
   getSafeAvatarPreviewUrl,
+  getSafePhotoUrl,
+  isReferencePoolPhoto,
 } from '../pure/display';
 import { getErrorMessage, isAbortError } from '../pure/intake';
 import { listFaceAvatars } from '../services/faceAvatarApi';
 import {
   EXPRESSION_TAGS,
+  type AvatarModifierToken,
   type AvatarSelectionSummary,
   type ExpressionTag,
   type FaceAvatarRecord,
 } from '../types';
+
+const QUICK_CHAIN_MODIFIERS: ReadonlyArray<{
+  token: AvatarModifierToken;
+  label: string;
+}> = [
+  { token: 'clean-shaven', label: 'Clean-Shaven' },
+  { token: 'stubble', label: 'Stubble' },
+  { token: 'goatee', label: 'Goatee' },
+  { token: 'full-beard', label: 'Full Beard' },
+  { token: 'glasses', label: 'Glasses' },
+  { token: 'no-glasses', label: 'No Glasses' },
+  { token: 'no-piercings', label: 'No Piercings' },
+];
 
 export interface AvatarSelectorModalProps {
   isOpen: boolean;
@@ -44,6 +62,12 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
   const [expression, setExpression] = useState<ExpressionTag | ''>(
     selectedAvatar?.expression ?? ''
   );
+  const [selectedPhotoId, setSelectedPhotoId] = useState<string | null>(
+    selectedAvatar?.photoId ?? null
+  );
+  const [selectedModifiers, setSelectedModifiers] = useState<
+    AvatarModifierToken[]
+  >(selectedAvatar?.modifiers ?? []);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -68,6 +92,8 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
     const initial = selectedAvatarRef.current;
     setPickedAvatarId(initial?.id ?? null);
     setExpression(initial?.expression ?? '');
+    setSelectedPhotoId(initial?.photoId ?? null);
+    setSelectedModifiers(initial?.modifiers ?? []);
 
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement
@@ -121,7 +147,7 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
         ) {
           return;
         }
-        setAvatars(list);
+        setAvatars(Array.isArray(list) ? list : []);
       } catch (err) {
         if (
           cancelled ||
@@ -182,12 +208,24 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
 
   const handleConfirm = () => {
     if (!pickedAvatar) return;
+    const pickedPhoto = selectedPhotoId
+      ? (pickedAvatar.photos.find(p => p.id === selectedPhotoId) ?? null)
+      : null;
+    const photoPreview = pickedPhoto ? getSafePhotoUrl(pickedPhoto) : null;
+    const photoLabel = pickedPhoto
+      ? getPhotoExpressionLabel(pickedPhoto)
+      : undefined;
     const summary: AvatarSelectionSummary = {
       id: pickedAvatar.id,
       name: pickedAvatar.name,
-      previewUrl: getSafeAvatarPreviewUrl(pickedAvatar),
+      previewUrl: photoPreview ?? getSafeAvatarPreviewUrl(pickedAvatar),
       photoCount: pickedAvatar.photos.length,
       ...(expression ? { expression } : {}),
+      ...(pickedPhoto ? { photoId: pickedPhoto.id } : {}),
+      ...(photoLabel ? { photoLabel } : {}),
+      ...(selectedModifiers.length > 0
+        ? { modifiers: selectedModifiers }
+        : {}),
     };
     onSelect(summary);
     onClose();
@@ -323,7 +361,13 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
                         type="button"
                         disabled={hasNoPhotos}
                         aria-pressed={isSelected}
-                        onClick={() => setPickedAvatarId(avatar.id)}
+                        onClick={() => {
+                          if (avatar.id !== pickedAvatarId) {
+                            setSelectedPhotoId(null);
+                            setSelectedModifiers([]);
+                          }
+                          setPickedAvatarId(avatar.id);
+                        }}
                         className="flex-1 flex flex-col text-left focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 disabled:cursor-not-allowed"
                       >
                         <div className="relative aspect-square w-full bg-gray-950 flex items-center justify-center overflow-hidden">
@@ -379,6 +423,98 @@ export const AvatarSelectorModal: React.FC<AvatarSelectorModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Saved Shots & Variants Strip */}
+              {pickedAvatar &&
+                pickedAvatar.photos.some(p => !isReferencePoolPhoto(p) || p.sourceType === 'photo_variant') && (
+                  <div className="pt-3 border-t border-gray-800 space-y-2">
+                    <p className="text-xs font-medium text-gray-300">
+                      Saved shot or variant (optional)
+                    </p>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      <button
+                        type="button"
+                        aria-pressed={selectedPhotoId === null}
+                        onClick={() => setSelectedPhotoId(null)}
+                        className={`flex-shrink-0 px-3 py-2 rounded-lg border text-[11px] font-medium transition-colors ${
+                          selectedPhotoId === null
+                            ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100'
+                            : 'border-gray-700 bg-gray-800 text-gray-300 hover:border-gray-500'
+                        }`}
+                      >
+                        Auto (Refs)
+                      </button>
+                      {pickedAvatar.photos
+                        .filter(
+                          p =>
+                            !isReferencePoolPhoto(p) ||
+                            p.sourceType === 'photo_variant'
+                        )
+                        .map(shot => {
+                          const shotUrl = getSafePhotoUrl(shot);
+                          const shotLabel = getPhotoExpressionLabel(shot);
+                          const active = selectedPhotoId === shot.id;
+                          return (
+                            <button
+                              key={shot.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setSelectedPhotoId(shot.id)}
+                              className={`flex-shrink-0 w-16 rounded-lg border overflow-hidden text-left transition-all ${
+                                active
+                                  ? 'border-indigo-400 ring-2 ring-indigo-500/40'
+                                  : 'border-gray-700 bg-gray-800 hover:border-gray-500'
+                              }`}
+                            >
+                              {shotUrl && (
+                                <img
+                                  src={shotUrl}
+                                  alt={shotLabel}
+                                  className="w-16 h-12 object-cover object-top"
+                                />
+                              )}
+                              <span className="block px-1 py-0.5 text-[10px] text-gray-200 truncate">
+                                {shotLabel}
+                              </span>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+
+              {/* Quick Chain Modifiers */}
+              {pickedAvatar && (
+                <div className="pt-3 border-t border-gray-800 space-y-2">
+                  <p className="text-xs font-medium text-gray-300">
+                    Appearance chain overrides (optional)
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_CHAIN_MODIFIERS.map(item => {
+                      const active = selectedModifiers.includes(item.token);
+                      return (
+                        <button
+                          key={item.token}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setSelectedModifiers(prev =>
+                              toggleModifierExclusiveByAxis(prev, item.token)
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            active
+                              ? 'bg-indigo-600 border-indigo-400 text-white'
+                              : 'bg-gray-800 border-gray-700 text-gray-300 hover:border-gray-500'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Expression Selector */}
               <div className="pt-3 border-t border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">

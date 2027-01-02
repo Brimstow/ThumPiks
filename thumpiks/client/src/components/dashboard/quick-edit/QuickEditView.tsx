@@ -16,8 +16,10 @@ import type { SavedAssetSelection } from '../../../features/user-assets';
 import {
   getSafeAvatarPreviewUrl,
   listFaceAvatars,
+  parseAvatarChainInPrompt,
   type AvatarSelectionSummary,
   type ExpressionTag,
+  type FaceAvatarRecord,
 } from '../../../features/face-avatar';
 import RecreateBetterModal from '../../ui/RecreateBetterModal';
 import { useSaveThumbnail } from '../../../hooks/useSaveThumbnail';
@@ -68,6 +70,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
   const [selectedAvatar, setSelectedAvatar] = useState<AvatarSelectionSummary | null>(
     persisted.selectedAvatar ?? null
   );
+  const [availableAvatars, setAvailableAvatars] = useState<FaceAvatarRecord[]>([]);
   const selectedAvatarRef = useRef<AvatarSelectionSummary | null>(selectedAvatar);
   selectedAvatarRef.current = selectedAvatar;
   const avatarSelectionSeqRef = useRef(0);
@@ -328,8 +331,16 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
     setLoading(true);
     setLoadingMessage('Creating your thumbnail with AI...');
 
+    const parsedInlineChain = parseAvatarChainInPrompt(
+      aiPrompt,
+      availableAvatars
+    );
+    const hasInlineChain = Boolean(parsedInlineChain?.avatarId);
     const hasSavedAssets =
-      savedFaces.length > 0 || savedLogo !== null || selectedAvatar !== null;
+      savedFaces.length > 0 ||
+      savedLogo !== null ||
+      selectedAvatar !== null ||
+      hasInlineChain;
     const { controller, timeoutId } = createAIToolAbortController(
       hasSavedAssets ? 'generate-variants' : 'generate'
     );
@@ -349,15 +360,41 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           brandPhotoIds?: string[];
           logoAssetId?: string;
           avatarId?: string;
+          avatarPhotoId?: string;
+          avatarModifiers?: string[];
           expression?: ExpressionTag;
         } = {};
         if (faceAssetIds.length > 0) assets.faceAssetIds = faceAssetIds;
         if (brandPhotoIds.length > 0) assets.brandPhotoIds = brandPhotoIds;
         if (savedLogo) assets.logoAssetId = savedLogo.id;
+        let effectiveModifiers: string[] | undefined;
+        let effectiveExpression: ExpressionTag | undefined;
         if (selectedAvatar) {
           assets.avatarId = selectedAvatar.id;
-          if (selectedAvatar.expression) {
-            assets.expression = selectedAvatar.expression;
+          if (selectedAvatar.photoId) {
+            assets.avatarPhotoId = selectedAvatar.photoId;
+          }
+          const inlineOwnsParams =
+            parsedInlineChain?.avatarId === selectedAvatar.id &&
+            parsedInlineChain.rawToken.includes('(');
+          if (inlineOwnsParams && parsedInlineChain) {
+            effectiveModifiers =
+              parsedInlineChain.modifiers.length > 0
+                ? parsedInlineChain.modifiers
+                : undefined;
+            effectiveExpression = parsedInlineChain.expression;
+          } else {
+            effectiveModifiers =
+              selectedAvatar.modifiers && selectedAvatar.modifiers.length > 0
+                ? selectedAvatar.modifiers
+                : undefined;
+            effectiveExpression = selectedAvatar.expression;
+          }
+          if (effectiveModifiers && effectiveModifiers.length > 0) {
+            assets.avatarModifiers = effectiveModifiers;
+          }
+          if (effectiveExpression) {
+            assets.expression = effectiveExpression;
           }
         }
 
@@ -367,7 +404,9 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           brandPhotoIds,
           logoAssetId: savedLogo?.id ?? '',
           avatarId: selectedAvatar?.id ?? '',
-          expression: selectedAvatar?.expression ?? '',
+          avatarPhotoId: selectedAvatar?.photoId ?? '',
+          avatarModifiers: effectiveModifiers ?? [],
+          expression: effectiveExpression ?? '',
         });
         if (!pendingAiGenKeyRef.current || pendingAiGenKeyRef.current.sig !== sig) {
           const key =
@@ -623,6 +662,7 @@ const QuickEditView: React.FC<QuickEditViewProps> = ({
           onSavedLogoChange={setSavedLogo}
           selectedAvatar={selectedAvatar}
           onSelectedAvatarChange={handleSelectedAvatarChange}
+          onAvailableAvatarsChange={setAvailableAvatars}
           loading={loading}
           onGenerate={handleAiGenerate}
           onBack={() => { setView('start'); setError(null); }}

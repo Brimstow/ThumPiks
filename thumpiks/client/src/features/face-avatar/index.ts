@@ -36,17 +36,52 @@ export {
   YouTubeImportModal,
   type YouTubeImportModalProps,
 } from './components/YouTubeImportModal';
-export { listFaceAvatars } from './services/faceAvatarApi';
+export {
+  CreatePhotoVariantDialog,
+  type CreatePhotoVariantDialogProps,
+} from './components/CreatePhotoVariantDialog';
+export {
+  AvatarPromptHelperBar,
+  useAvatarPromptChain,
+  type AvatarPromptHelperBarProps,
+  type SuggestionOption,
+} from './components/AvatarPromptHelperBar';
+export {
+  applyModifierSuggestionFix,
+  AVATAR_MODIFIER_CATALOG,
+  buildAvatarSlugMap,
+  detectActivePromptTrigger,
+  formatAvatarChainToken,
+  parseAvatarChainInPrompt,
+  patchPromptAvatarToken,
+  removeAvatarTokenFromPrompt,
+  toAvatarSlug,
+  toggleModifierExclusiveByAxis,
+  type ActivePromptTrigger,
+  type ModifierCatalogEntry,
+  type ParsedAvatarChain,
+} from './pure/avatarChain';
+export {
+  createPhotoVariant,
+  listFaceAvatars,
+} from './services/faceAvatarApi';
 export { EXPRESSION_LABELS, getSafeAvatarPreviewUrl } from './pure/display';
 export {
+  AVATAR_MODIFIER_TOKENS,
   EXPRESSION_TAGS,
   FRAMING_PRESETS,
   AVATAR_ANGLES,
+  HAIR_COLOR_SWATCHES,
+  PHOTO_VARIANT_PRESETS,
+  type AvatarModifierToken,
+  type CreatePhotoVariantInput,
   type FaceAvatarRecord,
   type FaceAvatarPhotoRecord,
   type AvatarSelectionSummary,
   type ExpressionTag,
   type FramingPreset,
   type AvatarAngle,
+  type HairColorSwatch,
+  type PhotoVariantPreset,
   type PreserveTraits,
 } from './types';

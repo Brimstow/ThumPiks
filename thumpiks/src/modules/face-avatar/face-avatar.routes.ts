@@ -10,6 +10,7 @@ import {
   bakeFaceAvatarPhoto,
   commitYouTubeImport,
   createFaceAvatar,
+  createPhotoVariant,
   deleteFaceAvatar,
   deleteFaceAvatarPhoto,
   getExpressionPackJob,
@@ -72,6 +73,9 @@ router.post(
   userUploadRateLimit,
   BAKE_IMAGE_RAW_PARSER,
   (req, res) => bakeFaceAvatarPhoto(req as unknown as AuthRequest, res)
+);
+router.post('/:id/photos/:photoId/variants', userUploadRateLimit, (req, res) =>
+  createPhotoVariant(req as unknown as AuthRequest, res)
 );
 router.delete('/:id/photos/:photoId', (req, res) =>
   deleteFaceAvatarPhoto(req as unknown as AuthRequest, res)

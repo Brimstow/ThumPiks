@@ -6,6 +6,7 @@ import {
 import { FaceAvatarRepository } from '../face-avatar.repository';
 
 const mockGenerateImages = jest.fn();
+const mockEditImage = jest.fn();
 const mockSettleJob = jest.fn<
   Promise<null>,
   [jobId: string, failureReason?: string]
@@ -40,6 +41,7 @@ jest.mock('../../../utils/circuit-breaker', () => ({
 jest.mock('../../thumbnail/thumbnail.shared', () => ({
   openRouterService: {
     generateImages: (...args: unknown[]) => mockGenerateImages(...args),
+    editImage: (...args: unknown[]) => mockEditImage(...args),
   },
 }));
 
@@ -92,6 +94,11 @@ jest.mock('../expression-pack.service', () => {
   };
 });
 
+const mockResolveSinglePhoto = jest.fn<
+  Promise<string>,
+  [userId: string, avatarId: string, photoId: string]
+>(async () => 'data:image/jpeg;base64,/9j/');
+
 jest.mock('../face-avatar.service', () => {
   const actual = jest.requireActual('../face-avatar.service');
   return {
@@ -103,6 +110,11 @@ jest.mock('../face-avatar.service', () => {
         framingOverride?: string,
         maxRefs?: number
       ) => mockResolveAvatar(userId, avatarId, framingOverride, maxRefs),
+      resolveSinglePhotoDataUri: (
+        userId: string,
+        avatarId: string,
+        photoId: string
+      ) => mockResolveSinglePhoto(userId, avatarId, photoId),
     }),
   };
 });
@@ -415,6 +427,98 @@ describe('processExpressionPackJob', () => {
     expect(repo.createPhoto).not.toHaveBeenCalled();
     expect(mockCloudinaryDelete).toHaveBeenCalledTimes(1);
     expect(mockSettleJob).toHaveBeenCalledWith('job-cap', undefined);
+  });
+
+  it('processes photo_variant jobs with single-ref editImage and records sourceAssetRefId', async () => {
+    const job = {
+      id: 'job-var',
+      avatarId: 'avatar-1',
+      userId: 'user-1',
+      idempotencyKey: null,
+      status: 'processing',
+      creditsReserved: 20,
+      creditsRefunded: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      slotsJson: {
+        tier: 'pro',
+        slotCreditCost: 20,
+        jobKind: 'photo_variant',
+        sourcePhotoId: 'src-photo-1',
+        targetPool: 'reference',
+        variantPrompt: 'Edit the attached portrait photograph...',
+        receipt: {
+          transactionId: 'tx-var',
+          subscriptionId: 'sub-1',
+          amount: 20,
+          planDeducted: 20,
+          addonDeducted: 0,
+          balanceBefore: 100,
+          balanceAfter: 80,
+        },
+        slots: [
+          {
+            expression: 'custom',
+            status: 'pending',
+            photoId: null,
+            error: null,
+            customLabel: 'Clean-Shaven',
+            customPrompt: null,
+          },
+        ],
+      },
+    } as unknown as FaceExpressionJob;
+
+    mockEditImage.mockResolvedValueOnce(['data:image/jpeg;base64,/9j/4AAQ']);
+
+    const repo = {
+      findExpressionJobById: jest.fn(async () => job),
+      findByIdForUser: jest.fn(async () => ({
+        framingPreset: '85mm_portrait',
+        preserveTraitsJson: {},
+      })),
+      updateExpressionJobState: jest.fn(async () => job),
+      updateActiveExpressionJobState: jest.fn(async () => true),
+      countPhotosByAvatar: jest.fn(async () => 2),
+      withUserLock: jest.fn(
+        async (_uid: string, fn: (tx: unknown) => Promise<unknown>) => fn({})
+      ),
+      createPhoto: jest.fn(async () => ({ id: 'var-photo-1' })),
+      deletePhoto: jest.fn(async () => true),
+      findPhotoTripleBound: jest.fn(async () => null),
+    };
+
+    await processExpressionPackJob(
+      { jobId: 'job-var', avatarId: 'avatar-1', userId: 'user-1', tier: 'pro' },
+      repo as unknown as FaceAvatarRepository
+    );
+
+    expect(mockResolveSinglePhoto).toHaveBeenCalledWith(
+      'user-1',
+      'avatar-1',
+      'src-photo-1'
+    );
+    expect(mockEditImage).toHaveBeenCalledWith(
+      'data:image/jpeg;base64,/9j/',
+      'Edit the attached portrait photograph...',
+      expect.objectContaining({
+        model: 'google/gemini-nano-banana-3',
+        aspectRatio: '1:1',
+        imageSize: '1K',
+      })
+    );
+    expect(repo.createPhoto).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceType: 'photo_variant',
+        sourceAssetRefId: 'src-photo-1',
+        pool: 'reference',
+        isActiveReference: true,
+        isPrimary: false,
+        customLabel: 'Clean-Shaven',
+      }),
+      expect.anything()
+    );
+    expect(mockSettleJob).toHaveBeenCalledWith('job-var', undefined);
   });
 });
 

@@ -22,6 +22,7 @@ import {
   Star,
   Trash2,
   UserCircle,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -41,6 +42,7 @@ import {
   deleteAvatarPhoto,
   deleteFaceAvatar,
   FaceAvatarApiError,
+  getExpressionPackJob,
   listFaceAvatars,
   reorderAvatarPhotos,
   updateAvatarPhoto,
@@ -61,6 +63,7 @@ import { AvatarIntakePanel } from './AvatarIntakePanel';
 import { AvatarAngleGuide } from './AvatarAngleGuide';
 import { AvatarEditorModal } from './AvatarEditorModal';
 import { AvatarPhotoLightbox } from './AvatarPhotoLightbox';
+import { CreatePhotoVariantDialog } from './CreatePhotoVariantDialog';
 import {
   ExpressionPackGrid,
   type ExpressionJobProgressState,
@@ -96,6 +99,7 @@ interface SortableAvatarPhotoCardProps {
   isPhotoBusy: boolean;
   onInspect: (photoId: string) => void;
   onBeautyStudio: (photoId: string) => void;
+  onCreateVariant: (photoId: string) => void;
   onRegisterInspectTrigger: (
     photoId: string,
     node: HTMLButtonElement | null
@@ -117,6 +121,7 @@ const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
   isPhotoBusy,
   onInspect,
   onBeautyStudio,
+  onCreateVariant,
   onRegisterInspectTrigger,
   onUpdatePhoto,
   onDeletePhoto,
@@ -303,6 +308,17 @@ const SortableAvatarPhotoCard: React.FC<SortableAvatarPhotoCardProps> = ({
               </DropdownMenu.Item>
 
               <DropdownMenu.Item
+                onSelect={() => {
+                  openingDialogRef.current = true;
+                  onCreateVariant(photo.id);
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer outline-none data-[highlighted]:bg-slate-100 dark:data-[highlighted]:bg-slate-800"
+              >
+                <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                Create Variant…
+              </DropdownMenu.Item>
+
+              <DropdownMenu.Item
                 onSelect={() =>
                   onUpdatePhoto(avatarId, photo.id, { pool: 'gallery' })
                 }
@@ -365,6 +381,17 @@ export const AvatarsPage: React.FC = () => {
   const [busyPhotoIds, setBusyPhotoIds] = useState<Record<string, boolean>>({});
   const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
   const [beautyStudioPhotoId, setBeautyStudioPhotoId] = useState<string | null>(
+    null
+  );
+  const [variantSourcePhotoId, setVariantSourcePhotoId] = useState<
+    string | null
+  >(null);
+  const [activeVariantJob, setActiveVariantJob] = useState<{
+    jobId: string;
+    avatarId: string;
+    label: string;
+  } | null>(null);
+  const [variantStatusNotice, setVariantStatusNotice] = useState<string | null>(
     null
   );
   const [isSortingPhotos, setIsSortingPhotos] = useState(false);
@@ -485,6 +512,66 @@ export const AvatarsPage: React.FC = () => {
       setSelectedAvatarId(resolvedId);
     }
   }, [selectedAvatar?.id, selectedAvatarId]);
+
+  useEffect(() => {
+    if (!activeVariantJob) return;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const poll = async () => {
+      try {
+        const job = await getExpressionPackJob(
+          activeVariantJob.avatarId,
+          activeVariantJob.jobId,
+          { signal: controller.signal }
+        );
+        if (cancelled) return;
+        if (
+          job.status === 'completed' ||
+          job.status === 'partial' ||
+          job.status === 'failed'
+        ) {
+          setActiveVariantJob(null);
+          if (job.status === 'failed') {
+            const firstErr =
+              job.slots[0]?.error ||
+              'Variant generation failed — credits refunded.';
+            setVariantStatusNotice(firstErr);
+          } else {
+            setVariantStatusNotice(
+              `Variant "${activeVariantJob.label}" is ready!`
+            );
+            void loadAvatars({ isRefresh: true, preserveError: true });
+          }
+        }
+      } catch {
+        // Ignore transient poll errors; retry on next tick
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1800);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [activeVariantJob, loadAvatars]);
+
+  const variantSourcePhoto = useMemo(
+    () =>
+      variantSourcePhotoId && selectedAvatar
+        ? (selectedAvatar.photos.find(p => p.id === variantSourcePhotoId) ??
+          null)
+        : null,
+    [variantSourcePhotoId, selectedAvatar]
+  );
+
+  const handleOpenVariantDialog = useCallback((photoId: string) => {
+    setVariantStatusNotice(null);
+    setVariantSourcePhotoId(photoId);
+  }, []);
 
   useEffect(() => {
     setEditName(selectedAvatar?.name ?? '');
@@ -1363,6 +1450,39 @@ export const AvatarsPage: React.FC = () => {
           </div>
         )
       ) : (
+        <>
+          {(activeVariantJob || variantStatusNotice) && (
+            <div
+              role="status"
+              className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                {activeVariantJob ? (
+                  <Loader2
+                    className="w-3.5 h-3.5 animate-spin flex-shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {activeVariantJob
+                    ? `Creating "${activeVariantJob.label}" variant…`
+                    : variantStatusNotice}
+                </span>
+              </span>
+              {!activeVariantJob && variantStatusNotice && (
+                <button
+                  type="button"
+                  aria-label="Dismiss variant status"
+                  onClick={() => setVariantStatusNotice(null)}
+                  className="p-0.5 rounded hover:bg-indigo-500/20"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
         <Tabs.Root
           value={activeTab}
           onValueChange={next =>
@@ -1636,6 +1756,7 @@ export const AvatarsPage: React.FC = () => {
                           isPhotoBusy={Boolean(busyPhotoIds[photo.id])}
                           onInspect={setLightboxPhotoId}
                           onBeautyStudio={setBeautyStudioPhotoId}
+                          onCreateVariant={handleOpenVariantDialog}
                           onRegisterInspectTrigger={registerInspectTrigger}
                           onUpdatePhoto={(aid, pid, patch) => {
                             void handleUpdatePhoto(aid, pid, patch);
@@ -1681,6 +1802,7 @@ export const AvatarsPage: React.FC = () => {
               }}
               onInspectPhoto={setLightboxPhotoId}
               onOpenBeautyStudio={setBeautyStudioPhotoId}
+              onCreateVariant={handleOpenVariantDialog}
               onMoveToReference={photoId => {
                 void handleUpdatePhoto(selectedAvatar.id, photoId, {
                   pool: 'reference',
@@ -1693,6 +1815,7 @@ export const AvatarsPage: React.FC = () => {
             />
           </Tabs.Content>
         </Tabs.Root>
+        </>
       )}
 
       {/* Create Avatar Dialog */}
@@ -1910,6 +2033,28 @@ export const AvatarsPage: React.FC = () => {
         </Dialog.Root>
       )}
 
+      {/* Create Photo Variant Dialog (Slice C) */}
+      {selectedAvatar && (
+        <CreatePhotoVariantDialog
+          open={variantSourcePhoto !== null}
+          avatarId={selectedAvatar.id}
+          photo={variantSourcePhoto}
+          onOpenChange={nextOpen => {
+            if (!nextOpen) {
+              setVariantSourcePhotoId(null);
+            }
+          }}
+          onVariantJobStarted={(job, label) => {
+            setVariantStatusNotice(null);
+            setActiveVariantJob({
+              jobId: job.id,
+              avatarId: selectedAvatar.id,
+              label,
+            });
+          }}
+        />
+      )}
+
       {/* Beauty Studio Modal */}
       {selectedAvatar && (
         <AvatarEditorModal
@@ -1950,6 +2095,7 @@ export const AvatarsPage: React.FC = () => {
           }
           onDeletePhoto={photoId => handleDeletePhoto(selectedAvatar.id, photoId)}
           onOpenBeautyStudio={photoId => setBeautyStudioPhotoId(photoId)}
+          onCreateVariant={handleOpenVariantDialog}
           onCloseRestoreFocus={handleLightboxCloseRestoreFocus}
         />
       )}
