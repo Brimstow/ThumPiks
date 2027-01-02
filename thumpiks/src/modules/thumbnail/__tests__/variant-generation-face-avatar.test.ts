@@ -374,7 +374,7 @@ describe('thumbnail-variant-generation.service (face avatar integration)', () =>
       expect(withAvatar).toContain(sampleDirectives[1]);
     });
 
-    it('deduplicates repeated directives in buildEnrichedPrompt preserving order and caps appended avatar block at <= 600 chars', () => {
+    it('deduplicates repeated directives in buildEnrichedPrompt preserving order and caps appended avatar block at <= 1024 chars', () => {
       const base = 'Creator spotlight thumbnail';
       const deduped = buildEnrichedPrompt(base, null, [
         sampleDirectives[0]!,
@@ -395,7 +395,7 @@ describe('thumbnail-variant-generation.service (face avatar integration)', () =>
       );
       const capped = buildEnrichedPrompt(base, null, overlongDirectives);
       const appendedBlock = capped.slice(base.length);
-      expect(appendedBlock.length).toBeLessThanOrEqual(600);
+      expect(appendedBlock.length).toBeLessThanOrEqual(1024);
       expect(
         appendedBlock.startsWith('\n\n[Subject framing & identity traits: ')
       ).toBe(true);
@@ -916,7 +916,8 @@ describe('thumbnail-variant-generation.service (face avatar integration)', () =>
         'user-1',
         'avatar-cap-1',
         'confident',
-        1
+        1,
+        { startRefIndex: 3 }
       );
       const genCall = mockGenerateSingle.mock.calls[0]?.[0] as {
         referenceImages?: string[];
@@ -1062,7 +1063,8 @@ describe('thumbnail-variant-generation.service (face avatar integration)', () =>
         'user-1',
         'avatar-overflow-1',
         undefined,
-        2
+        2,
+        { startRefIndex: 2 }
       );
     });
   });

@@ -288,7 +288,7 @@ const MIN_VARIANTS = 1;
 const MAX_VARIANTS = 4;
 const MAX_CONCURRENT_VARIANTS = 2;
 const MAX_BRAND_BLOCK_LENGTH = 350;
-const MAX_AVATAR_DIRECTIVES_BLOCK_LENGTH = 600;
+const MAX_AVATAR_DIRECTIVES_BLOCK_LENGTH = 1024;
 const AVATAR_DIRECTIVES_PREFIX = '\n\n[Subject framing & identity traits: ';
 const AVATAR_DIRECTIVES_SUFFIX = ']';
 const MAX_PROVIDER_FETCH_BYTES = 25 * 1024 * 1024;
@@ -1470,6 +1470,7 @@ async function applyAvatarAsset(
       'INVALID_ASSETS'
     );
   }
+  const startRefIndex = out.faceDataUris.length + 1;
   const resolveAvatar =
     deps.resolveAvatar ??
     ((
@@ -1480,6 +1481,7 @@ async function applyAvatarAsset(
       opts?: {
         photoId?: string | undefined;
         modifiers?: readonly AvatarModifierToken[] | undefined;
+        startRefIndex?: number | undefined;
       }
     ) =>
       getFaceAvatarService().resolveAvatarForGeneration(
@@ -1491,7 +1493,8 @@ async function applyAvatarAsset(
       ));
   const hasResolveOpts =
     Boolean(assets.avatarPhotoId) ||
-    Boolean(assets.avatarModifiers && assets.avatarModifiers.length > 0);
+    Boolean(assets.avatarModifiers && assets.avatarModifiers.length > 0) ||
+    startRefIndex > 1;
   const resolvedAvatar = hasResolveOpts
     ? await resolveAvatar(
         userId,
@@ -1499,8 +1502,11 @@ async function applyAvatarAsset(
         assets.expression,
         remainingAvatarSlots,
         {
-          photoId: assets.avatarPhotoId,
-          modifiers: assets.avatarModifiers,
+          ...(assets.avatarPhotoId ? { photoId: assets.avatarPhotoId } : {}),
+          ...(assets.avatarModifiers && assets.avatarModifiers.length > 0
+            ? { modifiers: assets.avatarModifiers }
+            : {}),
+          ...(startRefIndex > 1 ? { startRefIndex } : {}),
         }
       )
     : await resolveAvatar(

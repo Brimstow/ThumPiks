@@ -499,6 +499,109 @@ describe('runAvatarsList command', () => {
     assert.equal(empty.stdout, 'No face avatars found.\n');
   });
 
+  it('preserves pool, expression, customLabel, isPrimary, and isActiveReference in --json and summarizes safely in human output', async () => {
+    const richAvatar: FaceAvatarSummaryRow = {
+      id: 'av-rich',
+      name: 'kells',
+      isDefault: true,
+      framingPreset: '85mm_portrait',
+      photos: [
+        {
+          id: 'p-ref-1',
+          pool: 'reference',
+          expression: 'neutral',
+          customLabel: null,
+          isPrimary: true,
+          isActiveReference: true,
+        },
+        {
+          id: 'p-gal-1',
+          pool: 'gallery',
+          expression: 'skeptical',
+          customLabel: null,
+          isPrimary: false,
+          isActiveReference: false,
+        },
+        {
+          id: 'p-gal-2',
+          pool: 'gallery',
+          expression: 'custom',
+          customLabel: '\u001b[31mSide-Eye\u0007',
+          isPrimary: false,
+          isActiveReference: false,
+        },
+      ],
+    };
+
+    const jsonRes = await execCli(['avatars', 'list', '--json'], {
+      env: {
+        THUMPIKS_API_URL: 'https://api.example.com',
+        THUMPIKS_API_KEY: syntheticToken('test', 'z'),
+      },
+      fetchImpl: async () => makeJsonResponse({ avatars: [richAvatar] }),
+    });
+    assert.equal(jsonRes.exitCode, EXIT_CODES.OK);
+    const parsed = JSON.parse(jsonRes.stdout);
+    assert.deepEqual(parsed.data.avatars[0].photos, richAvatar.photos);
+
+    const humanRes = await execCli(['avatars', 'list'], {
+      env: {
+        THUMPIKS_API_URL: 'https://api.example.com',
+        THUMPIKS_API_KEY: syntheticToken('test', 'z'),
+      },
+      isStdoutTTY: true,
+      fetchImpl: async () => makeJsonResponse({ avatars: [richAvatar] }),
+    });
+    assert.equal(humanRes.exitCode, EXIT_CODES.OK);
+    assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(humanRes.stdout.trimEnd()), false);
+    assert.match(
+      humanRes.stdout.trimEnd(),
+      /av-rich\s+kells\s+\(3 photos\)\s+\[1 ref, 2 gallery: Side-Eye, skeptical\]\s+\[85mm_portrait\]\s+\[default\]/
+    );
+
+    const withMutedRes = await execCli(['avatars', 'list'], {
+      env: {
+        THUMPIKS_API_URL: 'https://api.example.com',
+        THUMPIKS_API_KEY: syntheticToken('test', 'z'),
+      },
+      isStdoutTTY: true,
+      fetchImpl: async () =>
+        makeJsonResponse({
+          avatars: [
+            {
+              id: 'av-muted',
+              name: 'kells',
+              photos: [
+                {
+                  id: 'p-active',
+                  pool: 'reference',
+                  expression: 'neutral',
+                  isActiveReference: true,
+                },
+                {
+                  id: 'p-muted',
+                  pool: 'reference',
+                  expression: 'shocked',
+                  isActiveReference: false,
+                },
+                {
+                  id: 'p-gal',
+                  pool: 'gallery',
+                  expression: 'skeptical',
+                  isActiveReference: false,
+                },
+              ],
+            },
+          ],
+        }),
+    });
+    assert.equal(withMutedRes.exitCode, EXIT_CODES.OK);
+    assert.match(
+      withMutedRes.stdout.trimEnd(),
+      /av-muted\s+kells\s+\(3 photos\)\s+\[1 ref, 1 muted, 1 gallery: skeptical\]/
+    );
+  });
+
   it('rejects malformed GET /api/face-avatars payloads with INVALID_RESPONSE', async () => {
     const malformedPayloads: unknown[] = [
       null,
@@ -518,6 +621,11 @@ describe('runAvatarsList command', () => {
       { avatars: [{ id: 'a1', name: 'Empty photo item', photos: [{}] }] },
       { avatars: [{ id: 'a1', name: 'Blank photo id', photos: [{ id: '' }] }] },
       { avatars: [{ id: 'a1', name: 'Numeric photo id', photos: [{ id: 123 }] }] },
+      { avatars: [{ id: 'a1', name: 'Numeric photo pool', photos: [{ id: 'p1', pool: 123 }] }] },
+      { avatars: [{ id: 'a1', name: 'Numeric photo expr', photos: [{ id: 'p1', expression: 123 }] }] },
+      { avatars: [{ id: 'a1', name: 'Object photo label', photos: [{ id: 'p1', customLabel: {} }] }] },
+      { avatars: [{ id: 'a1', name: 'String photo isPrimary', photos: [{ id: 'p1', isPrimary: 'true' }] }] },
+      { avatars: [{ id: 'a1', name: 'String photo isActiveReference', photos: [{ id: 'p1', isActiveReference: 'false' }] }] },
       { avatars: [{ id: 'a1', name: 'String isDefault', isDefault: 'true' }] },
       { avatars: [{ id: 'a1', name: 'Numeric isDefault', isDefault: 1 }] },
       { avatars: [{ id: 'a1', name: 'Numeric framingPreset', framingPreset: 123 }] },

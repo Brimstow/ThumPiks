@@ -473,12 +473,83 @@ export function resolveAvatarModifierOverrides(
 }
 
 /**
+ * Returns the facial expression prompt directive for non-neutral Expression Pack tags.
+ */
+export function getExpressionDirective(
+  expression: ExpressionTag | undefined
+): string | null {
+  if (!expression || !EXPRESSION_REACTION_SET.has(expression)) {
+    return null;
+  }
+  return EXPRESSION_MODIFIER_DIRECTIVES[expression as ExpressionPackReaction];
+}
+
+function toTimestampMs(value: Date | string | null | undefined): number {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+  }
+  return Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Selects the best Expression Pack gallery photo matching a non-neutral expression.
+ * Returns null for `undefined` or `'neutral'` so synthetic gallery takes never
+ * displace real uploaded photos in the active Reference Pool.
+ *
+ * Tie-breaker order:
+ * 1. Baked / Beauty Studio refined (`bakedUrl` present)
+ * 2. Newest `createdAt` DESC
+ * 3. `sortOrder` ASC
+ */
+export function findBestGalleryExpressionPhoto<
+  T extends AvatarPhotoCandidate & {
+    createdAt?: Date | string | null | undefined;
+  },
+>(photos: readonly T[], expression: ExpressionTag | undefined): T | null {
+  if (!expression || !EXPRESSION_REACTION_SET.has(expression)) {
+    return null;
+  }
+  const matches = photos.filter(
+    p =>
+      p.pool === 'gallery' &&
+      p.sourceType !== 'photo_variant' &&
+      p.expression === expression &&
+      (p.bakedUrl?.trim() || p.rawUrl.trim()).length > 0
+  );
+  if (matches.length === 0) {
+    return null;
+  }
+  matches.sort((a, b) => {
+    const bakedDiff =
+      Number(Boolean(b.bakedUrl?.trim())) - Number(Boolean(a.bakedUrl?.trim()));
+    if (bakedDiff !== 0) {
+      return bakedDiff;
+    }
+    const timeA = toTimestampMs(a.createdAt);
+    const timeB = toTimestampMs(b.createdAt);
+    if (timeB !== timeA) {
+      return timeB > timeA ? 1 : -1;
+    }
+    return a.sortOrder - b.sortOrder;
+  });
+  return matches[0] ?? null;
+}
+
+/**
  * Reference Check helper: looks for an already-saved `photo_variant` or
  * `expression_pack` photo matching the requested chained modifiers so the
  * backend can promote it directly to Anchor #1 instead of re-synthesizing.
  */
 export function findMatchingSavedPhotoForModifiers<
-  T extends AvatarPhotoCandidate & { customLabel?: string | null | undefined },
+  T extends AvatarPhotoCandidate & {
+    customLabel?: string | null | undefined;
+    createdAt?: Date | string | null | undefined;
+  },
 >(
   photos: readonly T[],
   modifiers: readonly AvatarModifierToken[],
@@ -515,13 +586,9 @@ export function findMatchingSavedPhotoForModifiers<
 
   const exprMod = modifiers.find(m => MODIFIER_AXIS_MAP[m] === 'expression');
   const targetExpr = (exprMod as ExpressionTag | undefined) ?? expression;
-  if (targetExpr) {
-    const matchingExpr = photos.find(
-      p => p.pool === 'gallery' && p.expression === targetExpr
-    );
-    if (matchingExpr) {
-      return { photo: matchingExpr, matchKind: 'expression' };
-    }
+  const matchingExpr = findBestGalleryExpressionPhoto(photos, targetExpr);
+  if (matchingExpr) {
+    return { photo: matchingExpr, matchKind: 'expression' };
   }
 
   return null;

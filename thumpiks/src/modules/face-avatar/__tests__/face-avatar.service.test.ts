@@ -1774,6 +1774,316 @@ describe('FaceAvatarService', () => {
       expect(joinedDirectives).not.toContain('DRAW A CAT');
     });
 
+    it('pulls matching gallery Expression Pack photo into Slot 1 with active primary ref in Slot 2 for non-neutral expression without modifiers', async () => {
+      const { repository, mocks } = createMockRepository();
+      const imgSkep = await createPng({ r: 200, g: 120, b: 20 }, 48, 48);
+      const imgPrimary = await createPng({ r: 20, g: 120, b: 200 }, 48, 48);
+      const imgSecondary = await createPng({ r: 20, g: 200, b: 120 }, 48, 48);
+
+      const urlSkep =
+        'https://res.cloudinary.com/demo/image/upload/v1/skep-gallery.png';
+      const urlPrimary =
+        'https://res.cloudinary.com/demo/image/upload/v1/primary-neutral.png';
+      const urlSecondary =
+        'https://res.cloudinary.com/demo/image/upload/v1/side-neutral.png';
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({
+          id: 'av-kells',
+          name: 'SECRET_AVATAR_NAME_DO_NOT_LEAK',
+          photos: [
+            makePhotoRecord({
+              id: 'p-primary',
+              rawUrl: urlPrimary,
+              angle: 'front',
+              expression: 'neutral',
+              pool: 'reference',
+              isActiveReference: true,
+              isPrimary: true,
+              sortOrder: 0,
+            }),
+            makePhotoRecord({
+              id: 'p-side',
+              rawUrl: urlSecondary,
+              angle: 'three_quarter_left',
+              expression: 'neutral',
+              pool: 'reference',
+              isActiveReference: true,
+              isPrimary: false,
+              sortOrder: 1,
+            }),
+            makePhotoRecord({
+              id: 'p-skep-old',
+              rawUrl:
+                'https://res.cloudinary.com/demo/image/upload/v1/skep-old.png',
+              angle: 'front',
+              expression: 'skeptical',
+              sourceType: 'expression_pack',
+              pool: 'gallery',
+              isActiveReference: false,
+              isPrimary: false,
+              sortOrder: 100,
+              createdAt: new Date('2027-01-01T00:00:00Z'),
+            }),
+            makePhotoRecord({
+              id: 'p-skep-new',
+              rawUrl: urlSkep,
+              angle: 'front',
+              expression: 'skeptical',
+              sourceType: 'expression_pack',
+              pool: 'gallery',
+              isActiveReference: false,
+              isPrimary: false,
+              sortOrder: 101,
+              createdAt: new Date('2027-01-02T00:00:00Z'),
+            }),
+          ],
+        })
+      );
+
+      const fetchOrder: string[] = [];
+      const fetchBuffer = jest.fn(async (url: string) => {
+        fetchOrder.push(url);
+        if (url === urlSkep) return imgSkep;
+        if (url === urlPrimary) return imgPrimary;
+        if (url === urlSecondary) return imgSecondary;
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const service = new FaceAvatarService({
+        repository,
+        fetchBuffer,
+        expectedCloudName: 'demo',
+      });
+
+      const resolved = await service.resolveAvatarForGeneration(
+        'user-1',
+        'av-kells',
+        'skeptical',
+        3
+      );
+
+      expect(fetchOrder).toEqual([urlSkep, urlPrimary, urlSecondary]);
+      const joined = resolved.promptDirectives.join(' ');
+      expect(joined).toContain('skeptical');
+      expect(joined).toContain('Reference Image 1 shows the exact target');
+      expect(joined).not.toContain('SECRET_AVATAR_NAME_DO_NOT_LEAK');
+    });
+
+    it('never pulls gallery photos for neutral or undefined expressions', async () => {
+      const { repository, mocks } = createMockRepository();
+      const imgPrimary = await createPng({ r: 20, g: 120, b: 200 }, 48, 48);
+      const urlPrimary =
+        'https://res.cloudinary.com/demo/image/upload/v1/primary-real.png';
+      const urlGalleryNeutral =
+        'https://res.cloudinary.com/demo/image/upload/v1/gallery-neutral.png';
+
+      mocks.findByIdForUser.mockResolvedValue(
+        makeAvatarRecord({
+          id: 'av-neutral',
+          photos: [
+            makePhotoRecord({
+              id: 'p-primary',
+              rawUrl: urlPrimary,
+              angle: 'front',
+              expression: 'neutral',
+              pool: 'reference',
+              isActiveReference: true,
+              isPrimary: true,
+              sortOrder: 0,
+            }),
+            makePhotoRecord({
+              id: 'p-gallery-neutral',
+              rawUrl: urlGalleryNeutral,
+              angle: 'front',
+              expression: 'neutral',
+              sourceType: 'expression_pack',
+              pool: 'gallery',
+              isActiveReference: false,
+              isPrimary: false,
+              sortOrder: 1,
+            }),
+          ],
+        })
+      );
+
+      const fetchOrder: string[] = [];
+      const fetchBuffer = jest.fn(async (url: string) => {
+        fetchOrder.push(url);
+        return imgPrimary;
+      });
+      const service = new FaceAvatarService({
+        repository,
+        fetchBuffer,
+        expectedCloudName: 'demo',
+      });
+
+      await service.resolveAvatarForGeneration(
+        'user-1',
+        'av-neutral',
+        'neutral',
+        3
+      );
+      expect(fetchOrder).toEqual([urlPrimary]);
+
+      fetchOrder.length = 0;
+      await service.resolveAvatarForGeneration(
+        'user-1',
+        'av-neutral',
+        undefined,
+        3
+      );
+      expect(fetchOrder).toEqual([urlPrimary]);
+    });
+
+    it('uses startRefIndex in roleAssignmentDirective, blocks muted-only Reference Pool, and falls back when gallery bakedUrl fails', async () => {
+      const img = await createPng({ r: 100, g: 150, b: 200 }, 48, 48);
+      const urlSkepBaked =
+        'https://res.cloudinary.com/demo/image/upload/v1/skep-baked.png';
+      const urlSkepRaw =
+        'https://res.cloudinary.com/demo/image/upload/v1/skep-raw.png';
+      const urlPrimary =
+        'https://res.cloudinary.com/demo/image/upload/v1/primary.png';
+
+      // 1) startRefIndex = 2 emits Reference Image 2 & Reference Image 3
+      {
+        const { repository, mocks } = createMockRepository();
+        mocks.findByIdForUser.mockResolvedValue(
+          makeAvatarRecord({
+            id: 'av-offset',
+            photos: [
+              makePhotoRecord({
+                id: 'p-primary',
+                rawUrl: urlPrimary,
+                pool: 'reference',
+                isActiveReference: true,
+                isPrimary: true,
+              }),
+              makePhotoRecord({
+                id: 'p-skep',
+                rawUrl: urlSkepRaw,
+                bakedUrl: urlSkepBaked,
+                expression: 'skeptical',
+                sourceType: 'expression_pack',
+                pool: 'gallery',
+                isActiveReference: false,
+                isPrimary: false,
+              }),
+            ],
+          })
+        );
+        const service = new FaceAvatarService({
+          repository,
+          fetchBuffer: jest.fn().mockResolvedValue(img),
+          expectedCloudName: 'demo',
+        });
+        const resolved = await service.resolveAvatarForGeneration(
+          'user-1',
+          'av-offset',
+          'skeptical',
+          2,
+          { startRefIndex: 2 }
+        );
+        expect(resolved.promptDirectives[0]).toContain(
+          'Reference Image 2 shows the exact target skeptical facial expression'
+        );
+        expect(resolved.promptDirectives[0]).toContain('Reference Image 3');
+      }
+
+      // 2) All Reference Pool photos muted -> must throw NO_ACTIVE_REFERENCE_PHOTOS even with gallery match
+      {
+        const { repository, mocks } = createMockRepository();
+        mocks.findByIdForUser.mockResolvedValue(
+          makeAvatarRecord({
+            id: 'av-muted',
+            photos: [
+              makePhotoRecord({
+                id: 'p-muted',
+                rawUrl: urlPrimary,
+                pool: 'reference',
+                isActiveReference: false,
+                isPrimary: true,
+              }),
+              makePhotoRecord({
+                id: 'p-skep',
+                rawUrl: urlSkepRaw,
+                expression: 'skeptical',
+                sourceType: 'expression_pack',
+                pool: 'gallery',
+                isActiveReference: false,
+                isPrimary: false,
+              }),
+            ],
+          })
+        );
+        const service = new FaceAvatarService({
+          repository,
+          fetchBuffer: jest.fn().mockResolvedValue(img),
+          expectedCloudName: 'demo',
+        });
+        await expect(
+          service.resolveAvatarForGeneration(
+            'user-1',
+            'av-muted',
+            'skeptical',
+            3
+          )
+        ).rejects.toMatchObject({ code: 'NO_ACTIVE_REFERENCE_PHOTOS' });
+      }
+
+      // 3) Broken gallery bakedUrl AND rawUrl -> falls back cleanly to active Reference Pool without roleAssignmentDirective
+      {
+        const { repository, mocks } = createMockRepository();
+        mocks.findByIdForUser.mockResolvedValue(
+          makeAvatarRecord({
+            id: 'av-broken-gal',
+            photos: [
+              makePhotoRecord({
+                id: 'p-primary',
+                rawUrl: urlPrimary,
+                pool: 'reference',
+                isActiveReference: true,
+                isPrimary: true,
+              }),
+              makePhotoRecord({
+                id: 'p-skep',
+                rawUrl: urlSkepRaw,
+                bakedUrl: urlSkepBaked,
+                expression: 'skeptical',
+                sourceType: 'expression_pack',
+                pool: 'gallery',
+                isActiveReference: false,
+                isPrimary: false,
+              }),
+            ],
+          })
+        );
+        const fetchBuffer = jest.fn(async (url: string) => {
+          if (url === urlSkepBaked || url === urlSkepRaw) {
+            throw new Error('Failed to fetch URL (404)');
+          }
+          return img;
+        });
+        const service = new FaceAvatarService({
+          repository,
+          fetchBuffer,
+          expectedCloudName: 'demo',
+        });
+        const resolved = await service.resolveAvatarForGeneration(
+          'user-1',
+          'av-broken-gal',
+          'skeptical',
+          3
+        );
+        expect(resolved.faceDataUris).toHaveLength(1);
+        expect(
+          resolved.promptDirectives.some(d =>
+            d.includes('Reference Image 1 shows the exact target')
+          )
+        ).toBe(false);
+      }
+    });
+
     it('throws 404 FaceAvatarNotFoundError for unowned avatar and 400 AVATAR_EMPTY when avatar has no photos', async () => {
       const { repository, mocks } = createMockRepository();
       mocks.findByIdForUser

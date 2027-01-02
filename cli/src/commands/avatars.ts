@@ -16,12 +16,21 @@ export const EXPRESSION_TAGS = [
 
 export type CliExpressionTag = (typeof EXPRESSION_TAGS)[number];
 
+export interface FaceAvatarPhotoSummary {
+  id: string;
+  pool?: string;
+  expression?: string;
+  customLabel?: string | null;
+  isPrimary?: boolean;
+  isActiveReference?: boolean;
+}
+
 export interface FaceAvatarSummaryRow {
   id: string;
   name: string;
   isDefault?: boolean;
   framingPreset?: string;
-  photos?: ReadonlyArray<{ id: string }>;
+  photos?: ReadonlyArray<FaceAvatarPhotoSummary>;
   createdAt?: string;
 }
 
@@ -76,12 +85,12 @@ function parseFaceAvatarRow(row: unknown): FaceAvatarSummaryRow {
     throw invalidAvatarsResponseError();
   }
 
-  let photos: ReadonlyArray<{ id: string }> | undefined;
+  let photos: ReadonlyArray<FaceAvatarPhotoSummary> | undefined;
   if (row.photos !== undefined) {
     if (!Array.isArray(row.photos)) {
       throw invalidAvatarsResponseError();
     }
-    const parsedPhotos: Array<{ id: string }> = [];
+    const parsedPhotos: FaceAvatarPhotoSummary[] = [];
     for (const photo of row.photos) {
       if (
         !isPlainRecord(photo) ||
@@ -90,7 +99,50 @@ function parseFaceAvatarRow(row: unknown): FaceAvatarSummaryRow {
       ) {
         throw invalidAvatarsResponseError();
       }
-      parsedPhotos.push({ id: photo.id });
+      if (photo.pool !== undefined && typeof photo.pool !== 'string') {
+        throw invalidAvatarsResponseError();
+      }
+      if (
+        photo.expression !== undefined &&
+        typeof photo.expression !== 'string'
+      ) {
+        throw invalidAvatarsResponseError();
+      }
+      if (
+        photo.customLabel !== undefined &&
+        photo.customLabel !== null &&
+        typeof photo.customLabel !== 'string'
+      ) {
+        throw invalidAvatarsResponseError();
+      }
+      if (
+        photo.isPrimary !== undefined &&
+        typeof photo.isPrimary !== 'boolean'
+      ) {
+        throw invalidAvatarsResponseError();
+      }
+      if (
+        photo.isActiveReference !== undefined &&
+        typeof photo.isActiveReference !== 'boolean'
+      ) {
+        throw invalidAvatarsResponseError();
+      }
+      parsedPhotos.push({
+        id: photo.id,
+        ...(photo.pool !== undefined ? { pool: photo.pool } : {}),
+        ...(photo.expression !== undefined
+          ? { expression: photo.expression }
+          : {}),
+        ...(photo.customLabel !== undefined
+          ? { customLabel: photo.customLabel }
+          : {}),
+        ...(photo.isPrimary !== undefined
+          ? { isPrimary: photo.isPrimary }
+          : {}),
+        ...(photo.isActiveReference !== undefined
+          ? { isActiveReference: photo.isActiveReference }
+          : {}),
+      });
     }
     photos = parsedPhotos;
   }
@@ -121,6 +173,72 @@ export async function fetchAvatarsList(
   return res.data.avatars.map(parseFaceAvatarRow);
 }
 
+function summarizeAvatarPools(
+  photos: ReadonlyArray<FaceAvatarPhotoSummary> | undefined
+): string {
+  if (!photos || photos.length === 0) {
+    return '';
+  }
+  const hasMetadata = photos.some(
+    p =>
+      p.pool !== undefined ||
+      (p.expression !== undefined && p.expression !== 'neutral')
+  );
+  if (!hasMetadata) {
+    return '';
+  }
+
+  let refCount = 0;
+  let mutedRefCount = 0;
+  let galleryCount = 0;
+  const tagSet = new Set<string>();
+
+  for (const photo of photos) {
+    const isGallery = photo.pool === 'gallery';
+    const isActiveRef = !isGallery && photo.isActiveReference !== false;
+    if (isGallery) {
+      galleryCount += 1;
+    } else if (isActiveRef) {
+      refCount += 1;
+    } else {
+      mutedRefCount += 1;
+    }
+
+    const rawExpr =
+      photo.expression === 'custom' &&
+      typeof photo.customLabel === 'string' &&
+      photo.customLabel.trim().length > 0
+        ? photo.customLabel
+        : photo.expression;
+    if (typeof rawExpr === 'string') {
+      const safeTag = sanitizeTerminalText(rawExpr);
+      if (safeTag.length > 0 && (isGallery || (isActiveRef && safeTag !== 'neutral'))) {
+        tagSet.add(safeTag);
+      }
+    }
+  }
+
+  const tags = Array.from(tagSet).sort((a, b) => a.localeCompare(b));
+  const counts: string[] = [];
+  if (galleryCount > 0 || mutedRefCount > 0) {
+    counts.push(`${refCount} ref`);
+    if (mutedRefCount > 0) {
+      counts.push(`${mutedRefCount} muted`);
+    }
+    if (galleryCount > 0) {
+      counts.push(
+        tags.length > 0
+          ? `${galleryCount} gallery: ${tags.join(', ')}`
+          : `${galleryCount} gallery`
+      );
+    } else if (tags.length > 0) {
+      counts.push(tags.join(', '));
+    }
+    return `  [${counts.join(', ')}]`;
+  }
+  return tags.length > 0 ? `  [${tags.join(', ')}]` : '';
+}
+
 function formatAvatarRow(avatar: FaceAvatarSummaryRow): string {
   const rawId = sanitizeTerminalText(avatar.id);
   const safeId = rawId.length > 0 ? rawId : '(invalid-id)';
@@ -132,9 +250,10 @@ function formatAvatarRow(avatar: FaceAvatarSummaryRow): string {
       : '';
   const photoCount = avatar.photos?.length ?? 0;
   const photoLabel = `${photoCount} ${photoCount === 1 ? 'photo' : 'photos'}`;
+  const poolPart = summarizeAvatarPools(avatar.photos);
   const presetPart = safePreset.length > 0 ? `  [${safePreset}]` : '';
   const defaultPart = avatar.isDefault === true ? '  [default]' : '';
-  return `${safeId}  ${displayName}  (${photoLabel})${presetPart}${defaultPart}`;
+  return `${safeId}  ${displayName}  (${photoLabel})${poolPart}${presetPart}${defaultPart}`;
 }
 
 export async function runAvatarsList(

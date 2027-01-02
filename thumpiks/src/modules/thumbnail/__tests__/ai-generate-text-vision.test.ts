@@ -380,7 +380,7 @@ describe('aiGenerateText - vision-aware mode', () => {
       expect(requestBody.model).toBe('qwen/qwen3.7-flash');
     });
 
-    it('selects DeepSeek V4.1 Flash for standard tier', async () => {
+    it('selects Qwen 3.8 Flash VL for standard tier', async () => {
       mockFetch.mockResolvedValueOnce(
         makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
       );
@@ -394,7 +394,8 @@ describe('aiGenerateText - vision-aware mode', () => {
       await aiGenerateText(req, res);
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(requestBody.model).toBe('deepseek/deepseek-v4.1-flash');
+      expect(requestBody.model).toBe('qwen/qwen3.8-flash');
+      expect(requestBody.reasoning).toEqual({ enabled: false });
     });
 
     it('selects Qwen 3.8 Flash VL for pro tier', async () => {
@@ -419,14 +420,14 @@ describe('aiGenerateText - vision-aware mode', () => {
   // RESPONSE FORMAT COMPATIBILITY
   // =========================================================================
   describe('response_format compatibility', () => {
-    it('uses json_object for DeepSeek vision models (standard tier)', async () => {
+    it('uses json_object and disables reasoning for Qwen vision models (standard tier)', async () => {
       mockFetch.mockResolvedValueOnce(
         makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
       );
       const req = makeAuthRequest({
         prompt: 'Test',
         imageUrl: 'https://example.com/thumb.jpg',
-        tier: 'standard', // deepseek/deepseek-v4.1-flash
+        tier: 'standard', // qwen/qwen3.8-flash
       });
       const res = makeRes();
 
@@ -434,9 +435,10 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(requestBody.response_format.type).toBe('json_object');
+      expect(requestBody.reasoning).toEqual({ enabled: false });
     });
 
-    it('uses json_object for Qwen vision models (flash tier)', async () => {
+    it('uses json_object and disables reasoning for Qwen vision models (flash tier)', async () => {
       mockFetch.mockResolvedValueOnce(
         makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
       );
@@ -451,9 +453,10 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(requestBody.response_format.type).toBe('json_object');
+      expect(requestBody.reasoning).toEqual({ enabled: false });
     });
 
-    it('uses json_object for Qwen vision models (pro tier)', async () => {
+    it('uses json_object and disables reasoning for Qwen vision models (pro tier)', async () => {
       mockFetch.mockResolvedValueOnce(
         makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
       );
@@ -468,6 +471,7 @@ describe('aiGenerateText - vision-aware mode', () => {
 
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(requestBody.response_format.type).toBe('json_object');
+      expect(requestBody.reasoning).toEqual({ enabled: false });
     });
 
     it('adds JSON format instructions to system prompt for non-schema models', async () => {
@@ -774,12 +778,12 @@ describe('aiGenerateText - vision-aware mode', () => {
       expect(requestBody.reasoning).toEqual({ effort: 'minimal' });
     });
 
-    it('sends max_tokens: 4096 without reasoning param for non-GPT-5 models', async () => {
+    it('sends max_tokens: 4096 and reasoning: { enabled: false } for Qwen 3.x vision models', async () => {
       mockFetch.mockResolvedValueOnce(
         makeSuccessfulAIResponse(SAMPLE_SUGGESTIONS)
       );
       const req = makeAuthRequest({
-        prompt: 'Test non-GPT-5',
+        prompt: 'Test Qwen 3.x reasoning toggle',
         imageUrl: 'https://example.com/thumb.jpg',
         tier: 'flash',
       });
@@ -790,7 +794,7 @@ describe('aiGenerateText - vision-aware mode', () => {
       const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(requestBody.model).toBe('qwen/qwen3.7-flash');
       expect(requestBody.max_tokens).toBe(4096);
-      expect(requestBody).not.toHaveProperty('reasoning');
+      expect(requestBody.reasoning).toEqual({ enabled: false });
     });
 
     it('logs a warning when finish_reason is length with empty content', async () => {
