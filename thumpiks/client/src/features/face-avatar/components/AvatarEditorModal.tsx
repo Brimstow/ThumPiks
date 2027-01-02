@@ -155,6 +155,9 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
   const loadSeqRef = useRef(0);
   const recipeRef = useRef<BakedBeautyRecipe>(recipe);
   recipeRef.current = recipe;
+  const prevSessionKeyRef = useRef<string | null>(null);
+  const bakedRecipeJsonRef = useRef(avatar.bakedRecipeJson);
+  bakedRecipeJsonRef.current = avatar.bakedRecipeJson;
 
   const activePhoto = useMemo(
     () => photos.find(p => p.id === activePhotoId) ?? photos[0] ?? null,
@@ -187,10 +190,19 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     };
   }, []);
 
-  // Sync recipe, initial photo, and view each time modal opens
+  // Sync recipe, initial photo, and view only when opening a new modal session
+  // (never reset saveSuccess/zoom/pan/photo when parent updates avatar.bakedRecipeJson on save).
   useEffect(() => {
-    if (!open) return;
-    setRecipe(parseBakedRecipe(avatar.bakedRecipeJson));
+    if (!open) {
+      prevSessionKeyRef.current = null;
+      return;
+    }
+    const sessionKey = `${avatar.id}:${resolvedInitialPhotoId ?? ''}`;
+    if (prevSessionKeyRef.current === sessionKey) {
+      return;
+    }
+    prevSessionKeyRef.current = sessionKey;
+    setRecipe(parseBakedRecipe(bakedRecipeJsonRef.current));
     setActivePhotoId(resolvedInitialPhotoId);
     setSpotHealActive(false);
     setShowSpotPins(false);
@@ -202,9 +214,16 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
     setRecipeSavePendingRetry(false);
     setApplyAllProgress(null);
     loadedSourceRef.current = null;
-    pendingSourceRef.current = null;
+    if (pendingSourceRef.current) {
+      try {
+        pendingSourceRef.current.bitmap.close();
+      } catch {
+        // ignore already-closed bitmap
+      }
+      pendingSourceRef.current = null;
+    }
     setWorkingDims(null);
-  }, [open, avatar.id, avatar.bakedRecipeJson, resolvedInitialPhotoId, resetView]);
+  }, [open, avatar.id, resolvedInitialPhotoId, resetView]);
 
   // Reset zoom/pan cleanly when switching between avatar photos
   useEffect(() => {
@@ -678,7 +697,13 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
               {referencePhotos.length > 1 && (
                 <button
                   type="button"
-                  disabled={isSaving || isLoadingPhoto || usingFallback2d}
+                  disabled={
+                    isSaving ||
+                    isLoadingPhoto ||
+                    isDetectingFace ||
+                    Boolean(loadError) ||
+                    usingFallback2d
+                  }
                   onClick={() => {
                     void handleApplyToAllPhotos();
                   }}
@@ -692,7 +717,12 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
               <button
                 type="button"
                 disabled={
-                  isSaving || isLoadingPhoto || usingFallback2d || !activePhoto
+                  isSaving ||
+                  isLoadingPhoto ||
+                  isDetectingFace ||
+                  Boolean(loadError) ||
+                  usingFallback2d ||
+                  !activePhoto
                 }
                 onClick={() => {
                   void handleSaveBake();
@@ -1079,7 +1109,14 @@ export const AvatarEditorModal: React.FC<AvatarEditorModalProps> = ({
                     engineRef.current?.renderImmediate(next, activePhoto.id);
                   }
                 }}
-                disabled={isSaving || isLoadingPhoto || usingFallback2d}
+                disabled={
+                  isSaving ||
+                  isLoadingPhoto ||
+                  isDetectingFace ||
+                  Boolean(loadError) ||
+                  usingFallback2d
+                }
+                landmarkControlsDisabled={hasFace === false || isDetectingFace}
               />
             </aside>
           </div>
