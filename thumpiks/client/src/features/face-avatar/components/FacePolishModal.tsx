@@ -76,6 +76,15 @@ export interface FacePolishModalProps {
   }) => void;
 }
 
+function resolveTargetFace(
+  desired: 'all' | number,
+  faceCount: number
+): 'all' | number {
+  return typeof desired === 'number' && desired >= 0 && desired < faceCount
+    ? desired
+    : 'all';
+}
+
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -119,9 +128,19 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   const [isStartingAi, setIsStartingAi] = useState(false);
   const [isPollingAi, setIsPollingAi] = useState(false);
   const [resumableAiJobId, setResumableAiJobId] = useState<string | null>(null);
+  const [pendingAiConflict, setPendingAiConflict] = useState<{
+    resultUrl: string;
+    recipeSnapshot: BakedBeautyRecipe | null;
+    targetFaceSnapshot: 'all' | number;
+  } | null>(null);
   const isStartingAiRef = useRef(false);
   const prevOpenRef = useRef(false);
-  const preAiRecipeRef = useRef<BakedBeautyRecipe | null>(null);
+  const preAiSnapshotRef = useRef<{
+    recipe: BakedBeautyRecipe;
+    targetFace: 'all' | number;
+  } | null>(null);
+  const recipeVersionRef = useRef(0);
+  const startAbortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -133,9 +152,10 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   const [spotBrushRadius, setSpotBrushRadius] = useState(DEFAULT_SPOT_RADIUS);
 
   const [detectedFaces, setDetectedFaces] = useState<DetectedFace[]>([]);
-  const [targetFace, setTargetFace] = useState<'all' | number>(
+  const [desiredTargetFace, setDesiredTargetFace] = useState<'all' | number>(
     initialTargetFace
   );
+  const targetFace = resolveTargetFace(desiredTargetFace, detectedFaces.length);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isDetecting, setIsDetecting] = useState(false);
@@ -162,15 +182,29 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   } | null>(null);
   const loadSeqRef = useRef(0);
   const openSessionRef = useRef(0);
-  const targetFaceRef = useRef<'all' | number>(targetFace);
-  targetFaceRef.current = targetFace;
+  const desiredTargetFaceRef = useRef<'all' | number>(desiredTargetFace);
+  desiredTargetFaceRef.current = desiredTargetFace;
   const resumableMetaRef = useRef<{
     jobId: string;
     recipeSnapshot: BakedBeautyRecipe | null;
+    targetFaceSnapshot: 'all' | number;
     hadLiveRetouchEdits: boolean;
+    submittedRecipeVersion: number;
   } | null>(null);
   const recipeRef = useRef<BakedBeautyRecipe>(recipe);
   recipeRef.current = recipe;
+
+  const updateUserRecipe = useCallback(
+    (
+      updater:
+        | BakedBeautyRecipe
+        | ((prev: BakedBeautyRecipe) => BakedBeautyRecipe)
+    ) => {
+      recipeVersionRef.current += 1;
+      setRecipe(updater);
+    },
+    []
+  );
 
   const activeSpots = useMemo(
     () => getSpotHealsForPhoto(recipe, POST_GEN_SPOT_KEY),
@@ -241,11 +275,13 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       openSessionRef.current += 1;
       isStartingAiRef.current = false;
       setIsStartingAi(false);
-      preAiRecipeRef.current = null;
+      preAiSnapshotRef.current = null;
+      resumableMetaRef.current = null;
       stopAiPolling();
       setAiPassResultUrl(null);
       setActiveAiJob(null);
       setResumableAiJobId(null);
+      setPendingAiConflict(null);
       setAiElapsedSeconds(0);
       if (!avatarIdRef.current) {
         setSyncAvatarId('');
@@ -260,12 +296,15 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     openSessionRef.current += 1;
     isStartingAiRef.current = false;
     setIsStartingAi(false);
-    preAiRecipeRef.current = null;
+    preAiSnapshotRef.current = null;
+    resumableMetaRef.current = null;
+    recipeVersionRef.current = 0;
     setRecipe(initialRecipeRef.current ?? createDefaultBakedRecipe());
     setActiveTab('live');
     setAiPassResultUrl(null);
     setActiveAiJob(null);
     setResumableAiJobId(null);
+    setPendingAiConflict(null);
     setAiElapsedSeconds(0);
     setSelectedExprPhotoId(null);
     setSpotHealActive(false);
@@ -275,7 +314,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     setDetectionError(null);
     setUsingFallback2d(false);
     setIsApplying(false);
-    setTargetFace(initialTargetFaceRef.current);
+    setDesiredTargetFace(initialTargetFaceRef.current);
     const propAvatarId = avatarIdRef.current;
     setSyncAvatarId(propAvatarId ?? '');
 
@@ -306,13 +345,19 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   useEffect(() => {
     return () => {
       openSessionRef.current += 1;
+      if (startAbortRef.current) {
+        startAbortRef.current.abort();
+        startAbortRef.current = null;
+      }
       stopAiPolling();
     };
   }, [stopAiPolling]);
 
   useEffect(() => {
-    preAiRecipeRef.current = null;
+    openSessionRef.current += 1;
+    preAiSnapshotRef.current = null;
     resumableMetaRef.current = null;
+    setPendingAiConflict(null);
     setAiPassResultUrl(null);
     setActiveAiJob(null);
     setResumableAiJobId(null);
@@ -336,11 +381,10 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     if (pending) {
       pendingSourceRef.current = null;
       engine.uploadSourceBitmap(pending.bitmap, pending.blob);
-      const validSelection =
-        typeof initialTargetFace === 'number' &&
-        initialTargetFace < pending.faces.length
-          ? initialTargetFace
-          : 'all';
+      const validSelection = resolveTargetFace(
+        desiredTargetFaceRef.current,
+        pending.faces.length
+      );
       applyFacesToEngine(engine, pending.faces, validSelection);
       engine.renderImmediate(recipeRef.current, POST_GEN_SPOT_KEY);
     }
@@ -349,7 +393,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       engine.dispose();
       engineRef.current = null;
     };
-  }, [open, canvasEl, preserveAlpha, initialTargetFace, applyFacesToEngine]);
+  }, [open, canvasEl, preserveAlpha, applyFacesToEngine]);
 
   useEffect(() => {
     if (!open || !effectiveSourceUrl) return;
@@ -401,16 +445,12 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
           return;
         }
 
-        const desiredTarget = targetFaceRef.current;
-        const resolvedTarget: 'all' | number =
-          typeof desiredTarget === 'number' &&
-          desiredTarget >= 0 &&
-          desiredTarget < faces.length
-            ? desiredTarget
-            : 'all';
+        const resolvedTarget = resolveTargetFace(
+          desiredTargetFaceRef.current,
+          faces.length
+        );
         setDetectionError(workerErr);
         setDetectedFaces(faces);
-        setTargetFace(resolvedTarget);
         setIsDetecting(false);
 
         const engine = engineRef.current;
@@ -452,7 +492,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         pendingSourceRef.current = null;
       }
     };
-  }, [open, effectiveSourceUrl, retryNonce, initialTargetFace, applyFacesToEngine]);
+  }, [open, effectiveSourceUrl, retryNonce, applyFacesToEngine]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -468,21 +508,21 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   }, [open, recipe, usingFallback2d]);
 
   const handleSelectLook = (lookId: StudioLookId) => {
-    setRecipe(prev => applyLookPreset(prev, lookId));
+    updateUserRecipe(prev => applyLookPreset(prev, lookId));
   };
 
   const handleSkinChange = <K extends keyof BakedBeautySkinControls>(
     key: K,
     value: BakedBeautySkinControls[K]
   ) => {
-    setRecipe(prev => ({ ...prev, skin: { ...prev.skin, [key]: value } }));
+    updateUserRecipe(prev => ({ ...prev, skin: { ...prev.skin, [key]: value } }));
   };
 
   const handleEyesTeethChange = <K extends keyof BakedBeautyEyesTeethControls>(
     key: K,
     value: BakedBeautyEyesTeethControls[K]
   ) => {
-    setRecipe(prev => ({
+    updateUserRecipe(prev => ({
       ...prev,
       eyesAndTeeth: { ...prev.eyesAndTeeth, [key]: value },
     }));
@@ -492,7 +532,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     key: K,
     value: BakedBeautySculptControls[K]
   ) => {
-    setRecipe(prev => ({
+    updateUserRecipe(prev => ({
       ...prev,
       sculpt: { ...prev.sculpt, [key]: value },
     }));
@@ -509,7 +549,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       return;
     }
     const parsed = parseBakedRecipe(raw);
-    setRecipe(prev => ({
+    updateUserRecipe(prev => ({
       ...parsed,
       spotHealsByPhotoId: prev.spotHealsByPhotoId,
     }));
@@ -551,7 +591,9 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       jobId: string,
       sessionId: number,
       recipeSnapshot: BakedBeautyRecipe | null,
-      hadLiveRetouchEdits: boolean
+      hadLiveRetouchEdits: boolean,
+      targetFaceSnapshot: 'all' | number,
+      submittedRecipeVersion: number
     ) => {
       stopAiPolling();
       const controller = new AbortController();
@@ -559,7 +601,9 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       resumableMetaRef.current = {
         jobId,
         recipeSnapshot,
+        targetFaceSnapshot,
         hadLiveRetouchEdits,
+        submittedRecipeVersion,
       };
       setResumableAiJobId(null);
       setIsPollingAi(true);
@@ -600,10 +644,29 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
             stopAiPolling();
             resumableMetaRef.current = null;
             setResumableAiJobId(null);
-            if (!preAiRecipeRef.current && recipeSnapshot) {
-              preAiRecipeRef.current = recipeSnapshot;
+            const editedSinceSubmit =
+              hadLiveRetouchEdits &&
+              recipeVersionRef.current !== submittedRecipeVersion;
+            if (editedSinceSubmit) {
+              setPendingAiConflict({
+                resultUrl: latest.resultUrl,
+                recipeSnapshot,
+                targetFaceSnapshot,
+              });
+              setStatusMessage({
+                kind: 'success',
+                text: 'AI Studio Pass is ready — apply it or keep your newer Live Retouch edits.',
+              });
+              return;
+            }
+            if (!preAiSnapshotRef.current && recipeSnapshot) {
+              preAiSnapshotRef.current = {
+                recipe: recipeSnapshot,
+                targetFace: targetFaceSnapshot,
+              };
             }
             if (hadLiveRetouchEdits) {
+              recipeVersionRef.current += 1;
               setRecipe(createDefaultBakedRecipe());
             }
             setAiPassResultUrl(latest.resultUrl);
@@ -667,7 +730,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       isApplying ||
       isStartingAiRef.current ||
       usingFallback2d ||
-      resumableAiJobId
+      resumableAiJobId ||
+      pendingAiConflict
     ) {
       return;
     }
@@ -675,6 +739,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     isStartingAiRef.current = true;
     setIsStartingAi(true);
     setActiveAiJob(null);
+    setPendingAiConflict(null);
     stopAiPolling();
     setStatusMessage(null);
 
@@ -722,9 +787,11 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       }
     }
 
-    const controller = new AbortController();
-    pollAbortRef.current = controller;
+    const startController = new AbortController();
+    startAbortRef.current = startController;
     const recipeSnapshot = recipeRef.current;
+    const targetFaceSnapshot = desiredTargetFaceRef.current;
+    const submittedRecipeVersion = recipeVersionRef.current;
 
     try {
       const hasLiveRetouchEdits =
@@ -752,7 +819,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         sourcePayload = await blobToDataUrl(blob);
       }
 
-      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+      if (startController.signal.aborted || openSessionRef.current !== sessionId) {
         return;
       }
 
@@ -776,17 +843,24 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
             : {}),
         },
         idempotencyKey,
-        { signal: controller.signal }
+        { signal: startController.signal }
       );
 
-      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+      if (startController.signal.aborted || openSessionRef.current !== sessionId) {
         return;
       }
 
       setActiveAiJob(job);
-      startPollingJob(job.id, sessionId, recipeSnapshot, hasLiveRetouchEdits);
+      startPollingJob(
+        job.id,
+        sessionId,
+        recipeSnapshot,
+        hasLiveRetouchEdits,
+        targetFaceSnapshot,
+        submittedRecipeVersion
+      );
     } catch (err) {
-      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+      if (startController.signal.aborted || openSessionRef.current !== sessionId) {
         return;
       }
       stopAiPolling();
@@ -796,6 +870,9 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         text: getErrorMessage(err, 'Could not start AI Studio Pass.'),
       });
     } finally {
+      if (startAbortRef.current === startController) {
+        startAbortRef.current = null;
+      }
       if (openSessionRef.current === sessionId) {
         isStartingAiRef.current = false;
         setIsStartingAi(false);
@@ -847,7 +924,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `spot-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setRecipe(prev =>
+    updateUserRecipe(prev =>
       addSpotHeal(prev, POST_GEN_SPOT_KEY, {
         id,
         x: rawX,
@@ -913,7 +990,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   <button
                     type="button"
                     aria-pressed={targetFace === 'all'}
-                    onClick={() => setTargetFace('all')}
+                    onClick={() => setDesiredTargetFace('all')}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
                       targetFace === 'all'
                         ? 'bg-indigo-600 border-indigo-400 text-white'
@@ -927,7 +1004,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                       key={`face-target-${idx}`}
                       type="button"
                       aria-pressed={targetFace === idx}
-                      onClick={() => setTargetFace(idx)}
+                      onClick={() => setDesiredTargetFace(idx)}
                       className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
                         targetFace === idx
                           ? 'bg-indigo-600 border-indigo-400 text-white'
@@ -1096,6 +1173,63 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                 </button>
               </div>
 
+              {pendingAiConflict && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs text-amber-100"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-300"
+                      aria-hidden="true"
+                    />
+                    <p className="leading-snug">
+                      Your AI Studio Pass finished while you edited Live Retouch. Applying it resets live sliders to avoid doubling baked edits.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!preAiSnapshotRef.current) {
+                          preAiSnapshotRef.current = {
+                            recipe:
+                              pendingAiConflict.recipeSnapshot ??
+                              recipeRef.current,
+                            targetFace: pendingAiConflict.targetFaceSnapshot,
+                          };
+                        }
+                        recipeVersionRef.current += 1;
+                        setRecipe(createDefaultBakedRecipe());
+                        setAiPassResultUrl(pendingAiConflict.resultUrl);
+                        setPendingAiConflict(null);
+                        setStatusMessage({
+                          kind: 'success',
+                          text: 'AI Studio Pass complete — inspect Before/After and click Apply Polish to keep it.',
+                        });
+                      }}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+                    >
+                      Apply AI Result
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingAiConflict(null);
+                        setActiveAiJob(null);
+                        setStatusMessage({
+                          kind: 'success',
+                          text: 'Kept your newer Live Retouch edits.',
+                        });
+                      }}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 transition-colors"
+                    >
+                      Keep Current Edits
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {activeTab === 'live' ? (
                 <BakedControlsTab
                   recipe={recipe}
@@ -1107,7 +1241,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   faceSlidersDisabled={faceSlidersDisabled}
                   onSelectLook={handleSelectLook}
                   onMasterIntensityChange={val =>
-                    setRecipe(prev => ({ ...prev, masterIntensity: val }))
+                    updateUserRecipe(prev => ({ ...prev, masterIntensity: val }))
                   }
                   onSkinChange={handleSkinChange}
                   onEyesTeethChange={handleEyesTeethChange}
@@ -1116,14 +1250,16 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   onToggleShowSpotPins={() => setShowSpotPins(v => !v)}
                   onSpotBrushRadiusChange={setSpotBrushRadius}
                   onUndoSpotHeal={() =>
-                    setRecipe(prev => undoSpotHeal(prev, POST_GEN_SPOT_KEY))
+                    updateUserRecipe(prev => undoSpotHeal(prev, POST_GEN_SPOT_KEY))
                   }
                   onClearSpotHeals={() =>
-                    setRecipe(prev =>
+                    updateUserRecipe(prev =>
                       clearSpotHealsForPhoto(prev, POST_GEN_SPOT_KEY)
                     )
                   }
-                  onResetAll={() => setRecipe(createDefaultBakedRecipe())}
+                  onResetAll={() =>
+                    updateUserRecipe(createDefaultBakedRecipe())
+                  }
                 />
               ) : (
                 <AiStudioPassesPanel
@@ -1138,7 +1274,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                     Boolean(loadError) ||
                     usingFallback2d ||
                     isApplying ||
-                    Boolean(resumableAiJobId)
+                    Boolean(resumableAiJobId) ||
+                    Boolean(pendingAiConflict)
                   }
                   activeJob={activeAiJob}
                   isPolling={isPollingAi}
@@ -1162,9 +1299,11 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                       jobId,
                       openSessionRef.current,
                       meta?.recipeSnapshot ??
-                        preAiRecipeRef.current ??
+                        preAiSnapshotRef.current?.recipe ??
                         recipeRef.current,
-                      meta?.hadLiveRetouchEdits ?? false
+                      meta?.hadLiveRetouchEdits ?? false,
+                      meta?.targetFaceSnapshot ?? desiredTargetFaceRef.current,
+                      meta?.submittedRecipeVersion ?? recipeVersionRef.current
                     );
                   }}
                   onCancelPolling={() => {
@@ -1179,11 +1318,14 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                     });
                   }}
                   onRevertAiResult={() => {
-                    if (preAiRecipeRef.current) {
-                      setRecipe(preAiRecipeRef.current);
-                      preAiRecipeRef.current = null;
+                    if (preAiSnapshotRef.current) {
+                      recipeVersionRef.current += 1;
+                      setRecipe(preAiSnapshotRef.current.recipe);
+                      setDesiredTargetFace(preAiSnapshotRef.current.targetFace);
+                      preAiSnapshotRef.current = null;
                     }
                     resumableMetaRef.current = null;
+                    setPendingAiConflict(null);
                     setAiPassResultUrl(null);
                     setActiveAiJob(null);
                     setResumableAiJobId(null);
