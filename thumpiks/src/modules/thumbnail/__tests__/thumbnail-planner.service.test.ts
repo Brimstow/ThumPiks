@@ -3,6 +3,7 @@ import {
   isVisualSpectaclePrompt,
   planThumbnailBets,
   sanitizePlannerFallbackReason,
+  shouldDisableThinkingForPlanner,
   supportsCustomTemperature,
 } from '../thumbnail-planner.service';
 
@@ -256,6 +257,206 @@ describe('thumbnail-planner.service', () => {
         delete process.env.OPENROUTER_MODEL_PLANNER;
       } else {
         process.env.OPENROUTER_MODEL_PLANNER = prevEnv;
+      }
+    }
+  });
+
+  it('uses qwen/qwen3.8-flash as the default vision planner model when inspire image is provided', async () => {
+    const prevVisionEnv = process.env.OPENROUTER_MODEL_PLANNER_VISION;
+    const bodies: Array<Record<string, unknown>> = [];
+    const okFetch = jest.fn(async (_url: unknown, init?: { body?: string }) => {
+      bodies.push(JSON.parse(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  bets: [
+                    {
+                      textLane: 'left-third',
+                      archetype: 'emotion-reaction',
+                      headline: 'AI REPLACES DEVS?',
+                      subBadge: '',
+                      textPreset: 'beast',
+                      palette: {
+                        primary: '#FFFFFF',
+                        accent: '#FACC15',
+                        scrimColor: '#05070B',
+                      },
+                      typographyDna: {
+                        emphasisStrategy: 'clean-impact',
+                        emphasisWord: '',
+                        scaleBoost: 'uniform',
+                        tilt: 'none',
+                        shadowStyle: 'hard-sticker',
+                        strokeWeight: 'bold',
+                        italic: false,
+                        fillStyle: 'solid',
+                        strokeStyle: 'dark',
+                        caseStyle: 'uppercase',
+                        textDepth: 'front',
+                        fontFamily: 'auto',
+                        accentDecoration: 'none',
+                        subBadgeStyle: 'pill',
+                        frameStyle: 'none',
+                        theme: 'dark',
+                        calloutArrow: 'none',
+                        textMode: 'headline',
+                      },
+                      socialCard: {
+                        author: '',
+                        handle: '',
+                        quote: '',
+                        theme: 'dark',
+                        badgeLabel: '',
+                        verified: false,
+                        accentColor: '',
+                      },
+                      scenePrompt:
+                        'Clean studio portrait. No text, no letters, no numbers, no readable UI labels, no captions, no watermark.',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      delete process.env.OPENROUTER_MODEL_PLANNER_VISION;
+      const visionRes = await planThumbnailBets({
+        prompt: 'Will AI replace devs?',
+        style: 'vibrant',
+        variants: 1,
+        inspireImageDataUri: 'data:image/jpeg;base64,AA==',
+        openRouterApiKey: 'test-key',
+        fetchImpl: okFetch,
+      });
+      expect(visionRes.plannerFallback).toBe(false);
+      expect(visionRes.plannerModel).toBe('qwen/qwen3.8-flash');
+      expect(bodies[0]?.model).toBe('qwen/qwen3.8-flash');
+      expect(bodies[0]?.reasoning).toEqual({ enabled: false });
+      expect(shouldDisableThinkingForPlanner('qwen/qwen3.8-flash')).toBe(true);
+      expect(shouldDisableThinkingForPlanner('qwen/qwen3.8-omni-flash')).toBe(
+        true
+      );
+      expect(shouldDisableThinkingForPlanner('google/gemini-3.8-flash')).toBe(
+        false
+      );
+      expect(shouldDisableThinkingForPlanner('openai/gpt-4.1-mini')).toBe(
+        false
+      );
+    } finally {
+      if (prevVisionEnv === undefined) {
+        delete process.env.OPENROUTER_MODEL_PLANNER_VISION;
+      } else {
+        process.env.OPENROUTER_MODEL_PLANNER_VISION = prevVisionEnv;
+      }
+    }
+  });
+
+  it('retries once without reasoning param if OpenRouter returns 404 for a Qwen 3.x vision model', async () => {
+    const prevVisionEnv = process.env.OPENROUTER_MODEL_PLANNER_VISION;
+    const bodies: Array<Record<string, unknown>> = [];
+    const retryFetch = jest.fn(
+      async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? '{}')));
+        if (bodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  'No endpoints found that can handle the requested parameters',
+                code: 404,
+              },
+            }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    bets: [
+                      {
+                        textLane: 'left-third',
+                        archetype: 'emotion-reaction',
+                        headline: 'IS IT OVER?',
+                        subBadge: '',
+                        textPreset: 'fire',
+                        palette: {
+                          primary: '#FFFFFF',
+                          accent: '#FACC15',
+                          scrimColor: '#05070B',
+                        },
+                        typographyDna: {
+                          emphasisStrategy: 'clean-impact',
+                          emphasisWord: '',
+                          scaleBoost: 'uniform',
+                          tilt: 'none',
+                          shadowStyle: 'hard-sticker',
+                          strokeWeight: 'bold',
+                          italic: false,
+                          fillStyle: 'solid',
+                          strokeStyle: 'dark',
+                          caseStyle: 'uppercase',
+                          textDepth: 'front',
+                          fontFamily: 'auto',
+                          accentDecoration: 'none',
+                          subBadgeStyle: 'pill',
+                          frameStyle: 'none',
+                          theme: 'dark',
+                          calloutArrow: 'none',
+                          textMode: 'headline',
+                        },
+                        socialCard: {
+                          author: '',
+                          handle: '',
+                          quote: '',
+                          theme: 'dark',
+                          badgeLabel: '',
+                          verified: false,
+                          accentColor: '',
+                        },
+                        scenePrompt:
+                          'Clean studio portrait. No text, no letters, no numbers, no readable UI labels, no captions, no watermark.',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    ) as unknown as typeof fetch;
+
+    try {
+      process.env.OPENROUTER_MODEL_PLANNER_VISION = 'qwen/qwen3.8-flash';
+      const res = await planThumbnailBets({
+        prompt: 'Retry reasoning 404',
+        style: 'vibrant',
+        variants: 1,
+        inspireImageDataUri: 'data:image/jpeg;base64,AA==',
+        openRouterApiKey: 'test-key',
+        fetchImpl: retryFetch,
+      });
+      expect(res.plannerFallback).toBe(false);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]?.reasoning).toEqual({ enabled: false });
+      expect(bodies[1]).not.toHaveProperty('reasoning');
+    } finally {
+      if (prevVisionEnv === undefined) {
+        delete process.env.OPENROUTER_MODEL_PLANNER_VISION;
+      } else {
+        process.env.OPENROUTER_MODEL_PLANNER_VISION = prevVisionEnv;
       }
     }
   });

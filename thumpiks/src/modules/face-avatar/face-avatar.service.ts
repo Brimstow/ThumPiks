@@ -36,7 +36,9 @@ import {
 } from '../user-asset';
 import {
   buildAvatarSlugMap,
+  findBestGalleryExpressionPhoto,
   findMatchingSavedPhotoForModifiers,
+  getExpressionDirective,
   resolveAvatarModifierOverrides,
   type AvatarModifierToken,
 } from './avatar-chain.pure';
@@ -1409,6 +1411,7 @@ export class FaceAvatarService {
     options?: {
       photoId?: string | undefined;
       modifiers?: readonly AvatarModifierToken[] | undefined;
+      startRefIndex?: number | undefined;
     }
   ): Promise<ResolvedAvatarForGeneration> {
     const avatar = await this.getAvatarById(userId, avatarId);
@@ -1431,11 +1434,22 @@ export class FaceAvatarService {
       1,
       Math.min(DEFAULT_MAX_GENERATION_PHOTOS, Math.floor(maxPhotos))
     );
+    const startRefIndex =
+      typeof options?.startRefIndex === 'number' &&
+      Number.isInteger(options.startRefIndex) &&
+      options.startRefIndex >= 1
+        ? options.startRefIndex
+        : 1;
 
     const resolveUrl = (photo: FaceAvatarPhoto): string =>
       photo.bakedUrl?.trim() || photo.rawUrl.trim();
+    const hasActiveRefPhotos = avatar.photos.some(
+      p => isPhotoActiveReference(p) && resolveUrl(p).length > 0
+    );
 
     let pickedPhotos: Array<{ id: string; url: string }> = [];
+    let matchedGalleryExpressionPhoto: FaceAvatarPhoto | null = null;
+    let canFallbackToActivePoolOnGalleryError = false;
 
     if (options?.photoId) {
       const explicit = avatar.photos.find(p => p.id === options.photoId);
@@ -1471,20 +1485,28 @@ export class FaceAvatarService {
         pickedPhotos = [
           { id: matched.photo.id, url: resolveUrl(matched.photo) },
         ];
-      } else if (matched?.matchKind === 'expression') {
+      } else if (
+        matched?.matchKind === 'expression' &&
+        hasActiveRefPhotos &&
+        effectiveLimit > 1
+      ) {
+        matchedGalleryExpressionPhoto = matched.photo;
+        canFallbackToActivePoolOnGalleryError = true;
         pickedPhotos = [
           { id: matched.photo.id, url: resolveUrl(matched.photo) },
         ];
-        if (!overrides?.hasAppearanceOverride && effectiveLimit > 1) {
+        if (!overrides?.hasAppearanceOverride) {
           const extras = selectBestAvatarPhotos(
             avatar.photos.filter(p => p.id !== matched.photo.id),
-            effectiveExpression,
+            undefined,
             effectiveLimit - 1
           );
           for (const extra of extras) {
             pickedPhotos.push({ id: extra.id, url: extra.url });
           }
         }
+      } else if (matched?.matchKind === 'expression' && !hasActiveRefPhotos) {
+        pickedPhotos = [];
       } else {
         const cap = overrides?.hasAppearanceOverride ? 1 : effectiveLimit;
         pickedPhotos = selectBestAvatarPhotos(
@@ -1494,11 +1516,45 @@ export class FaceAvatarService {
         ).map(p => ({ id: p.id, url: p.url }));
       }
     } else {
-      pickedPhotos = selectBestAvatarPhotos(
-        avatar.photos,
-        effectiveExpression,
-        effectiveLimit
-      ).map(p => ({ id: p.id, url: p.url }));
+      const hasActiveRefExpressionMatch =
+        effectiveExpression !== undefined &&
+        effectiveExpression !== 'neutral' &&
+        avatar.photos.some(
+          p =>
+            isPhotoActiveReference(p) &&
+            p.expression === effectiveExpression &&
+            resolveUrl(p).length > 0
+        );
+      // Require effectiveLimit > 1 so a synthetic Expression Pack photo never displaces
+      // the only available slot for a ground-truth active Reference Pool identity anchor.
+      const galleryMatch =
+        effectiveExpression !== undefined &&
+        effectiveExpression !== 'neutral' &&
+        hasActiveRefPhotos &&
+        effectiveLimit > 1 &&
+        !hasActiveRefExpressionMatch
+          ? findBestGalleryExpressionPhoto(avatar.photos, effectiveExpression)
+          : null;
+
+      if (galleryMatch) {
+        matchedGalleryExpressionPhoto = galleryMatch;
+        canFallbackToActivePoolOnGalleryError = true;
+        pickedPhotos = [{ id: galleryMatch.id, url: resolveUrl(galleryMatch) }];
+        const extras = selectBestAvatarPhotos(
+          avatar.photos.filter(p => p.id !== galleryMatch.id),
+          undefined,
+          effectiveLimit - 1
+        );
+        for (const extra of extras) {
+          pickedPhotos.push({ id: extra.id, url: extra.url });
+        }
+      } else {
+        pickedPhotos = selectBestAvatarPhotos(
+          avatar.photos,
+          effectiveExpression,
+          effectiveLimit
+        ).map(p => ({ id: p.id, url: p.url }));
+      }
     }
 
     if (pickedPhotos.length === 0) {
@@ -1511,24 +1567,154 @@ export class FaceAvatarService {
       );
     }
 
-    const validatedEntries = pickedPhotos.map(photo => ({
-      photoId: photo.id,
-      url: this.validateCloudinarySourceUrl(photo.url),
-    }));
-    const faceDataUris = await this.fetchPhotosAsDataUris(
-      userId,
-      avatarId,
-      validatedEntries
-    );
+    let faceDataUris: string[];
+    let usedGalleryFallback = false;
+
+    if (
+      matchedGalleryExpressionPhoto &&
+      canFallbackToActivePoolOnGalleryError
+    ) {
+      const firstPicked = pickedPhotos[0]!;
+      const restPicked = pickedPhotos.slice(1);
+      const rawUrlCandidate = matchedGalleryExpressionPhoto.rawUrl.trim();
+      const bakedUrlCandidate = matchedGalleryExpressionPhoto.bakedUrl?.trim();
+      let firstDataUri: string | null = null;
+
+      try {
+        const validatedFirstUrl = this.validateCloudinarySourceUrl(
+          firstPicked.url
+        );
+        const fetchedFirst = await this.fetchPhotosAsDataUris(
+          userId,
+          avatarId,
+          [{ photoId: firstPicked.id, url: validatedFirstUrl }]
+        );
+        firstDataUri = fetchedFirst[0] ?? null;
+      } catch (err) {
+        if (
+          bakedUrlCandidate &&
+          rawUrlCandidate &&
+          rawUrlCandidate !== bakedUrlCandidate
+        ) {
+          try {
+            const validatedRawUrl =
+              this.validateCloudinarySourceUrl(rawUrlCandidate);
+            const retriedRaw = await this.fetchPhotosAsDataUris(
+              userId,
+              avatarId,
+              [
+                {
+                  photoId: matchedGalleryExpressionPhoto.id,
+                  url: validatedRawUrl,
+                },
+              ]
+            );
+            firstDataUri = retriedRaw[0] ?? null;
+          } catch (rawErr) {
+            logger.warn(
+              'Promoted gallery expression photo failed on baked and raw URL; falling back to active Reference Pool',
+              {
+                userId,
+                avatarId,
+                photoId: matchedGalleryExpressionPhoto.id,
+                error:
+                  rawErr instanceof Error ? rawErr.message : String(rawErr),
+              }
+            );
+          }
+        } else {
+          logger.warn(
+            'Promoted gallery expression photo failed to load; falling back to active Reference Pool',
+            {
+              userId,
+              avatarId,
+              photoId: matchedGalleryExpressionPhoto.id,
+              error: err instanceof Error ? err.message : String(err),
+            }
+          );
+        }
+      }
+
+      if (firstDataUri) {
+        const validatedRest = restPicked.map(photo => ({
+          photoId: photo.id,
+          url: this.validateCloudinarySourceUrl(photo.url),
+        }));
+        const restDataUris =
+          validatedRest.length > 0
+            ? await this.fetchPhotosAsDataUris(userId, avatarId, validatedRest)
+            : [];
+        faceDataUris = [firstDataUri, ...restDataUris];
+      } else {
+        usedGalleryFallback = true;
+        const fallbackCap = overrides?.hasAppearanceOverride
+          ? 1
+          : effectiveLimit;
+        const fallbackPicked = selectBestAvatarPhotos(
+          avatar.photos,
+          effectiveExpression,
+          fallbackCap
+        );
+        if (fallbackPicked.length === 0) {
+          throw new FaceAvatarValidationError(
+            'Selected face avatar has no usable photos.',
+            'NO_ACTIVE_REFERENCE_PHOTOS'
+          );
+        }
+        const validatedFallback = fallbackPicked.map(photo => ({
+          photoId: photo.id,
+          url: this.validateCloudinarySourceUrl(photo.url),
+        }));
+        faceDataUris = await this.fetchPhotosAsDataUris(
+          userId,
+          avatarId,
+          validatedFallback
+        );
+      }
+    } else {
+      const validatedEntries = pickedPhotos.map(photo => ({
+        photoId: photo.id,
+        url: this.validateCloudinarySourceUrl(photo.url),
+      }));
+      faceDataUris = await this.fetchPhotosAsDataUris(
+        userId,
+        avatarId,
+        validatedEntries
+      );
+    }
 
     const framingPreset: FramingPreset = isValidFramingPreset(
       avatar.framingPreset
     )
       ? avatar.framingPreset
       : '85mm_portrait';
+    const standaloneExpressionDirective =
+      effectiveExpression &&
+      effectiveExpression !== 'neutral' &&
+      !overrides?.expressionOverride
+        ? getExpressionDirective(effectiveExpression)
+        : null;
+    const roleAssignmentDirective =
+      matchedGalleryExpressionPhoto &&
+      !usedGalleryFallback &&
+      effectiveExpression &&
+      faceDataUris.length > 1
+        ? (() => {
+            const anchorStart = startRefIndex + 1;
+            const anchorEnd = startRefIndex + faceDataUris.length - 1;
+            const anchorLabel =
+              anchorStart === anchorEnd
+                ? `Reference Image ${anchorStart}`
+                : `Reference Images ${anchorStart}-${anchorEnd}`;
+            return `Reference Image ${startRefIndex} shows the exact target ${effectiveExpression} facial expression to match; ${anchorLabel} anchor the subject's ground-truth facial identity, skin tone, and features.`;
+          })()
+        : null;
+    // Place expression & role-assignment directives ahead of framing/traits so prompt budget truncation never strips them.
     const promptDirectives = [
-      ...recipeToPromptDirectives(framingPreset, effectiveTraits),
+      ...(roleAssignmentDirective ? [roleAssignmentDirective] : []),
+      ...(standaloneExpressionDirective ? [standaloneExpressionDirective] : []),
       ...(overrides?.modifierDirectives ?? []),
+      ...recipeToPromptDirectives(framingPreset, effectiveTraits),
     ];
 
     return { avatarId: avatar.id, faceDataUris, promptDirectives };

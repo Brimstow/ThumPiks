@@ -420,7 +420,7 @@ export const TEXT_FREE_DIRECTIVE =
   'No text, no letters, no numbers, no readable UI labels, no captions, no watermark.';
 
 const DEFAULT_TEXT_MODEL = 'openai/gpt-4.1-mini';
-const DEFAULT_VISION_MODEL = 'qwen/qwen3.7-flash';
+const DEFAULT_VISION_MODEL = 'qwen/qwen3.8-flash';
 const DEFAULT_TIMEOUT_MS = 25_000;
 const JACCARD_DEDUP_THRESHOLD = 0.55;
 
@@ -432,6 +432,18 @@ const REASONING_MODEL_RE = /^openai\/(gpt-5|o1|o3|o4)/i;
  */
 export function supportsCustomTemperature(model: string): boolean {
   return !REASONING_MODEL_RE.test(model.trim());
+}
+
+const QWEN_THINKING_MODEL_RE = /^qwen\/qwen3\./i;
+
+/**
+ * Qwen 3.x Flash models default to extended thinking on OpenRouter, which
+ * can exhaust the planner's latency budget on strict JSON schemas.
+ * Scoped strictly to Qwen 3.x because Gemini 3.8 returns HTTP 400 when
+ * `reasoning.enabled: false` is sent.
+ */
+export function shouldDisableThinkingForPlanner(model: string): boolean {
+  return QWEN_THINKING_MODEL_RE.test(model.trim());
 }
 
 const SAFE_FALLBACK_REASONS = new Set([
@@ -1609,6 +1621,7 @@ export async function planThumbnailBets(
   let lastReason = 'unknown_error';
 
   const deadlineAt = Date.now() + timeoutMs;
+  let disableThinkingForAttempt = shouldDisableThinkingForPlanner(plannerModel);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) {
@@ -1639,6 +1652,7 @@ export async function planThumbnailBets(
         ...(supportsCustomTemperature(plannerModel)
           ? { temperature: attempt === 0 ? 0.8 : 0.2 }
           : {}),
+        ...(disableThinkingForAttempt ? { reasoning: { enabled: false } } : {}),
         messages,
         response_format: {
           type: 'json_schema',
@@ -1676,6 +1690,16 @@ export async function planThumbnailBets(
           attempt,
           errorPreview,
         });
+        // If OpenRouter rejects or filters endpoints due to `reasoning: { enabled: false }`
+        // under `require_parameters: true`, retry once without the reasoning parameter.
+        if (
+          attempt === 0 &&
+          disableThinkingForAttempt &&
+          (res.status === 400 || res.status === 404)
+        ) {
+          disableThinkingForAttempt = false;
+          continue;
+        }
         if (
           res.status === 400 ||
           res.status === 401 ||

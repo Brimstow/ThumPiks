@@ -548,7 +548,9 @@ Do not include any text outside the JSON object.`;
             max_tokens: 4096,
             ...(model.startsWith('openai/gpt-5')
               ? { reasoning: { effort: 'minimal' } }
-              : {}),
+              : /^qwen\/qwen3\./i.test(model.trim())
+                ? { reasoning: { enabled: false } }
+                : {}),
             response_format: resFormat,
           }),
         });

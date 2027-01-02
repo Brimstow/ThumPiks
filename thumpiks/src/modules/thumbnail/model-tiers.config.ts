@@ -207,18 +207,18 @@ const TIER_PROVIDER_MAP: Record<ModelTierId, AIProvider> = {
  * These models can analyze images and generate text suggestions in a single call.
  *
  * Flash    → Qwen 3.7 Flash VL: ultra-low-cost multimodal ($0.03/$0.13 per 1M)
- * Standard → DeepSeek V4.1 Flash: native vision + strong reasoning ($0.13/$0.59 per 1M)
+ * Standard → Qwen 3.8 Flash VL: fast native vision + structured JSON ($0.15/$0.47 per 1M)
  * Pro      → Qwen 3.8 Flash VL: flagship fast multimodal ($0.15/$0.47 per 1M)
  */
 const VISION_TEXT_MODELS: Record<ModelTierId, string> = {
   flash: 'qwen/qwen3.7-flash',
-  standard: 'deepseek/deepseek-v4.1-flash',
+  standard: 'qwen/qwen3.8-flash',
   pro: 'qwen/qwen3.8-flash',
 };
 
 const VISION_TEXT_MODEL_LABELS: Record<ModelTierId, string> = {
   flash: 'Qwen 3.7 Flash VL',
-  standard: 'DeepSeek V4.1 Flash',
+  standard: 'Qwen 3.8 Flash VL',
   pro: 'Qwen 3.8 Flash VL',
 };
 
@@ -450,7 +450,7 @@ const upscaleTiers: ToolTierConfig = {
  *
  * Vision models (auto-selected when image is provided):
  *   Flash    → Qwen 3.7 Flash VL: ultra-low-cost multimodal ($0.03/$0.13 per 1M)
- *   Standard → DeepSeek V4.1 Flash: native vision + reasoning ($0.13/$0.59 per 1M)
+ *   Standard → Qwen 3.8 Flash VL: fast native vision + structured JSON ($0.15/$0.47 per 1M)
  *   Pro      → Qwen 3.8 Flash VL: flagship fast multimodal ($0.15/$0.47 per 1M)
  */
 const generateTextTiers: ToolTierConfig = {

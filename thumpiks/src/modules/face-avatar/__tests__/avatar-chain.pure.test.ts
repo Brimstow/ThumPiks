@@ -1,6 +1,8 @@
 import {
   buildAvatarSlugMap,
+  findBestGalleryExpressionPhoto,
   findMatchingSavedPhotoForModifiers,
+  getExpressionDirective,
   levenshteinDistance,
   parseAvatarChainInPrompt,
   resolveAvatarModifierOverrides,
@@ -235,5 +237,100 @@ describe('avatar-chain.pure', () => {
         d.toLowerCase().includes('surprised expression')
       )
     ).toBe(true);
+  });
+
+  it('ranks gallery expression photos by baked first then newest createdAt and skips neutral/undefined', () => {
+    const photos = [
+      {
+        id: 'p-neutral-gallery',
+        rawUrl: 'https://res.cloudinary.com/demo/neutral.jpg',
+        angle: 'front',
+        expression: 'neutral',
+        isPrimary: false,
+        sortOrder: 0,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        createdAt: new Date('2027-01-02T05:00:00Z'),
+      },
+      {
+        id: 'p-skep-old',
+        rawUrl: 'https://res.cloudinary.com/demo/skep-old.jpg',
+        angle: 'front',
+        expression: 'skeptical',
+        isPrimary: false,
+        sortOrder: 1,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        createdAt: new Date('2027-01-01T01:00:00Z'),
+      },
+      {
+        id: 'p-skep-new',
+        rawUrl: 'https://res.cloudinary.com/demo/skep-new.jpg',
+        angle: 'front',
+        expression: 'skeptical',
+        isPrimary: false,
+        sortOrder: 2,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        createdAt: new Date('2027-01-02T01:00:00Z'),
+      },
+      {
+        id: 'p-skep-empty',
+        rawUrl: '   ',
+        angle: 'front',
+        expression: 'skeptical',
+        isPrimary: false,
+        sortOrder: 3,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        createdAt: new Date('2027-01-03T01:00:00Z'),
+      },
+      {
+        id: 'p-skep-baked-older',
+        rawUrl: 'https://res.cloudinary.com/demo/skep-baked-raw.jpg',
+        bakedUrl: 'https://res.cloudinary.com/demo/skep-baked.jpg',
+        angle: 'front',
+        expression: 'skeptical',
+        isPrimary: false,
+        sortOrder: 4,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        createdAt: new Date('2026-12-30T01:00:00Z'),
+      },
+    ];
+
+    expect(findBestGalleryExpressionPhoto(photos, undefined)).toBeNull();
+    expect(findBestGalleryExpressionPhoto(photos, 'neutral')).toBeNull();
+    expect(findBestGalleryExpressionPhoto(photos, 'custom')).toBeNull();
+    expect(
+      findBestGalleryExpressionPhoto(
+        [
+          {
+            id: 'p-variant-skep',
+            rawUrl: 'https://res.cloudinary.com/demo/variant.jpg',
+            angle: 'front',
+            expression: 'skeptical',
+            isPrimary: false,
+            sortOrder: 0,
+            sourceType: 'photo_variant',
+            pool: 'gallery',
+            createdAt: new Date('2027-01-04T00:00:00Z'),
+          },
+        ],
+        'skeptical'
+      )
+    ).toBeNull();
+    expect(findBestGalleryExpressionPhoto(photos, 'skeptical')?.id).toBe(
+      'p-skep-baked-older'
+    );
+    expect(
+      findBestGalleryExpressionPhoto(
+        photos.filter(p => p.id !== 'p-skep-baked-older'),
+        'skeptical'
+      )?.id
+    ).toBe('p-skep-new');
+    expect(getExpressionDirective('neutral')).toBeNull();
+    expect(getExpressionDirective(undefined)).toBeNull();
+    expect(getExpressionDirective('skeptical')).toContain('skeptical');
   });
 });

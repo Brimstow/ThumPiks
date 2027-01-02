@@ -23,9 +23,9 @@ describe('model-tiers.config', () => {
       );
     });
 
-    it('returns DeepSeek V4.1 Flash for standard tier generate-text', () => {
+    it('returns Qwen 3.8 Flash VL for standard tier generate-text', () => {
       expect(resolveVisionModelFromTier('standard', 'generate-text')).toBe(
-        'deepseek/deepseek-v4.1-flash'
+        'qwen/qwen3.8-flash'
       );
     });
 

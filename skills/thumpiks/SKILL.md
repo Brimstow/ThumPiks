@@ -1,6 +1,6 @@
 ---
 name: thumpiks
-description: Plan, generate, surgically edit, feed-mock preview, inspect, and export YouTube thumbnails via the ThumPiks CLI (`thumpiks`), using browser-approved device auth, text-free layered generation, typed real assets, local PNG visual QA, and 1-click studioUrl deep-links.
+description: Plan, generate, surgically edit, feed-mock preview, inspect, and export YouTube thumbnails via the ThumPiks CLI (`thumpiks`), using browser-approved device auth, saved face avatars and assets, text-free layered generation, local PNG visual QA, and 1-click studioUrl deep-links.
 ---
 
 # ThumPiks CLI Skill
@@ -44,13 +44,16 @@ thumpiks auth status --json
   - **Interactive terminal users:** run `thumpiks auth login` (auto-opens the browser and polls automatically).
 - **Logout / switch accounts:** `thumpiks auth logout --json` revokes the stored device key first and removes it atomically only if unchanged. On transient remote failure, it keeps the local credential and exits `1` (`LOGOUT_REVOKE_FAILED`) — pass `--force` only to clear locally.
 
-### 2. Optional Brand Kit Check
+### 2. Optional Brand Kit, Face Avatars & Saved Assets Check
 
 ```bash
 thumpiks brand-kits list --json
+thumpiks avatars list --json
+thumpiks assets list --json                    # optional: --type face|background|logo|other
 ```
 
-Pass `--brand-kit` (or `--brand-kit <id>`) to enrich prompts with channel styling, or `--no-brand-kit` to skip.
+- Pass `--brand-kit` (or `--brand-kit <id>`) to enrich prompts with channel styling, or `--no-brand-kit` to skip.
+- Prefer saved **Face Avatars** (`--avatar <id|name>` plus optional `--expression <neutral|confident|excited|shocked|skeptical|serious|frustrated>`) and saved asset IDs (`--face-asset`, `--brand-photo`, `--logo-asset`, `--screenshot-asset`) when the creator already has profiles or assets stored in ThumPiks; fall back to local files (`--face`, `--logo`, `--screenshot`) when needed.
 
 ### 3. Generate Layered Click Bets & Download Local PNGs
 
@@ -67,6 +70,19 @@ thumpiks generate \
   --inspire "https://youtu.be/dQw4w9WgXcQ" \
   --out ./thumbnails-out \
   --json
+# Or reuse a saved Face Avatar with an expression tag and saved assets:
+thumpiks generate \
+  --prompt "Developer stunned by 10x faster build benchmark on warm wooden desk" \
+  --variants 3 \
+  --tier standard \
+  --style bold \
+  --headline "10X FASTER?" \
+  --avatar "My Avatar" \
+  --expression shocked \
+  --logo-asset <logoAssetId> \
+  --screenshot-asset <screenshotAssetId> \
+  --out ./thumbnails-out \
+  --json
 ```
 
 - `--prompt <text>`: **1..1000 characters** (validated before credits are spent).
@@ -74,9 +90,14 @@ thumpiks generate \
 - `--tier <flash|standard|pro>`: default `standard`.
 - `--style <style>`: `bold`, `minimalist`, `dramatic`, `cinematic`, `professional`, `creative`, `gaming`, `vibrant`, `retro`, `neon`, `natural`.
 - `--headline <text>`: optional explicit headline override (max `80` chars).
-- `--face <path>`: repeatable up to `3` subject reference photos (Identity Lock in renderer).
+- `--no-text`: zero-text full-frame mode (omits headline & scrim).
+- `--avatar <id|name>`: saved face avatar ID or display name.
+- `--expression <tag>`: avatar expression (`neutral|confident|excited|shocked|skeptical|serious|frustrated`; requires `--avatar`).
+- `--face <path>`, `--face-asset <id>`, `--brand-photo <id>`: repeatable subject/brand face references (max `3` combined).
 - `--logo <path>`: crisp PNG/JPG/WebP/SVG brand logo (SVG safely rasterized to PNG server-side; max `5 MiB`).
+- `--logo-asset <id>`: saved logo asset ID (mutually exclusive with `--logo`).
 - `--screenshot <path>`: crisp UI screenshot card (max `5 MiB`).
+- `--screenshot-asset <id>`: saved screenshot asset ID (mutually exclusive with `--screenshot`).
 - `--inspire <yt-url|path>`: YouTube URL or local image fed **only** to the Planner VLM for style/layout DNA.
 - `--flat`: opt out of layered mode for raw single-shot renders (note: `--logo`, `--screenshot`, and `--inspire` require layered mode).
 - Combined JSON payload limit: **`8 MiB`** (checked pre-flight before calling the API).
@@ -99,11 +120,12 @@ Key JSON output paths:
 
 ```bash
 # Deterministic canvas edits (0 image credits, zero grain frying):
-thumpiks edit <thumbnailId> --scope text --text "STOP CODING" --preset beast --lane left-third --out ./edited.png --json
+thumpiks edit <thumbnailId> --scope text --text "STOP CODING" --preset beast --lane left-third --text-depth front --out ./edited.png --json
 thumpiks edit <thumbnailId> --scope scrim --scrim-opacity 0.78 --scrim-direction left --out ./edited.png --json
 thumpiks edit <thumbnailId> --scope logo --asset ./logo.svg --out ./edited.png --json
 thumpiks edit <thumbnailId> --scope screenshot --asset ./crop.png --out ./edited.png --json
 thumpiks edit <thumbnailId> --scope callout --callout-style arrow-bold --color "#EF4444" --out ./edited.png --json
+thumpiks edit <thumbnailId> --scope social-card --quote "Shipped in 1 day" --author "Alex" --handle "@alex" --badge-label "LIVE" --verified --out ./edited.png --json
 
 # Edit-clean pixel edits (routes to inpaint model tier, preserves overlay layers):
 thumpiks edit <thumbnailId> --scope expression --prompt "confident slight smirk" --tier standard --out ./edited.png --json
@@ -111,7 +133,13 @@ thumpiks edit <thumbnailId> --scope bg --prompt "warm moody studio wall with sub
 thumpiks edit <thumbnailId> --scope relight --prompt "dramatic amber rim light from right" --tier standard --out ./edited.png --json
 ```
 
-Pass `--remove` on `text`, `scrim`, `logo`, `screenshot`, or `callout` scopes to drop that layer cleanly.
+Additional supported options: `--text-depth <front|behind-subject>`, `--callout-style <arrow-bold|arrow-curved|arrow-hand-drawn|circle-highlight|strikethrough|marker-box>`, and `--verified|--no-verified` on `social-card`. Pass `--remove` on `text`, `scrim`, `logo`, `screenshot`, `callout`, or `social-card` scopes to drop that layer cleanly.
+
+**Typography DNA & 0-Credit Polish:**
+
+- Always iterate typography, scrims, callouts, social cards, and layer geometry (`--x`, `--y`, `--width`, `--height` in normalized **`0..1` ratios**, never pixel coordinates) at **0 credits** before spending credits on pixel edits (`expression`, `bg`, `relight`).
+- Key levers: `--font-family` (10 curated display fonts), `--text-depth behind-subject` (subject-over-text depth pop), `--emphasis` + `--accent-word` + `--fill-style`, `--stroke-weight`/`--stroke-style`/`--shadow-style`, `--sub-badge`, `--frame-style`, and `--scope social-card`.
+- Read `references/typography-and-edits.md` (relative to this skill directory) for the full verified flag/enum catalog and genre art-direction recipes.
 
 ### 5. YouTube Feed-Mock Contact Sheet (`168×94` + `320×180`, Dark & Light)
 
@@ -142,6 +170,11 @@ thumpiks projects get <projectId> --json
 thumpiks projects create --name "Episode 12" --json
 thumpiks editor-command --prompt "Move headline higher" --context '{"width":1280,"height":720,"layers":[]}' --json
 ```
+
+> **CLI vs. Studio Handoff Boundary:**
+>
+> - `thumpiks editor-command` returns a **JSON action plan** for the Studio frontend — it does **not** mutate layers or render PNGs server-side.
+> - Interactive/session-only Studio features are browser-only today: **Smart Decompose / Magic Grab / Grab Text**, **Face Avatar creation / Beauty Filter Studio / Expression Packs / Post-Gen Polish**, **Wave 3C texture fills & custom uploaded fonts**, and **Vision / Visual Search / YouTube Trending / A/B Testing**. Complete all generation, deterministic layer edits, feed-mock previews, and PNG exports via the CLI first, then return the 1-click `studioUrl` deep-link for those interactive passes.
 
 ## Exit-Code Decision Table
 
