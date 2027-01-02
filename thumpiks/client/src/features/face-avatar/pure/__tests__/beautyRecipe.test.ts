@@ -9,8 +9,10 @@ import {
   applyMasterIntensity,
   clearSpotHealsForPhoto,
   createDefaultBakedRecipe,
+  hasLandmarkRecipeDiff,
   isRecipeModified,
   MAX_SPOTS_PER_PHOTO,
+  mergeNonLandmarkRecipeEdits,
   parseBakedRecipe,
   undoSpotHeal,
 } from '../recipe';
@@ -166,6 +168,108 @@ describe('Beauty Studio Pure Core', () => {
         y: 0,
         radius: 0.08,
       });
+    });
+
+    it('detects diffs across all 9 landmark-gated fields only', () => {
+      const base = createDefaultBakedRecipe('clean_studio');
+      const skinOnly = addSpotHeal(
+        {
+          ...base,
+          lookId: 'high_ctr_pop',
+          masterIntensity: 80,
+          skin: {
+            ...base.skin,
+            smooth: 55,
+            textureClarity: 40,
+            deShine: 60,
+            rednessBlemish: 12,
+            warmth: 10,
+            radiance: 30,
+          },
+        },
+        'photo-1',
+        { id: 's1', x: 0.2, y: 0.3, radius: 0.02 }
+      );
+      expect(hasLandmarkRecipeDiff(base, skinOnly)).toBe(false);
+
+      const landmarkVariants = [
+        { ...base, skin: { ...base.skin, darkCircles: base.skin.darkCircles + 1 } },
+        { ...base, skin: { ...base.skin, nasolabial: base.skin.nasolabial + 1 } },
+        {
+          ...base,
+          eyesAndTeeth: {
+            ...base.eyesAndTeeth,
+            eyeSparkle: base.eyesAndTeeth.eyeSparkle + 1,
+          },
+        },
+        {
+          ...base,
+          eyesAndTeeth: {
+            ...base.eyesAndTeeth,
+            eyeBrighten: base.eyesAndTeeth.eyeBrighten + 1,
+          },
+        },
+        {
+          ...base,
+          eyesAndTeeth: {
+            ...base.eyesAndTeeth,
+            teethWhiten: base.eyesAndTeeth.teethWhiten + 1,
+          },
+        },
+        { ...base, sculpt: { ...base.sculpt, jawlineSlim: 5 } },
+        { ...base, sculpt: { ...base.sculpt, eyeEnlarge: -5 } },
+        { ...base, sculpt: { ...base.sculpt, smileLift: 5 } },
+        { ...base, sculpt: { ...base.sculpt, highCrown: -5 } },
+      ];
+      for (const variant of landmarkVariants) {
+        expect(hasLandmarkRecipeDiff(base, variant)).toBe(true);
+      }
+    });
+
+    it('merges previewed non-landmark edits while preserving saved landmark fields and lookId on diff', () => {
+      const savedBase = {
+        ...createDefaultBakedRecipe('clean_studio'),
+        sculpt: {
+          jawlineSlim: 10,
+          eyeEnlarge: 5,
+          smileLift: 4,
+          highCrown: -2,
+        },
+      };
+      const draft = addSpotHeal(
+        {
+          ...applyLookPreset(savedBase, 'high_ctr_pop'),
+          masterIntensity: 75,
+        },
+        'p-nf',
+        { id: 'spot-1', x: 0.4, y: 0.6, radius: 0.02 }
+      );
+
+      const merged = mergeNonLandmarkRecipeEdits(savedBase, draft);
+      expect(merged.lookId).toBe('clean_studio');
+      expect(merged.masterIntensity).toBe(75);
+      expect(merged.skin).toEqual({
+        ...draft.skin,
+        darkCircles: savedBase.skin.darkCircles,
+        nasolabial: savedBase.skin.nasolabial,
+      });
+      expect(merged.eyesAndTeeth).toEqual(savedBase.eyesAndTeeth);
+      expect(merged.sculpt).toEqual(savedBase.sculpt);
+      expect(merged.spotHealsByPhotoId).toEqual(draft.spotHealsByPhotoId);
+
+      // Deep-clone check on spotHealsByPhotoId
+      draft.spotHealsByPhotoId['p-nf'][0].x = 0.99;
+      expect(merged.spotHealsByPhotoId['p-nf'][0].x).toBe(0.4);
+
+      // Preserves draft.lookId when no landmark fields differ
+      const skinOnlyDraft = {
+        ...savedBase,
+        lookId: 'high_ctr_pop' as const,
+        skin: { ...savedBase.skin, smooth: 44 },
+      };
+      expect(mergeNonLandmarkRecipeEdits(savedBase, skinOnlyDraft).lookId).toBe(
+        'high_ctr_pop'
+      );
     });
   });
 
