@@ -589,6 +589,7 @@ const SAFE_FALLBACK_REASONS = new Set([
   'schema_validation_failed',
   'empty_content',
   'short_planner_response',
+  'executor_fallback',
   'missing_api_key',
   'fetch_unavailable',
   'provider_error',
@@ -2044,6 +2045,10 @@ async function runSinglePlannerDrafter(
         if (inferenceAttempts >= args.maxInferenceAttempts) {
           break;
         }
+        maxTokens = Math.min(
+          maxTokens + MANDATORY_REASONING_TOKEN_HEADROOM,
+          MANDATORY_REASONING_MAX_TOKENS_CAP
+        );
         continue;
       }
 
@@ -2985,7 +2990,10 @@ async function runOrchestratorExecutorPlanner(args: {
     );
   }
 
-  return finalizePlannerBets(
+  const allExecutorsFailed =
+    execResults.length > 0 &&
+    execResults.every(r => r.source === 'deterministic-concept');
+  const finalized = finalizePlannerBets(
     execResults.map(r => r.bet),
     params,
     plannerLabel,
@@ -2994,6 +3002,14 @@ async function runOrchestratorExecutorPlanner(args: {
       winnerModels: [orchModel, ...uniqueExecSources],
     }
   );
+  if (allExecutorsFailed && !finalized.plannerFallback) {
+    return {
+      ...finalized,
+      plannerFallback: true,
+      fallbackReason: 'executor_fallback',
+    };
+  }
+  return finalized;
 }
 
 export async function planThumbnailBets(

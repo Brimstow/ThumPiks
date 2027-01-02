@@ -2645,5 +2645,48 @@ describe('thumbnail-planner.service', () => {
       // Short-circuited on 401 — did NOT fire backup models in chain
       expect(authFetch).toHaveBeenCalledTimes(1);
     });
+
+    it('flags plannerFallback=true with executor_fallback when every executor fails', async () => {
+      const mockFetch = jest.fn(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            response_format?: { json_schema?: { name?: string } };
+          };
+          if (body.response_format?.json_schema?.name === 'orchestrator_plan') {
+            return jsonOk({
+              bets: [
+                makeOrchBet({
+                  textLane: 'left-third',
+                  archetype: 'emotion-reaction',
+                  headline: 'ONE',
+                }),
+                makeOrchBet({
+                  textLane: 'right-third',
+                  archetype: 'proof-closeup',
+                  headline: 'TWO',
+                }),
+              ],
+            });
+          }
+          return new Response('executor outage', { status: 503 });
+        }
+      ) as unknown as typeof fetch;
+
+      const res = await planThumbnailBets({
+        prompt: 'All executors down',
+        style: 'bold',
+        variants: 2,
+        orchestratorExecutorEnabled: true,
+        openRouterApiKey: 'test-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(res.plannerFallback).toBe(true);
+      expect(res.fallbackReason).toBe('executor_fallback');
+      expect(res.plannerModel).toBe(
+        'anthropic/claude-haiku-5.5->deterministic-concept'
+      );
+      expect(res.bets).toHaveLength(2);
+    });
   });
 });
