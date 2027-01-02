@@ -37,6 +37,7 @@ import {
 } from './post-gen-polish.pure';
 import {
   getPostGenPolishService,
+  parseStoredPolishPayload,
   type PostGenPolishQueueLike,
   type PostGenPolishQueuePayload,
 } from './post-gen-polish.service';
@@ -344,7 +345,10 @@ export async function processPostGenPolishJob(
   }
 
   try {
-    let outcome: { settled: boolean };
+    let outcome: {
+      job: { status: string; resultUrl: string | null } | null;
+      settled: boolean;
+    };
     try {
       outcome = await service.settleCompleted(jobId, {
         resultUrl: uploadedSecureUrl,
@@ -359,14 +363,27 @@ export async function processPostGenPolishJob(
       });
     }
 
-    if (!outcome.settled && uploadedPublicId) {
+    // Only delete the uploaded asset if the DB row does NOT point to THIS uploadedSecureUrl
+    // (protects against the case where attempt 1 committed before dropping its response and
+    // attempt 2 saw status === 'completed' with settled: false).
+    const rowUsesThisUrl =
+      outcome.job?.status === 'completed' &&
+      outcome.job.resultUrl === uploadedSecureUrl;
+    if (!outcome.settled && !rowUsesThisUrl && uploadedPublicId) {
       await getCloudinaryProvider()
         .delete(uploadedPublicId, { invalidate: true })
         .catch(() => undefined);
     }
   } catch (settleErr) {
+    // Both completion updates failed so no DB row points to uploadedPublicId — delete it now
+    // to prevent permanent orphaned storage before the sweeper later refunds the job.
+    if (uploadedPublicId) {
+      await getCloudinaryProvider()
+        .delete(uploadedPublicId, { invalidate: true })
+        .catch(() => undefined);
+    }
     logger.error(
-      'PostGenPolishQueue: Uploaded output succeeded but settleCompleted failed after retry',
+      'PostGenPolishQueue: Uploaded output succeeded but settleCompleted failed after retry; cleaned up orphan upload',
       settleErr instanceof Error ? settleErr : new Error(String(settleErr)),
       { jobId, userId, uploadedPublicId }
     );
@@ -448,6 +465,11 @@ export class PostGenPolishQueueService implements PostGenPolishQueueLike {
         jobId: job.data.jobId,
         error: err?.message ?? 'Worker failed',
       });
+      if (job.data.tempSourcePublicId) {
+        void getCloudinaryProvider()
+          .delete(job.data.tempSourcePublicId, { invalidate: true })
+          .catch(() => undefined);
+      }
       void getPostGenPolishService()
         .settleFailed(job.data.jobId, err?.message ?? 'Worker failed')
         .catch(() => undefined);
@@ -477,9 +499,13 @@ export class PostGenPolishQueueService implements PostGenPolishQueueLike {
       const service = getPostGenPolishService();
       for (const entry of stale) {
         if (this.queue) {
-          const bullState = await this.queue
-            .getJobState(entry.id)
-            .catch(() => 'unknown');
+          let bullState: string;
+          try {
+            bullState = await this.queue.getJobState(entry.id);
+          } catch {
+            // Transient Redis/BullMQ lookup failure — skip instead of falsely refunding live work
+            continue;
+          }
           if (BULLMQ_QUEUED_STATES.has(bullState)) {
             continue;
           }
@@ -489,6 +515,13 @@ export class PostGenPolishQueueService implements PostGenPolishQueueLike {
           ) {
             continue;
           }
+        }
+        const row = await repo.findPolishJobById(entry.id).catch(() => null);
+        const stored = row ? parseStoredPolishPayload(row.payloadJson) : null;
+        if (stored?.tempSourcePublicId) {
+          await getCloudinaryProvider()
+            .delete(stored.tempSourcePublicId, { invalidate: true })
+            .catch(() => undefined);
         }
         await service.settleFailed(
           entry.id,

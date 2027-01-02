@@ -54,7 +54,8 @@ import { BakedControlsTab } from './BakedControlsTab';
 
 const POST_GEN_SPOT_KEY = 'postgen';
 const POLL_INTERVAL_MS = 1500;
-const MAX_POLL_DURATION_MS = 150_000;
+const MAX_POLL_DURATION_MS = 5 * 60_000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 3;
 
 type PolishModalTab = 'live' | 'ai';
 
@@ -116,6 +117,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     useState<PostGenPolishJobRecord | null>(null);
   const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
   const [isStartingAi, setIsStartingAi] = useState(false);
+  const [isPollingAi, setIsPollingAi] = useState(false);
+  const [resumableAiJobId, setResumableAiJobId] = useState<string | null>(null);
   const isStartingAiRef = useRef(false);
   const prevOpenRef = useRef(false);
   const preAiRecipeRef = useRef<BakedBeautyRecipe | null>(null);
@@ -197,6 +200,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   );
 
   const stopAiPolling = useCallback(() => {
+    setIsPollingAi(false);
     if (pollTimerRef.current !== null) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -234,6 +238,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       stopAiPolling();
       setAiPassResultUrl(null);
       setActiveAiJob(null);
+      setResumableAiJobId(null);
       setAiElapsedSeconds(0);
       if (!avatarIdRef.current) {
         setSyncAvatarId('');
@@ -253,6 +258,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     setActiveTab('live');
     setAiPassResultUrl(null);
     setActiveAiJob(null);
+    setResumableAiJobId(null);
     setAiElapsedSeconds(0);
     setSelectedExprPhotoId(null);
     setSpotHealActive(false);
@@ -530,18 +536,136 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     }
   };
 
+  const startPollingJob = useCallback(
+    (
+      jobId: string,
+      sessionId: number,
+      recipeSnapshot: BakedBeautyRecipe | null,
+      hadLiveRetouchEdits: boolean
+    ) => {
+      stopAiPolling();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      setResumableAiJobId(null);
+      setIsPollingAi(true);
+      setAiElapsedSeconds(0);
+
+      const startedAt = Date.now();
+      let consecutiveErrors = 0;
+      elapsedTimerRef.current = setInterval(() => {
+        setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+      }, 1000);
+
+      const pollOnce = async () => {
+        if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+          return;
+        }
+        if (Date.now() - startedAt > MAX_POLL_DURATION_MS) {
+          stopAiPolling();
+          setResumableAiJobId(jobId);
+          setStatusMessage({
+            kind: 'error',
+            text: 'This pass is still running on the server. Click Check Status to resume — credits only refund if it fails.',
+          });
+          return;
+        }
+        try {
+          const latest = await getPostGenPolishJob(jobId, {
+            signal: controller.signal,
+          });
+          if (
+            controller.signal.aborted ||
+            openSessionRef.current !== sessionId
+          ) {
+            return;
+          }
+          consecutiveErrors = 0;
+          setActiveAiJob(latest);
+          if (latest.status === 'completed' && latest.resultUrl) {
+            stopAiPolling();
+            setResumableAiJobId(null);
+            if (!preAiRecipeRef.current && recipeSnapshot) {
+              preAiRecipeRef.current = recipeSnapshot;
+            }
+            if (hadLiveRetouchEdits) {
+              setRecipe(createDefaultBakedRecipe());
+            }
+            setAiPassResultUrl(latest.resultUrl);
+            setStatusMessage({
+              kind: 'success',
+              text: 'AI Studio Pass complete — inspect Before/After and click Apply Polish to keep it.',
+            });
+            return;
+          }
+          if (latest.status === 'failed') {
+            stopAiPolling();
+            setResumableAiJobId(null);
+            setStatusMessage({
+              kind: 'error',
+              text:
+                latest.errorMessage ||
+                'AI Studio Pass failed. Reserved credits have been refunded.',
+            });
+            return;
+          }
+          pollTimerRef.current = setTimeout(() => {
+            void pollOnce();
+          }, POLL_INTERVAL_MS);
+        } catch (pollErr) {
+          if (
+            controller.signal.aborted ||
+            openSessionRef.current !== sessionId
+          ) {
+            return;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors < MAX_CONSECUTIVE_POLL_ERRORS) {
+            pollTimerRef.current = setTimeout(() => {
+              void pollOnce();
+            }, POLL_INTERVAL_MS * 2);
+            return;
+          }
+          stopAiPolling();
+          setResumableAiJobId(jobId);
+          setStatusMessage({
+            kind: 'error',
+            text: getErrorMessage(
+              pollErr,
+              'Connection interrupted while checking pass status. Click Check Status to resume.'
+            ),
+          });
+        }
+      };
+
+      pollTimerRef.current = setTimeout(() => {
+        void pollOnce();
+      }, POLL_INTERVAL_MS);
+    },
+    [stopAiPolling]
+  );
+
   const handleRunAiPass = async (passType: PostGenPassType) => {
     if (!effectiveSourceUrl || isApplying || isStartingAiRef.current || usingFallback2d) return;
     const sessionId = openSessionRef.current;
     isStartingAiRef.current = true;
     setIsStartingAi(true);
     stopAiPolling();
+    setResumableAiJobId(null);
     setStatusMessage(null);
 
     let faceBox:
       | { x: number; y: number; width: number; height: number }
       | undefined;
     if (passType !== 'relight') {
+      if (detectedFaces.length > 1 && targetFace === 'all') {
+        isStartingAiRef.current = false;
+        setIsStartingAi(false);
+        setStatusMessage({
+          kind: 'error',
+          text: 'Select a single face (Face 1, Face 2…) above for face-crop AI passes.',
+        });
+        return;
+      }
       const targetIdx = typeof targetFace === 'number' ? targetFace : 0;
       const chosenFace = detectedFaces[targetIdx] ?? detectedFaces[0];
       if (!chosenFace) {
@@ -578,7 +702,6 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     const recipeSnapshot = recipeRef.current;
 
     try {
-      // Send https:// URL directly if no live retouch sliders or spot heals are active
       const hasLiveRetouchEdits =
         activeSpotCount > 0 ||
         (recipeSnapshot.masterIntensity > 0 &&
@@ -636,86 +759,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       }
 
       setActiveAiJob(job);
-      setAiElapsedSeconds(0);
-      const startedAt = Date.now();
-      elapsedTimerRef.current = setInterval(() => {
-        setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
-      }, 1000);
-
-      const pollOnce = async () => {
-        if (controller.signal.aborted || openSessionRef.current !== sessionId) {
-          return;
-        }
-        if (Date.now() - startedAt > MAX_POLL_DURATION_MS) {
-          stopAiPolling();
-          setActiveAiJob(null);
-          setStatusMessage({
-            kind: 'error',
-            text: 'AI Studio Pass is taking longer than expected. Credits refund automatically if it fails.',
-          });
-          return;
-        }
-        try {
-          const latest = await getPostGenPolishJob(job.id, {
-            signal: controller.signal,
-          });
-          if (
-            controller.signal.aborted ||
-            openSessionRef.current !== sessionId
-          ) {
-            return;
-          }
-          setActiveAiJob(latest);
-          if (latest.status === 'completed' && latest.resultUrl) {
-            stopAiPolling();
-            // Snapshot pre-AI recipe and reset live sliders so baked edits are never applied twice
-            if (!preAiRecipeRef.current) {
-              preAiRecipeRef.current = recipeSnapshot;
-            }
-            if (hasLiveRetouchEdits) {
-              setRecipe(createDefaultBakedRecipe());
-            }
-            setAiPassResultUrl(latest.resultUrl);
-            setStatusMessage({
-              kind: 'success',
-              text: 'AI Studio Pass complete — inspect Before/After and click Apply Polish to keep it.',
-            });
-            return;
-          }
-          if (latest.status === 'failed') {
-            stopAiPolling();
-            setStatusMessage({
-              kind: 'error',
-              text:
-                latest.errorMessage ||
-                'AI Studio Pass failed. Reserved credits have been refunded.',
-            });
-            return;
-          }
-          pollTimerRef.current = setTimeout(() => {
-            void pollOnce();
-          }, POLL_INTERVAL_MS);
-        } catch (pollErr) {
-          if (
-            controller.signal.aborted ||
-            openSessionRef.current !== sessionId
-          ) {
-            return;
-          }
-          stopAiPolling();
-          setStatusMessage({
-            kind: 'error',
-            text: getErrorMessage(
-              pollErr,
-              'Lost connection while checking AI Studio Pass status.'
-            ),
-          });
-        }
-      };
-
-      pollTimerRef.current = setTimeout(() => {
-        void pollOnce();
-      }, POLL_INTERVAL_MS);
+      startPollingJob(job.id, sessionId, recipeSnapshot, hasLiveRetouchEdits);
     } catch (err) {
       if (controller.signal.aborted || openSessionRef.current !== sessionId) {
         return;
@@ -1061,6 +1105,9 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   tier={aiTier}
                   onTierChange={setAiTier}
                   hasFaceDetected={detectedFaces.length > 0 && !detectionError}
+                  needsSingleFaceSelection={
+                    detectedFaces.length > 1 && targetFace === 'all'
+                  }
                   disabled={
                     isLoading ||
                     Boolean(loadError) ||
@@ -1068,6 +1115,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                     isApplying
                   }
                   activeJob={activeAiJob}
+                  isPolling={isPollingAi}
+                  resumableJobId={resumableAiJobId}
                   isStarting={isStartingAi}
                   preserveAlpha={preserveAlpha}
                   elapsedSeconds={aiElapsedSeconds}
@@ -1078,12 +1127,23 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   selectedExpressionPhotoId={selectedExprPhotoId}
                   onSelectExpressionPhotoId={setSelectedExprPhotoId}
                   onRunPass={passType => void handleRunAiPass(passType)}
+                  onResumePolling={jobId => {
+                    startPollingJob(
+                      jobId,
+                      openSessionRef.current,
+                      preAiRecipeRef.current ?? recipeRef.current,
+                      false
+                    );
+                  }}
                   onCancelPolling={() => {
+                    const pendingId = activeAiJob?.id ?? null;
                     stopAiPolling();
-                    setActiveAiJob(null);
+                    if (pendingId) {
+                      setResumableAiJobId(pendingId);
+                    }
                     setStatusMessage({
                       kind: 'success',
-                      text: 'Stopped waiting. If the pass fails on the server, credits refund automatically.',
+                      text: 'Paused status updates. Click Check Status anytime to retrieve the result — credits only refund if it fails.',
                     });
                   }}
                   onRevertAiResult={() => {
@@ -1093,6 +1153,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                     }
                     setAiPassResultUrl(null);
                     setActiveAiJob(null);
+                    setResumableAiJobId(null);
                     setStatusMessage({
                       kind: 'success',
                       text: 'Reverted to original thumbnail before AI Studio Pass.',
@@ -1186,6 +1247,8 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                 isApplying ||
                 isLoading ||
                 isDetecting ||
+                isStartingAi ||
+                isPollingAi ||
                 usingFallback2d ||
                 Boolean(loadError)
               }

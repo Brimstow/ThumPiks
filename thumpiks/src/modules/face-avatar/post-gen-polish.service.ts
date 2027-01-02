@@ -41,6 +41,7 @@ export interface PostGenPolishStoredPayload {
   expressionPhotoId?: string | null;
   requestHash?: string | null;
   preserveAlpha?: boolean;
+  tempSourcePublicId?: string | null;
 }
 
 export interface PublicPostGenPolishJob {
@@ -130,6 +131,10 @@ export function parseStoredPolishPayload(
       typeof raw.expressionPhotoId === 'string' ? raw.expressionPhotoId : null,
     requestHash: typeof raw.requestHash === 'string' ? raw.requestHash : null,
     preserveAlpha: Boolean(raw.preserveAlpha),
+    tempSourcePublicId:
+      typeof raw.tempSourcePublicId === 'string'
+        ? raw.tempSourcePublicId
+        : null,
   };
 }
 
@@ -388,6 +393,7 @@ export class PostGenPolishService {
               expressionPhotoId: params.expressionPhotoId ?? null,
               requestHash,
               preserveAlpha: Boolean(params.preserveAlpha),
+              tempSourcePublicId,
             };
             created = await repo.createPolishJob(
               {

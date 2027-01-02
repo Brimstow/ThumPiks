@@ -277,4 +277,39 @@ describe('processPostGenPolishJob', () => {
       invalidate: true,
     });
   });
+
+  it('keeps uploaded asset when retry sees already-completed row pointing to the same URL', async () => {
+    const src = await makeTestJpegDataUri(400, 300);
+    const relit = await makeTestJpegDataUri(400, 300);
+    const url = 'https://res.cloudinary.com/demo/already-committed.jpg';
+    mockEditImage.mockResolvedValueOnce([relit]);
+    mockUploadFromBuffer.mockResolvedValueOnce({
+      url: 'http://res.cloudinary.com/demo/already-committed.jpg',
+      secureUrl: url,
+      publicId: 'committed-pub-id',
+    });
+    mockSettleCompleted
+      .mockRejectedValueOnce(new Error('Connection reset after commit'))
+      .mockResolvedValueOnce({
+        job: { ...makeActiveJobRow(), status: 'completed', resultUrl: url },
+        settled: false,
+      });
+
+    await processPostGenPolishJob(
+      {
+        jobId: 'job-w1',
+        userId: 'user-1',
+        avatarId: null,
+        passType: 'relight',
+        tier: 'pro',
+        sourceImage: src,
+        faceBox: null,
+        expressionPhotoId: null,
+      },
+      repo
+    );
+
+    expect(mockDeleteCloudinary).not.toHaveBeenCalled();
+    expect(mockSettleFailed).not.toHaveBeenCalled();
+  });
 });

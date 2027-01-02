@@ -23,8 +23,11 @@ export interface AiStudioPassesPanelProps {
   tier: ExpressionPackTier;
   onTierChange: (tier: ExpressionPackTier) => void;
   hasFaceDetected: boolean;
+  needsSingleFaceSelection?: boolean;
   disabled: boolean;
   activeJob: PostGenPolishJobRecord | null;
+  isPolling?: boolean;
+  resumableJobId?: string | null;
   isStarting?: boolean;
   preserveAlpha?: boolean;
   elapsedSeconds: number;
@@ -35,6 +38,7 @@ export interface AiStudioPassesPanelProps {
   selectedExpressionPhotoId: string | null;
   onSelectExpressionPhotoId: (photoId: string) => void;
   onRunPass: (passType: PostGenPassType) => void;
+  onResumePolling?: (jobId: string) => void;
   onCancelPolling: () => void;
   onRevertAiResult: () => void;
 }
@@ -92,8 +96,11 @@ export const AiStudioPassesPanel: React.FC<AiStudioPassesPanelProps> = ({
   tier,
   onTierChange,
   hasFaceDetected,
+  needsSingleFaceSelection = false,
   disabled,
   activeJob,
+  isPolling = false,
+  resumableJobId = null,
   isStarting = false,
   preserveAlpha = false,
   elapsedSeconds,
@@ -104,12 +111,14 @@ export const AiStudioPassesPanel: React.FC<AiStudioPassesPanelProps> = ({
   selectedExpressionPhotoId,
   onSelectExpressionPhotoId,
   onRunPass,
+  onResumePolling,
   onCancelPolling,
   onRevertAiResult,
 }) => {
   const isRunning =
     isStarting ||
-    (activeJob !== null &&
+    (isPolling &&
+      activeJob !== null &&
       (activeJob.status === 'queued' || activeJob.status === 'processing'));
   const creditCost = TIER_META[tier].credits;
 
@@ -212,8 +221,25 @@ export const AiStudioPassesPanel: React.FC<AiStudioPassesPanelProps> = ({
         </button>
       )}
 
-      {/* 0-face guidance */}
-      {!hasFaceDetected && (
+      {/* Resume check banner if user stopped waiting or transient poll error paused polling */}
+      {!isRunning && resumableJobId && onResumePolling && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+        >
+          <span className="truncate">Pass still running on server.</span>
+          <button
+            type="button"
+            onClick={() => onResumePolling(resumableJobId)}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[11px] font-semibold text-amber-100"
+          >
+            Check Status
+          </button>
+        </div>
+      )}
+
+      {/* 0-face or multi-face target guidance */}
+      {!hasFaceDetected ? (
         <div
           role="status"
           className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
@@ -226,14 +252,28 @@ export const AiStudioPassesPanel: React.FC<AiStudioPassesPanelProps> = ({
             No face detected — face-crop passes are disabled. Match Scene Lighting still works on the full frame.
           </span>
         </div>
-      )}
+      ) : needsSingleFaceSelection ? (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
+        >
+          <AlertTriangle
+            className="w-3.5 h-3.5 flex-shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <span>
+            Multiple faces detected — select a single face (Face 1, Face 2…) above to target face-crop AI passes.
+          </span>
+        </div>
+      ) : null}
 
       {/* 4 1-Click Pass Cards */}
       <div className="space-y-2">
         {PASS_CARDS.map(card => {
           const Icon = card.icon;
           const isSwap = card.id === 'expression_swap';
-          const needsFaceDisabled = card.requiresFace && !hasFaceDetected;
+          const needsFaceDisabled =
+            card.requiresFace && (!hasFaceDetected || needsSingleFaceSelection);
           const alphaBlocked = card.id === 'relight' && preserveAlpha;
           const missingExprRef = isSwap && !selectedExpressionPhotoId;
           const cardDisabled =
