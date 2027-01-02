@@ -11,9 +11,16 @@ import {
 const BASE_URL = process.env.BASE_URL || 'http://localhost:8556';
 const TEST_EMAIL = process.env.E2E_TEST_EMAIL || 'tester1@example.com';
 const TEST_PASSWORD = process.env.E2E_TEST_PASSWORD || 'Test123!';
+const IS_LOOPBACK_TARGET = ['localhost', '127.0.0.1', '::1'].includes(
+  new URL(BASE_URL).hostname
+);
 
 test.describe('Face Avatars — Local Live Integration (0 AI Credits)', { tag: ['@local-live'] }, () => {
   test.describe.configure({ mode: 'serial' });
+  test.skip(
+    !IS_LOOPBACK_TARGET && process.env.ALLOW_REMOTE_LOCAL_LIVE !== '1',
+    `Refusing to mutate non-loopback BASE_URL (${BASE_URL}) without ALLOW_REMOTE_LOCAL_LIVE=1`
+  );
 
   const uniqueName = `E2E-PW-${Date.now()}`;
   const renamedName = `${uniqueName}-Renamed`;

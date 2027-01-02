@@ -130,23 +130,28 @@ export default defineConfig({
       },
     },
 
-    // Track B: Local full-stack integration suite (real Express + Prisma, 0 AI credits)
-    {
-      name: 'local-live',
-      grep: /@local-live/,
-      grepInvert: /@live-ai/,
-      retries: 0,
-      timeout: 90 * 1000,
-      use: {
-        ...devices['Desktop Chrome'],
-        headless: true,
-        baseURL: process.env.BASE_URL || 'http://localhost:8556',
-        trace: 'retain-on-failure',
-        launchOptions: {
-          args: WEBGL_LAUNCH_ARGS,
-        },
-      },
-    },
+    // Track B: Local full-stack integration suite (real Express + Prisma, 0 AI credits).
+    // Opt-in via RUN_LOCAL_LIVE=1 so unscoped `npm run test:e2e` / `npx playwright test` never mutates real avatars.
+    ...(process.env.RUN_LOCAL_LIVE === '1'
+      ? [
+          {
+            name: 'local-live',
+            grep: /@local-live/,
+            grepInvert: /@live-ai/,
+            retries: 0,
+            timeout: 90 * 1000,
+            use: {
+              ...devices['Desktop Chrome'],
+              headless: true,
+              baseURL: process.env.BASE_URL || 'http://localhost:8556',
+              trace: 'retain-on-failure',
+              launchOptions: {
+                args: WEBGL_LAUNCH_ARGS,
+              },
+            },
+          },
+        ]
+      : []),
 
     // Track C: Live Staging E2E smoke suite (Netlify + Railway Staging)
     {

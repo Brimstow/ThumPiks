@@ -210,6 +210,10 @@ test.describe('Face Avatars — Expressions, Photo Variants & Prompt Chains', { 
     expect(state.variantRequests[2].idempotencyKey).toBe(
       state.variantRequests[1].idempotencyKey
     );
+    await expect(
+      page.getByRole('heading', { name: 'Create Photo Variant' })
+    ).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByText(/is ready!/i)).toBeVisible({ timeout: 15_000 });
   });
 
   test('FA-EX-07/08: @avatar(traits) autocomplete, conflict hint, typo fix, and a11y on Create+', async ({
