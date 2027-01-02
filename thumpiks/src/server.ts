@@ -87,7 +87,10 @@ import visionRoutes from './modules/vision/vision.routes';
 import visualSearchRoutes from './modules/visual-search/visual-search.routes';
 import abTestingRoutes from './modules/ab-testing/ab-testing.routes';
 import userAssetRoutes from './modules/user-asset/user-asset.routes';
-import { faceAvatarRoutes } from './modules/face-avatar';
+import {
+  faceAvatarRoutes,
+  getExpressionPackQueue,
+} from './modules/face-avatar';
 import urlHistoryRoutes from './modules/user-url-history/user-url-history.routes';
 import editorCommandRoutes from './modules/editor-command/editor-command.routes';
 import editorChatRoutes from './modules/editor-chat/editor-chat.routes';
@@ -155,6 +158,7 @@ export interface GracefulShutdownDeps {
   abortBackfill: () => void;
   shutdownReplicateQueue: () => Promise<void>;
   shutdownAiQueue: () => Promise<void>;
+  shutdownExpressionPackQueue?: (() => Promise<void>) | undefined;
   disconnectEmail: () => Promise<void>;
   closeRateLimitRedis: () => Promise<void>;
   cleanupCache: () => void;
@@ -286,6 +290,15 @@ export async function executeGracefulShutdown(
         deps.shutdownAiQueue,
         QUEUE_SHUTDOWN_TIMEOUT_MS
       ),
+      ...(deps.shutdownExpressionPackQueue
+        ? [
+            runBoundedStep(
+              'expressionPackQueue.shutdown',
+              deps.shutdownExpressionPackQueue,
+              QUEUE_SHUTDOWN_TIMEOUT_MS
+            ),
+          ]
+        : []),
     ]);
 
     // 4. Clean up cache timers synchronously, then disconnect downstream deps in parallel
@@ -760,6 +773,25 @@ async function initializeServer() {
       }
     }
 
+    // Initialize Face Avatar Expression Pack queue if Redis is available
+    if (process.env.ENABLE_EXPRESSION_PACK_QUEUE !== 'false') {
+      try {
+        const exprQueue = getExpressionPackQueue();
+        await exprQueue.initialize();
+        logger.info('Expression pack job queue initialized');
+      } catch (queueError) {
+        logger.warn(
+          'Expression pack queue not initialized (Redis may be unavailable)',
+          {
+            error:
+              queueError instanceof Error
+                ? queueError.message
+                : String(queueError),
+          }
+        );
+      }
+    }
+
     // Do not bind a port if SIGTERM/SIGINT arrived during async boot
     if (shuttingDown) {
       logger.info('Shutdown requested during startup; skipping app.listen()');
@@ -877,6 +909,12 @@ if (require.main === module) {
         const aiQueue = getAIPriorityQueue();
         if (aiQueue.isReady()) {
           await aiQueue.shutdown(QUEUE_SHUTDOWN_TIMEOUT_MS);
+        }
+      },
+      shutdownExpressionPackQueue: async () => {
+        const exprQueue = getExpressionPackQueue();
+        if (exprQueue.isReady()) {
+          await exprQueue.shutdown();
         }
       },
       disconnectEmail: () => getService('email').disconnect(),

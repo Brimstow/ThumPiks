@@ -3,10 +3,15 @@ import { sanitizeAvatarName } from './face-avatar.pure';
 import {
   AVATAR_ANGLES,
   AVATAR_NAME_MAX_LEN,
+  CUSTOM_EXPRESSION_MAX_LEN,
+  CUSTOM_LABEL_MAX_LEN,
+  EXPRESSION_PACK_REACTIONS,
   EXPRESSION_TAGS,
   FRAMING_PRESETS,
   MAX_AVATAR_IMAGE_DATA_CHARS,
   MAX_BAKED_RECIPE_JSON_BYTES,
+  PHOTO_POOLS,
+  TRAIT_MODES,
   YOUTUBE_CHANNEL_INPUT_MAX_LEN,
   YOUTUBE_VIDEO_ID_RE,
 } from './types';
@@ -153,15 +158,95 @@ const SanitizedAvatarNameSchema = z
       )
   );
 
+const TraitValueSchema = z.union([z.boolean(), z.enum(TRAIT_MODES)]);
+
 export const PreserveTraitsSchema = z
   .object({
-    keepGlasses: z.boolean().optional(),
-    keepFreckles: z.boolean().optional(),
-    keepFacialHair: z.boolean().optional(),
-    keepTattoos: z.boolean().optional(),
-    keepNaturalAge: z.boolean().optional(),
+    keepGlasses: TraitValueSchema.optional(),
+    keepFreckles: TraitValueSchema.optional(),
+    keepFacialHair: TraitValueSchema.optional(),
+    keepTattoos: TraitValueSchema.optional(),
+    keepNaturalAge: TraitValueSchema.optional(),
+    keepPiercings: TraitValueSchema.optional(),
   })
   .strict();
+
+export const STUDIO_LOOK_IDS = [
+  'raw_pore_true',
+  'clean_studio',
+  'male_crisp',
+  'high_ctr_pop',
+  'soft_glam',
+] as const;
+
+export const StudioLookIdSchema = z.enum(STUDIO_LOOK_IDS);
+
+export const EXPRESSION_PACK_TIERS = ['standard', 'pro'] as const;
+
+export const ExpressionPackTierSchema = z.enum(EXPRESSION_PACK_TIERS);
+
+export const MAX_SPOTS_PER_PHOTO = 20;
+export const MAX_SPOT_PHOTO_KEYS = 20;
+
+export const SpotHealPointSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    x: z.number().finite().min(0).max(1),
+    y: z.number().finite().min(0).max(1),
+    radius: z.number().finite().min(0.005).max(0.08),
+  })
+  .strict();
+
+export const BakedBeautyRecipeSchema = z
+  .object({
+    version: z.literal(1),
+    lookId: StudioLookIdSchema,
+    masterIntensity: z.number().finite().min(0).max(100),
+    skin: z
+      .object({
+        smooth: z.number().finite().min(0).max(100),
+        textureClarity: z.number().finite().min(0).max(100),
+        deShine: z.number().finite().min(0).max(100),
+        rednessBlemish: z.number().finite().min(0).max(100),
+        darkCircles: z.number().finite().min(0).max(100),
+        nasolabial: z.number().finite().min(0).max(100),
+        warmth: z.number().finite().min(-50).max(50),
+        radiance: z.number().finite().min(0).max(100),
+      })
+      .strict(),
+    eyesAndTeeth: z
+      .object({
+        eyeSparkle: z.number().finite().min(0).max(100),
+        eyeBrighten: z.number().finite().min(0).max(100),
+        teethWhiten: z.number().finite().min(0).max(100),
+      })
+      .strict(),
+    sculpt: z
+      .object({
+        jawlineSlim: z.number().finite().min(-50).max(50),
+        eyeEnlarge: z.number().finite().min(-50).max(50),
+        smileLift: z.number().finite().min(-50).max(50),
+        highCrown: z.number().finite().min(-50).max(50),
+      })
+      .strict(),
+    spotHealsByPhotoId: z
+      .record(
+        z.string().trim().min(1).max(PHOTO_ID_MAX_LEN),
+        z.array(SpotHealPointSchema).max(MAX_SPOTS_PER_PHOTO)
+      )
+      .refine(
+        map => Object.keys(map).length <= MAX_SPOT_PHOTO_KEYS,
+        `Spot heal map cannot exceed ${MAX_SPOT_PHOTO_KEYS} photos`
+      ),
+  })
+  .strict();
+
+function isValidBakedRecipeObject(value: Record<string, unknown>): boolean {
+  if (Object.keys(value).length === 0) {
+    return true;
+  }
+  return BakedBeautyRecipeSchema.safeParse(value).success;
+}
 
 export const BakedRecipeJsonSchema = z
   .unknown()
@@ -174,7 +259,40 @@ export const BakedRecipeJsonSchema = z
   .refine(
     isWithinBakedRecipeSizeLimit,
     `Recipe JSON must be ${MAX_BAKED_RECIPE_JSON_BYTES} bytes or fewer`
+  )
+  .refine(isValidBakedRecipeObject, 'Invalid beauty studio recipe payload');
+
+export const StartExpressionPackSchema = z
+  .object({
+    tier: ExpressionPackTierSchema.optional(),
+    reactions: z
+      .array(z.enum(EXPRESSION_PACK_REACTIONS))
+      .min(1)
+      .max(EXPRESSION_PACK_REACTIONS.length)
+      .refine(
+        items => new Set(items).size === items.length,
+        'Duplicate reactions are not allowed'
+      )
+      .optional(),
+    customPrompt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(CUSTOM_EXPRESSION_MAX_LEN)
+      .optional(),
+    customLabel: z.string().trim().min(1).max(CUSTOM_LABEL_MAX_LEN).optional(),
+  })
+  .strict()
+  .refine(
+    obj => !(obj.reactions && obj.customPrompt),
+    'Choose either preset reactions or a custom expression prompt, not both'
   );
+
+export const RegenerateExpressionSlotSchema = z
+  .object({
+    tier: ExpressionPackTierSchema.optional(),
+  })
+  .strict();
 
 export const CreateFaceAvatarSchema = z
   .object({
@@ -243,6 +361,15 @@ export const UpdateAvatarPhotoSchema = z
     expression: z.enum(EXPRESSION_TAGS).optional(),
     isPrimary: z.boolean().optional(),
     sortOrder: z.number().int().min(0).max(SORT_ORDER_MAX).optional(),
+    pool: z.enum(PHOTO_POOLS).optional(),
+    isActiveReference: z.boolean().optional(),
+    customLabel: z
+      .string()
+      .trim()
+      .min(1)
+      .max(CUSTOM_LABEL_MAX_LEN)
+      .nullable()
+      .optional(),
   })
   .strict()
   .refine(
@@ -299,3 +426,13 @@ export type ReorderAvatarPhotosInput = z.infer<
 >;
 export type YouTubePreviewRequest = z.infer<typeof YouTubePreviewRequestSchema>;
 export type YouTubeCommitRequest = z.infer<typeof YouTubeCommitRequestSchema>;
+export type StudioLookId = z.infer<typeof StudioLookIdSchema>;
+export type SpotHealPoint = z.infer<typeof SpotHealPointSchema>;
+export type BakedBeautyRecipe = z.infer<typeof BakedBeautyRecipeSchema>;
+export type ExpressionPackTier = z.infer<typeof ExpressionPackTierSchema>;
+export type StartExpressionPackInput = z.infer<
+  typeof StartExpressionPackSchema
+>;
+export type RegenerateExpressionSlotInput = z.infer<
+  typeof RegenerateExpressionSlotSchema
+>;

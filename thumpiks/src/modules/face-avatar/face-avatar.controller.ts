@@ -7,10 +7,13 @@ import { logger } from '../../utils/logger';
 import { hasControlChars } from './face-avatar.pure';
 import type { FaceAvatarWithPhotos } from './face-avatar.repository';
 import { getFaceAvatarService } from './face-avatar.service';
+import { getExpressionPackService } from './expression-pack.service';
 import {
   AttachAvatarPhotoSchema,
   CreateFaceAvatarSchema,
+  RegenerateExpressionSlotSchema,
   ReorderAvatarPhotosSchema,
+  StartExpressionPackSchema,
   UpdateAvatarPhotoSchema,
   UpdateFaceAvatarSchema,
   YouTubeCommitRequestSchema,
@@ -90,6 +93,11 @@ function serializePhoto(photo: FaceAvatarPhoto): PublicFaceAvatarPhoto {
     qualityScore: photo.qualityScore,
     isPrimary: photo.isPrimary,
     sortOrder: photo.sortOrder,
+    pool: photo.pool,
+    isActiveReference: photo.isActiveReference,
+    customLabel: photo.customLabel,
+    customPrompt: photo.customPrompt,
+    modelLabel: photo.modelLabel,
     createdAt: photo.createdAt,
   };
 }
@@ -370,6 +378,171 @@ export const previewYouTubeImport = async (
     return handleFaceAvatarError(
       err,
       'Error previewing YouTube channel import',
+      res
+    );
+  }
+};
+
+export const bakeFaceAvatarPhoto = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const photoId = parsePathId(req.params.photoId, 'photo ID', res);
+    if (!photoId) return;
+
+    if (!Buffer.isBuffer(req.body)) {
+      return res.status(415).json({
+        error: 'Expected a raw JPG, PNG, or WebP image body.',
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+      });
+    }
+
+    if (req.body.length === 0) {
+      return res.status(HTTP_BAD_REQUEST).json({
+        error: 'Baked image body cannot be empty.',
+        code: INVALID_INPUT_CODE,
+      });
+    }
+
+    const photo = await getFaceAvatarService().bakePhoto(
+      user.id,
+      avatarId,
+      photoId,
+      req.body
+    );
+    return res.status(HTTP_OK).json({ photo: serializePhoto(photo) });
+  } catch (err) {
+    return handleFaceAvatarError(err, 'Error baking face avatar photo', res);
+  }
+};
+
+export const startExpressionPack = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const input = parseBody(StartExpressionPackSchema, req.body ?? {}, res);
+    if (!input) return;
+
+    const rawKey = req.header('Idempotency-Key');
+    const idempotencyKey =
+      typeof rawKey === 'string' && rawKey.trim().length > 0
+        ? rawKey.trim().slice(0, 128)
+        : null;
+
+    const job = await getExpressionPackService().startExpressionPack(
+      user.id,
+      avatarId,
+      {
+        tier: input.tier ?? 'pro',
+        idempotencyKey,
+        ...(input.reactions !== undefined
+          ? { reactions: input.reactions }
+          : {}),
+        ...(input.customPrompt !== undefined
+          ? { customPrompt: input.customPrompt }
+          : {}),
+        ...(input.customLabel !== undefined
+          ? { customLabel: input.customLabel }
+          : {}),
+      }
+    );
+    return res.status(202).json({ job });
+  } catch (err) {
+    if (err instanceof FaceAvatarError && err.code === 'QUEUE_OVERLOADED') {
+      res.set('Retry-After', '15');
+    }
+    return handleFaceAvatarError(err, 'Error starting expression pack', res);
+  }
+};
+
+export const getExpressionPackJob = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const jobId = parsePathId(req.params.jobId, 'job ID', res);
+    if (!jobId) return;
+
+    res.set('Cache-Control', 'private, no-store');
+    const job = await getExpressionPackService().getExpressionPackJob(
+      user.id,
+      avatarId,
+      jobId
+    );
+    return res.status(HTTP_OK).json({ job });
+  } catch (err) {
+    return handleFaceAvatarError(
+      err,
+      'Error fetching expression pack job status',
+      res
+    );
+  }
+};
+
+export const regenerateExpressionSlot = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const avatarId = parsePathId(req.params.id, 'avatar ID', res);
+    if (!avatarId) return;
+
+    const photoId = parsePathId(req.params.photoId, 'photo ID', res);
+    if (!photoId) return;
+
+    const input = parseBody(
+      RegenerateExpressionSlotSchema,
+      req.body ?? {},
+      res
+    );
+    if (!input) return;
+
+    const rawKey = req.header('Idempotency-Key');
+    const idempotencyKey =
+      typeof rawKey === 'string' && rawKey.trim().length > 0
+        ? rawKey.trim().slice(0, 128)
+        : null;
+
+    const job = await getExpressionPackService().regenerateExpressionSlot(
+      user.id,
+      avatarId,
+      photoId,
+      {
+        tier: input.tier ?? 'pro',
+        idempotencyKey,
+      }
+    );
+    return res.status(202).json({ job });
+  } catch (err) {
+    if (err instanceof FaceAvatarError && err.code === 'QUEUE_OVERLOADED') {
+      res.set('Retry-After', '15');
+    }
+    return handleFaceAvatarError(
+      err,
+      'Error regenerating expression pack slot',
       res
     );
   }

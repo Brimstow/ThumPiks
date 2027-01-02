@@ -41,6 +41,7 @@ export default async (request: Request, context: Context) => {
   const csp = [
     `default-src 'self'`,
     `script-src 'self' 'nonce-${nonce}' https://js.stripe.com`,
+    `worker-src 'self'`,
     `style-src 'self' 'nonce-${nonce}' https: data: blob:`,
     `style-src-elem 'self' 'nonce-${nonce}' https: data: blob:`,
     `style-src-attr 'unsafe-inline'`,
@@ -71,8 +72,12 @@ export const config: Config = {
   excludedPath: [
     "/api/*",
     "/assets/*",
+    "/workers/*",
+    "/mediapipe/*",
     "/*.js",
     "/*.css",
+    "/*.wasm",
+    "/*.task",
     "/*.woff2",
     "/*.png",
     "/*.jpg",

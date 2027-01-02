@@ -60,6 +60,7 @@ describe('face-avatar types & domain errors', () => {
       'skeptical',
       'serious',
       'frustrated',
+      'custom',
     ]);
     expect(PHOTO_SOURCE_TYPES).toEqual([
       'upload',
@@ -181,8 +182,31 @@ describe('face-avatar Zod schemas', () => {
   describe('BakedRecipeJsonSchema', () => {
     it('accepts valid recipe JSON within 16 KB', () => {
       const valid = {
-        lighting: 'rembrandt',
-        nested: { exposure: 0.2, tags: ['clean'] },
+        version: 1 as const,
+        lookId: 'clean_studio' as const,
+        masterIntensity: 85,
+        skin: {
+          smooth: 30,
+          textureClarity: 25,
+          deShine: 35,
+          rednessBlemish: 20,
+          darkCircles: 25,
+          nasolabial: 15,
+          warmth: 4,
+          radiance: 10,
+        },
+        eyesAndTeeth: {
+          eyeSparkle: 20,
+          eyeBrighten: 15,
+          teethWhiten: 10,
+        },
+        sculpt: {
+          jawlineSlim: 0,
+          eyeEnlarge: 0,
+          smileLift: 0,
+          highCrown: 0,
+        },
+        spotHealsByPhotoId: {},
       };
       expect(BakedRecipeJsonSchema.parse(valid)).toEqual(valid);
     });
@@ -318,11 +342,11 @@ describe('face-avatar Zod schemas', () => {
       expect(
         UpdateFaceAvatarSchema.parse({
           name: '  Updated  Name ',
-          bakedRecipeJson: { tone: 'warm' },
+          bakedRecipeJson: {},
         })
       ).toEqual({
         name: 'Updated Name',
-        bakedRecipeJson: { tone: 'warm' },
+        bakedRecipeJson: {},
       });
 
       expect(() => UpdateFaceAvatarSchema.parse({})).toThrow();
@@ -896,9 +920,59 @@ describe('recipeToPromptDirectives', () => {
     expect(recipeToPromptDirectives('85mm_portrait', traits)).toEqual([
       'Frame subject with flattering 85mm portrait lens perspective, natural facial proportions, shallow studio depth.',
       'Preserve the subject wearing their exact glasses without removing or distorting frames.',
-      'Preserve the subject exact facial hair style and beard texture.',
+      'Preserve the subject exact facial hair style and beard texture from the primary reference.',
       'Preserve natural skin texture, pores, and authentic age features without plastic airbrushing.',
     ]);
+  });
+
+  it('emits positive bare-skin directives for tri-state remove and excludes gallery/muted photos from selection', () => {
+    const directives = recipeToPromptDirectives('85mm_portrait', {
+      keepFacialHair: 'remove',
+      keepGlasses: 'remove',
+      keepPiercings: 'remove',
+    });
+    const joined = directives.join(' ');
+    expect(joined).toContain('Completely clean-shaven face');
+    expect(joined).toContain('smooth, bare natural skin');
+    expect(joined).toContain('unpierced bare skin');
+    expect(joined).not.toMatch(/\bno mustache\b|\bno goatee\b/i);
+
+    const selected = selectBestAvatarPhotos([
+      {
+        id: 'gallery-1',
+        rawUrl: 'https://res.cloudinary.com/demo/image/upload/v1/g1.jpg',
+        angle: 'front',
+        expression: 'shocked',
+        sortOrder: 0,
+        sourceType: 'expression_pack',
+        pool: 'gallery',
+        isActiveReference: false,
+        isPrimary: true,
+      },
+      {
+        id: 'muted-1',
+        rawUrl: 'https://res.cloudinary.com/demo/image/upload/v1/m1.jpg',
+        angle: 'front',
+        expression: 'neutral',
+        sortOrder: 1,
+        sourceType: 'upload',
+        pool: 'reference',
+        isActiveReference: false,
+        isPrimary: false,
+      },
+      {
+        id: 'active-1',
+        rawUrl: 'https://res.cloudinary.com/demo/image/upload/v1/a1.jpg',
+        angle: 'front',
+        expression: 'neutral',
+        sortOrder: 2,
+        sourceType: 'upload',
+        pool: 'reference',
+        isActiveReference: true,
+        isPrimary: false,
+      },
+    ]);
+    expect(selected.map(p => p.id)).toEqual(['active-1']);
   });
 
   it('emits all five trait directives when all are true and never interpolates unknown properties', () => {

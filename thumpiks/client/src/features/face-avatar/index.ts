@@ -8,6 +8,18 @@ export {
   type AvatarAngleGuideProps,
 } from './components/AvatarAngleGuide';
 export {
+  AvatarEditorModal,
+  type AvatarEditorModalProps,
+} from './components/AvatarEditorModal';
+export {
+  BakedControlsTab,
+  type BakedControlsTabProps,
+} from './components/BakedControlsTab';
+export {
+  ExpressionPackGrid,
+  type ExpressionPackGridProps,
+} from './components/ExpressionPackGrid';
+export {
   AvatarPhotoLightbox,
   type AvatarPhotoLightboxProps,
   type LightboxZoomMode,

@@ -1,5 +1,6 @@
 import {
   authDelete,
+  authFetch,
   authGet,
   authPatch,
   authPost,
@@ -9,8 +10,12 @@ import type {
   AttachAvatarPhotoResponse,
   CommitYouTubeVideoInput,
   CreateFaceAvatarInput,
+  ExpressionPackJobRecord,
+  ExpressionPackTier,
+  ExpressionPackTierPricing,
   FaceAvatarPhotoRecord,
   FaceAvatarRecord,
+  StartExpressionPackOptions,
   UpdateAvatarPhotoInput,
   UpdateFaceAvatarInput,
   YouTubeChannelPreview,
@@ -379,4 +384,184 @@ export async function commitYouTubeVideo(
     photo: body.photo,
     warnings: parseWarnings(body.warnings),
   };
+}
+
+function isExpressionPackJobRecord(
+  value: unknown
+): value is ExpressionPackJobRecord {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.avatarId) &&
+    isNonEmptyString(value.status) &&
+    Array.isArray(value.slots)
+  );
+}
+
+export async function bakeAvatarPhoto(
+  avatarId: string,
+  photoId: string,
+  blob: Blob
+): Promise<FaceAvatarPhotoRecord> {
+  const contentType =
+    blob.type === 'image/png' ||
+    blob.type === 'image/webp' ||
+    blob.type === 'image/jpeg'
+      ? blob.type
+      : 'image/jpeg';
+
+  const res = await authFetch(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/photos/${encodeId(photoId)}/bake`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': contentType,
+      },
+      body: blob,
+    }
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to save polished photo.');
+  }
+  if (!body || !isPhotoRecord(body.photo)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid baked photo response.',
+      res.status
+    );
+  }
+  return body.photo;
+}
+
+export async function startExpressionPack(
+  avatarId: string,
+  tierOrOptions: ExpressionPackTier | StartExpressionPackOptions = 'pro',
+  idempotencyKey?: string
+): Promise<ExpressionPackJobRecord> {
+  const options: StartExpressionPackOptions =
+    typeof tierOrOptions === 'string'
+      ? { tier: tierOrOptions }
+      : tierOrOptions;
+  const payload: Record<string, unknown> = {
+    tier: options.tier ?? 'pro',
+  };
+  if (options.reactions && options.reactions.length > 0) {
+    payload.reactions = options.reactions;
+  }
+  if (options.customPrompt !== undefined) {
+    payload.customPrompt = options.customPrompt;
+  }
+  if (options.customLabel !== undefined) {
+    payload.customLabel = options.customLabel;
+  }
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey;
+  }
+  const res = await authPost(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/expression-pack`,
+    payload,
+    Object.keys(headers).length > 0 ? { headers } : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to start expression pack.');
+  }
+  if (!body || !isExpressionPackJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid expression pack response.',
+      res.status
+    );
+  }
+  return body.job;
+}
+
+export async function getExpressionPackJob(
+  avatarId: string,
+  jobId: string,
+  options?: { signal?: AbortSignal }
+): Promise<ExpressionPackJobRecord> {
+  const res = await authGet(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/expression-pack/${encodeId(jobId)}`,
+    {
+      cache: 'no-store',
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to check expression pack status.');
+  }
+  if (!body || !isExpressionPackJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid expression pack status response.',
+      res.status
+    );
+  }
+  return body.job;
+}
+
+export async function regenerateExpressionSlot(
+  avatarId: string,
+  photoId: string,
+  tier: ExpressionPackTier = 'pro',
+  idempotencyKey?: string
+): Promise<ExpressionPackJobRecord> {
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey;
+  }
+  const res = await authPost(
+    `${FACE_AVATAR_BASE}/${encodeId(avatarId)}/expression-pack/${encodeId(photoId)}/regenerate`,
+    { tier },
+    Object.keys(headers).length > 0 ? { headers } : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to regenerate expression.');
+  }
+  if (!body || !isExpressionPackJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid regenerate expression response.',
+      res.status
+    );
+  }
+  return body.job;
+}
+
+export async function fetchExpressionPackPricing(options?: {
+  signal?: AbortSignal;
+}): Promise<ExpressionPackTierPricing[]> {
+  const res = await authGet(
+    '/api/thumbnails/ai/models',
+    options?.signal ? { signal: options.signal } : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok || !body || !isRecord(body.tiers)) {
+    return [];
+  }
+  const gen = body.tiers.generate;
+  if (!isRecord(gen) || !Array.isArray(gen.tiers)) {
+    return [];
+  }
+
+  const results: ExpressionPackTierPricing[] = [];
+  for (const rawTier of gen.tiers) {
+    if (!isRecord(rawTier)) continue;
+    const id = rawTier.id;
+    if (id !== 'standard' && id !== 'pro') continue;
+    const credits =
+      typeof rawTier.credits === 'number' && Number.isFinite(rawTier.credits)
+        ? rawTier.credits
+        : 0;
+    results.push({
+      tier: id,
+      label: typeof rawTier.label === 'string' ? rawTier.label : id,
+      modelLabel:
+        typeof rawTier.modelLabel === 'string' ? rawTier.modelLabel : id,
+      creditsPerReaction: credits,
+      totalCredits: credits * 6,
+    });
+  }
+  return results;
 }

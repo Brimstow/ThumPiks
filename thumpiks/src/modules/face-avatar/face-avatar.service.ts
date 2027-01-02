@@ -35,7 +35,9 @@ import {
   buildFaceUploadWarnings,
 } from '../user-asset';
 import {
+  isPhotoInReferencePool,
   recipeToPromptDirectives,
+  sanitizeCustomLabel,
   selectBestAvatarPhotos,
 } from './face-avatar.pure';
 import {
@@ -60,6 +62,7 @@ import {
   FaceAvatarNotFoundError,
   FaceAvatarValidationError,
   MAX_AVATAR_IMAGE_DATA_CHARS,
+  MAX_GALLERY_PHOTOS_PER_AVATAR,
   isValidFramingPreset,
   type AvatarAngle,
   type ExpressionTag,
@@ -388,11 +391,22 @@ function buildUpdateAvatarRecordData(
 function buildUpdatePhotoRecordData(
   input: UpdateAvatarPhotoInput
 ): UpdateFaceAvatarPhotoRecordData {
+  const customLabel =
+    input.customLabel === undefined
+      ? undefined
+      : input.customLabel === null
+        ? null
+        : sanitizeCustomLabel(input.customLabel) || null;
   return {
     ...(input.angle !== undefined ? { angle: input.angle } : {}),
     ...(input.expression !== undefined ? { expression: input.expression } : {}),
     ...(input.isPrimary !== undefined ? { isPrimary: input.isPrimary } : {}),
     ...(input.sortOrder !== undefined ? { sortOrder: input.sortOrder } : {}),
+    ...(input.pool !== undefined ? { pool: input.pool } : {}),
+    ...(input.isActiveReference !== undefined
+      ? { isActiveReference: input.isActiveReference }
+      : {}),
+    ...(customLabel !== undefined ? { customLabel } : {}),
   };
 }
 
@@ -846,7 +860,10 @@ export class FaceAvatarService {
   ): Promise<PhotoAttachmentPreflight> {
     const entitlements = await this.getEntitlements(userId);
     const avatar = await this.getAvatarById(userId, avatarId);
-    assertPhotoCapNotReached(avatar.photos.length, entitlements);
+    const refCount = avatar.photos.filter(p =>
+      isPhotoInReferencePool(p)
+    ).length;
+    assertPhotoCapNotReached(refCount, entitlements);
     return { avatar, entitlements };
   }
 
@@ -915,7 +932,11 @@ export class FaceAvatarService {
         throw new FaceAvatarNotFoundError();
       }
 
-      const currentCount = await repo.countPhotosByAvatar(owned.id, tx);
+      const currentCount = await repo.countPhotosByAvatar(
+        owned.id,
+        tx,
+        'reference'
+      );
       assertPhotoCapNotReached(currentCount, entitlements);
 
       const isPrimary = currentCount === 0 || input.isPrimary === true;
@@ -923,6 +944,7 @@ export class FaceAvatarService {
         await repo.clearPrimaryPhoto(owned.id, undefined, tx);
       }
 
+      const refPhotos = owned.photos.filter(p => isPhotoInReferencePool(p));
       return repo.createPhoto(
         {
           avatarId: owned.id,
@@ -934,7 +956,9 @@ export class FaceAvatarService {
           expression: input.expression ?? 'neutral',
           qualityScore: uploadResult.qualityScore ?? null,
           isPrimary,
-          sortOrder: computeNextSortOrder(owned.photos),
+          sortOrder: computeNextSortOrder(refPhotos),
+          pool: 'reference',
+          isActiveReference: true,
         },
         tx
       );
@@ -1006,7 +1030,8 @@ export class FaceAvatarService {
     const entitlements =
       input.entitlements ?? (await this.getEntitlements(input.userId));
     const owned = await this.getAvatarById(input.userId, input.avatarId);
-    assertPhotoCapNotReached(owned.photos.length, entitlements);
+    const refCount = owned.photos.filter(p => isPhotoInReferencePool(p)).length;
+    assertPhotoCapNotReached(refCount, entitlements);
 
     return this.uploadAndPersistSanitizedBuffer(owned, entitlements, input);
   }
@@ -1018,6 +1043,8 @@ export class FaceAvatarService {
     input: UpdateAvatarPhotoInput
   ): Promise<FaceAvatarPhoto> {
     const repo = this.getRepository();
+    const entitlements =
+      input.pool === 'reference' ? await this.getEntitlements(userId) : null;
 
     return repo.withUserLock(userId, async tx => {
       const existing = await repo.findPhotoTripleBound(
@@ -1030,23 +1057,87 @@ export class FaceAvatarService {
         throw new FaceAvatarNotFoundError('Face avatar photo not found');
       }
 
+      const currentPool = existing.pool === 'gallery' ? 'gallery' : 'reference';
+      const targetPool = input.pool ?? currentPool;
       const updateData = buildUpdatePhotoRecordData(input);
+      let shouldPromoteNextPrimary = false;
 
-      if (input.isPrimary === true) {
-        await repo.clearPrimaryPhoto(avatarId, photoId, tx);
-
-        if (input.sortOrder === undefined) {
-          const currentPhotos = await repo.listPhotosByAvatar(avatarId, tx);
-          const remaining = currentPhotos.filter(p => p.id !== photoId);
-          for (let index = 0; index < remaining.length; index += 1) {
-            await repo.updatePhoto(
-              remaining[index]!.id,
-              avatarId,
-              { sortOrder: index + 1 },
-              tx
+      if (targetPool === 'gallery') {
+        if (input.isPrimary === true) {
+          throw new FaceAvatarValidationError(
+            'Move photo to Reference Pool before setting it as Primary.',
+            'INVALID_PRIMARY_TARGET'
+          );
+        }
+        if (currentPool === 'reference') {
+          const currentGalleryCount = await repo.countPhotosByAvatar(
+            avatarId,
+            tx,
+            'gallery'
+          );
+          if (currentGalleryCount >= MAX_GALLERY_PHOTOS_PER_AVATAR) {
+            throw new FaceAvatarLimitError(
+              `Expression gallery limit reached (${MAX_GALLERY_PHOTOS_PER_AVATAR} photos per avatar). Delete old takes to move more.`,
+              'AVATAR_GALLERY_LIMIT_REACHED'
             );
           }
-          updateData.sortOrder = 0;
+        }
+        updateData.isPrimary = false;
+        updateData.isActiveReference = false;
+        if (existing.isPrimary && currentPool === 'reference') {
+          shouldPromoteNextPrimary = true;
+        }
+      } else {
+        // targetPool === 'reference'
+        if (currentPool === 'gallery') {
+          const currentRefCount = await repo.countPhotosByAvatar(
+            avatarId,
+            tx,
+            'reference'
+          );
+          if (entitlements) {
+            assertPhotoCapNotReached(currentRefCount, entitlements);
+          }
+          const refPhotos = await repo.listPhotosByAvatar(
+            avatarId,
+            tx,
+            'reference'
+          );
+          updateData.isActiveReference = input.isActiveReference ?? true;
+          if (input.sortOrder === undefined) {
+            updateData.sortOrder = computeNextSortOrder(refPhotos);
+          }
+          if (currentRefCount === 0) {
+            updateData.isPrimary = true;
+            updateData.isActiveReference = true;
+          }
+        }
+
+        const effectiveActive =
+          updateData.isActiveReference ?? existing.isActiveReference;
+        if (input.isPrimary === true) {
+          await repo.clearPrimaryPhoto(avatarId, photoId, tx);
+          updateData.isActiveReference = true;
+          if (input.sortOrder === undefined) {
+            const refPhotos = await repo.listPhotosByAvatar(
+              avatarId,
+              tx,
+              'reference'
+            );
+            const remaining = refPhotos.filter(p => p.id !== photoId);
+            for (let index = 0; index < remaining.length; index += 1) {
+              await repo.updatePhoto(
+                remaining[index]!.id,
+                avatarId,
+                { sortOrder: index + 1 },
+                tx
+              );
+            }
+            updateData.sortOrder = 0;
+          }
+        } else if (!effectiveActive && existing.isPrimary) {
+          updateData.isPrimary = false;
+          shouldPromoteNextPrimary = true;
         }
       }
 
@@ -1054,6 +1145,11 @@ export class FaceAvatarService {
       if (!updated) {
         throw new FaceAvatarNotFoundError('Face avatar photo not found');
       }
+
+      if (shouldPromoteNextPrimary) {
+        await this.promoteNextPrimaryPhoto(repo, avatarId, tx);
+      }
+
       return updated;
     });
   }
@@ -1080,17 +1176,22 @@ export class FaceAvatarService {
         throw new FaceAvatarNotFoundError();
       }
 
-      const existingPhotos = await repo.listPhotosByAvatar(avatarId, tx);
-      const existingIds = new Set(existingPhotos.map(p => p.id));
+      const existingRefPhotos = await repo.listPhotosByAvatar(
+        avatarId,
+        tx,
+        'reference'
+      );
+      const existingIds = new Set(existingRefPhotos.map(p => p.id));
       const isExactPermutation =
-        photoIds.length === existingPhotos.length &&
+        photoIds.length === existingRefPhotos.length &&
         photoIds.every(id => existingIds.has(id));
 
       if (!isExactPermutation) {
+        const allPhotos = await repo.listPhotosByAvatar(avatarId, tx);
         throw new FaceAvatarConflictError(
           'Avatar photo list has changed. Please refresh and try again.',
           'PHOTO_LIST_STALE',
-          existingPhotos
+          allPhotos
         );
       }
 
@@ -1109,6 +1210,99 @@ export class FaceAvatarService {
     }
     await repo.updatePhoto(nextPrimary.id, avatarId, { isPrimary: true }, tx);
     return nextPrimary.id;
+  }
+
+  async bakePhoto(
+    userId: string,
+    avatarId: string,
+    photoId: string,
+    rawBuffer: Buffer
+  ): Promise<FaceAvatarPhoto> {
+    const repo = this.getRepository();
+    const existing = await repo.findPhotoTripleBound(photoId, avatarId, userId);
+    if (!existing) {
+      throw new FaceAvatarNotFoundError('Face avatar photo not found');
+    }
+
+    const sanitized = await this.sanitizeOrThrow(rawBuffer, {
+      userId,
+      avatarId,
+      photoId,
+      operation: 'bake',
+    });
+
+    const uploadResult = await this.getCloudinary()
+      .uploadFromBuffer(sanitized.buffer, {
+        folder: `face-avatars/${userId}/${avatarId}`,
+        publicId: `baked-${uuidv4()}`,
+        allowedFormats: [...ALLOWED_UPLOAD_FORMATS],
+      })
+      .catch(err => {
+        logger.warn('Cloudinary upload failed for baked face avatar photo', {
+          avatarId,
+          photoId,
+          userId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        throw toFaceAvatarUploadError(err);
+      });
+
+    let updatedPhoto: FaceAvatarPhoto;
+    let previousBakedPublicId: string | null = null;
+
+    try {
+      const txResult = await repo.withUserLock(userId, async tx => {
+        const locked = await repo.findPhotoTripleBound(
+          photoId,
+          avatarId,
+          userId,
+          tx
+        );
+        if (!locked) {
+          throw new FaceAvatarNotFoundError('Face avatar photo not found');
+        }
+        const saved = await repo.updatePhotoBake(
+          photoId,
+          avatarId,
+          {
+            bakedUrl: uploadResult.secureUrl,
+            bakedPublicId: uploadResult.publicId,
+          },
+          tx
+        );
+        if (!saved) {
+          throw new FaceAvatarNotFoundError('Face avatar photo not found');
+        }
+        return {
+          photo: saved,
+          prevBakedId: locked.bakedPublicId?.trim() || null,
+        };
+      });
+      updatedPhoto = txResult.photo;
+      previousBakedPublicId = txResult.prevBakedId;
+    } catch (err) {
+      await this.destroyCloudinaryAsset(uploadResult.publicId, {
+        avatarId,
+        photoId,
+        userId,
+        reason: 'bake_orphan_rollback',
+      });
+      throw err;
+    }
+
+    if (
+      previousBakedPublicId &&
+      previousBakedPublicId !== uploadResult.publicId
+    ) {
+      await this.destroyCloudinaryAsset(previousBakedPublicId, {
+        avatarId,
+        photoId,
+        userId,
+        reason: 'replace_bake',
+      });
+    }
+
+    return updatedPhoto;
   }
 
   async deletePhoto(
@@ -1193,8 +1387,8 @@ export class FaceAvatarService {
     );
     if (selected.length === 0) {
       throw new FaceAvatarValidationError(
-        'Selected face avatar has no valid photos.',
-        'AVATAR_EMPTY'
+        'Enable at least one active photo in your Avatar Reference Pool before generating.',
+        'NO_ACTIVE_REFERENCE_PHOTOS'
       );
     }
 

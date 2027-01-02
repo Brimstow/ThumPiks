@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import {
   authenticateToken,
   authenticateWithScope,
@@ -7,17 +7,27 @@ import { userUploadRateLimit } from '../../middleware/security.middleware';
 import type { AuthRequest } from '../../types/auth';
 import {
   attachFaceAvatarPhoto,
+  bakeFaceAvatarPhoto,
   commitYouTubeImport,
   createFaceAvatar,
   deleteFaceAvatar,
   deleteFaceAvatarPhoto,
+  getExpressionPackJob,
   getFaceAvatar,
   listFaceAvatars,
   previewYouTubeImport,
+  regenerateExpressionSlot,
   reorderFaceAvatarPhotos,
+  startExpressionPack,
   updateFaceAvatar,
   updateFaceAvatarPhoto,
 } from './face-avatar.controller';
+
+const BAKE_IMAGE_RAW_PARSER = express.raw({
+  type: ['image/jpeg', 'image/png', 'image/webp'],
+  limit: '10mb',
+  inflate: false,
+});
 
 const router = Router();
 
@@ -57,8 +67,25 @@ router.patch('/:id/photos/reorder', (req, res) =>
 router.patch('/:id/photos/:photoId', (req, res) =>
   updateFaceAvatarPhoto(req as unknown as AuthRequest, res)
 );
+router.post(
+  '/:id/photos/:photoId/bake',
+  userUploadRateLimit,
+  BAKE_IMAGE_RAW_PARSER,
+  (req, res) => bakeFaceAvatarPhoto(req as unknown as AuthRequest, res)
+);
 router.delete('/:id/photos/:photoId', (req, res) =>
   deleteFaceAvatarPhoto(req as unknown as AuthRequest, res)
+);
+router.post('/:id/expression-pack', userUploadRateLimit, (req, res) =>
+  startExpressionPack(req as unknown as AuthRequest, res)
+);
+router.get('/:id/expression-pack/:jobId', (req, res) =>
+  getExpressionPackJob(req as unknown as AuthRequest, res)
+);
+router.post(
+  '/:id/expression-pack/:photoId/regenerate',
+  userUploadRateLimit,
+  (req, res) => regenerateExpressionSlot(req as unknown as AuthRequest, res)
 );
 router.post('/:id/youtube-import/commit', userUploadRateLimit, (req, res) =>
   commitYouTubeImport(req as unknown as AuthRequest, res)

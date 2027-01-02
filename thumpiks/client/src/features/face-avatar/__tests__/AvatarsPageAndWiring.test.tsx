@@ -298,26 +298,35 @@ describe('AvatarsPage', () => {
 
     render(<AvatarsPage />);
 
-    // Initial load displays avatar name, photo count, and Default badge
+    // Initial load displays avatar name, photo count, and Default pill
     expect(await screen.findByText('Host Main')).toBeInTheDocument();
-    expect(screen.getByText(/2 photos/i)).toBeInTheDocument();
-    expect(screen.getByText('Default')).toBeInTheDocument();
+    const avatarList = screen.getByRole('list', { name: /Face avatars list/i });
+    expect(
+      within(avatarList).getByRole('button', { name: /Host Main/i })
+    ).toHaveTextContent('2');
+    expect(
+      screen.getByRole('button', { name: /^Default$/i })
+    ).toBeInTheDocument();
 
-    // Create new avatar
-    fireEvent.change(screen.getByLabelText(/New avatar name/i), {
+    // Create new avatar via + New Avatar dialog
+    fireEvent.click(screen.getByRole('button', { name: /New Avatar/i }));
+    fireEvent.change(await screen.findByLabelText(/New avatar name/i), {
       target: { value: 'Studio Alter' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Create Avatar/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Create Avatar$/i }));
 
     await waitFor(() =>
       expect(mockCreateFaceAvatar).toHaveBeenCalledWith({
         name: 'Studio Alter',
       })
     );
-    expect(await screen.findByDisplayValue('Studio Alter')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', { name: /Studio Alter/i })
+    ).toBeInTheDocument();
 
-    // Update framing preset
-    fireEvent.change(screen.getByLabelText(/Framing preset/i), {
+    // Open Appearance popover for framing preset & tri-state traits
+    fireEvent.click(screen.getByRole('button', { name: /Appearance/i }));
+    fireEvent.change(await screen.findByLabelText(/Framing preset/i), {
       target: { value: '35mm_vlog' },
     });
     await waitFor(() =>
@@ -326,31 +335,48 @@ describe('AvatarsPage', () => {
       })
     );
 
-    // Toggle preserve trait
-    fireEvent.click(screen.getByLabelText(/Keep glasses/i));
+    // Toggle tri-state trait mode (Glasses -> Keep)
+    const glassesGroup = screen.getByRole('group', {
+      name: /Glasses trait mode/i,
+    });
+    fireEvent.click(within(glassesGroup).getByRole('button', { name: 'Keep' }));
     await waitFor(() =>
       expect(mockUpdateFaceAvatar).toHaveBeenCalledWith('avatar-2', {
-        preserveTraitsJson: expect.objectContaining({ keepGlasses: true }),
+        preserveTraitsJson: expect.objectContaining({ keepGlasses: 'keep' }),
       })
     );
+    fireEvent.keyDown(document, { key: 'Escape' });
 
-    // Toggle default
-    fireEvent.click(screen.getByRole('button', { name: /Set as Default/i }));
+    // Override summary chip appears when closed
+    expect(await screen.findByText(/Glasses: Keep/i)).toBeInTheDocument();
+
+    // Toggle default via inline pill
+    fireEvent.click(screen.getByRole('button', { name: /^Set Default$/i }));
     await waitFor(() =>
       expect(mockUpdateFaceAvatar).toHaveBeenCalledWith('avatar-2', {
         isDefault: true,
       })
     );
 
-    // Delete avatar with inline confirmation
-    fireEvent.click(screen.getByRole('button', { name: /Delete Avatar/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }));
+    // Delete avatar via Avatar ⋯ menu -> confirmation dialog
+    const avatarMenuBtn = screen.getByRole('button', {
+      name: /Avatar options/i,
+    });
+    fireEvent.keyDown(avatarMenuBtn, { key: 'ArrowDown' });
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: /Delete avatar/i })
+    );
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Confirm Delete/i })
+    );
 
     await waitFor(() =>
       expect(mockDeleteFaceAvatar).toHaveBeenCalledWith('avatar-2')
     );
     await waitFor(() =>
-      expect(screen.queryByDisplayValue('Studio Alter')).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: /Studio Alter/i })
+      ).not.toBeInTheDocument()
     );
   });
 
@@ -384,8 +410,15 @@ describe('AvatarsPage', () => {
     const photoCards = screen.getAllByTestId('avatar-photo-card');
     expect(photoCards).toHaveLength(2);
 
+    // Open Lightbox on photo 2 for angle/expression/primary inline edits
     const secondCard = photoCards[1];
-    fireEvent.change(within(secondCard).getByLabelText(/Photo angle/i), {
+    fireEvent.click(
+      within(secondCard).getByRole('button', {
+        name: /Inspect Host Main photo \(3\/4 Left\)/i,
+      })
+    );
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Lightbox photo angle'), {
       target: { value: 'profile' },
     });
     await waitFor(() =>
@@ -394,9 +427,10 @@ describe('AvatarsPage', () => {
       })
     );
 
-    fireEvent.change(within(secondCard).getByLabelText(/Photo expression/i), {
-      target: { value: 'shocked' },
-    });
+    fireEvent.change(
+      within(dialog).getByLabelText('Lightbox photo expression'),
+      { target: { value: 'shocked' } }
+    );
     await waitFor(() =>
       expect(mockUpdateAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2', {
         expression: 'shocked',
@@ -404,7 +438,7 @@ describe('AvatarsPage', () => {
     );
 
     fireEvent.click(
-      within(secondCard).getByRole('button', { name: /Set Primary/i })
+      within(dialog).getByRole('button', { name: /Set Primary/i })
     );
     await waitFor(() =>
       expect(mockUpdateAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2', {
@@ -413,7 +447,20 @@ describe('AvatarsPage', () => {
     );
 
     fireEvent.click(
-      within(secondCard).getByRole('button', { name: /Delete photo/i })
+      within(dialog).getByRole('button', { name: /Close photo preview/i })
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    );
+
+    // Delete photo 2 (now slot 0 after Set Primary) via card ⋯ menu
+    const promotedCard = screen.getAllByTestId('avatar-photo-card')[0];
+    const menuTrigger = within(promotedCard).getByRole('button', {
+      name: /Photo actions/i,
+    });
+    fireEvent.keyDown(menuTrigger, { key: 'ArrowDown' });
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: /Delete photo/i })
     );
     await waitFor(() =>
       expect(mockDeleteAvatarPhoto).toHaveBeenCalledWith('avatar-1', 'photo-2')
@@ -440,13 +487,14 @@ describe('AvatarsPage', () => {
     expect(
       within(initialCards[1]).queryByText('Primary')
     ).not.toBeInTheDocument();
-    expect(
-      within(initialCards[1]).getByRole('button', { name: /Set Primary/i })
-    ).toBeInTheDocument();
 
-    // Delete the Primary photo (photo-1)
+    // Delete the Primary photo (photo-1) via card ⋯ menu
+    const menuTrigger = within(initialCards[0]).getByRole('button', {
+      name: /Photo actions/i,
+    });
+    fireEvent.keyDown(menuTrigger, { key: 'ArrowDown' });
     fireEvent.click(
-      within(initialCards[0]).getByRole('button', { name: /Delete photo/i })
+      await screen.findByRole('menuitem', { name: /Delete photo/i })
     );
 
     await waitFor(() =>
@@ -459,9 +507,6 @@ describe('AvatarsPage', () => {
 
     const remainingCard = screen.getAllByTestId('avatar-photo-card')[0];
     expect(within(remainingCard).getByText('Primary')).toBeInTheDocument();
-    expect(
-      within(remainingCard).queryByRole('button', { name: /Set Primary/i })
-    ).not.toBeInTheDocument();
   });
 
   it('ignores stale out-of-order listFaceAvatars responses', async () => {
@@ -526,13 +571,20 @@ describe('AvatarsPage', () => {
     );
 
     render(<AvatarsPage />);
-    expect(await screen.findByDisplayValue('Original Host')).toBeInTheDocument();
+    expect(await screen.findByText('Original Host')).toBeInTheDocument();
 
     // Start a refresh fetch that stays in flight
     fireEvent.click(screen.getByRole('button', { name: /Refresh avatars/i }));
 
-    // Trigger rename while refresh is still in flight
-    fireEvent.change(screen.getByLabelText(/^Avatar name$/i), {
+    // Trigger rename via Avatar ⋯ menu -> dialog while refresh is still in flight
+    const avatarMenuBtn = screen.getByRole('button', {
+      name: /Avatar options/i,
+    });
+    fireEvent.keyDown(avatarMenuBtn, { key: 'ArrowDown' });
+    fireEvent.click(
+      await screen.findByRole('menuitem', { name: /Rename avatar/i })
+    );
+    fireEvent.change(await screen.findByLabelText(/^Avatar name$/i), {
       target: { value: 'Renamed Host' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Save Name/i }));
@@ -545,7 +597,12 @@ describe('AvatarsPage', () => {
     await act(async () => {
       resolveRefresh([makeAvatar({ id: 'avatar-1', name: 'Stale Server Name' })]);
     });
-    expect(screen.getByDisplayValue('Renamed Host')).toBeInTheDocument();
+    const listAfterRename = screen.getByRole('list', {
+      name: /Face avatars list/i,
+    });
+    expect(
+      within(listAfterRename).getByRole('button', { name: /Renamed Host/i })
+    ).toBeInTheDocument();
 
     // Now finish rename
     await act(async () => {
@@ -555,7 +612,11 @@ describe('AvatarsPage', () => {
     expect(mockUpdateFaceAvatar).toHaveBeenCalledWith('avatar-1', {
       name: 'Renamed Host',
     });
-    expect(screen.getByDisplayValue('Renamed Host')).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole('list', { name: /Face avatars list/i })
+      ).getByRole('button', { name: /Renamed Host/i })
+    ).toBeInTheDocument();
   });
 
   it('rolls back failed optimistic isDefault patch without clobbering concurrent photo deletion and restores sibling default', async () => {
@@ -599,22 +660,26 @@ describe('AvatarsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /Secondary Host/i }));
     expect(screen.getAllByTestId('avatar-photo-card')).toHaveLength(2);
 
-    // Start optimistic Set as Default (which clears isDefault on Primary Host)
-    fireEvent.click(screen.getByRole('button', { name: /Set as Default/i }));
+    // Start optimistic Set Default (which clears isDefault on Primary Host)
+    fireEvent.click(screen.getByRole('button', { name: /^Set Default$/i }));
     expect(
-      screen.getByRole('button', { name: /Default Avatar/i })
+      screen.getByRole('button', { name: /^Default$/i })
     ).toBeInTheDocument();
 
-    // While default PATCH is still in flight, delete one photo on Secondary Host
+    // While default PATCH is still in flight, delete one photo on Secondary Host via card ⋯ menu
     const cards = screen.getAllByTestId('avatar-photo-card');
+    const secMenuBtn = within(cards[1]).getByRole('button', {
+      name: /Photo actions/i,
+    });
+    fireEvent.keyDown(secMenuBtn, { key: 'ArrowDown' });
     fireEvent.click(
-      within(cards[1]).getByRole('button', { name: /Delete photo/i })
+      await screen.findByRole('menuitem', { name: /Delete photo/i })
     );
     await waitFor(() =>
       expect(screen.getAllByTestId('avatar-photo-card')).toHaveLength(1)
     );
 
-    // Now reject the Set as Default PATCH
+    // Now reject the Set Default PATCH
     await act(async () => {
       rejectDefaultPatch(new Error('Server rejected default change'));
     });
@@ -625,7 +690,7 @@ describe('AvatarsPage', () => {
     );
     // Secondary Host rolled back to non-default, Primary Host regained Default badge
     expect(
-      screen.getByRole('button', { name: /Set as Default/i })
+      screen.getByRole('button', { name: /^Set Default$/i })
     ).toBeInTheDocument();
     expect(
       within(
@@ -636,7 +701,7 @@ describe('AvatarsPage', () => {
     expect(screen.getAllByTestId('avatar-photo-card')).toHaveLength(1);
   });
 
-  it('passes remainingSlots = 0 to AvatarIntakePanel when avatar reaches cap', async () => {
+  it('disables Add Photos button and hides grid add tile when avatar reaches cap', async () => {
     const twentyPhotos = Array.from({ length: 20 }, (_, i) =>
       makePhoto({
         id: `p-${i}`,
@@ -651,8 +716,9 @@ describe('AvatarsPage', () => {
     render(<AvatarsPage />);
     expect(await screen.findByText('Full Avatar')).toBeInTheDocument();
 
-    // Intake upload button must be disabled when remainingSlots === 0
-    expect(screen.getByRole('button', { name: /Upload File/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /^Add Photos$/i })
+    ).toBeDisabled();
   });
 
   it('opens AvatarPhotoLightbox when clicking a photo card, syncs inline edits with the grid, and restores focus to last-viewed photo', async () => {
@@ -682,11 +748,11 @@ describe('AvatarsPage', () => {
     const firstInspectBtn = within(cards[0]).getByRole('button', {
       name: /Inspect Host Main photo \(Front\)/i,
     });
-    const firstDeleteBtn = within(cards[0]).getByRole('button', {
-      name: /Delete photo/i,
+    const firstMenuBtn = within(cards[0]).getByRole('button', {
+      name: /Photo actions/i,
     });
-    // Valid HTML semantics: delete button must NOT be nested inside inspect button
-    expect(firstInspectBtn.contains(firstDeleteBtn)).toBe(false);
+    // Valid HTML semantics: actions button must NOT be nested inside inspect button
+    expect(firstInspectBtn.contains(firstMenuBtn)).toBe(false);
 
     // Open lightbox from photo 1
     fireEvent.click(firstInspectBtn);
@@ -745,12 +811,7 @@ describe('AvatarsPage', () => {
     await waitFor(() => expect(promotedFirstCardInspectBtn).toHaveFocus());
 
     // Grid stayed in sync with lightbox edits and moved photo-2 to Slot #1
-    expect(within(updatedCards[0]).getByLabelText(/Photo angle/i)).toHaveValue(
-      'profile'
-    );
-    expect(
-      within(updatedCards[0]).getByLabelText(/Photo expression/i)
-    ).toHaveValue('shocked');
+    expect(updatedCards[0]).toHaveTextContent(/Profile · Shocked/i);
     expect(within(updatedCards[0]).getByText('Primary')).toBeInTheDocument();
   });
 
@@ -837,7 +898,7 @@ describe('AvatarsPage', () => {
     // Hint text visible when photos.length > 1
     expect(
       screen.getByText(
-        /Drag the grip handle to reorder — the first photo is automatically your Primary\./i
+        /Drag to reorder — first photo is Image 1 \(Primary anchor\)\./i
       )
     ).toBeInTheDocument();
 
@@ -852,13 +913,9 @@ describe('AvatarsPage', () => {
     const firstImg = within(cardsBefore[0]).getByRole('img');
     expect(firstImg).toHaveAttribute('draggable', 'false');
 
-    // Start internal sort -> intake dropzone ignores file drags during sort
+    // Start internal sort -> verify Add Photos dialog dropzone is not mounted when closed
     act(() => {
       mockDragDropHandlers.onDragStart?.({ operation: { source: null } });
-    });
-    const dropzone = screen.getByTestId('avatar-intake-dropzone');
-    fireEvent.dragEnter(dropzone, {
-      dataTransfer: { types: ['Files'], files: [] },
     });
     expect(screen.queryByText(/Drop photos to upload/i)).not.toBeInTheDocument();
 
@@ -886,16 +943,12 @@ describe('AvatarsPage', () => {
     });
 
     const cardsAfter = screen.getAllByTestId('avatar-photo-card');
-    expect(within(cardsAfter[0]).getByLabelText(/Photo angle/i)).toHaveValue(
-      'profile'
-    );
+    expect(cardsAfter[0]).toHaveTextContent(/Profile ·/i);
     expect(within(cardsAfter[0]).getByText('Primary')).toBeInTheDocument();
     expect(
       within(cardsAfter[1]).queryByText('Primary')
     ).not.toBeInTheDocument();
-    expect(within(cardsAfter[1]).getByLabelText(/Photo angle/i)).toHaveValue(
-      'front'
-    );
+    expect(cardsAfter[1]).toHaveTextContent(/Front ·/i);
   });
 
   it('reconciles with canonical photos on 409 PHOTO_LIST_STALE without extra GET, and refreshes on other reorder errors', async () => {
@@ -942,9 +995,7 @@ describe('AvatarsPage', () => {
     );
     expect(mockListFaceAvatars).toHaveBeenCalledTimes(1);
     const reconciledCards = screen.getAllByTestId('avatar-photo-card');
-    expect(within(reconciledCards[0]).getByLabelText(/Photo angle/i)).toHaveValue(
-      'front'
-    );
+    expect(reconciledCards[0]).toHaveTextContent(/Front ·/i);
     expect(within(reconciledCards[0]).getByText('Primary')).toBeInTheDocument();
 
     // 2. Non-409 error triggers authoritative refresh via listFaceAvatars
