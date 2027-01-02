@@ -9,6 +9,7 @@ import {
   buildLayeredOverlaySvg,
   buildHeadlineOnlySvg,
   buildPostSubjectOverlaySvg,
+  buildSubBadgeLayer,
   BUNDLED_FONT_FILES,
   computeDefaultSocialCardRect,
   darkenHexColor,
@@ -23,6 +24,7 @@ import {
   rectsOverlap,
   renderLayeredPreviewPng,
   resolveHighContrastHeadlineFill,
+  resolveHeadlineScaleFactor,
   resolveOverlayLayout,
   resolveSafeScrimColor,
   SAFE_ZONE_DURATION_X,
@@ -2159,5 +2161,125 @@ describe('thumbnail-layered-compositor.service', () => {
     expect(multiSvg).not.toContain('social-card-clip-2');
     const rendered = new Resvg(multiSvg).render();
     expect(rendered.width).toBe(1280);
+  });
+
+  it('prevents buildSubBadgeLayer from overlapping a boosted 3-line right-third headline near the duration zone', () => {
+    const headlineRect = { x: 760, y: 150, width: 470, height: 340 };
+    const headlineLineCount = 3;
+    const headlineFontSize = 104;
+    const headlineLineHeight = 1.0;
+    const headlineScaleFactor = 1.16;
+    const badge = buildSubBadgeLayer({
+      badgeText: 'REAL MONTHLY SAVINGS',
+      headlineRect,
+      headlineLineCount,
+      headlineFontSize,
+      headlineLineHeight,
+      headlineScaleFactor,
+      align: 'right',
+      accentColor: '#38BDF8',
+      badgeStyle: 'pill',
+      obstacles: [],
+      faceBoxes: [],
+    });
+
+    const lineStep = Math.round(headlineFontSize * headlineLineHeight);
+    const boostedExtraH = Math.round(
+      headlineFontSize * (headlineScaleFactor - 1)
+    );
+    const strokeDescenderMargin = Math.round(headlineFontSize * 0.12);
+    const headlineBlockH =
+      headlineLineCount * lineStep + boostedExtraH + strokeDescenderMargin;
+    const headlineBlockTop = Math.round(
+      headlineRect.y + (headlineRect.height - headlineBlockH) / 2
+    );
+    const headlineBlockBottom = headlineBlockTop + headlineBlockH;
+
+    if (badge) {
+      const clearsBelow = badge.rect.y >= headlineBlockBottom + 10;
+      const clearsAbove =
+        badge.rect.y + badge.rect.height <= headlineBlockTop - 10;
+      expect(clearsBelow || clearsAbove).toBe(true);
+    } else {
+      expect(badge).toBeNull();
+    }
+  });
+
+  it('omits header-bar when a face forces a top-band headline onto a side lane', () => {
+    const doc = buildLayeredCanvasDocument({
+      bet: {
+        textLane: 'top-band',
+        archetype: 'emotion-reaction',
+        headline: 'I QUIT AWS',
+        textPreset: 'clean',
+        typographyDna: {
+          emphasisStrategy: 'clean-impact',
+          emphasisWord: '',
+          scaleBoost: 'uniform',
+          tilt: 'none',
+          shadowStyle: 'soft-lift',
+          strokeWeight: 'none',
+          italic: false,
+          fillStyle: 'solid',
+          strokeStyle: 'dark',
+          caseStyle: 'uppercase',
+          textDepth: 'front',
+          fontFamily: 'Montserrat',
+          accentDecoration: 'none',
+          subBadgeStyle: 'pill',
+          frameStyle: 'header-bar',
+          theme: 'light',
+        },
+        palette: {
+          primary: '#0A0A0A',
+          accent: '#10B981',
+          scrimColor: '#FFFFFF',
+        },
+        scenePrompt: 'Bright white studio portrait',
+      },
+      basePlateUrl: 'https://res.cloudinary.com/demo/plate.png',
+      // High-centered face occupying the top-band forces headline onto right-third
+      faceBoxes: [{ x: 180, y: 40, width: 340, height: 340 }],
+    });
+
+    const scrim = doc.layers.find(
+      l => (l as { id?: string }).id === 'adaptive-scrim'
+    ) as { scrimConfig?: { direction?: string } } | undefined;
+    expect(scrim?.scrimConfig?.direction).toBe('right');
+    expect(doc.layerOrder).not.toContain('header-bar');
+  });
+
+  it('uses shared resolveHeadlineScaleFactor and guards slab-fit above-headline badge fallback', () => {
+    expect(resolveHeadlineScaleFactor('hero-word')).toBe(1.28);
+    expect(resolveHeadlineScaleFactor('punch-boost')).toBe(1.16);
+    expect(resolveHeadlineScaleFactor('uniform')).toBe(1.0);
+    expect(resolveHeadlineScaleFactor(undefined)).toBe(1.0);
+
+    // Tall headline box occupying y=180..540 (height 360); slab-fit expands to ~0.96*360=346px
+    // Bottom slot hits duration safe zone; above slot must stay above headlineBlockTop (y=187)
+    const headlineRect = { x: 760, y: 180, width: 470, height: 360 };
+    const badge = buildSubBadgeLayer({
+      badgeText: 'PROVEN BENCHMARK',
+      headlineRect,
+      headlineLineCount: 2,
+      headlineFontSize: 80,
+      headlineLineHeight: 1.0,
+      headlineScaleFactor: resolveHeadlineScaleFactor('uniform'),
+      headlineSlabFit: true,
+      align: 'right',
+      accentColor: '#FACC15',
+      badgeStyle: 'pill',
+      obstacles: [{ x: 760, y: 550, width: 470, height: 80 }],
+      faceBoxes: [],
+    });
+
+    const slabBlockH = Math.round(headlineRect.height * 0.96);
+    const slabTop = Math.round(
+      headlineRect.y + (headlineRect.height - slabBlockH) / 2
+    );
+    expect(badge).not.toBeNull();
+    expect(badge!.rect.y + badge!.rect.height).toBeLessThanOrEqual(
+      slabTop - 10
+    );
   });
 });
