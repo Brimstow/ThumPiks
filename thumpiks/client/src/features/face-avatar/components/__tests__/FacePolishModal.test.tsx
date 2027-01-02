@@ -5,6 +5,8 @@ import { FacePolishModal } from '../FacePolishModal';
 
 const mockListFaceAvatars = jest.fn<Promise<FaceAvatarRecord[]>, unknown[]>();
 const mockUpdateFaceAvatar = jest.fn();
+const mockStartPostGenPolish = jest.fn();
+const mockGetPostGenPolishJob = jest.fn();
 const mockLoadCorsSafeImage = jest.fn();
 const mockExtractMultiFaceLandmarks = jest.fn();
 const mockExportBakeBlob = jest.fn();
@@ -13,6 +15,8 @@ const mockSetMultiFaceLandmarks = jest.fn();
 jest.mock('../../services/faceAvatarApi', () => ({
   listFaceAvatars: (...args: unknown[]) => mockListFaceAvatars(...args),
   updateFaceAvatar: (...args: unknown[]) => mockUpdateFaceAvatar(...args),
+  startPostGenPolish: (...args: unknown[]) => mockStartPostGenPolish(...args),
+  getPostGenPolishJob: (...args: unknown[]) => mockGetPostGenPolishJob(...args),
 }));
 
 jest.mock('../../engine/image-loader', () => ({
@@ -242,5 +246,92 @@ describe('FacePolishModal', () => {
     expect(
       screen.getByRole('button', { name: /Tap-to-Heal/i })
     ).toBeEnabled();
+  });
+
+  it('switches to AI Studio Passes tab, runs a pass, polls completion, and reverts cleanly', async () => {
+    mockExtractMultiFaceLandmarks.mockResolvedValue([
+      {
+        landmarks: [{ x: 0.4, y: 0.3 }],
+        bbox: { x: 0.3, y: 0.2, width: 0.25, height: 0.35, area: 0.0875 },
+      },
+    ]);
+    mockStartPostGenPolish.mockResolvedValueOnce({
+      id: 'pj-1',
+      avatarId: null,
+      passType: 'pore_restore',
+      tier: 'pro',
+      status: 'queued',
+      modelLabel: 'Nano Banana 3',
+      resultUrl: null,
+      resultWidth: null,
+      resultHeight: null,
+      creditsReserved: 20,
+      creditsRefunded: 0,
+      errorMessage: null,
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:00.000Z',
+    });
+    mockGetPostGenPolishJob.mockResolvedValueOnce({
+      id: 'pj-1',
+      avatarId: null,
+      passType: 'pore_restore',
+      tier: 'pro',
+      status: 'completed',
+      modelLabel: 'Nano Banana 3',
+      resultUrl: 'https://res.cloudinary.com/demo/polished-out.jpg',
+      resultWidth: 1280,
+      resultHeight: 720,
+      creditsReserved: 20,
+      creditsRefunded: 0,
+      errorMessage: null,
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T00:00:01.000Z',
+    });
+
+    render(
+      <FacePolishModal
+        open={true}
+        sourceImageUrl="https://res.cloudinary.com/demo/thumb.jpg"
+        onOpenChange={jest.fn()}
+        onApply={jest.fn()}
+      />
+    );
+
+    await waitFor(() =>
+      expect(mockExtractMultiFaceLandmarks).toHaveBeenCalled()
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /AI Studio Passes/i }));
+    fireEvent.click(
+      screen.getByRole('button', { name: /Run Natural Skin Texture/i })
+    );
+
+    await waitFor(() => expect(mockStartPostGenPolish).toHaveBeenCalledTimes(1));
+    expect(mockStartPostGenPolish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceImage: 'https://res.cloudinary.com/demo/thumb.jpg',
+        passType: 'pore_restore',
+        tier: 'pro',
+        preserveAlpha: false,
+        faceBox: { x: 0.3, y: 0.2, width: 0.25, height: 0.35 },
+      }),
+      expect.any(String),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+
+    await waitFor(
+      () =>
+        expect(
+          screen.getByRole('button', { name: /Revert AI Pass/i })
+        ).toBeInTheDocument(),
+      { timeout: 3000 }
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Revert AI Pass/i }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: /Revert AI Pass/i })
+      ).not.toBeInTheDocument()
+    );
   });
 });

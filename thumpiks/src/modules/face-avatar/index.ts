@@ -26,6 +26,24 @@ export {
 } from './expression-pack.worker';
 
 export {
+  PostGenPolishService,
+  getPostGenPolishService,
+  setPostGenPolishServiceForTest,
+  type PublicPostGenPolishJob,
+} from './post-gen-polish.service';
+
+export {
+  PostGenPolishQueueService,
+  getPostGenPolishQueue,
+} from './post-gen-polish.worker';
+
+export {
+  POST_GEN_PASS_TYPES,
+  type NormalizedFaceBox,
+  type PostGenPassType,
+} from './post-gen-polish.pure';
+
+export {
   AVATAR_MODIFIER_TOKENS,
   isValidAvatarModifier,
   parseAvatarChainInPrompt,

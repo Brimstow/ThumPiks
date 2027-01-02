@@ -29,7 +29,9 @@ import {
   undoSpotHeal,
 } from '../pure/recipe';
 import {
+  getPostGenPolishJob,
   listFaceAvatars,
+  startPostGenPolish,
   updateFaceAvatar,
 } from '../services/faceAvatarApi';
 import type {
@@ -37,16 +39,24 @@ import type {
   BakedBeautyRecipe,
   BakedBeautySculptControls,
   BakedBeautySkinControls,
+  ExpressionPackTier,
   FaceAvatarRecord,
+  PostGenPassType,
+  PostGenPolishJobRecord,
   StudioLookId,
 } from '../types';
 import {
   extractMultiFaceLandmarks,
   type DetectedFace,
 } from '../workers/face-landmarker-client';
+import { AiStudioPassesPanel } from './AiStudioPassesPanel';
 import { BakedControlsTab } from './BakedControlsTab';
 
 const POST_GEN_SPOT_KEY = 'postgen';
+const POLL_INTERVAL_MS = 1500;
+const MAX_POLL_DURATION_MS = 150_000;
+
+type PolishModalTab = 'live' | 'ai';
 
 export interface FacePolishModalProps {
   open: boolean;
@@ -61,6 +71,7 @@ export interface FacePolishModalProps {
     dataUrl: string;
     recipe: BakedBeautyRecipe;
     targetFace: 'all' | number;
+    appliedAiPassUrl?: string | null;
   }) => void;
 }
 
@@ -95,6 +106,24 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   );
   const [compareMode, setCompareMode] =
     useState<BeforeAfterMode>('side-by-side');
+  const [activeTab, setActiveTab] = useState<PolishModalTab>('live');
+  const [aiTier, setAiTier] = useState<ExpressionPackTier>('pro');
+  const [aiPassResultUrl, setAiPassResultUrl] = useState<string | null>(null);
+  const [selectedExprPhotoId, setSelectedExprPhotoId] = useState<string | null>(
+    null
+  );
+  const [activeAiJob, setActiveAiJob] =
+    useState<PostGenPolishJobRecord | null>(null);
+  const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
+  const [isStartingAi, setIsStartingAi] = useState(false);
+  const isStartingAiRef = useRef(false);
+  const prevOpenRef = useRef(false);
+  const preAiRecipeRef = useRef<BakedBeautyRecipe | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const effectiveSourceUrl = aiPassResultUrl ?? sourceImageUrl;
 
   const [spotHealActive, setSpotHealActive] = useState(false);
   const [showSpotPins, setShowSpotPins] = useState(false);
@@ -167,10 +196,65 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     []
   );
 
+  const stopAiPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (elapsedTimerRef.current !== null) {
+      clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+  }, []);
+
+  const handleSelectAvatarId = useCallback((id: string) => {
+    setSyncAvatarId(id);
+    setSelectedExprPhotoId(null);
+  }, []);
+
+  const initialRecipeRef = useRef(initialRecipe);
+  initialRecipeRef.current = initialRecipe;
+  const initialTargetFaceRef = useRef(initialTargetFace);
+  initialTargetFaceRef.current = initialTargetFace;
+  const avatarIdRef = useRef(avatarId);
+  avatarIdRef.current = avatarId;
+
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) {
+      openSessionRef.current += 1;
+      isStartingAiRef.current = false;
+      setIsStartingAi(false);
+      preAiRecipeRef.current = null;
+      stopAiPolling();
+      setAiPassResultUrl(null);
+      setActiveAiJob(null);
+      setAiElapsedSeconds(0);
+      if (!avatarIdRef.current) {
+        setSyncAvatarId('');
+      }
+      return;
+    }
+    // Only reset session state on real false -> true open transitions so parent re-renders
+    // (e.g. window focus listeners) never cancel active AI pass polling or wipe unsaved edits.
+    if (wasOpen) {
+      return;
+    }
     openSessionRef.current += 1;
-    if (!open) return;
-    setRecipe(initialRecipe ?? createDefaultBakedRecipe());
+    isStartingAiRef.current = false;
+    setIsStartingAi(false);
+    preAiRecipeRef.current = null;
+    setRecipe(initialRecipeRef.current ?? createDefaultBakedRecipe());
+    setActiveTab('live');
+    setAiPassResultUrl(null);
+    setActiveAiJob(null);
+    setAiElapsedSeconds(0);
+    setSelectedExprPhotoId(null);
     setSpotHealActive(false);
     setShowSpotPins(false);
     setStatusMessage(null);
@@ -178,25 +262,49 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     setDetectionError(null);
     setUsingFallback2d(false);
     setIsApplying(false);
-    setTargetFace(initialTargetFace);
-    if (avatarId) setSyncAvatarId(avatarId);
+    setTargetFace(initialTargetFaceRef.current);
+    const propAvatarId = avatarIdRef.current;
+    setSyncAvatarId(propAvatarId ?? '');
 
     const controller = new AbortController();
     void Promise.resolve(listFaceAvatars({ signal: controller.signal }))
       .then(list => {
         if (controller.signal.aborted || !Array.isArray(list)) return;
         setAvatars(list);
-        if (!avatarId && list.length > 0) {
-          const def = list.find(a => a.isDefault) ?? list[0];
-          setSyncAvatarId(prev => prev || def.id);
+        if (list.length === 0) {
+          setSyncAvatarId('');
+          return;
+        }
+        const def = list.find(a => a.isDefault) ?? list[0];
+        if (propAvatarId && list.some(a => a.id === propAvatarId)) {
+          setSyncAvatarId(propAvatarId);
+        } else {
+          setSyncAvatarId(prev =>
+            prev && list.some(a => a.id === prev) ? prev : def.id
+          );
         }
       })
       .catch(() => undefined);
     return () => {
-      openSessionRef.current += 1;
       controller.abort();
     };
-  }, [open, initialRecipe, initialTargetFace, avatarId]);
+  }, [open, stopAiPolling]);
+
+  useEffect(() => {
+    return () => {
+      openSessionRef.current += 1;
+      stopAiPolling();
+    };
+  }, [stopAiPolling]);
+
+  useEffect(() => {
+    preAiRecipeRef.current = null;
+    setAiPassResultUrl(null);
+    setActiveAiJob(null);
+    isStartingAiRef.current = false;
+    setIsStartingAi(false);
+    stopAiPolling();
+  }, [sourceImageUrl, stopAiPolling]);
 
   useEffect(() => {
     if (!open || !canvasEl) return;
@@ -229,7 +337,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
   }, [open, canvasEl, preserveAlpha, initialTargetFace, applyFacesToEngine]);
 
   useEffect(() => {
-    if (!open || !sourceImageUrl) return;
+    if (!open || !effectiveSourceUrl) return;
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     const controller = new AbortController();
@@ -243,7 +351,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     void (async () => {
       let loaded: Awaited<ReturnType<typeof loadCorsSafeImage>> | null = null;
       try {
-        loaded = await loadCorsSafeImage(sourceImageUrl, {
+        loaded = await loadCorsSafeImage(effectiveSourceUrl, {
           maxWorkingDim: 1920,
           maxLandmarkDim: 1280,
           signal: controller.signal,
@@ -328,7 +436,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
         pendingSourceRef.current = null;
       }
     };
-  }, [open, sourceImageUrl, retryNonce, initialTargetFace, applyFacesToEngine]);
+  }, [open, effectiveSourceUrl, retryNonce, initialTargetFace, applyFacesToEngine]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -422,6 +530,210 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
     }
   };
 
+  const handleRunAiPass = async (passType: PostGenPassType) => {
+    if (!effectiveSourceUrl || isApplying || isStartingAiRef.current || usingFallback2d) return;
+    const sessionId = openSessionRef.current;
+    isStartingAiRef.current = true;
+    setIsStartingAi(true);
+    stopAiPolling();
+    setStatusMessage(null);
+
+    let faceBox:
+      | { x: number; y: number; width: number; height: number }
+      | undefined;
+    if (passType !== 'relight') {
+      const targetIdx = typeof targetFace === 'number' ? targetFace : 0;
+      const chosenFace = detectedFaces[targetIdx] ?? detectedFaces[0];
+      if (!chosenFace) {
+        isStartingAiRef.current = false;
+        setIsStartingAi(false);
+        setStatusMessage({
+          kind: 'error',
+          text: 'No face detected for this pass. Try Match Scene Lighting instead.',
+        });
+        return;
+      }
+      faceBox = {
+        x: chosenFace.bbox.x,
+        y: chosenFace.bbox.y,
+        width: chosenFace.bbox.width,
+        height: chosenFace.bbox.height,
+      };
+    }
+
+    if (passType === 'expression_swap') {
+      if (!syncAvatarId || !selectedExprPhotoId) {
+        isStartingAiRef.current = false;
+        setIsStartingAi(false);
+        setStatusMessage({
+          kind: 'error',
+          text: 'Select an avatar and expression reference photo first.',
+        });
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    const recipeSnapshot = recipeRef.current;
+
+    try {
+      // Send https:// URL directly if no live retouch sliders or spot heals are active
+      const hasLiveRetouchEdits =
+        activeSpotCount > 0 ||
+        (recipeSnapshot.masterIntensity > 0 &&
+          (Object.values(recipeSnapshot.skin).some(v => v !== 0) ||
+            Object.values(recipeSnapshot.eyesAndTeeth).some(v => v !== 0) ||
+            Object.values(recipeSnapshot.sculpt).some(v => v !== 0)));
+      const isCleanHttps =
+        effectiveSourceUrl.startsWith('https://') && !hasLiveRetouchEdits;
+      let sourcePayload = effectiveSourceUrl;
+      if (!isCleanHttps) {
+        const engine = engineRef.current;
+        if (!engine || usingFallback2d) {
+          throw new Error('Canvas is unavailable to encode this image.');
+        }
+        const blob = await engine.exportBakeBlob(
+          recipeSnapshot,
+          POST_GEN_SPOT_KEY,
+          {
+            mimeType: preserveAlpha ? 'image/png' : 'image/jpeg',
+            quality: 0.92,
+          }
+        );
+        sourcePayload = await blobToDataUrl(blob);
+      }
+
+      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+        return;
+      }
+
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `polish-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+      const job = await startPostGenPolish(
+        {
+          sourceImage: sourcePayload,
+          passType,
+          tier: aiTier,
+          preserveAlpha,
+          ...(faceBox ? { faceBox } : {}),
+          ...(passType === 'expression_swap'
+            ? {
+                avatarId: syncAvatarId,
+                expressionPhotoId: selectedExprPhotoId ?? undefined,
+              }
+            : {}),
+        },
+        idempotencyKey,
+        { signal: controller.signal }
+      );
+
+      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+        return;
+      }
+
+      setActiveAiJob(job);
+      setAiElapsedSeconds(0);
+      const startedAt = Date.now();
+      elapsedTimerRef.current = setInterval(() => {
+        setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+      }, 1000);
+
+      const pollOnce = async () => {
+        if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+          return;
+        }
+        if (Date.now() - startedAt > MAX_POLL_DURATION_MS) {
+          stopAiPolling();
+          setActiveAiJob(null);
+          setStatusMessage({
+            kind: 'error',
+            text: 'AI Studio Pass is taking longer than expected. Credits refund automatically if it fails.',
+          });
+          return;
+        }
+        try {
+          const latest = await getPostGenPolishJob(job.id, {
+            signal: controller.signal,
+          });
+          if (
+            controller.signal.aborted ||
+            openSessionRef.current !== sessionId
+          ) {
+            return;
+          }
+          setActiveAiJob(latest);
+          if (latest.status === 'completed' && latest.resultUrl) {
+            stopAiPolling();
+            // Snapshot pre-AI recipe and reset live sliders so baked edits are never applied twice
+            if (!preAiRecipeRef.current) {
+              preAiRecipeRef.current = recipeSnapshot;
+            }
+            if (hasLiveRetouchEdits) {
+              setRecipe(createDefaultBakedRecipe());
+            }
+            setAiPassResultUrl(latest.resultUrl);
+            setStatusMessage({
+              kind: 'success',
+              text: 'AI Studio Pass complete — inspect Before/After and click Apply Polish to keep it.',
+            });
+            return;
+          }
+          if (latest.status === 'failed') {
+            stopAiPolling();
+            setStatusMessage({
+              kind: 'error',
+              text:
+                latest.errorMessage ||
+                'AI Studio Pass failed. Reserved credits have been refunded.',
+            });
+            return;
+          }
+          pollTimerRef.current = setTimeout(() => {
+            void pollOnce();
+          }, POLL_INTERVAL_MS);
+        } catch (pollErr) {
+          if (
+            controller.signal.aborted ||
+            openSessionRef.current !== sessionId
+          ) {
+            return;
+          }
+          stopAiPolling();
+          setStatusMessage({
+            kind: 'error',
+            text: getErrorMessage(
+              pollErr,
+              'Lost connection while checking AI Studio Pass status.'
+            ),
+          });
+        }
+      };
+
+      pollTimerRef.current = setTimeout(() => {
+        void pollOnce();
+      }, POLL_INTERVAL_MS);
+    } catch (err) {
+      if (controller.signal.aborted || openSessionRef.current !== sessionId) {
+        return;
+      }
+      stopAiPolling();
+      setActiveAiJob(null);
+      setStatusMessage({
+        kind: 'error',
+        text: getErrorMessage(err, 'Could not start AI Studio Pass.'),
+      });
+    } finally {
+      if (openSessionRef.current === sessionId) {
+        isStartingAiRef.current = false;
+        setIsStartingAi(false);
+      }
+    }
+  };
+
   const handleApply = async () => {
     const engine = engineRef.current;
     if (!engine || usingFallback2d || isApplying) return;
@@ -435,7 +747,12 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
       });
       const dataUrl = await blobToDataUrl(blob);
       if (openSessionRef.current !== sessionId) return;
-      onApply({ dataUrl, recipe, targetFace });
+      onApply({
+        dataUrl,
+        recipe,
+        targetFace,
+        appliedAiPassUrl: aiPassResultUrl,
+      });
       onOpenChange(false);
     } catch (err) {
       if (openSessionRef.current !== sessionId) return;
@@ -676,34 +993,113 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
 
             {/* Controls column */}
             <aside className="w-full lg:w-80 xl:w-96 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-900/50 p-4 lg:overflow-y-auto shrink-0 space-y-4">
-              <BakedControlsTab
-                recipe={recipe}
-                activePhotoSpotCount={activeSpotCount}
-                spotHealActive={spotHealActive}
-                showSpotPins={showSpotPins}
-                spotBrushRadius={spotBrushRadius}
-                disabled={usingFallback2d || isLoading}
-                faceSlidersDisabled={faceSlidersDisabled}
-                onSelectLook={handleSelectLook}
-                onMasterIntensityChange={val =>
-                  setRecipe(prev => ({ ...prev, masterIntensity: val }))
-                }
-                onSkinChange={handleSkinChange}
-                onEyesTeethChange={handleEyesTeethChange}
-                onSculptChange={handleSculptChange}
-                onToggleSpotHeal={() => setSpotHealActive(v => !v)}
-                onToggleShowSpotPins={() => setShowSpotPins(v => !v)}
-                onSpotBrushRadiusChange={setSpotBrushRadius}
-                onUndoSpotHeal={() =>
-                  setRecipe(prev => undoSpotHeal(prev, POST_GEN_SPOT_KEY))
-                }
-                onClearSpotHeals={() =>
-                  setRecipe(prev =>
-                    clearSpotHealsForPhoto(prev, POST_GEN_SPOT_KEY)
-                  )
-                }
-                onResetAll={() => setRecipe(createDefaultBakedRecipe())}
-              />
+              {/* 2-tab switcher */}
+              <div
+                role="tablist"
+                aria-label="Face polish mode"
+                className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'live'}
+                  onClick={() => setActiveTab('live')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    activeTab === 'live'
+                      ? 'bg-slate-800 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Live Retouch · 0 cr
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'ai'}
+                  onClick={() => setActiveTab('ai')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    activeTab === 'ai'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  AI Studio Passes
+                </button>
+              </div>
+
+              {activeTab === 'live' ? (
+                <BakedControlsTab
+                  recipe={recipe}
+                  activePhotoSpotCount={activeSpotCount}
+                  spotHealActive={spotHealActive}
+                  showSpotPins={showSpotPins}
+                  spotBrushRadius={spotBrushRadius}
+                  disabled={usingFallback2d || isLoading}
+                  faceSlidersDisabled={faceSlidersDisabled}
+                  onSelectLook={handleSelectLook}
+                  onMasterIntensityChange={val =>
+                    setRecipe(prev => ({ ...prev, masterIntensity: val }))
+                  }
+                  onSkinChange={handleSkinChange}
+                  onEyesTeethChange={handleEyesTeethChange}
+                  onSculptChange={handleSculptChange}
+                  onToggleSpotHeal={() => setSpotHealActive(v => !v)}
+                  onToggleShowSpotPins={() => setShowSpotPins(v => !v)}
+                  onSpotBrushRadiusChange={setSpotBrushRadius}
+                  onUndoSpotHeal={() =>
+                    setRecipe(prev => undoSpotHeal(prev, POST_GEN_SPOT_KEY))
+                  }
+                  onClearSpotHeals={() =>
+                    setRecipe(prev =>
+                      clearSpotHealsForPhoto(prev, POST_GEN_SPOT_KEY)
+                    )
+                  }
+                  onResetAll={() => setRecipe(createDefaultBakedRecipe())}
+                />
+              ) : (
+                <AiStudioPassesPanel
+                  tier={aiTier}
+                  onTierChange={setAiTier}
+                  hasFaceDetected={detectedFaces.length > 0 && !detectionError}
+                  disabled={
+                    isLoading ||
+                    Boolean(loadError) ||
+                    usingFallback2d ||
+                    isApplying
+                  }
+                  activeJob={activeAiJob}
+                  isStarting={isStartingAi}
+                  preserveAlpha={preserveAlpha}
+                  elapsedSeconds={aiElapsedSeconds}
+                  hasAiResult={Boolean(aiPassResultUrl)}
+                  avatars={avatars}
+                  selectedAvatarId={syncAvatarId}
+                  onSelectAvatarId={handleSelectAvatarId}
+                  selectedExpressionPhotoId={selectedExprPhotoId}
+                  onSelectExpressionPhotoId={setSelectedExprPhotoId}
+                  onRunPass={passType => void handleRunAiPass(passType)}
+                  onCancelPolling={() => {
+                    stopAiPolling();
+                    setActiveAiJob(null);
+                    setStatusMessage({
+                      kind: 'success',
+                      text: 'Stopped waiting. If the pass fails on the server, credits refund automatically.',
+                    });
+                  }}
+                  onRevertAiResult={() => {
+                    if (preAiRecipeRef.current) {
+                      setRecipe(preAiRecipeRef.current);
+                      preAiRecipeRef.current = null;
+                    }
+                    setAiPassResultUrl(null);
+                    setActiveAiJob(null);
+                    setStatusMessage({
+                      kind: 'success',
+                      text: 'Reverted to original thumbnail before AI Studio Pass.',
+                    });
+                  }}
+                />
+              )}
 
               {/* Avatar Default Sync (postGenRecipeJson) */}
               {avatars.length > 0 && (
@@ -717,7 +1113,7 @@ export const FacePolishModal: React.FC<FacePolishModalProps> = ({
                   <select
                     id="face-polish-avatar-sync"
                     value={syncAvatarId}
-                    onChange={e => setSyncAvatarId(e.target.value)}
+                    onChange={e => handleSelectAvatarId(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-900 border border-slate-700 text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   >
                     {avatars.map(av => (

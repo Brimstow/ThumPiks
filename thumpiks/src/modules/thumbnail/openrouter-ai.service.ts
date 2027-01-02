@@ -270,7 +270,7 @@ export class OpenRouterAIService {
    * perform pixel-faithful attribute edits instead of full stylized re-renders.
    */
   async editImage(
-    imageBase64: string,
+    imageOrImages: string | string[],
     prompt: string,
     options?: {
       model?: string | undefined;
@@ -282,15 +282,33 @@ export class OpenRouterAIService {
     if (!this.apiKey) {
       throw new Error('OpenRouter API key not configured');
     }
-    if (!imageBase64 || imageBase64.trim().length === 0) {
+    const rawList = Array.isArray(imageOrImages)
+      ? imageOrImages
+      : [imageOrImages];
+    if (rawList.length === 0) {
       throw new Error('Source image is required');
+    }
+    if (rawList.length > 4) {
+      throw new Error('At most 4 reference images are supported for editImage');
+    }
+    for (const img of rawList) {
+      if (typeof img !== 'string' || img.trim().length === 0) {
+        throw new Error('Each source image must be a non-empty string');
+      }
+      const trimmed = img.trim();
+      if (trimmed.startsWith('http://')) {
+        throw new Error('Plain http:// source image URLs are not permitted');
+      }
+      if (trimmed.startsWith('data:') && !trimmed.startsWith('data:image/')) {
+        throw new Error('Only image data URIs are permitted for editImage');
+      }
     }
     if (!prompt || prompt.trim().length === 0) {
       throw new Error('Prompt is required');
     }
     const model = options?.model ?? this.defaultImageModel;
     return this.callImageAPIWithImage(
-      imageBase64,
+      rawList,
       prompt,
       model,
       options?.aspectRatio ?? '1:1',
@@ -1910,13 +1928,16 @@ Rules:
    * @returns Array of image URLs
    */
   private async callImageAPIWithImage(
-    imageBase64: string,
+    imageOrImages: string | string[],
     prompt: string,
     model: string,
     aspectRatio: string = '16:9',
     imageSize?: '1K' | '2K' | '4K',
     toolType?: string
   ): Promise<string[]> {
+    const images = Array.isArray(imageOrImages)
+      ? imageOrImages
+      : [imageOrImages];
     let lastError: Error | null = null;
 
     // JJ: Retry loop — mirrors callImageAPI's retry logic.
@@ -1938,7 +1959,7 @@ Rules:
             model,
             aspectRatio,
             imageSize,
-            [imageBase64],
+            images,
             toolType
           );
         } catch (error) {
@@ -1977,26 +1998,29 @@ Rules:
           await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
         }
 
-        // Ensure base64 has proper data URL prefix
-        const imageUrl = imageBase64.startsWith('data:image')
-          ? imageBase64
-          : `data:image/png;base64,${imageBase64}`;
+        // Ensure base64 entries have proper data URL prefix while preserving https/data URLs
+        const contentParts: Array<Record<string, unknown>> = images.map(
+          img => ({
+            type: 'image_url',
+            image_url: {
+              url:
+                img.startsWith('data:image') || img.startsWith('https://')
+                  ? img
+                  : `data:image/png;base64,${img}`,
+            },
+          })
+        );
+        contentParts.push({
+          type: 'text',
+          text: prompt,
+        });
 
         const requestBody: Record<string, unknown> = {
           model: model,
           messages: [
             {
               role: 'user',
-              content: [
-                {
-                  type: 'image_url',
-                  image_url: { url: imageUrl },
-                },
-                {
-                  type: 'text',
-                  text: prompt,
-                },
-              ],
+              content: contentParts,
             },
           ],
           stream: false,

@@ -8,6 +8,7 @@ import { hasControlChars } from './face-avatar.pure';
 import type { FaceAvatarWithPhotos } from './face-avatar.repository';
 import { getFaceAvatarService } from './face-avatar.service';
 import { getExpressionPackService } from './expression-pack.service';
+import { getPostGenPolishService } from './post-gen-polish.service';
 import {
   AttachAvatarPhotoSchema,
   CreateFaceAvatarSchema,
@@ -15,6 +16,7 @@ import {
   RegenerateExpressionSlotSchema,
   ReorderAvatarPhotosSchema,
   StartExpressionPackSchema,
+  StartPostGenPolishSchema,
   UpdateAvatarPhotoSchema,
   UpdateFaceAvatarSchema,
   YouTubeCommitRequestSchema,
@@ -626,6 +628,66 @@ export const commitYouTubeImport = async (
     return handleFaceAvatarError(
       err,
       'Error committing YouTube avatar import',
+      res
+    );
+  }
+};
+
+export const startPostGenPolish = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const input = parseBody(StartPostGenPolishSchema, req.body ?? {}, res);
+    if (!input) return;
+
+    const rawKey = req.header('Idempotency-Key');
+    const idempotencyKey =
+      typeof rawKey === 'string' && rawKey.trim().length > 0
+        ? rawKey.trim().slice(0, 128)
+        : null;
+
+    const job = await getPostGenPolishService().startPass({
+      userId: user.id,
+      sourceImage: input.sourceImage,
+      passType: input.passType,
+      tier: input.tier ?? 'pro',
+      faceBox: input.faceBox ?? null,
+      avatarId: input.avatarId ?? null,
+      expressionPhotoId: input.expressionPhotoId ?? null,
+      preserveAlpha: input.preserveAlpha ?? false,
+      idempotencyKey,
+    });
+    return res.status(202).json({ job });
+  } catch (err) {
+    if (err instanceof FaceAvatarError && err.code === 'QUEUE_OVERLOADED') {
+      res.set('Retry-After', '15');
+    }
+    return handleFaceAvatarError(err, 'Error starting AI Studio Pass', res);
+  }
+};
+
+export const getPostGenPolishJob = async (
+  req: AuthRequest,
+  res: Response
+): Promise<Response | void> => {
+  try {
+    const user = requireUser(req, res);
+    if (!user) return;
+
+    const jobId = parsePathId(req.params.jobId, 'job ID', res);
+    if (!jobId) return;
+
+    res.set('Cache-Control', 'private, no-store');
+    const job = await getPostGenPolishService().getJob(user.id, jobId);
+    return res.status(HTTP_OK).json({ job });
+  } catch (err) {
+    return handleFaceAvatarError(
+      err,
+      'Error fetching AI Studio Pass job status',
       res
     );
   }

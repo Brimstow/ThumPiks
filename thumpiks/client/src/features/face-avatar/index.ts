@@ -41,6 +41,10 @@ export {
   type CreatePhotoVariantDialogProps,
 } from './components/CreatePhotoVariantDialog';
 export {
+  AiStudioPassesPanel,
+  type AiStudioPassesPanelProps,
+} from './components/AiStudioPassesPanel';
+export {
   FacePolishModal,
   type FacePolishModalProps,
 } from './components/FacePolishModal';
@@ -67,7 +71,9 @@ export {
 } from './pure/avatarChain';
 export {
   createPhotoVariant,
+  getPostGenPolishJob,
   listFaceAvatars,
+  startPostGenPolish,
 } from './services/faceAvatarApi';
 export { EXPRESSION_LABELS, getSafeAvatarPreviewUrl } from './pure/display';
 export { parseBakedRecipe } from './pure/recipe';
@@ -78,6 +84,7 @@ export {
   AVATAR_ANGLES,
   HAIR_COLOR_SWATCHES,
   PHOTO_VARIANT_PRESETS,
+  POST_GEN_PASS_TYPES,
   type AvatarModifierToken,
   type BakedBeautyRecipe,
   type CreatePhotoVariantInput,
@@ -88,6 +95,11 @@ export {
   type FramingPreset,
   type AvatarAngle,
   type HairColorSwatch,
+  type NormalizedFaceBox,
   type PhotoVariantPreset,
+  type PostGenPassType,
+  type PostGenPolishJobRecord,
+  type PostGenPolishJobStatus,
   type PreserveTraits,
+  type StartPostGenPolishInput,
 } from './types';

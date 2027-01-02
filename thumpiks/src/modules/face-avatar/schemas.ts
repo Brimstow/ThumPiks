@@ -4,6 +4,7 @@ import {
   HAIR_COLOR_SWATCHES,
   PHOTO_VARIANT_PRESETS,
 } from './photo-variant.pure';
+import { POST_GEN_PASS_TYPES } from './post-gen-polish.pure';
 import {
   AVATAR_ANGLES,
   AVATAR_NAME_MAX_LEN,
@@ -484,4 +485,60 @@ export type StartExpressionPackInput = z.infer<
 export type RegenerateExpressionSlotInput = z.infer<
   typeof RegenerateExpressionSlotSchema
 >;
+export const PostGenPassTypeSchema = z.enum(POST_GEN_PASS_TYPES);
+
+export const NormalizedFaceBoxSchema = z
+  .object({
+    x: z.number().finite().min(0).max(1),
+    y: z.number().finite().min(0).max(1),
+    width: z.number().finite().gt(0.01).max(1),
+    height: z.number().finite().gt(0.01).max(1),
+  })
+  .strict();
+
+export const StartPostGenPolishSchema = z
+  .object({
+    sourceImage: z.string().trim().min(1).max(MAX_AVATAR_IMAGE_DATA_CHARS),
+    passType: PostGenPassTypeSchema,
+    tier: ExpressionPackTierSchema.optional().default('pro'),
+    faceBox: NormalizedFaceBoxSchema.optional(),
+    avatarId: z.string().uuid().optional(),
+    expressionPhotoId: z.string().uuid().optional(),
+    preserveAlpha: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    data =>
+      data.sourceImage.startsWith('https://') ||
+      data.sourceImage.startsWith('data:image/'),
+    'sourceImage must be an https:// URL or image data URI'
+  )
+  .superRefine((val, ctx) => {
+    if (val.passType !== 'relight' && !val.faceBox) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['faceBox'],
+        message: 'A detected face bounding box is required for this pass.',
+      });
+    }
+    if (val.passType === 'expression_swap') {
+      if (!val.avatarId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['avatarId'],
+          message: 'Select an avatar for Swap Expression.',
+        });
+      }
+      if (!val.expressionPhotoId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['expressionPhotoId'],
+          message: 'Select an expression reference photo.',
+        });
+      }
+    }
+  });
+
 export type CreatePhotoVariantInput = z.infer<typeof CreatePhotoVariantSchema>;
+export type PostGenPassTypeInput = z.infer<typeof PostGenPassTypeSchema>;
+export type StartPostGenPolishInput = z.infer<typeof StartPostGenPolishSchema>;

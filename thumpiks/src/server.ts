@@ -90,6 +90,7 @@ import userAssetRoutes from './modules/user-asset/user-asset.routes';
 import {
   faceAvatarRoutes,
   getExpressionPackQueue,
+  getPostGenPolishQueue,
 } from './modules/face-avatar';
 import urlHistoryRoutes from './modules/user-url-history/user-url-history.routes';
 import editorCommandRoutes from './modules/editor-command/editor-command.routes';
@@ -159,6 +160,7 @@ export interface GracefulShutdownDeps {
   shutdownReplicateQueue: () => Promise<void>;
   shutdownAiQueue: () => Promise<void>;
   shutdownExpressionPackQueue?: (() => Promise<void>) | undefined;
+  shutdownPostGenPolishQueue?: (() => Promise<void>) | undefined;
   disconnectEmail: () => Promise<void>;
   closeRateLimitRedis: () => Promise<void>;
   cleanupCache: () => void;
@@ -295,6 +297,15 @@ export async function executeGracefulShutdown(
             runBoundedStep(
               'expressionPackQueue.shutdown',
               deps.shutdownExpressionPackQueue,
+              QUEUE_SHUTDOWN_TIMEOUT_MS
+            ),
+          ]
+        : []),
+      ...(deps.shutdownPostGenPolishQueue
+        ? [
+            runBoundedStep(
+              'postGenPolishQueue.shutdown',
+              deps.shutdownPostGenPolishQueue,
               QUEUE_SHUTDOWN_TIMEOUT_MS
             ),
           ]
@@ -792,6 +803,25 @@ async function initializeServer() {
       }
     }
 
+    // Initialize Face Avatar Post-Gen AI Studio Passes queue if Redis is available
+    if (process.env.ENABLE_POSTGEN_POLISH_QUEUE !== 'false') {
+      try {
+        const polishQueue = getPostGenPolishQueue();
+        await polishQueue.initialize();
+        logger.info('Post-gen polish job queue initialized');
+      } catch (queueError) {
+        logger.warn(
+          'Post-gen polish queue not initialized (Redis may be unavailable)',
+          {
+            error:
+              queueError instanceof Error
+                ? queueError.message
+                : String(queueError),
+          }
+        );
+      }
+    }
+
     // Do not bind a port if SIGTERM/SIGINT arrived during async boot
     if (shuttingDown) {
       logger.info('Shutdown requested during startup; skipping app.listen()');
@@ -915,6 +945,12 @@ if (require.main === module) {
         const exprQueue = getExpressionPackQueue();
         if (exprQueue.isReady()) {
           await exprQueue.shutdown();
+        }
+      },
+      shutdownPostGenPolishQueue: async () => {
+        const polishQueue = getPostGenPolishQueue();
+        if (polishQueue.isReady()) {
+          await polishQueue.shutdown();
         }
       },
       disconnectEmail: () => getService('email').disconnect(),

@@ -1896,6 +1896,11 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
     return meta;
   }, [polishTargetLayer]);
 
+  const activePolishRecipe = useMemo(
+    () => (activePolishMeta ? parseBakedRecipe(activePolishMeta.recipe) : null),
+    [activePolishMeta]
+  );
+
   const polishSourceUrl = polishTargetLayer
     ? (activePolishMeta?.baseSrc ?? polishTargetLayer.src)
     : null;
@@ -3409,9 +3414,7 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
       <FacePolishModal
         open={showFacePolish}
         sourceImageUrl={polishSourceUrl}
-        initialRecipe={
-          activePolishMeta ? parseBakedRecipe(activePolishMeta.recipe) : null
-        }
+        initialRecipe={activePolishRecipe}
         initialTargetFace={activePolishMeta?.targetFace ?? 'all'}
         preserveAlpha={polishPreserveAlpha}
         title={
@@ -3420,10 +3423,12 @@ const ThumbnailStudio: React.FC<ThumbnailStudioProps> = ({
             : 'Face Polish'
         }
         onOpenChange={setShowFacePolish}
-        onApply={({ dataUrl, recipe, targetFace }) => {
+        onApply={({ dataUrl, recipe, targetFace, appliedAiPassUrl }) => {
           if (!polishTargetLayer) return;
           const nextBaseSrc =
-            activePolishMeta?.baseSrc ?? polishTargetLayer.src;
+            appliedAiPassUrl ??
+            activePolishMeta?.baseSrc ??
+            polishTargetLayer.src;
           handleUpdateLayer(polishTargetLayer.id, {
             src: dataUrl,
             polishMeta: {

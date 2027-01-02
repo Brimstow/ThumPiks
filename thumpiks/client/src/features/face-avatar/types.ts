@@ -351,3 +351,52 @@ export interface ExpressionPackTierPricing {
   creditsPerReaction: number;
   totalCredits: number;
 }
+
+export const POST_GEN_PASS_TYPES = [
+  'pore_restore',
+  'relight',
+  'glare_fix',
+  'expression_swap',
+] as const;
+
+export type PostGenPassType = (typeof POST_GEN_PASS_TYPES)[number];
+
+export interface NormalizedFaceBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type PostGenPolishJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'failed';
+
+export interface PostGenPolishJobRecord {
+  id: string;
+  avatarId: string | null;
+  passType: PostGenPassType;
+  tier: ExpressionPackTier;
+  status: PostGenPolishJobStatus;
+  modelLabel: string | null;
+  resultUrl: string | null;
+  resultWidth: number | null;
+  resultHeight: number | null;
+  creditsReserved: number;
+  creditsRefunded: number;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StartPostGenPolishInput {
+  sourceImage: string;
+  passType: PostGenPassType;
+  tier?: ExpressionPackTier;
+  faceBox?: NormalizedFaceBox;
+  avatarId?: string;
+  expressionPhotoId?: string;
+  preserveAlpha?: boolean;
+}

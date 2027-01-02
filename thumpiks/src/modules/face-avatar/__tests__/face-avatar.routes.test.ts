@@ -17,6 +17,8 @@ const mockDeletePhoto = jest.fn();
 
 const mockPreviewChannelThumbnails = jest.fn();
 const mockCommitYouTubeVideoCrop = jest.fn();
+const mockStartPostGenPass = jest.fn();
+const mockGetPostGenJob = jest.fn();
 
 jest.mock('../../../utils/prisma-factory', () => ({
   getPrisma: jest.fn(() => ({
@@ -69,6 +71,17 @@ jest.mock('../youtube-import.service', () => {
         mockPreviewChannelThumbnails(...args),
       commitYouTubeVideoCrop: (...args: unknown[]) =>
         mockCommitYouTubeVideoCrop(...args),
+    })),
+  };
+});
+
+jest.mock('../post-gen-polish.service', () => {
+  const actual = jest.requireActual('../post-gen-polish.service');
+  return {
+    ...actual,
+    getPostGenPolishService: jest.fn(() => ({
+      startPass: (...args: unknown[]) => mockStartPostGenPass(...args),
+      getJob: (...args: unknown[]) => mockGetPostGenJob(...args),
     })),
   };
 });
@@ -1116,6 +1129,87 @@ describe('face-avatar routes, controller & auth isolation', () => {
           sourceType: 'upload',
           imageData,
         }
+      );
+    });
+  });
+
+  describe('POST /postgen-polish & GET /postgen-polish/:jobId', () => {
+    it('routes GET /postgen-polish/:jobId cleanly without matching GET /:id', async () => {
+      mockJwtSession('user-polish');
+      mockGetPostGenJob.mockResolvedValueOnce({
+        id: 'polish-job-1',
+        avatarId: null,
+        passType: 'relight',
+        tier: 'pro',
+        status: 'completed',
+        modelLabel: 'Nano Banana 3',
+        resultUrl: 'https://res.cloudinary.com/demo/p.jpg',
+        resultWidth: 1280,
+        resultHeight: 720,
+        creditsReserved: 20,
+        creditsRefunded: 0,
+        errorMessage: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      const res = await request(app)
+        .get('/api/face-avatars/postgen-polish/polish-job-1')
+        .set('Authorization', 'Bearer valid-jwt-token');
+
+      expect(res.status).toBe(200);
+      expect(res.body.job.id).toBe('polish-job-1');
+      expect(mockGetAvatarById).not.toHaveBeenCalled();
+    });
+
+    it('rejects face-crop pass without faceBox with 400 and accepts valid relight with 202', async () => {
+      mockJwtSession('user-polish');
+      const badRes = await request(app)
+        .post('/api/face-avatars/postgen-polish')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .send({
+          sourceImage: 'https://cdn.example.com/thumb.jpg',
+          passType: 'pore_restore',
+          tier: 'pro',
+        });
+      expect(badRes.status).toBe(400);
+      expect(mockStartPostGenPass).not.toHaveBeenCalled();
+
+      mockJwtSession('user-polish');
+      mockStartPostGenPass.mockResolvedValueOnce({
+        id: 'polish-job-2',
+        avatarId: null,
+        passType: 'relight',
+        tier: 'pro',
+        status: 'queued',
+        modelLabel: 'Nano Banana 3',
+        resultUrl: null,
+        resultWidth: null,
+        resultHeight: null,
+        creditsReserved: 20,
+        creditsRefunded: 0,
+        errorMessage: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      const okRes = await request(app)
+        .post('/api/face-avatars/postgen-polish')
+        .set('Authorization', 'Bearer valid-jwt-token')
+        .set('Idempotency-Key', 'idem-polish-2')
+        .send({
+          sourceImage: 'https://cdn.example.com/thumb.jpg',
+          passType: 'relight',
+        });
+
+      expect(okRes.status).toBe(202);
+      expect(mockStartPostGenPass).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-polish',
+          passType: 'relight',
+          tier: 'pro',
+          idempotencyKey: 'idem-polish-2',
+        })
       );
     });
   });

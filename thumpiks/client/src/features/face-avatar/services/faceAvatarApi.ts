@@ -16,7 +16,10 @@ import type {
   ExpressionPackTierPricing,
   FaceAvatarPhotoRecord,
   FaceAvatarRecord,
+  PostGenPassType,
+  PostGenPolishJobRecord,
   StartExpressionPackOptions,
+  StartPostGenPolishInput,
   UpdateAvatarPhotoInput,
   UpdateFaceAvatarInput,
   YouTubeChannelPreview,
@@ -607,4 +610,83 @@ export async function fetchExpressionPackPricing(options?: {
     });
   }
   return results;
+}
+
+const POST_GEN_PASS_TYPE_SET: ReadonlySet<string> = new Set<PostGenPassType>([
+  'pore_restore',
+  'relight',
+  'glare_fix',
+  'expression_swap',
+]);
+
+function isPostGenPolishJobRecord(
+  value: unknown
+): value is PostGenPolishJobRecord {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.passType === 'string' &&
+    POST_GEN_PASS_TYPE_SET.has(value.passType) &&
+    (value.tier === 'standard' || value.tier === 'pro') &&
+    (value.status === 'queued' ||
+      value.status === 'processing' ||
+      value.status === 'completed' ||
+      value.status === 'failed')
+  );
+}
+
+export async function startPostGenPolish(
+  input: StartPostGenPolishInput,
+  idempotencyKey?: string,
+  options?: { signal?: AbortSignal }
+): Promise<PostGenPolishJobRecord> {
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey;
+  }
+  const fetchOpts: { headers?: Record<string, string>; signal?: AbortSignal } =
+    {};
+  if (Object.keys(headers).length > 0) {
+    fetchOpts.headers = headers;
+  }
+  if (options?.signal) {
+    fetchOpts.signal = options.signal;
+  }
+  const res = await authPost(
+    `${FACE_AVATAR_BASE}/postgen-polish`,
+    input,
+    Object.keys(fetchOpts).length > 0 ? fetchOpts : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to start AI Studio Pass.');
+  }
+  if (!body || !isPostGenPolishJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid AI Studio Pass response.',
+      res.status
+    );
+  }
+  return body.job;
+}
+
+export async function getPostGenPolishJob(
+  jobId: string,
+  options?: { signal?: AbortSignal }
+): Promise<PostGenPolishJobRecord> {
+  const res = await authGet(
+    `${FACE_AVATAR_BASE}/postgen-polish/${encodeId(jobId)}`,
+    options?.signal ? { signal: options.signal } : undefined
+  );
+  const body = await parseJsonSafe(res);
+  if (!res.ok) {
+    throw buildApiError(res, body, 'Failed to check AI Studio Pass status.');
+  }
+  if (!body || !isPostGenPolishJobRecord(body.job)) {
+    throw new FaceAvatarApiError(
+      'Received an invalid AI Studio Pass status response.',
+      res.status
+    );
+  }
+  return body.job;
 }
